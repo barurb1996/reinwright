@@ -15,7 +15,6 @@ from typing import Any
 import pytest
 from PIL import Image
 from pydantic import BaseModel
-from tests.conftest import FakeBrowserDriver, make_png_bytes
 
 from reinwright.core.agent import AIDriver
 from reinwright.core.grounding import draw_action_marker
@@ -36,6 +35,7 @@ from reinwright.types import (
     PageSnapshot,
     StepRecord,
 )
+from tests.conftest import FakeBrowserDriver, make_png_bytes
 
 
 class CheckoutSummary(BaseModel):

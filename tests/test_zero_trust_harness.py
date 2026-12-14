@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import pytest
 from pydantic import BaseModel
-from tests.conftest import FakeBrowserDriver
 
 from reinwright.core.agent import AIDriver
 from reinwright.core.providers import MockProvider
@@ -27,6 +26,7 @@ from reinwright.types import (
     NetworkRecord,
     TestStatus,
 )
+from tests.conftest import FakeBrowserDriver
 
 
 class CreateOrderRequest(BaseModel):

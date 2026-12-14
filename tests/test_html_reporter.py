@@ -5,8 +5,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from tests.conftest import make_png_bytes
-
 from reinwright.core.grounding import draw_action_marker
 from reinwright.protocols import EvidenceSink
 from reinwright.reporter.html_report import (
@@ -34,6 +32,7 @@ from reinwright.types import (
     TestStatus,
     VerificationReport,
 )
+from tests.conftest import make_png_bytes
 
 
 def _build_sample_evidences() -> list[TestEvidence]:
