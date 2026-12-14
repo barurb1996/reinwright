@@ -1,0 +1,407 @@
+"""Offline unit tests for Reinwright LLM providers and factory.
+
+Uses `httpx.MockTransport` to verify OpenAI, Anthropic Claude, and Google Gemini
+REST payloads, auth headers, vision image blocks, JSON parsing, error handling,
+and API key redaction with zero network calls.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from reinwright.core.providers import (
+    AnthropicProvider,
+    GeminiProvider,
+    MockProvider,
+    OpenAIProvider,
+    create_provider,
+)
+from reinwright.exceptions import ProviderError
+from reinwright.protocols import LLMProvider
+from reinwright.types import (
+    ActionType,
+    AgentAction,
+    PageSnapshot,
+    ProviderConfig,
+    ProviderName,
+)
+
+
+class TestOpenAIProvider:
+    def test_decide_action_payload_headers_and_vision(self, sample_snapshot: PageSnapshot) -> None:
+        captured: dict[str, Any] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["url"] = str(request.url)
+            captured["headers"] = dict(request.headers)
+            captured["body"] = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "action": "click",
+                                        "mark_id": 3,
+                                        "reason": "Click the Login button",
+                                    }
+                                ),
+                            }
+                        }
+                    ]
+                },
+            )
+
+        config = ProviderConfig(
+            provider=ProviderName.OPENAI,
+            model="gpt-4o-mini",
+            api_key="sk-test-openai-secret-12345",
+        )
+        provider = OpenAIProvider(config, transport=httpx.MockTransport(handler))
+        assert isinstance(provider, LLMProvider)
+        assert provider.name == "openai"
+
+        action = provider.decide_action(
+            goal="Sign into the app",
+            snapshot=sample_snapshot,
+            history=[],
+        )
+
+        assert action.action == ActionType.CLICK
+        assert action.mark_id == 3
+        assert "Login" in action.reason
+        assert captured["url"].endswith("/chat/completions")
+        assert captured["headers"]["authorization"] == "Bearer sk-test-openai-secret-12345"
+        assert captured["body"]["model"] == "gpt-4o-mini"
+        assert "response_format" in captured["body"]
+        serialized_body = json.dumps(captured["body"])
+        assert "data:image/png;base64," in serialized_body
+
+    def test_extract_structured_json(self, sample_snapshot: PageSnapshot) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps({"subtotal": 29.99, "tax": 2.4}),
+                            }
+                        }
+                    ]
+                },
+            )
+
+        config = ProviderConfig(
+            provider=ProviderName.OPENAI,
+            api_key="sk-test-openai-secret-12345",
+        )
+        provider = OpenAIProvider(config, transport=httpx.MockTransport(handler))
+        result = provider.extract(
+            prompt="Extract subtotal and tax",
+            json_schema={
+                "type": "object",
+                "properties": {"subtotal": {"type": "number"}, "tax": {"type": "number"}},
+                "required": ["subtotal", "tax"],
+            },
+            snapshot=sample_snapshot,
+        )
+        assert result == {"subtotal": 29.99, "tax": 2.4}
+
+    def test_http_error_never_leaks_api_key(self, sample_snapshot: PageSnapshot) -> None:
+        secret = "sk-super-secret-do-not-leak-9999"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                401,
+                json={"error": {"message": f"Invalid key: {secret}"}},
+            )
+
+        config = ProviderConfig(provider=ProviderName.OPENAI, api_key=secret)
+        provider = OpenAIProvider(config, transport=httpx.MockTransport(handler))
+
+        with pytest.raises(ProviderError) as exc_info:
+            provider.decide_action(goal="Login", snapshot=sample_snapshot, history=[])
+
+        assert exc_info.value.status_code == 401
+        assert secret not in str(exc_info.value)
+
+    def test_malformed_json_raises_provider_error(self, sample_snapshot: PageSnapshot) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "not valid json {{"}}]},
+            )
+
+        config = ProviderConfig(provider=ProviderName.OPENAI, api_key="sk-test-key")
+        provider = OpenAIProvider(config, transport=httpx.MockTransport(handler))
+
+        with pytest.raises(ProviderError):
+            provider.decide_action(goal="Login", snapshot=sample_snapshot, history=[])
+
+
+class TestAnthropicProvider:
+    def test_decide_action_headers_vision_and_parsing(
+        self, sample_snapshot: PageSnapshot
+    ) -> None:
+        captured: dict[str, Any] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["url"] = str(request.url)
+            captured["headers"] = dict(request.headers)
+            body = json.loads(request.content.decode("utf-8"))
+            captured["body"] = body
+            action_payload = {
+                "action": "fill",
+                "mark_id": 1,
+                "text": "standard_user",
+                "reason": "Enter username",
+            }
+            if body.get("tools"):
+                tool_name = body["tools"][0]["name"]
+                content = [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_01",
+                        "name": tool_name,
+                        "input": action_payload,
+                    }
+                ]
+            else:
+                content = [{"type": "text", "text": json.dumps(action_payload)}]
+            return httpx.Response(200, json={"id": "msg_1", "content": content})
+
+        config = ProviderConfig(
+            provider=ProviderName.ANTHROPIC,
+            model="claude-3-5-sonnet-latest",
+            api_key="sk-ant-test-secret-12345",
+        )
+        provider = AnthropicProvider(config, transport=httpx.MockTransport(handler))
+        assert isinstance(provider, LLMProvider)
+        assert provider.name == "anthropic"
+
+        action = provider.decide_action(
+            goal="Enter username",
+            snapshot=sample_snapshot,
+            history=[],
+        )
+
+        assert action.action == ActionType.FILL
+        assert action.mark_id == 1
+        assert action.text == "standard_user"
+        assert captured["url"].endswith("/messages")
+        assert captured["headers"]["x-api-key"] == "sk-ant-test-secret-12345"
+        assert captured["headers"]["anthropic-version"] == "2023-06-01"
+        serialized_body = json.dumps(captured["body"])
+        assert '"type": "image"' in serialized_body
+        assert '"media_type": "image/png"' in serialized_body
+
+    def test_extract_structured_json(self, sample_snapshot: PageSnapshot) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            extracted = {"count": 4}
+            if body.get("tools"):
+                tool_name = body["tools"][0]["name"]
+                content = [
+                    {"type": "tool_use", "id": "toolu_02", "name": tool_name, "input": extracted}
+                ]
+            else:
+                content = [{"type": "text", "text": json.dumps(extracted)}]
+            return httpx.Response(200, json={"id": "msg_2", "content": content})
+
+        config = ProviderConfig(
+            provider=ProviderName.ANTHROPIC,
+            api_key="sk-ant-test-secret-12345",
+        )
+        provider = AnthropicProvider(config, transport=httpx.MockTransport(handler))
+        result = provider.extract(
+            prompt="Count items",
+            json_schema={"type": "object", "properties": {"count": {"type": "integer"}}},
+            snapshot=sample_snapshot,
+        )
+        assert result == {"count": 4}
+
+    def test_http_error_never_leaks_api_key(self, sample_snapshot: PageSnapshot) -> None:
+        secret = "sk-ant-super-secret-88888"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                403,
+                json={"error": {"message": f"Forbidden for {secret}"}},
+            )
+
+        config = ProviderConfig(provider=ProviderName.ANTHROPIC, api_key=secret)
+        provider = AnthropicProvider(config, transport=httpx.MockTransport(handler))
+
+        with pytest.raises(ProviderError) as exc_info:
+            provider.decide_action(goal="Login", snapshot=sample_snapshot, history=[])
+
+        assert exc_info.value.status_code == 403
+        assert secret not in str(exc_info.value)
+
+
+class TestGeminiProvider:
+    def test_decide_action_headers_vision_and_parsing(
+        self, sample_snapshot: PageSnapshot
+    ) -> None:
+        captured: dict[str, Any] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["url"] = str(request.url)
+            captured["headers"] = dict(request.headers)
+            captured["body"] = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "action": "done",
+                                                "reason": "Checkout finished",
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+        config = ProviderConfig(
+            provider=ProviderName.GEMINI,
+            model="gemini-2.5-flash",
+            api_key="AIza-test-gemini-secret-12345",
+        )
+        provider = GeminiProvider(config, transport=httpx.MockTransport(handler))
+        assert isinstance(provider, LLMProvider)
+        assert provider.name == "gemini"
+
+        action = provider.decide_action(
+            goal="Complete checkout",
+            snapshot=sample_snapshot,
+            history=[],
+        )
+
+        assert action.action == ActionType.DONE
+        assert "models/gemini-2.5-flash:generateContent" in captured["url"]
+        assert captured["headers"]["x-goog-api-key"] == "AIza-test-gemini-secret-12345"
+        serialized_body = json.dumps(captured["body"])
+        assert "application/json" in serialized_body
+        assert "image/png" in serialized_body
+
+    def test_extract_structured_json(self, sample_snapshot: PageSnapshot) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {"content": {"parts": [{"text": json.dumps({"value": 42.5})}]}}
+                    ]
+                },
+            )
+
+        config = ProviderConfig(
+            provider=ProviderName.GEMINI,
+            api_key="AIza-test-gemini-secret-12345",
+        )
+        provider = GeminiProvider(config, transport=httpx.MockTransport(handler))
+        result = provider.extract(
+            prompt="Read total",
+            json_schema={"type": "object", "properties": {"value": {"type": "number"}}},
+            snapshot=sample_snapshot,
+        )
+        assert result == {"value": 42.5}
+
+    def test_http_error_never_leaks_api_key(self, sample_snapshot: PageSnapshot) -> None:
+        secret = "AIza-super-secret-gemini-7777"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                500,
+                json={"error": {"message": f"Backend error for {secret}"}},
+            )
+
+        config = ProviderConfig(provider=ProviderName.GEMINI, api_key=secret)
+        provider = GeminiProvider(config, transport=httpx.MockTransport(handler))
+
+        with pytest.raises(ProviderError) as exc_info:
+            provider.decide_action(goal="Submit", snapshot=sample_snapshot, history=[])
+
+        assert exc_info.value.status_code == 500
+        assert secret not in str(exc_info.value)
+
+
+class TestMockProviderAndFactory:
+    def test_mock_provider_replays_actions_and_extractions(
+        self, sample_snapshot: PageSnapshot
+    ) -> None:
+        provider = MockProvider(
+            actions=[
+                {"action": "click", "mark_id": 3, "reason": "Click login"},
+                AgentAction(action=ActionType.DONE, reason="Logged in"),
+            ],
+            extractions=[{"total": 19.99}],
+        )
+        assert isinstance(provider, LLMProvider)
+        assert provider.name == "mock"
+
+        first = provider.decide_action(goal="Login", snapshot=sample_snapshot, history=[])
+        second = provider.decide_action(goal="Login", snapshot=sample_snapshot, history=[])
+        extracted = provider.extract(
+            prompt="Get total",
+            json_schema={"type": "object"},
+            snapshot=sample_snapshot,
+        )
+
+        assert first.action == ActionType.CLICK
+        assert first.mark_id == 3
+        assert second.action == ActionType.DONE
+        assert extracted == {"total": 19.99}
+        assert len(provider.action_calls) == 2
+        assert len(provider.extract_calls) == 1
+
+    def test_factory_creates_each_provider_from_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-anthropic")
+        monkeypatch.setenv("GEMINI_API_KEY", "AIza-env-gemini")
+
+        assert isinstance(create_provider(ProviderConfig(provider=ProviderName.OPENAI)), OpenAIProvider)
+        assert isinstance(
+            create_provider(ProviderConfig(provider=ProviderName.ANTHROPIC)),
+            AnthropicProvider,
+        )
+        assert isinstance(create_provider(ProviderConfig(provider=ProviderName.GEMINI)), GeminiProvider)
+        assert isinstance(create_provider(ProviderConfig(provider=ProviderName.MOCK)), MockProvider)
+
+    @pytest.mark.parametrize(
+        ("provider_name", "env_var"),
+        [
+            (ProviderName.OPENAI, "OPENAI_API_KEY"),
+            (ProviderName.ANTHROPIC, "ANTHROPIC_API_KEY"),
+            (ProviderName.GEMINI, "GEMINI_API_KEY"),
+        ],
+    )
+    def test_factory_raises_when_api_key_missing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider_name: ProviderName,
+        env_var: str,
+    ) -> None:
+        monkeypatch.delenv(env_var, raising=False)
+        with pytest.raises(ProviderError):
+            create_provider(ProviderConfig(provider=provider_name, api_key=None))

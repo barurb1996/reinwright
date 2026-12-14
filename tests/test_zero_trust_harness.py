@@ -1,0 +1,385 @@
+"""Critical Zero-Trust tests for AssertionHarness and ZeroTrustEvaluator.
+
+Proves the core Reinwright invariant ("AI Drives, Human Judges"):
+EVEN WHEN `ai.achieve(...)` returns `GoalResult(completed=True)`, deterministic
+runtime invariants, network Pydantic contracts, and browser state assertions
+strictly control the final PASS/FAIL verdict.
+"""
+
+from __future__ import annotations
+
+import pytest
+from pydantic import BaseModel
+from tests.conftest import FakeBrowserDriver
+
+from reinwright.core.agent import AIDriver
+from reinwright.core.providers import MockProvider
+from reinwright.exceptions import (
+    InvariantViolationError,
+    NetworkContractError,
+    ZeroTrustViolationError,
+)
+from reinwright.harness.assertions import AssertionHarness
+from reinwright.types import (
+    ActionType,
+    AgentAction,
+    AgentConfig,
+    NetworkRecord,
+    TestStatus,
+)
+
+
+class CreateOrderRequest(BaseModel):
+    sku: str
+    qty: int
+
+
+class CreateOrderResponse(BaseModel):
+    order_id: str
+    total: float
+
+
+def _run_happy_ai_click(driver: FakeBrowserDriver, harness: AssertionHarness) -> None:
+    """Run an AI driver that always claims `completed=True` after one click."""
+    provider = MockProvider(
+        actions=[
+            AgentAction(action=ActionType.CLICK, mark_id=3, reason="Click submit"),
+            AgentAction(action=ActionType.DONE, reason="UI looks done"),
+        ]
+    )
+    ai = AIDriver(
+        driver,
+        provider,
+        config=AgentConfig(step_delay_ms=0),
+        hooks=[harness],
+    )
+    result = ai.achieve("Complete action")
+    assert result.completed is True
+
+
+class TestZeroTrustInvariants:
+    def test_console_error_fails_even_when_ai_reports_completed(self) -> None:
+        def trigger_console_error(driver: FakeBrowserDriver, action: AgentAction, _: int) -> None:
+            driver.emit_console_error("TypeError: Cannot read properties of undefined")
+
+        driver = FakeBrowserDriver(on_action=trigger_console_error)
+        harness = AssertionHarness(driver, test_name="test_console_error")
+        harness.invariants(no_console_errors=True)
+
+        _run_happy_ai_click(driver, harness)
+
+        with pytest.raises(InvariantViolationError) as exc_info:
+            harness.verify()
+
+        assert exc_info.value.report is not None
+        assert exc_info.value.report.passed is False
+        assert any(v.rule == "no_console_errors" for v in exc_info.value.report.invariant_violations)
+
+    def test_uncaught_pageerror_fails_even_when_ai_reports_completed(self) -> None:
+        def trigger_page_error(driver: FakeBrowserDriver, action: AgentAction, _: int) -> None:
+            driver.emit_page_error("Uncaught ReferenceError: checkoutTotal is not defined")
+
+        driver = FakeBrowserDriver(on_action=trigger_page_error)
+        harness = AssertionHarness(driver, test_name="test_page_error")
+        harness.invariants(no_page_errors=True)
+
+        _run_happy_ai_click(driver, harness)
+
+        with pytest.raises(InvariantViolationError) as exc_info:
+            harness.verify()
+
+        assert exc_info.value.report is not None
+        assert any(v.rule == "no_page_errors" for v in exc_info.value.report.invariant_violations)
+
+    def test_http_5xx_fails_by_default_even_when_ai_reports_completed(self) -> None:
+        def trigger_500(driver: FakeBrowserDriver, action: AgentAction, _: int) -> None:
+            driver.emit_network(
+                NetworkRecord(
+                    method="POST",
+                    url="https://app.example.com/api/checkout",
+                    status=500,
+                    response_body={"error": "Internal Server Error"},
+                )
+            )
+
+        driver = FakeBrowserDriver(on_action=trigger_500)
+        harness = AssertionHarness(driver, test_name="test_http_5xx")
+
+        _run_happy_ai_click(driver, harness)
+
+        with pytest.raises(InvariantViolationError) as exc_info:
+            harness.verify()
+
+        assert exc_info.value.report is not None
+        assert any(v.rule == "no_5xx" for v in exc_info.value.report.invariant_violations)
+
+    def test_http_4xx_fails_when_enabled_and_passes_when_disabled(self) -> None:
+        def trigger_404(driver: FakeBrowserDriver, action: AgentAction, _: int) -> None:
+            driver.emit_network(
+                NetworkRecord(
+                    method="GET",
+                    url="https://app.example.com/api/missing",
+                    status=404,
+                )
+            )
+
+        driver_strict = FakeBrowserDriver(on_action=trigger_404)
+        harness_strict = AssertionHarness(driver_strict, test_name="test_4xx_strict")
+        harness_strict.invariants(no_4xx=True)
+        _run_happy_ai_click(driver_strict, harness_strict)
+
+        with pytest.raises(InvariantViolationError) as exc_info:
+            harness_strict.verify()
+        assert any(v.rule == "no_4xx" for v in exc_info.value.report.invariant_violations)
+
+        driver_lenient = FakeBrowserDriver(on_action=trigger_404)
+        harness_lenient = AssertionHarness(driver_lenient, test_name="test_4xx_lenient")
+        harness_lenient.invariants(no_4xx=False)
+        _run_happy_ai_click(driver_lenient, harness_lenient)
+        report = harness_lenient.verify()
+        assert report.passed is True
+
+    def test_failed_network_request_violates_max_failed_requests(self) -> None:
+        def trigger_net_fail(driver: FakeBrowserDriver, action: AgentAction, _: int) -> None:
+            driver.emit_network(
+                NetworkRecord(
+                    method="GET",
+                    url="https://app.example.com/api/data",
+                    failed=True,
+                    failure_text="net::ERR_CONNECTION_REFUSED",
+                )
+            )
+
+        driver = FakeBrowserDriver(on_action=trigger_net_fail)
+        harness = AssertionHarness(driver, test_name="test_failed_req")
+        harness.invariants(max_failed_requests=0)
+
+        _run_happy_ai_click(driver, harness)
+
+        with pytest.raises(InvariantViolationError) as exc_info:
+            harness.verify()
+        assert any(
+            v.rule == "max_failed_requests" for v in exc_info.value.report.invariant_violations
+        )
+
+    def test_allowed_domains_and_forbidden_url_patterns(self) -> None:
+        def navigate_offsite(driver: FakeBrowserDriver, action: AgentAction, _: int) -> None:
+            driver.set_state(url="https://phishing.evil.test/steal")
+
+        driver = FakeBrowserDriver(on_action=navigate_offsite)
+        harness = AssertionHarness(driver, test_name="test_domain_guard")
+        harness.invariants(
+            allowed_domains=["app.example.com"],
+            forbidden_url_patterns=[r"/steal"],
+        )
+
+        _run_happy_ai_click(driver, harness)
+
+        with pytest.raises(InvariantViolationError) as exc_info:
+            harness.verify()
+
+        rules = {v.rule for v in exc_info.value.report.invariant_violations}
+        assert "allowed_domains" in rules
+        assert "forbidden_url_patterns" in rules
+
+    def test_max_step_duration_ms_invariant(self) -> None:
+        driver = FakeBrowserDriver(step_duration_ms=250.0)
+        harness = AssertionHarness(driver, test_name="test_slow_step")
+        harness.invariants(max_step_duration_ms=50.0)
+
+        _run_happy_ai_click(driver, harness)
+
+        with pytest.raises(InvariantViolationError) as exc_info:
+            harness.verify()
+        assert any(
+            v.rule == "max_step_duration_ms" for v in exc_info.value.report.invariant_violations
+        )
+
+
+class TestZeroTrustNetworkContracts:
+    def test_missing_expected_network_request_fails(self) -> None:
+        driver = FakeBrowserDriver()
+        harness = AssertionHarness(driver, test_name="test_missing_network")
+        harness.expect_network("/api/orders", method="POST", status=201)
+
+        _run_happy_ai_click(driver, harness)
+
+        with pytest.raises(NetworkContractError) as exc_info:
+            harness.verify()
+
+        assert exc_info.value.report is not None
+        assert exc_info.value.report.passed is False
+
+    def test_valid_pydantic_request_and_response_schemas_pass(self) -> None:
+        def emit_valid_order(driver: FakeBrowserDriver, action: AgentAction, _: int) -> None:
+            driver.emit_network(
+                NetworkRecord(
+                    method="POST",
+                    url="https://app.example.com/api/orders",
+                    status=201,
+                    request_body={"sku": "BACKPACK-1", "qty": 2},
+                    response_body={"order_id": "ORD-9001", "total": 59.98},
+                )
+            )
+
+        driver = FakeBrowserDriver(on_action=emit_valid_order)
+        harness = AssertionHarness(driver, test_name="test_valid_schema")
+        harness.expect_network(
+            "/api/orders",
+            method="POST",
+            status=201,
+            request_schema=CreateOrderRequest,
+            response_schema=CreateOrderResponse,
+            min_calls=1,
+            max_calls=1,
+        )
+
+        _run_happy_ai_click(driver, harness)
+        report = harness.verify()
+
+        assert report.passed is True
+        assert len(report.network_results) == 1
+        assert report.network_results[0].passed is True
+
+    def test_invalid_response_schema_fails_network_contract(self) -> None:
+        def emit_bad_response(driver: FakeBrowserDriver, action: AgentAction, _: int) -> None:
+            driver.emit_network(
+                NetworkRecord(
+                    method="POST",
+                    url="https://app.example.com/api/orders",
+                    status=201,
+                    request_body={"sku": "BACKPACK-1", "qty": 2},
+                    response_body={"order_id": "ORD-9001", "total": "NOT_A_NUMBER"},
+                )
+            )
+
+        driver = FakeBrowserDriver(on_action=emit_bad_response)
+        harness = AssertionHarness(driver, test_name="test_bad_response_schema")
+        harness.expect_network(
+            "/api/orders",
+            method="POST",
+            status=201,
+            request_schema=CreateOrderRequest,
+            response_schema=CreateOrderResponse,
+        )
+
+        _run_happy_ai_click(driver, harness)
+
+        with pytest.raises(NetworkContractError):
+            harness.verify()
+
+    def test_invalid_request_schema_fails_network_contract(self) -> None:
+        def emit_bad_request(driver: FakeBrowserDriver, action: AgentAction, _: int) -> None:
+            driver.emit_network(
+                NetworkRecord(
+                    method="POST",
+                    url="https://app.example.com/api/orders",
+                    status=201,
+                    request_body={"sku": "BACKPACK-1", "qty": "two"},
+                    response_body={"order_id": "ORD-9001", "total": 59.98},
+                )
+            )
+
+        driver = FakeBrowserDriver(on_action=emit_bad_request)
+        harness = AssertionHarness(driver, test_name="test_bad_request_schema")
+        harness.expect_network(
+            "/api/orders",
+            method="POST",
+            status_range=(200, 204),
+            request_schema=CreateOrderRequest,
+            response_schema=CreateOrderResponse,
+        )
+
+        _run_happy_ai_click(driver, harness)
+
+        with pytest.raises(NetworkContractError):
+            harness.verify()
+
+    def test_max_calls_and_custom_validator_enforced(self) -> None:
+        def emit_two_calls(driver: FakeBrowserDriver, action: AgentAction, _: int) -> None:
+            for idx in range(2):
+                driver.emit_network(
+                    NetworkRecord(
+                        method="POST",
+                        url="https://app.example.com/api/charge",
+                        status=200,
+                        response_body={"attempt": idx, "charged": False},
+                    )
+                )
+
+        driver = FakeBrowserDriver(on_action=emit_two_calls)
+        harness = AssertionHarness(driver, test_name="test_max_calls_and_validator")
+        harness.expect_network(
+            "/api/charge",
+            method="POST",
+            status=200,
+            max_calls=1,
+            response_validator=lambda body: isinstance(body, dict) and body.get("charged") is True,
+        )
+
+        _run_happy_ai_click(driver, harness)
+
+        with pytest.raises(NetworkContractError):
+            harness.verify()
+
+
+class TestDeterministicStateAssertionsAndEvidence:
+    def test_state_assertions_pass_and_build_evidence(self) -> None:
+        driver = FakeBrowserDriver(
+            url="https://app.example.com/checkout/complete?order=42",
+            title="Order Complete - Example Shop",
+            page_text="Thank you for your order #42!",
+            cookies=[{"name": "session_id", "value": "abc123"}],
+            local_storage={"cart_items": "[]", "theme": "dark"},
+        )
+        harness = AssertionHarness(driver, test_name="test_state_pass")
+
+        assert harness.expect_url("/checkout/complete").passed is True
+        assert harness.expect_url(r"order=\d+", regex=True).passed is True
+        assert harness.expect_title("Order Complete").passed is True
+        assert harness.expect_title("Order Complete - Example Shop", exact=True).passed is True
+        assert harness.expect_cookie("session_id", value="abc123").passed is True
+        assert harness.expect_cookie("deleted_cookie", exists=False).passed is True
+        assert harness.expect_local_storage("cart_items", value="[]").passed is True
+        assert harness.expect_local_storage("missing_key", exists=False).passed is True
+        assert harness.expect_text("Thank you for your order").passed is True
+        assert harness.expect_text("Payment Declined", present=False).passed is True
+        assert harness.record_assertion("total_math", True, "29.99 + 2.40 == 32.39").passed is True
+
+        report = harness.verify()
+        assert report.passed is True
+
+        evidence = harness.build_evidence(status=TestStatus.PASSED)
+        assert evidence.test_name == "test_state_pass"
+        assert evidence.status == TestStatus.PASSED
+        assert evidence.verification is not None
+        assert evidence.verification.passed is True
+        assert len(evidence.verification.assertion_results) == 11
+
+    def test_failing_state_or_custom_assertion_raises_zero_trust_violation(self) -> None:
+        driver = FakeBrowserDriver(
+            url="https://app.example.com/cart",
+            title="Cart",
+            page_text="Cart is empty",
+        )
+        harness = AssertionHarness(driver, test_name="test_state_fail")
+
+        res_url = harness.expect_url("/checkout/complete")
+        res_cookie = harness.expect_cookie("session_id", exists=True)
+        res_custom = harness.record_assertion(
+            "subtotal_check",
+            False,
+            message="Expected subtotal 29.99, got 0.00",
+            expected=29.99,
+            actual=0.00,
+        )
+
+        assert res_url.passed is False
+        assert res_cookie.passed is False
+        assert res_custom.passed is False
+
+        with pytest.raises(ZeroTrustViolationError) as exc_info:
+            harness.verify()
+
+        assert exc_info.value.report is not None
+        assert len(exc_info.value.report.all_failures) >= 3

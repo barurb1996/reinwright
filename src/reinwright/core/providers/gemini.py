@@ -1,0 +1,159 @@
+"""Native Google Gemini `generateContent` REST vision + JSON provider using `httpx`."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Sequence
+from typing import Any
+
+import httpx
+
+from reinwright.core.providers.base import (
+    ACTION_SYSTEM_PROMPT,
+    EXTRACT_SYSTEM_PROMPT,
+    BaseHTTPProvider,
+    build_action_user_prompt,
+    build_extract_user_prompt,
+    parse_agent_action,
+    parse_json_payload,
+    select_action_screenshot_b64,
+    select_extract_screenshot_b64,
+)
+from reinwright.exceptions import ProviderError
+from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepRecord
+
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+
+class GeminiProvider(BaseHTTPProvider):
+    """Native Google Gemini REST adapter implementing `LLMProvider`."""
+
+    provider_name = "gemini"
+
+    def __init__(
+        self,
+        config: ProviderConfig,
+        *,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        api_key = config.api_key or os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            raise ProviderError(
+                "Gemini API key is missing. Set GEMINI_API_KEY or pass ProviderConfig(api_key=...).",
+                provider=self.provider_name,
+            )
+        model = config.model or DEFAULT_GEMINI_MODEL
+        base_url = config.base_url or DEFAULT_GEMINI_BASE_URL
+        super().__init__(
+            config,
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            transport=transport,
+        )
+
+    def _generate_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+    ) -> str:
+        parts: list[dict[str, Any]] = [{"text": user_prompt}]
+        if screenshot_b64:
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": "image/png",
+                        "data": screenshot_b64,
+                    }
+                }
+            )
+
+        payload: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "temperature": self.config.temperature,
+                "maxOutputTokens": self.config.max_tokens,
+                "responseMimeType": "application/json",
+            },
+        }
+        headers = {
+            "x-goog-api-key": self._api_key,
+            "Content-Type": "application/json",
+        }
+        url = f"{self._base_url}/models/{self._model}:generateContent"
+        data = self._post_json(url, headers=headers, payload=payload)
+
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            raise ProviderError(
+                "Gemini API response contained no candidates.",
+                provider=self.provider_name,
+            )
+        content = candidates[0].get("content") if isinstance(candidates[0], dict) else None
+        resp_parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(resp_parts, list) or not resp_parts:
+            raise ProviderError(
+                "Gemini API response candidate contained no parts.",
+                provider=self.provider_name,
+            )
+
+        text_chunks = [
+            str(part.get("text", ""))
+            for part in resp_parts
+            if isinstance(part, dict) and "text" in part
+        ]
+        combined = "".join(text_chunks).strip()
+        if not combined:
+            raise ProviderError(
+                "Gemini API response candidate contained empty text.",
+                provider=self.provider_name,
+            )
+        return combined
+
+    def decide_action(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+    ) -> AgentAction:
+        user_prompt = build_action_user_prompt(
+            goal=goal,
+            snapshot=snapshot,
+            history=history,
+            context=context,
+        )
+        raw_text = self._generate_json(
+            system_prompt=ACTION_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            screenshot_b64=select_action_screenshot_b64(snapshot),
+        )
+        return parse_agent_action(raw_text, provider=self.provider_name, secret=self._api_key)
+
+    def extract(
+        self,
+        *,
+        prompt: str,
+        json_schema: dict[str, Any],
+        snapshot: PageSnapshot,
+        include_screenshot: bool = True,
+    ) -> Any:
+        user_prompt = build_extract_user_prompt(
+            prompt=prompt,
+            json_schema=json_schema,
+            snapshot=snapshot,
+        )
+        raw_text = self._generate_json(
+            system_prompt=EXTRACT_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            screenshot_b64=select_extract_screenshot_b64(
+                snapshot,
+                include_screenshot=include_screenshot,
+            ),
+        )
+        return parse_json_payload(raw_text, provider=self.provider_name, secret=self._api_key)

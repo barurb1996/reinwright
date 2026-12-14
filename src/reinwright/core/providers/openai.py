@@ -1,0 +1,160 @@
+"""Native OpenAI Chat Completions vision + JSON provider using `httpx`."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Sequence
+from typing import Any
+
+import httpx
+
+from reinwright.core.providers.base import (
+    ACTION_SYSTEM_PROMPT,
+    EXTRACT_SYSTEM_PROMPT,
+    BaseHTTPProvider,
+    build_action_user_prompt,
+    build_extract_user_prompt,
+    parse_agent_action,
+    parse_json_payload,
+    select_action_screenshot_b64,
+    select_extract_screenshot_b64,
+)
+from reinwright.exceptions import ProviderError
+from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepRecord
+
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+
+
+class OpenAIProvider(BaseHTTPProvider):
+    """Native OpenAI REST adapter implementing `LLMProvider`."""
+
+    provider_name = "openai"
+
+    def __init__(
+        self,
+        config: ProviderConfig,
+        *,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        api_key = config.api_key or os.environ.get("OPENAI_API_KEY")
+        if not api_key:
+            raise ProviderError(
+                "OpenAI API key is missing. Set OPENAI_API_KEY or pass ProviderConfig(api_key=...).",
+                provider=self.provider_name,
+            )
+        model = config.model or DEFAULT_OPENAI_MODEL
+        base_url = config.base_url or DEFAULT_OPENAI_BASE_URL
+        super().__init__(
+            config,
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            transport=transport,
+        )
+
+    def _chat_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+    ) -> str:
+        user_content: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+        if screenshot_b64:
+            user_content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{screenshot_b64}"},
+                }
+            )
+
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        data = self._post_json(
+            f"{self._base_url}/chat/completions",
+            headers=headers,
+            payload=payload,
+        )
+
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ProviderError(
+                "OpenAI API response contained no choices.",
+                provider=self.provider_name,
+            )
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                str(block.get("text", ""))
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            ]
+            combined = "".join(parts).strip()
+            if combined:
+                return combined
+
+        raise ProviderError(
+            "OpenAI API response message had empty content.",
+            provider=self.provider_name,
+        )
+
+    def decide_action(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+    ) -> AgentAction:
+        user_prompt = build_action_user_prompt(
+            goal=goal,
+            snapshot=snapshot,
+            history=history,
+            context=context,
+        )
+        raw_text = self._chat_json(
+            system_prompt=ACTION_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            screenshot_b64=select_action_screenshot_b64(snapshot),
+        )
+        return parse_agent_action(raw_text, provider=self.provider_name, secret=self._api_key)
+
+    def extract(
+        self,
+        *,
+        prompt: str,
+        json_schema: dict[str, Any],
+        snapshot: PageSnapshot,
+        include_screenshot: bool = True,
+    ) -> Any:
+        user_prompt = build_extract_user_prompt(
+            prompt=prompt,
+            json_schema=json_schema,
+            snapshot=snapshot,
+        )
+        raw_text = self._chat_json(
+            system_prompt=EXTRACT_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            screenshot_b64=select_extract_screenshot_b64(
+                snapshot,
+                include_screenshot=include_screenshot,
+            ),
+        )
+        return parse_json_payload(raw_text, provider=self.provider_name, secret=self._api_key)
