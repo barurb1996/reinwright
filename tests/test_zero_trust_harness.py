@@ -73,7 +73,9 @@ class TestZeroTrustInvariants:
 
         assert exc_info.value.report is not None
         assert exc_info.value.report.passed is False
-        assert any(v.rule == "no_console_errors" for v in exc_info.value.report.invariant_violations)
+        assert any(
+            v.rule == "no_console_errors" for v in exc_info.value.report.invariant_violations
+        )
 
     def test_uncaught_pageerror_fails_even_when_ai_reports_completed(self) -> None:
         def trigger_page_error(driver: FakeBrowserDriver, action: AgentAction, _: int) -> None:

@@ -15,16 +15,23 @@ from PIL import Image, ImageDraw, ImageFont
 from reinwright.types import BoundingBox, ElementMark, PageSnapshot
 
 _SOM_PALETTE: tuple[tuple[int, int, int], ...] = (
-    (220, 38, 38),   # red
-    (37, 99, 235),   # blue
-    (22, 163, 74),   # green
-    (217, 119, 6),   # amber
+    (220, 38, 38),  # red
+    (37, 99, 235),  # blue
+    (22, 163, 74),  # green
+    (217, 119, 6),  # amber
     (147, 51, 234),  # purple
-    (8, 145, 178),   # cyan
+    (8, 145, 178),  # cyan
     (219, 39, 119),  # pink
 )
 
-_DOM_EXTRACT_JS = """(maxElements) => {
+_DOM_EXTRACT_JS = """(arg) => {
+  const maxElements = typeof arg === 'number'
+    ? arg
+    : ((arg && typeof arg === 'object' && arg.maxElements) ? Number(arg.maxElements) : 120);
+  const pierceShadowDom = (arg && typeof arg === 'object' && 'pierceShadowDom' in arg)
+    ? Boolean(arg.pierceShadowDom)
+    : true;
+
   const INTERACTIVE_SELECTOR = [
     'a[href]',
     'button',
@@ -56,11 +63,17 @@ _DOM_EXTRACT_JS = """(maxElements) => {
     return String(val).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
   };
 
+  const queryRoot = (el) => {
+    const root = el.getRootNode ? el.getRootNode() : document;
+    return (root && typeof root.querySelectorAll === 'function') ? root : document;
+  };
+
   const buildSelector = (el) => {
+    const rootNode = queryRoot(el);
     if (el.id) {
       const sel = '#' + escapeCss(el.id);
       try {
-        if (document.querySelectorAll(sel).length === 1) return sel;
+        if (rootNode.querySelectorAll(sel).length === 1) return sel;
       } catch (e) {}
     }
     const testId = el.getAttribute('data-testid') || el.getAttribute('data-test');
@@ -68,14 +81,14 @@ _DOM_EXTRACT_JS = """(maxElements) => {
       const attr = el.hasAttribute('data-testid') ? 'data-testid' : 'data-test';
       const sel = `[${attr}="${escapeCss(testId)}"]`;
       try {
-        if (document.querySelectorAll(sel).length === 1) return sel;
+        if (rootNode.querySelectorAll(sel).length === 1) return sel;
       } catch (e) {}
     }
     const nameAttr = el.getAttribute('name');
     if (nameAttr) {
       const sel = `${el.tagName.toLowerCase()}[name="${escapeCss(nameAttr)}"]`;
       try {
-        if (document.querySelectorAll(sel).length === 1) return sel;
+        if (rootNode.querySelectorAll(sel).length === 1) return sel;
       } catch (e) {}
     }
     const parts = [];
@@ -101,9 +114,11 @@ _DOM_EXTRACT_JS = """(maxElements) => {
   };
 
   const getLabelText = (el) => {
+    const rootNode = queryRoot(el);
     if (el.id) {
       try {
-        const lbl = document.querySelector(`label[for="${escapeCss(el.id)}"]`);
+        const lbl = (rootNode.querySelector && rootNode.querySelector(`label[for="${escapeCss(el.id)}"]`))
+          || document.querySelector(`label[for="${escapeCss(el.id)}"]`);
         if (lbl && lbl.innerText) return lbl.innerText.trim();
       } catch (e) {}
     }
@@ -115,13 +130,31 @@ _DOM_EXTRACT_JS = """(maxElements) => {
   };
 
   const seen = new Set();
-  const candidates = document.querySelectorAll(INTERACTIVE_SELECTOR);
+  const candidates = [];
+  const collectFromRoot = (root, inShadow) => {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    for (const el of root.querySelectorAll(INTERACTIVE_SELECTOR)) {
+      if (!seen.has(el)) {
+        seen.add(el);
+        candidates.push({ el, inShadow });
+      }
+    }
+    if (pierceShadowDom) {
+      for (const node of root.querySelectorAll('*')) {
+        if (node.shadowRoot) {
+          collectFromRoot(node.shadowRoot, true);
+        }
+      }
+    }
+  };
+  collectFromRoot(document, false);
+
   const elements = [];
 
-  for (const el of candidates) {
+  for (const entry of candidates) {
     if (elements.length >= maxElements) break;
-    if (seen.has(el)) continue;
-    seen.add(el);
+    const el = entry.el;
+    const inShadow = entry.inShadow;
 
     const style = window.getComputedStyle(el);
     if (
@@ -191,6 +224,7 @@ _DOM_EXTRACT_JS = """(maxElements) => {
       },
       disabled,
       visible: true,
+      in_shadow_dom: inShadow,
     });
   }
 
@@ -275,7 +309,9 @@ def draw_som_overlay(
         by2 = by1 + badge_h
 
         draw.rectangle([bx1, by1, bx2, by2], fill=(*color, 240))
-        draw.text((bx1 + pad_x, by1 + pad_y - text_box[1]), tag_text, fill=(255, 255, 255, 255), font=font)
+        draw.text(
+            (bx1 + pad_x, by1 + pad_y - text_box[1]), tag_text, fill=(255, 255, 255, 255), font=font
+        )
 
     composited = Image.alpha_composite(base, overlay)
     out = io.BytesIO()
@@ -384,9 +420,87 @@ def format_marks_for_prompt(marks: Sequence[ElementMark]) -> str:
             parts.append(f'href="{mark.href[:80]}"')
         if mark.disabled:
             parts.append("DISABLED")
+        if mark.in_shadow_dom:
+            parts.append("shadow")
+        if mark.frame_path:
+            parts.append(f"frame={'/'.join(mark.frame_path)}")
         parts.append(f"@({mark.bbox.center_x:.0f},{mark.bbox.center_y:.0f})")
         lines.append(" ".join(parts))
     return "\n".join(lines)
+
+
+def _append_dom_elements(
+    marks: list[ElementMark],
+    elements_raw: Sequence[dict[str, Any]],
+    *,
+    max_elements: int,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    frame_path: Sequence[str] = (),
+) -> None:
+    """Convert raw JS element dicts into sequentially numbered `ElementMark` objects."""
+    path_list = list(frame_path)
+    for item in elements_raw:
+        if len(marks) >= max_elements:
+            break
+        if not isinstance(item, dict):
+            continue
+        bbox_raw = item.get("bbox") or {}
+        try:
+            bbox = BoundingBox(
+                x=float(bbox_raw.get("x", 0.0)) + offset_x,
+                y=float(bbox_raw.get("y", 0.0)) + offset_y,
+                width=float(bbox_raw.get("width", 0.0)),
+                height=float(bbox_raw.get("height", 0.0)),
+            )
+            marks.append(
+                ElementMark(
+                    mark_id=len(marks) + 1,
+                    tag=str(item.get("tag") or "div"),
+                    role=str(item.get("role") or ""),
+                    name=str(item.get("name") or ""),
+                    text=str(item.get("text") or ""),
+                    placeholder=str(item.get("placeholder") or ""),
+                    aria_label=str(item.get("aria_label") or ""),
+                    input_type=str(item.get("input_type") or ""),
+                    href=str(item.get("href") or ""),
+                    value=str(item.get("value") or ""),
+                    selector=str(item.get("selector") or ""),
+                    bbox=bbox,
+                    disabled=bool(item.get("disabled", False)),
+                    visible=bool(item.get("visible", True)),
+                    frame_path=path_list,
+                    in_shadow_dom=bool(item.get("in_shadow_dom", False)),
+                )
+            )
+        except Exception:
+            continue
+
+
+def _compute_frame_path(frame: Any, main_frame: Any, fallback_idx: int) -> list[str]:
+    """Build an ordered frame path from root down to `frame`."""
+    segments: list[str] = []
+    cur = frame
+    guard = 0
+    while cur is not None and cur is not main_frame and guard < 16:
+        name = ""
+        try:
+            name = str(getattr(cur, "name", "") or "").strip()
+        except Exception:
+            name = ""
+        if not name:
+            try:
+                name = str(getattr(cur, "url", "") or "").strip()
+            except Exception:
+                name = ""
+        segments.append(name or f"frame_{fallback_idx}")
+        try:
+            cur = getattr(cur, "parent_frame", None)
+        except Exception:
+            break
+        guard += 1
+    segments.reverse()
+    return segments
 
 
 def extract_page_snapshot(
@@ -395,6 +509,8 @@ def extract_page_snapshot(
     annotate_som: bool = True,
     max_elements: int = 120,
     include_screenshot: bool = True,
+    pierce_shadow_dom: bool = True,
+    pierce_iframes: bool = True,
 ) -> PageSnapshot:
     """Extract interactive DOM/ARIA elements, visible text, and optional SoM screenshots."""
     raw_url = ""
@@ -409,9 +525,13 @@ def extract_page_snapshot(
     except Exception:
         raw_title = ""
 
+    eval_arg = {
+        "maxElements": max_elements,
+        "pierceShadowDom": pierce_shadow_dom,
+    }
     dom_data: dict[str, Any] = {}
     try:
-        evaluated = page.evaluate(_DOM_EXTRACT_JS, max_elements)
+        evaluated = page.evaluate(_DOM_EXTRACT_JS, eval_arg)
         if isinstance(evaluated, dict):
             dom_data = evaluated
     except Exception:
@@ -422,35 +542,57 @@ def extract_page_snapshot(
     text_excerpt = str(dom_data.get("textExcerpt") or "")
 
     marks: list[ElementMark] = []
-    for idx, item in enumerate(dom_data.get("elements") or [], start=1):
-        bbox_raw = item.get("bbox") or {}
-        try:
-            bbox = BoundingBox(
-                x=float(bbox_raw.get("x", 0.0)),
-                y=float(bbox_raw.get("y", 0.0)),
-                width=float(bbox_raw.get("width", 0.0)),
-                height=float(bbox_raw.get("height", 0.0)),
-            )
-            marks.append(
-                ElementMark(
-                    mark_id=idx,
-                    tag=str(item.get("tag") or "div"),
-                    role=str(item.get("role") or ""),
-                    name=str(item.get("name") or ""),
-                    text=str(item.get("text") or ""),
-                    placeholder=str(item.get("placeholder") or ""),
-                    aria_label=str(item.get("aria_label") or ""),
-                    input_type=str(item.get("input_type") or ""),
-                    href=str(item.get("href") or ""),
-                    value=str(item.get("value") or ""),
-                    selector=str(item.get("selector") or ""),
-                    bbox=bbox,
-                    disabled=bool(item.get("disabled", False)),
-                    visible=bool(item.get("visible", True)),
+    _append_dom_elements(
+        marks,
+        dom_data.get("elements") or [],
+        max_elements=max_elements,
+    )
+
+    if pierce_iframes and len(marks) < max_elements:
+        frames = getattr(page, "frames", None)
+        main_frame = getattr(page, "main_frame", None)
+        if isinstance(frames, Sequence):
+            for idx, frame in enumerate(frames):
+                if len(marks) >= max_elements:
+                    break
+                if frame is main_frame:
+                    continue
+                if main_frame is None and getattr(frame, "parent_frame", None) is None:
+                    continue
+
+                offset_x = 0.0
+                offset_y = 0.0
+                try:
+                    frame_el = frame.frame_element()
+                    if frame_el is not None:
+                        fbox = frame_el.bounding_box()
+                        if isinstance(fbox, dict):
+                            offset_x = float(fbox.get("x", 0.0) or 0.0)
+                            offset_y = float(fbox.get("y", 0.0) or 0.0)
+                except Exception:
+                    pass
+
+                frame_eval_arg = {
+                    "maxElements": max_elements - len(marks),
+                    "pierceShadowDom": pierce_shadow_dom,
+                }
+                frame_dom: dict[str, Any] = {}
+                try:
+                    frame_res = frame.evaluate(_DOM_EXTRACT_JS, frame_eval_arg)
+                    if isinstance(frame_res, dict):
+                        frame_dom = frame_res
+                except Exception:
+                    continue
+
+                frame_path = _compute_frame_path(frame, main_frame, idx)
+                _append_dom_elements(
+                    marks,
+                    frame_dom.get("elements") or [],
+                    max_elements=max_elements,
+                    offset_x=offset_x,
+                    offset_y=offset_y,
+                    frame_path=frame_path,
                 )
-            )
-        except Exception:
-            continue
 
     screenshot_b64: str | None = None
     annotated_b64: str | None = None

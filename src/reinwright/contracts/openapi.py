@@ -1,0 +1,967 @@
+"""Deterministic OpenAPI 3.0 and 3.1 contract validator."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from reinwright.exceptions import ContractSchemaError
+from reinwright.types import ContractViolation, NetworkRecord
+
+_HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "trace"})
+
+
+def load_openapi_spec(source: str | Path | dict[str, Any]) -> dict[str, Any]:
+    """Load an OpenAPI 3.0/3.1 specification from a dict, JSON string, or JSON/YAML file.
+
+    JSON files are parsed using Python's stdlib `json`. YAML files (`.yaml`/`.yml`)
+    lazily import `yaml` (PyYAML) and raise `ContractSchemaError` with installation
+    instructions if `pyyaml` is not installed.
+    """
+    if isinstance(source, dict):
+        return dict(source)
+
+    if isinstance(source, str):
+        stripped = source.lstrip()
+        if stripped.startswith("{"):
+            try:
+                loaded = json.loads(source)
+            except json.JSONDecodeError as exc:
+                raise ContractSchemaError(f"Invalid OpenAPI JSON string: {exc}") from exc
+            if not isinstance(loaded, dict):
+                raise ContractSchemaError("OpenAPI specification root must be a JSON object.")
+            return loaded
+        path = Path(source)
+    elif isinstance(source, Path):
+        path = source
+    else:
+        raise ContractSchemaError(f"Unsupported OpenAPI spec source type: {type(source).__name__}")
+
+    if not path.exists() or not path.is_file():
+        raise ContractSchemaError(f"OpenAPI specification file not found: {path}")
+
+    raw_text = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+
+    if suffix in {".yaml", ".yml"}:
+        try:
+            import yaml
+        except ImportError as exc:
+            raise ContractSchemaError(
+                "PyYAML is required to load YAML OpenAPI specifications. "
+                "Install it with: pip install reinwright[contracts]"
+            ) from exc
+        try:
+            loaded = yaml.safe_load(raw_text)
+        except Exception as exc:  # noqa: BLE001
+            raise ContractSchemaError(f"Failed to parse YAML OpenAPI spec {path}: {exc}") from exc
+    else:
+        try:
+            loaded = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ContractSchemaError(f"Failed to parse JSON OpenAPI spec {path}: {exc}") from exc
+
+    if not isinstance(loaded, dict):
+        raise ContractSchemaError(f"OpenAPI specification root in {path} must be an object.")
+    return loaded
+
+
+def _unescape_json_pointer(token: str) -> str:
+    return token.replace("~1", "/").replace("~0", "~")
+
+
+def _extract_path_prefixes(spec: dict[str, Any]) -> list[str]:
+    servers = spec.get("servers")
+    if not isinstance(servers, list):
+        return []
+    prefixes: list[str] = []
+    for srv in servers:
+        if not isinstance(srv, dict):
+            continue
+        raw_url = srv.get("url")
+        if not isinstance(raw_url, str) or not raw_url:
+            continue
+        parsed = urlsplit(raw_url)
+        path = parsed.path.rstrip("/")
+        if path and path != "/":
+            prefixes.append(path)
+    # Longest prefixes first so `/api/v1` is tried before `/api`.
+    prefixes.sort(key=len, reverse=True)
+    return prefixes
+
+
+def _normalize_url_path(url_or_path: str) -> str:
+    if not url_or_path:
+        return "/"
+    parsed = urlsplit(url_or_path)
+    path = parsed.path or "/"
+    if not path.startswith("/"):
+        path = f"/{path}"
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/")
+    return path
+
+
+def _compile_path_template(template: str) -> tuple[re.Pattern[str], int, int, dict[str, str]]:
+    """Return `(regex, literal_segment_count, param_count, group_to_param_name)`."""
+    normalized = template if template.startswith("/") else f"/{template}"
+    if len(normalized) > 1 and normalized.endswith("/"):
+        normalized = normalized.rstrip("/")
+    if normalized == "/":
+        return re.compile(r"^/$"), 1, 0, {}
+
+    segments = [seg for seg in normalized.split("/") if seg]
+    regex_parts: list[str] = []
+    param_map: dict[str, str] = {}
+    literal_count = 0
+    param_count = 0
+    for seg in segments:
+        if seg.startswith("{") and seg.endswith("}") and len(seg) > 2:
+            group_name = f"p{param_count}"
+            param_map[group_name] = seg[1:-1]
+            regex_parts.append(f"(?P<{group_name}>[^/]+)")
+            param_count += 1
+        else:
+            regex_parts.append(re.escape(seg))
+            literal_count += 1
+    pattern = re.compile("^/" + "/".join(regex_parts) + "$")
+    return pattern, literal_count, param_count, param_map
+
+
+def _is_int_like(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number_like(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return not (math.isnan(value) or math.isinf(value))
+    return False
+
+
+def _json_equal(a: Any, b: Any) -> bool:
+    """Strict JSON-aware equality (distinguishes True/False from 1/0)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    if _is_number_like(a) and _is_number_like(b):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    return bool(a == b)
+
+
+def _matches_json_type(value: Any, expected_type: str) -> bool:
+    if expected_type == "null":
+        return value is None
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "integer":
+        return _is_int_like(value)
+    if expected_type == "number":
+        return _is_number_like(value)
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "object":
+        return isinstance(value, dict)
+    return True
+
+
+def _pick_json_content_schema(content: Any) -> dict[str, Any] | None:
+    if not isinstance(content, dict) or not content:
+        return None
+    if "application/json" in content and isinstance(content["application/json"], dict):
+        schema = content["application/json"].get("schema")
+        if isinstance(schema, dict):
+            return schema
+    for media_type, media_obj in content.items():
+        if "json" in media_type.lower() and isinstance(media_obj, dict):
+            schema = media_obj.get("schema")
+            if isinstance(schema, dict):
+                return schema
+    if "*/*" in content and isinstance(content["*/*"], dict):
+        schema = content["*/*"].get("schema")
+        if isinstance(schema, dict):
+            return schema
+    return None
+
+
+class OpenAPIValidator:
+    """Deterministic validator for OpenAPI 3.0 and 3.1 specifications."""
+
+    def __init__(
+        self,
+        spec: str | Path | dict[str, Any],
+        *,
+        strict_paths: bool = False,
+    ) -> None:
+        self.spec: dict[str, Any] = load_openapi_spec(spec)
+        self.strict_paths = strict_paths
+        raw_paths = self.spec.get("paths")
+        if raw_paths is None:
+            raw_paths = {}
+        if not isinstance(raw_paths, dict):
+            raise ContractSchemaError("OpenAPI specification 'paths' must be an object.")
+        self._server_prefixes = _extract_path_prefixes(self.spec)
+        self._compiled_paths: list[tuple[str, re.Pattern[str], int, int, dict[str, str]]] = []
+        for template in raw_paths:
+            if isinstance(template, str):
+                regex, literals, params, param_map = _compile_path_template(template)
+                self._compiled_paths.append((template, regex, literals, params, param_map))
+        # Prefer exact/more literal paths before parameterized ones.
+        self._compiled_paths.sort(key=lambda item: (item[3], -item[2], -len(item[0])))
+
+    def _resolve_ref(
+        self,
+        node: Any,
+        seen_refs: frozenset[str] = frozenset(),
+    ) -> tuple[Any, frozenset[str], bool]:
+        """Resolve local JSON pointer `$ref` chains with cycle protection.
+
+        Returns `(resolved_node, updated_seen_refs, cycle_detected)`.
+        """
+        current = node
+        refs = seen_refs
+        while isinstance(current, dict) and isinstance(current.get("$ref"), str):
+            ref = current["$ref"]
+            if ref in refs:
+                return current, refs, True
+            if not ref.startswith("#/"):
+                return current, refs, False
+            target: Any = self.spec
+            for raw_part in ref[2:].split("/"):
+                part = _unescape_json_pointer(raw_part)
+                if isinstance(target, dict) and part in target:
+                    target = target[part]
+                elif isinstance(target, list) and part.isdigit():
+                    idx = int(part)
+                    if 0 <= idx < len(target):
+                        target = target[idx]
+                    else:
+                        raise ContractSchemaError(f"Unresolvable OpenAPI $ref: {ref}")
+                else:
+                    raise ContractSchemaError(f"Unresolvable OpenAPI $ref: {ref}")
+            refs = refs | {ref}
+            if isinstance(target, dict):
+                # OpenAPI 3.1 allows sibling keywords alongside $ref.
+                siblings = {k: v for k, v in current.items() if k != "$ref"}
+                if siblings:
+                    merged = dict(target)
+                    merged.update(siblings)
+                    current = merged
+                else:
+                    current = target
+            else:
+                current = target
+        return current, refs, False
+
+    def _match_path(self, url_or_path: str) -> tuple[str, dict[str, str]] | None:
+        raw_path = _normalize_url_path(url_or_path)
+        candidates = [raw_path]
+        for prefix in self._server_prefixes:
+            if raw_path == prefix:
+                candidates.append("/")
+            elif raw_path.startswith(prefix + "/"):
+                candidates.append(raw_path[len(prefix) :])
+
+        for candidate in candidates:
+            for template, regex, _, _, param_map in self._compiled_paths:
+                match = regex.match(candidate)
+                if match is not None:
+                    return template, {param_map[k]: v for k, v in match.groupdict().items()}
+        return None
+
+    def _select_response(
+        self,
+        responses: dict[str, Any],
+        status: int,
+    ) -> tuple[str, dict[str, Any]] | None:
+        status_str = str(status)
+        if status_str in responses:
+            return status_str, responses[status_str]
+        wildcard_upper = f"{status // 100}XX"
+        wildcard_lower = f"{status // 100}xx"
+        if wildcard_upper in responses:
+            return wildcard_upper, responses[wildcard_upper]
+        if wildcard_lower in responses:
+            return wildcard_lower, responses[wildcard_lower]
+        if "default" in responses:
+            return "default", responses["default"]
+        return None
+
+    def validate_record(self, record: NetworkRecord) -> list[ContractViolation]:
+        """Validate a captured `NetworkRecord` against the OpenAPI specification."""
+        return self.validate_interaction(
+            method=record.method,
+            url_or_path=record.url,
+            status=record.status,
+            request_body=record.request_body,
+            response_body=record.response_body,
+        )
+
+    def validate_interaction(
+        self,
+        *,
+        method: str,
+        url_or_path: str,
+        status: int | None,
+        request_body: Any = None,
+        response_body: Any = None,
+    ) -> list[ContractViolation]:
+        """Validate a single HTTP interaction against the OpenAPI specification."""
+        norm_method = method.upper()
+        matched = self._match_path(url_or_path)
+        if matched is None:
+            if self.strict_paths:
+                return [
+                    ContractViolation(
+                        kind="openapi_unknown_path",
+                        endpoint=_normalize_url_path(url_or_path),
+                        method=norm_method,
+                        path="$",
+                        message=f"Endpoint {norm_method} {url_or_path!r} is not defined in OpenAPI spec.",
+                        expected="documented OpenAPI path",
+                        actual=_normalize_url_path(url_or_path),
+                    )
+                ]
+            return []
+
+        template, path_params = matched
+        raw_path_item = self.spec.get("paths", {}).get(template, {})
+        path_item, _, _ = self._resolve_ref(raw_path_item)
+        if not isinstance(path_item, dict):
+            return []
+
+        op_key = norm_method.lower()
+        if op_key not in path_item:
+            return [
+                ContractViolation(
+                    kind="openapi_method_not_allowed",
+                    endpoint=template,
+                    method=norm_method,
+                    path="$",
+                    message=f"Method {norm_method} is not defined for OpenAPI path {template!r}.",
+                    expected=[m.upper() for m in path_item if m.lower() in _HTTP_METHODS],
+                    actual=norm_method,
+                )
+            ]
+
+        operation, _, _ = self._resolve_ref(path_item[op_key])
+        if not isinstance(operation, dict):
+            return []
+
+        violations: list[ContractViolation] = []
+
+        # Validate path parameters when explicitly declared in OpenAPI parameters.
+        violations.extend(
+            self._validate_path_params(
+                template=template,
+                method=norm_method,
+                path_item=path_item,
+                operation=operation,
+                path_params=path_params,
+            )
+        )
+
+        # Validate requestBody if defined.
+        if "requestBody" in operation:
+            req_body_spec, _, _ = self._resolve_ref(operation["requestBody"])
+            if isinstance(req_body_spec, dict):
+                is_required = bool(req_body_spec.get("required", False))
+                req_schema = _pick_json_content_schema(req_body_spec.get("content"))
+                if request_body is None:
+                    if is_required:
+                        violations.append(
+                            ContractViolation(
+                                kind="openapi_missing_request_body",
+                                endpoint=template,
+                                method=norm_method,
+                                path="requestBody",
+                                message=f"Required request body is missing for {norm_method} {template}.",
+                                expected="non-null request body",
+                                actual=None,
+                            )
+                        )
+                elif req_schema is not None:
+                    violations.extend(
+                        self._validate_schema(
+                            value=request_body,
+                            schema=req_schema,
+                            endpoint=template,
+                            method=norm_method,
+                            json_path="requestBody",
+                            seen_refs=frozenset(),
+                        )
+                    )
+
+        # Validate response status & body when status is known.
+        if status is not None:
+            responses = operation.get("responses")
+            if isinstance(responses, dict) and responses:
+                selected = self._select_response(responses, status)
+                if selected is None:
+                    violations.append(
+                        ContractViolation(
+                            kind="openapi_unexpected_status",
+                            endpoint=template,
+                            method=norm_method,
+                            path="status",
+                            message=(
+                                f"Unexpected status {status} for {norm_method} {template}; "
+                                f"expected one of {sorted(responses.keys())}."
+                            ),
+                            expected=sorted(responses.keys()),
+                            actual=status,
+                        )
+                    )
+                else:
+                    _, resp_spec_raw = selected
+                    resp_spec, _, _ = self._resolve_ref(resp_spec_raw)
+                    if isinstance(resp_spec, dict):
+                        resp_schema = _pick_json_content_schema(resp_spec.get("content"))
+                        if resp_schema is not None:
+                            violations.extend(
+                                self._validate_schema(
+                                    value=response_body,
+                                    schema=resp_schema,
+                                    endpoint=template,
+                                    method=norm_method,
+                                    json_path="responseBody",
+                                    seen_refs=frozenset(),
+                                )
+                            )
+
+        return violations
+
+    def _validate_path_params(
+        self,
+        *,
+        template: str,
+        method: str,
+        path_item: dict[str, Any],
+        operation: dict[str, Any],
+        path_params: dict[str, str],
+    ) -> list[ContractViolation]:
+        combined_params: dict[str, dict[str, Any]] = {}
+        for source_list in (path_item.get("parameters"), operation.get("parameters")):
+            if not isinstance(source_list, list):
+                continue
+            for raw_param in source_list:
+                param, _, _ = self._resolve_ref(raw_param)
+                if (
+                    isinstance(param, dict)
+                    and param.get("in") == "path"
+                    and isinstance(param.get("name"), str)
+                ):
+                    combined_params[param["name"]] = param
+
+        violations: list[ContractViolation] = []
+        for name, param_spec in combined_params.items():
+            if name not in path_params:
+                continue
+            raw_val = path_params[name]
+            schema = param_spec.get("schema")
+            if not isinstance(schema, dict):
+                continue
+            resolved_schema, seen, cyclic = self._resolve_ref(schema)
+            if cyclic or not isinstance(resolved_schema, dict):
+                continue
+            coerced: Any = raw_val
+            expected_type = resolved_schema.get("type")
+            if expected_type == "integer":
+                try:
+                    coerced = int(raw_val)
+                except ValueError:
+                    coerced = raw_val
+            elif expected_type == "number":
+                try:
+                    coerced = float(raw_val)
+                except ValueError:
+                    coerced = raw_val
+            elif expected_type == "boolean":
+                if raw_val.lower() == "true":
+                    coerced = True
+                elif raw_val.lower() == "false":
+                    coerced = False
+            violations.extend(
+                self._validate_schema(
+                    value=coerced,
+                    schema=resolved_schema,
+                    endpoint=template,
+                    method=method,
+                    json_path=f"path.{name}",
+                    seen_refs=seen,
+                )
+            )
+        return violations
+
+    def _validate_schema(
+        self,
+        *,
+        value: Any,
+        schema: Any,
+        endpoint: str,
+        method: str,
+        json_path: str,
+        seen_refs: frozenset[str],
+    ) -> list[ContractViolation]:
+        if isinstance(schema, bool):
+            if schema:
+                return []
+            return [
+                ContractViolation(
+                    kind="openapi_schema_violation",
+                    endpoint=endpoint,
+                    method=method,
+                    path=json_path,
+                    message=f"Value at {json_path} disallowed by boolean false schema.",
+                    expected="nothing",
+                    actual=value,
+                )
+            ]
+
+        if not isinstance(schema, dict):
+            return []
+
+        resolved, next_seen, cycle_detected = self._resolve_ref(schema, seen_refs)
+        if cycle_detected or not isinstance(resolved, dict):
+            return []
+
+        violations: list[ContractViolation] = []
+
+        # Composition keywords: allOf / anyOf / oneOf / not
+        if isinstance(resolved.get("allOf"), list):
+            for subschema in resolved["allOf"]:
+                violations.extend(
+                    self._validate_schema(
+                        value=value,
+                        schema=subschema,
+                        endpoint=endpoint,
+                        method=method,
+                        json_path=json_path,
+                        seen_refs=next_seen,
+                    )
+                )
+
+        if isinstance(resolved.get("anyOf"), list):
+            any_matched = False
+            for subschema in resolved["anyOf"]:
+                sub_errors = self._validate_schema(
+                    value=value,
+                    schema=subschema,
+                    endpoint=endpoint,
+                    method=method,
+                    json_path=json_path,
+                    seen_refs=next_seen,
+                )
+                if not sub_errors:
+                    any_matched = True
+                    break
+            if not any_matched:
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_schema_violation",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=f"Value at {json_path} did not match any schema in anyOf.",
+                        expected="anyOf match",
+                        actual=value,
+                    )
+                )
+
+        if isinstance(resolved.get("oneOf"), list):
+            match_count = 0
+            for subschema in resolved["oneOf"]:
+                sub_errors = self._validate_schema(
+                    value=value,
+                    schema=subschema,
+                    endpoint=endpoint,
+                    method=method,
+                    json_path=json_path,
+                    seen_refs=next_seen,
+                )
+                if not sub_errors:
+                    match_count += 1
+            if match_count != 1:
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_schema_violation",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=(
+                            f"Value at {json_path} matched {match_count} schemas in oneOf "
+                            "(expected exactly 1)."
+                        ),
+                        expected="exactly 1 oneOf match",
+                        actual=match_count,
+                    )
+                )
+
+        if "not" in resolved:
+            not_errors = self._validate_schema(
+                value=value,
+                schema=resolved["not"],
+                endpoint=endpoint,
+                method=method,
+                json_path=json_path,
+                seen_refs=next_seen,
+            )
+            if not not_errors:
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_schema_violation",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=f"Value at {json_path} matched forbidden 'not' schema.",
+                        expected="not matching schema",
+                        actual=value,
+                    )
+                )
+
+        # OpenAPI 3.0 nullable handling
+        nullable = resolved.get("nullable") is True
+        if value is None and nullable:
+            # Still validate enum/const if explicitly specified without null, unless allowed.
+            if "const" in resolved and resolved["const"] is not None:
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_const_mismatch",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=f"Value at {json_path} expected const {resolved['const']!r}, got None.",
+                        expected=resolved["const"],
+                        actual=None,
+                    )
+                )
+            return violations
+
+        # Type check (OpenAPI 3.0 string or OpenAPI 3.1 list of type strings)
+        schema_type = resolved.get("type")
+        if schema_type is not None:
+            allowed_types: Sequence[str] = (
+                [schema_type] if isinstance(schema_type, str) else list(schema_type)
+            )
+            if nullable and "null" not in allowed_types:
+                allowed_types = [*allowed_types, "null"]
+            if not any(_matches_json_type(value, t) for t in allowed_types):
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_type_mismatch",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=(
+                            f"Type mismatch at {json_path}: expected {allowed_types}, "
+                            f"got {type(value).__name__} ({value!r})."
+                        ),
+                        expected=list(allowed_types),
+                        actual=type(value).__name__,
+                    )
+                )
+                return violations
+
+        # enum / const
+        if (
+            "enum" in resolved
+            and isinstance(resolved["enum"], list)
+            and not any(_json_equal(value, allowed) for allowed in resolved["enum"])
+        ):
+            violations.append(
+                ContractViolation(
+                    kind="openapi_enum_mismatch",
+                    endpoint=endpoint,
+                    method=method,
+                    path=json_path,
+                    message=(
+                        f"Value at {json_path} ({value!r}) is not in enum {resolved['enum']!r}."
+                    ),
+                    expected=resolved["enum"],
+                    actual=value,
+                )
+            )
+
+        if "const" in resolved and not _json_equal(value, resolved["const"]):
+            violations.append(
+                ContractViolation(
+                    kind="openapi_const_mismatch",
+                    endpoint=endpoint,
+                    method=method,
+                    path=json_path,
+                    message=(
+                        f"Value at {json_path} ({value!r}) does not equal const {resolved['const']!r}."
+                    ),
+                    expected=resolved["const"],
+                    actual=value,
+                )
+            )
+
+        # String constraints
+        if isinstance(value, str):
+            min_len = resolved.get("minLength")
+            if isinstance(min_len, int) and len(value) < min_len:
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_min_length",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=(
+                            f"String at {json_path} has length {len(value)} < minLength {min_len}."
+                        ),
+                        expected=f">= {min_len}",
+                        actual=len(value),
+                    )
+                )
+            max_len = resolved.get("maxLength")
+            if isinstance(max_len, int) and len(value) > max_len:
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_max_length",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=(
+                            f"String at {json_path} has length {len(value)} > maxLength {max_len}."
+                        ),
+                        expected=f"<= {max_len}",
+                        actual=len(value),
+                    )
+                )
+            pattern = resolved.get("pattern")
+            if isinstance(pattern, str):
+                try:
+                    matched_pattern = re.search(pattern, value) is not None
+                except re.error as exc:
+                    violations.append(
+                        ContractViolation(
+                            kind="openapi_invalid_pattern",
+                            endpoint=endpoint,
+                            method=method,
+                            path=json_path,
+                            message=(
+                                f"Invalid OpenAPI regex pattern {pattern!r} at {json_path}: {exc}"
+                            ),
+                            expected=pattern,
+                            actual=value,
+                        )
+                    )
+                    matched_pattern = True
+                if not matched_pattern:
+                    violations.append(
+                        ContractViolation(
+                            kind="openapi_pattern_mismatch",
+                            endpoint=endpoint,
+                            method=method,
+                            path=json_path,
+                            message=f"String at {json_path} ({value!r}) does not match pattern {pattern!r}.",
+                            expected=pattern,
+                            actual=value,
+                        )
+                    )
+
+        # Numeric constraints
+        if _is_number_like(value):
+            minimum = resolved.get("minimum")
+            exclusive_min = resolved.get("exclusiveMinimum")
+            if _is_number_like(minimum):
+                if exclusive_min is True and value <= minimum:
+                    violations.append(
+                        ContractViolation(
+                            kind="openapi_minimum",
+                            endpoint=endpoint,
+                            method=method,
+                            path=json_path,
+                            message=f"Value at {json_path} ({value}) must be > {minimum}.",
+                            expected=f"> {minimum}",
+                            actual=value,
+                        )
+                    )
+                elif exclusive_min is not True and value < minimum:
+                    violations.append(
+                        ContractViolation(
+                            kind="openapi_minimum",
+                            endpoint=endpoint,
+                            method=method,
+                            path=json_path,
+                            message=f"Value at {json_path} ({value}) < minimum {minimum}.",
+                            expected=f">= {minimum}",
+                            actual=value,
+                        )
+                    )
+            if _is_number_like(exclusive_min) and value <= exclusive_min:
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_minimum",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=f"Value at {json_path} ({value}) <= exclusiveMinimum {exclusive_min}.",
+                        expected=f"> {exclusive_min}",
+                        actual=value,
+                    )
+                )
+
+            maximum = resolved.get("maximum")
+            exclusive_max = resolved.get("exclusiveMaximum")
+            if _is_number_like(maximum):
+                if exclusive_max is True and value >= maximum:
+                    violations.append(
+                        ContractViolation(
+                            kind="openapi_maximum",
+                            endpoint=endpoint,
+                            method=method,
+                            path=json_path,
+                            message=f"Value at {json_path} ({value}) must be < {maximum}.",
+                            expected=f"< {maximum}",
+                            actual=value,
+                        )
+                    )
+                elif exclusive_max is not True and value > maximum:
+                    violations.append(
+                        ContractViolation(
+                            kind="openapi_maximum",
+                            endpoint=endpoint,
+                            method=method,
+                            path=json_path,
+                            message=f"Value at {json_path} ({value}) > maximum {maximum}.",
+                            expected=f"<= {maximum}",
+                            actual=value,
+                        )
+                    )
+            if _is_number_like(exclusive_max) and value >= exclusive_max:
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_maximum",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=f"Value at {json_path} ({value}) >= exclusiveMaximum {exclusive_max}.",
+                        expected=f"< {exclusive_max}",
+                        actual=value,
+                    )
+                )
+
+        # Array constraints
+        if isinstance(value, list):
+            min_items = resolved.get("minItems")
+            if isinstance(min_items, int) and len(value) < min_items:
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_min_items",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=f"Array at {json_path} has {len(value)} items < minItems {min_items}.",
+                        expected=f">= {min_items}",
+                        actual=len(value),
+                    )
+                )
+            max_items = resolved.get("maxItems")
+            if isinstance(max_items, int) and len(value) > max_items:
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_max_items",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=f"Array at {json_path} has {len(value)} items > maxItems {max_items}.",
+                        expected=f"<= {max_items}",
+                        actual=len(value),
+                    )
+                )
+            items_schema = resolved.get("items")
+            if items_schema is not None:
+                for idx, item in enumerate(value):
+                    violations.extend(
+                        self._validate_schema(
+                            value=item,
+                            schema=items_schema,
+                            endpoint=endpoint,
+                            method=method,
+                            json_path=f"{json_path}[{idx}]",
+                            seen_refs=next_seen,
+                        )
+                    )
+
+        # Object constraints
+        if isinstance(value, dict):
+            required_keys = resolved.get("required")
+            if isinstance(required_keys, list):
+                for req_key in required_keys:
+                    if isinstance(req_key, str) and req_key not in value:
+                        violations.append(
+                            ContractViolation(
+                                kind="openapi_missing_required",
+                                endpoint=endpoint,
+                                method=method,
+                                path=f"{json_path}.{req_key}",
+                                message=f"Missing required property {req_key!r} at {json_path}.",
+                                expected=req_key,
+                                actual=sorted(value.keys()),
+                            )
+                        )
+
+            properties = resolved.get("properties")
+            prop_dict = properties if isinstance(properties, dict) else {}
+            for prop_name, prop_schema in prop_dict.items():
+                if prop_name in value:
+                    violations.extend(
+                        self._validate_schema(
+                            value=value[prop_name],
+                            schema=prop_schema,
+                            endpoint=endpoint,
+                            method=method,
+                            json_path=f"{json_path}.{prop_name}",
+                            seen_refs=next_seen,
+                        )
+                    )
+
+            additional = resolved.get("additionalProperties")
+            if additional is not None:
+                extra_keys = [k for k in value if k not in prop_dict]
+                if additional is False:
+                    for extra_key in extra_keys:
+                        violations.append(
+                            ContractViolation(
+                                kind="openapi_additional_property",
+                                endpoint=endpoint,
+                                method=method,
+                                path=f"{json_path}.{extra_key}",
+                                message=(
+                                    f"Additional property {extra_key!r} is not allowed at {json_path}."
+                                ),
+                                expected="no additional properties",
+                                actual=extra_key,
+                            )
+                        )
+                elif isinstance(additional, dict):
+                    for extra_key in extra_keys:
+                        violations.extend(
+                            self._validate_schema(
+                                value=value[extra_key],
+                                schema=additional,
+                                endpoint=endpoint,
+                                method=method,
+                                json_path=f"{json_path}.{extra_key}",
+                                seen_refs=next_seen,
+                            )
+                        )
+
+        return violations

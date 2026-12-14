@@ -1,0 +1,154 @@
+"""JUnit XML report generator and `EvidenceSink` for CI/CD integration."""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from collections.abc import Sequence
+from pathlib import Path
+
+from reinwright.protocols import EvidenceSink
+from reinwright.types import TestEvidence, TestStatus
+
+_INVALID_XML_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _clean_xml_text(value: str) -> str:
+    return _INVALID_XML_CHAR_RE.sub("", value)
+
+
+def _normalize_evidences(
+    evidences: Sequence[TestEvidence] | TestEvidence,
+) -> list[TestEvidence]:
+    if isinstance(evidences, TestEvidence):
+        return [evidences]
+    return list(evidences)
+
+
+def _is_zero_trust_failure(ev: TestEvidence) -> bool:
+    return ev.verification is not None and not ev.verification.passed
+
+
+def render_junit_xml(
+    evidences: Sequence[TestEvidence] | TestEvidence,
+    *,
+    suite_name: str = "reinwright",
+) -> str:
+    """Render `TestEvidence` records as a standard JUnit XML string."""
+    items = _normalize_evidences(evidences)
+
+    total_tests = len(items)
+    failures_count = 0
+    errors_count = 0
+    total_time_s = sum(max(0.0, ev.duration_ms) / 1000.0 for ev in items)
+
+    testcases: list[ET.Element] = []
+    for ev in items:
+        tc_time_s = max(0.0, ev.duration_ms) / 1000.0
+        classname = _clean_xml_text(str(ev.metadata.get("classname") or suite_name))
+        tc = ET.Element(
+            "testcase",
+            attrib={
+                "classname": classname,
+                "name": _clean_xml_text(ev.test_name),
+                "time": f"{tc_time_s:.3f}",
+            },
+        )
+
+        zt_failed = _is_zero_trust_failure(ev)
+        failure_details: list[str] = []
+        if ev.verification is not None:
+            failure_details.extend(ev.verification.all_failures)
+        if ev.error_message and ev.error_message not in failure_details:
+            failure_details.append(ev.error_message)
+
+        if ev.status == TestStatus.ERROR:
+            errors_count += 1
+            msg = ev.error_message or (failure_details[0] if failure_details else "Test error")
+            err_el = ET.SubElement(
+                tc,
+                "error",
+                attrib={
+                    "message": _clean_xml_text(msg.splitlines()[0] if msg else "Test error"),
+                    "type": "ReinwrightError",
+                },
+            )
+            err_el.text = _clean_xml_text("\n".join(failure_details) or msg)
+        elif ev.status == TestStatus.FAILED or zt_failed:
+            failures_count += 1
+            msg = (
+                failure_details[0]
+                if failure_details
+                else (ev.error_message or "Zero-Trust verification failed")
+            )
+            fail_type = "ZeroTrustViolationError" if zt_failed else "AssertionError"
+            fail_el = ET.SubElement(
+                tc,
+                "failure",
+                attrib={
+                    "message": _clean_xml_text(msg.splitlines()[0] if msg else fail_type),
+                    "type": fail_type,
+                },
+            )
+            fail_el.text = _clean_xml_text("\n".join(failure_details) or msg)
+
+        sys_out = ET.SubElement(tc, "system-out")
+        sys_out.text = _clean_xml_text(
+            f"status={ev.status.value} steps={len(ev.steps)} network={len(ev.network)}"
+        )
+        testcases.append(tc)
+
+    testsuites = ET.Element("testsuites")
+    testsuite = ET.SubElement(
+        testsuites,
+        "testsuite",
+        attrib={
+            "name": _clean_xml_text(suite_name),
+            "tests": str(total_tests),
+            "failures": str(failures_count),
+            "errors": str(errors_count),
+            "skipped": "0",
+            "time": f"{total_time_s:.3f}",
+        },
+    )
+    for tc in testcases:
+        testsuite.append(tc)
+
+    ET.indent(testsuites, space="  ")
+    xml_body = ET.tostring(testsuites, encoding="unicode")
+    return f'<?xml version="1.0" encoding="UTF-8"?>\n{xml_body}\n'
+
+
+def generate_junit_report(
+    evidences: Sequence[TestEvidence] | TestEvidence,
+    output_path: str | Path,
+    *,
+    suite_name: str = "reinwright",
+) -> Path:
+    """Render and write a JUnit XML report to `output_path`."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    xml_text = render_junit_xml(evidences, suite_name=suite_name)
+    out.write_text(xml_text, encoding="utf-8")
+    return out.resolve()
+
+
+class JUnitXMLSink(EvidenceSink):
+    """`EvidenceSink` implementation writing JUnit XML test reports."""
+
+    def __init__(self, *, suite_name: str = "reinwright") -> None:
+        self.suite_name = suite_name
+
+    def write(
+        self,
+        evidences: Sequence[TestEvidence] | TestEvidence,
+        output_path: str | Path,
+    ) -> Path:
+        return generate_junit_report(evidences, output_path, suite_name=self.suite_name)
+
+
+__all__ = [
+    "JUnitXMLSink",
+    "generate_junit_report",
+    "render_junit_xml",
+]

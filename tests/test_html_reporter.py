@@ -128,7 +128,7 @@ def _build_sample_evidences() -> list[TestEvidence]:
         test_name='test_zero_trust_xss_<script>alert("xss")</script>',
         status=TestStatus.FAILED,
         duration_ms=412.0,
-        goals=['Click checkout <img src=x onerror=alert(1)>'],
+        goals=["Click checkout <img src=x onerror=alert(1)>"],
         steps=[
             StepRecord(
                 step_index=1,
@@ -138,7 +138,7 @@ def _build_sample_evidences() -> list[TestEvidence]:
                 action=AgentAction(
                     action=ActionType.CLICK,
                     mark_id=1,
-                    reason='Clicked <b>Checkout</b> <script>evil()</script>',
+                    reason="Clicked <b>Checkout</b> <script>evil()</script>",
                 ),
                 outcome=ActionOutcome(
                     success=True,
@@ -194,9 +194,7 @@ def _build_sample_evidences() -> list[TestEvidence]:
 
 
 class TestEvidencePersistenceAndSummary:
-    def test_save_and_load_evidence_roundtrip_and_directory_loading(
-        self, tmp_path: Path
-    ) -> None:
+    def test_save_and_load_evidence_roundtrip_and_directory_loading(self, tmp_path: Path) -> None:
         evidences = _build_sample_evidences()
         list_path = tmp_path / "evidence.json"
         save_evidence(evidences, list_path)

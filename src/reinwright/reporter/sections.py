@@ -1,0 +1,1519 @@
+"""HTML5 section renderers and safe formatting helpers for Reinwright reports."""
+
+from __future__ import annotations
+
+import base64
+import html
+import json
+import re
+import struct
+from collections.abc import Sequence
+from typing import Any
+
+from reinwright.reporter.svg_charts import (
+    render_network_waterfall_svg,
+    render_percentile_bar_svg,
+    render_web_vitals_cards_html,
+)
+from reinwright.types import (
+    A11yReport,
+    ActionType,
+    ContractViolation,
+    InvariantConfig,
+    InvariantViolation,
+    LoadTestResult,
+    NetworkExpectation,
+    NetworkRecord,
+    SecurityReport,
+    StepRecord,
+    TestEvidence,
+    TestStatus,
+    TokenUsage,
+    VisualDiffResult,
+)
+
+_BASE64_CLEAN_RE = re.compile(r"[^A-Za-z0-9+/=]")
+_SENSITIVE_FIELD_RE = re.compile(
+    r"\b(password|passwd|pwd|secret|token|api[_-]?key|apikey|cvv|cvc|ssn|pin|passcode)\b",
+    re.IGNORECASE,
+)
+
+
+def esc(value: Any) -> str:
+    """Escape any value safely for HTML text and attribute contexts."""
+    if value is None:
+        return ""
+    return html.escape(str(value), quote=True)
+
+
+_esc = esc
+
+
+def _sanitize_b64(data: str | None) -> str | None:
+    """Return a strictly safe base64 string for embedding in data URIs."""
+    if not data:
+        return None
+    cleaned = _BASE64_CLEAN_RE.sub("", data)
+    return cleaned or None
+
+
+def _png_dimensions(
+    b64_data: str | None,
+    default: tuple[int, int] = (1280, 720),
+) -> tuple[int, int]:
+    """Extract (width, height) from a base64-encoded PNG IHDR chunk without Pillow."""
+    if not b64_data:
+        return default
+    try:
+        # First 32 base64 chars decode to 24 bytes — enough for PNG signature (8)
+        # + IHDR length (4) + "IHDR" (4) + width (4) + height (4).
+        prefix = b64_data[:40]
+        pad = (-len(prefix)) % 4
+        raw = base64.b64decode(prefix + ("=" * pad), validate=False)
+        if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[12:16] == b"IHDR":
+            width, height = struct.unpack(">II", raw[16:24])
+            if width > 0 and height > 0:
+                return int(width), int(height)
+    except Exception:
+        pass
+    return default
+
+
+def _format_duration(duration_ms: float) -> str:
+    if duration_ms < 1000.0:
+        return f"{duration_ms:.0f} ms"
+    seconds = duration_ms / 1000.0
+    if seconds < 60.0:
+        return f"{seconds:.2f} s"
+    minutes, rem = divmod(seconds, 60.0)
+    return f"{int(minutes)}m {rem:.1f}s"
+
+
+def _format_json_pretty(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            return json.dumps(parsed, indent=2, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            return value
+    try:
+        return json.dumps(value, indent=2, ensure_ascii=False, default=str)
+    except Exception:
+        return str(value)
+
+
+def _format_compact_value(value: Any) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, (dict, list)):
+        try:
+            text = json.dumps(value, ensure_ascii=False, default=str)
+        except Exception:
+            text = str(value)
+    else:
+        text = str(value)
+    if len(text) > 160:
+        return text[:157] + "..."
+    return text
+
+
+def _is_zero_trust_violation(ev: TestEvidence) -> bool:
+    if ev.verification is None:
+        return False
+    return not ev.verification.passed
+
+
+def _is_sensitive_input(step: StepRecord, metadata: dict[str, Any]) -> bool:
+    if metadata.get("mask_sensitive") is False:
+        return False
+    haystack = " ".join(
+        part
+        for part in (
+            step.outcome.target_description,
+            step.action.reason,
+            step.goal,
+        )
+        if part
+    )
+    return bool(_SENSITIVE_FIELD_RE.search(haystack))
+
+
+def _content_type_from_headers(headers: dict[str, str]) -> str:
+    for key, value in headers.items():
+        if key.lower() == "content-type":
+            return value.split(";", 1)[0].strip()
+    return "—"
+
+
+def _match_network_contracts(
+    record: NetworkRecord,
+    expectations: Sequence[NetworkExpectation],
+) -> list[str]:
+    matched: list[str] = []
+    for idx, exp in enumerate(expectations, start=1):
+        if exp.method and exp.method.upper() != record.method.upper():
+            continue
+        url_hit = False
+        try:
+            url_hit = bool(re.search(exp.url_pattern, record.url))
+        except re.error:
+            url_hit = exp.url_pattern in record.url
+        if not url_hit:
+            url_hit = exp.url_pattern in record.url
+        if url_hit:
+            label = exp.description or f"{exp.method or 'ANY'} {exp.url_pattern}"
+            matched.append(f"#{idx} {label}")
+    return matched
+
+
+def _extract_provider_info(evidences: Sequence[TestEvidence]) -> str:
+    found: list[str] = []
+    for ev in evidences:
+        provider = ev.metadata.get("provider")
+        model = ev.metadata.get("model")
+        if provider and model:
+            entry = f"{provider} / {model}"
+        elif provider:
+            entry = str(provider)
+        elif model:
+            entry = str(model)
+        else:
+            continue
+        if entry not in found:
+            found.append(entry)
+    return ", ".join(found) if found else "—"
+
+
+def _normalize_evidences(
+    evidences: Sequence[TestEvidence] | TestEvidence,
+) -> list[TestEvidence]:
+    if isinstance(evidences, TestEvidence):
+        return [evidences]
+    return list(evidences)
+
+
+def _dedup_models(primary: Sequence[Any], secondary: Sequence[Any]) -> list[Any]:
+    seen: set[str] = set()
+    merged: list[Any] = []
+    for item in (*primary, *secondary):
+        key = item.model_dump_json() if hasattr(item, "model_dump_json") else repr(item)
+        if key not in seen:
+            seen.add(key)
+            merged.append(item)
+    return merged
+
+
+def _collect_contracts(ev: TestEvidence) -> list[ContractViolation]:
+    extra = ev.verification.contract_violations if ev.verification is not None else ()
+    return _dedup_models(ev.contract_violations, extra)
+
+
+def _collect_visual_diffs(ev: TestEvidence) -> list[VisualDiffResult]:
+    extra = ev.verification.visual_diffs if ev.verification is not None else ()
+    return _dedup_models(ev.visual_diffs, extra)
+
+
+def _collect_load_results(ev: TestEvidence) -> list[LoadTestResult]:
+    extra = ev.verification.sla_results if ev.verification is not None else ()
+    return _dedup_models(ev.load_results, extra)
+
+
+def _collect_a11y_reports(ev: TestEvidence) -> list[A11yReport]:
+    extra = ev.verification.a11y_reports if ev.verification is not None else ()
+    return _dedup_models(ev.a11y_reports, extra)
+
+
+def _collect_security_reports(ev: TestEvidence) -> list[SecurityReport]:
+    extra = ev.verification.security_reports if ev.verification is not None else ()
+    return _dedup_models(ev.security_reports, extra)
+
+
+def _aggregate_token_usage(ev: TestEvidence) -> TokenUsage:
+    if ev.token_usage is not None:
+        return ev.token_usage
+    prompt = 0
+    completion = 0
+    total = 0
+    cost = 0.0
+    model = str(ev.metadata.get("model") or "")
+    provider = str(ev.metadata.get("provider") or "")
+    for item in (*ev.steps, *ev.extractions):
+        tu = item.token_usage
+        if tu is None:
+            continue
+        prompt += tu.prompt_tokens
+        completion += tu.completion_tokens
+        total += tu.total_tokens or (tu.prompt_tokens + tu.completion_tokens)
+        cost += tu.cost_usd
+        if tu.model and not model:
+            model = tu.model
+        if tu.provider and not provider:
+            provider = tu.provider
+    return TokenUsage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=total,
+        cost_usd=cost,
+        model=model,
+        provider=provider,
+    )
+
+
+def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
+    """Build deterministic PASS/FAIL table rows for every active invariant & violation."""
+    cfg: InvariantConfig = ev.invariants
+    violations: list[InvariantViolation] = (
+        list(ev.verification.invariant_violations) if ev.verification is not None else []
+    )
+    by_rule: dict[str, list[InvariantViolation]] = {}
+    for v in violations:
+        by_rule.setdefault(v.rule, []).append(v)
+
+    rows: list[dict[str, str]] = []
+    covered_rules: set[str] = set()
+
+    def _add_rule(rule: str, enabled: bool, expected: str, actual_ok: str) -> None:
+        if not enabled and rule not in by_rule:
+            return
+        covered_rules.add(rule)
+        rule_violations = by_rule.get(rule, [])
+        if rule_violations:
+            msg = "; ".join(v.message for v in rule_violations)
+            rows.append(
+                {
+                    "status": "FAIL",
+                    "category": "invariant",
+                    "name": rule,
+                    "expected": expected,
+                    "actual": f"{len(rule_violations)} violation(s)",
+                    "message": msg,
+                }
+            )
+        else:
+            rows.append(
+                {
+                    "status": "PASS",
+                    "category": "invariant",
+                    "name": rule,
+                    "expected": expected,
+                    "actual": actual_ok,
+                    "message": "Invariant held throughout test execution.",
+                }
+            )
+
+    _add_rule(
+        "no_console_errors",
+        cfg.no_console_errors,
+        "0 console errors",
+        f"{len(ev.console_errors)} console error(s)",
+    )
+    _add_rule(
+        "no_page_errors",
+        cfg.no_page_errors,
+        "0 uncaught page errors",
+        f"{len(ev.page_errors)} page error(s)",
+    )
+    status_5xx = sum(1 for n in ev.network if n.status is not None and 500 <= n.status <= 599)
+    _add_rule(
+        "no_5xx",
+        cfg.no_5xx,
+        "0 HTTP 5xx responses",
+        f"{status_5xx} HTTP 5xx",
+    )
+    status_4xx = sum(1 for n in ev.network if n.status is not None and 400 <= n.status <= 499)
+    _add_rule(
+        "no_4xx",
+        cfg.no_4xx,
+        "0 HTTP 4xx responses",
+        f"{status_4xx} HTTP 4xx",
+    )
+    failed_reqs = sum(1 for n in ev.network if n.failed)
+    _add_rule(
+        "max_failed_requests",
+        cfg.max_failed_requests is not None,
+        f"<= {cfg.max_failed_requests} failed requests",
+        f"{failed_reqs} failed request(s)",
+    )
+    _add_rule(
+        "allowed_domains",
+        cfg.allowed_domains is not None,
+        f"domains in {cfg.allowed_domains}",
+        "all visited domains allowed",
+    )
+    _add_rule(
+        "forbidden_url_patterns",
+        bool(cfg.forbidden_url_patterns),
+        f"no URL matching {cfg.forbidden_url_patterns}",
+        "0 forbidden URLs matched",
+    )
+    max_observed_step = max((s.duration_ms for s in ev.steps), default=0.0)
+    _add_rule(
+        "max_step_duration_ms",
+        cfg.max_step_duration_ms is not None,
+        f"<= {cfg.max_step_duration_ms:.0f} ms per step"
+        if cfg.max_step_duration_ms is not None
+        else "",
+        f"max {max_observed_step:.0f} ms",
+    )
+    agg_tokens = _aggregate_token_usage(ev)
+    _add_rule(
+        "max_llm_cost_usd",
+        cfg.max_llm_cost_usd is not None,
+        f"<= ${cfg.max_llm_cost_usd:.4f}" if cfg.max_llm_cost_usd is not None else "",
+        f"${agg_tokens.cost_usd:.4f}",
+    )
+    _add_rule(
+        "max_llm_tokens",
+        cfg.max_llm_tokens is not None,
+        f"<= {cfg.max_llm_tokens} tokens" if cfg.max_llm_tokens is not None else "",
+        f"{agg_tokens.total_tokens} tokens",
+    )
+    _add_rule(
+        "no_graphql_errors",
+        cfg.no_graphql_errors,
+        "0 GraphQL errors",
+        "0 GraphQL errors",
+    )
+    _add_rule(
+        "max_lcp_ms",
+        cfg.max_lcp_ms is not None,
+        f"<= {cfg.max_lcp_ms:.0f} ms" if cfg.max_lcp_ms is not None else "",
+        "within LCP budget",
+    )
+    _add_rule(
+        "max_cls",
+        cfg.max_cls is not None,
+        f"<= {cfg.max_cls:.3f}" if cfg.max_cls is not None else "",
+        "within CLS budget",
+    )
+    _add_rule(
+        "max_ttfb_ms",
+        cfg.max_ttfb_ms is not None,
+        f"<= {cfg.max_ttfb_ms:.0f} ms" if cfg.max_ttfb_ms is not None else "",
+        "within TTFB budget",
+    )
+    _add_rule(
+        "max_transfer_kb",
+        cfg.max_transfer_kb is not None,
+        f"<= {cfg.max_transfer_kb:.1f} KB" if cfg.max_transfer_kb is not None else "",
+        "within transfer budget",
+    )
+    _add_rule(
+        "no_a11y_violations",
+        cfg.no_a11y_violations,
+        f"0 violations (>= {cfg.a11y_min_impact.value})",
+        "0 violations",
+    )
+    _add_rule(
+        "require_security_headers",
+        cfg.require_security_headers,
+        "required security headers present",
+        "all checked headers present",
+    )
+    _add_rule(
+        "no_secret_leaks",
+        cfg.no_secret_leaks,
+        "0 leaked secrets/stack traces",
+        "0 secret leaks",
+    )
+    _add_rule(
+        "https_only",
+        cfg.https_only,
+        "HTTPS only (no mixed content)",
+        "HTTPS enforced",
+    )
+    _add_rule(
+        "secure_cookies",
+        cfg.secure_cookies,
+        "secure/httponly cookie flags",
+        "cookies compliant",
+    )
+
+    # Include any additional invariant violations (e.g., max_steps, timeout, custom rules)
+    for rule, rule_violations in by_rule.items():
+        if rule in covered_rules:
+            continue
+        for v in rule_violations:
+            rows.append(
+                {
+                    "status": "FAIL",
+                    "category": "invariant",
+                    "name": v.rule,
+                    "expected": "invariant satisfied",
+                    "actual": _format_compact_value(v.details) if v.details else "violated",
+                    "message": v.message,
+                }
+            )
+
+    return rows
+
+
+def _render_oracle_section(ev: TestEvidence) -> str:
+    rows: list[dict[str, str]] = _build_invariant_rows(ev)
+
+    if ev.verification is not None:
+        for net_res in ev.verification.network_results:
+            rows.append(
+                {
+                    "status": "PASS" if net_res.passed else "FAIL",
+                    "category": net_res.category or "network",
+                    "name": net_res.name,
+                    "expected": _format_compact_value(net_res.expected),
+                    "actual": _format_compact_value(net_res.actual),
+                    "message": net_res.message,
+                }
+            )
+        for assert_res in ev.verification.assertion_results:
+            rows.append(
+                {
+                    "status": "PASS" if assert_res.passed else "FAIL",
+                    "category": assert_res.category or "assertion",
+                    "name": assert_res.name,
+                    "expected": _format_compact_value(assert_res.expected),
+                    "actual": _format_compact_value(assert_res.actual),
+                    "message": assert_res.message,
+                }
+            )
+    elif ev.network_expectations:
+        for exp in ev.network_expectations:
+            status_desc = (
+                str(exp.status)
+                if exp.status is not None
+                else (
+                    f"{exp.status_range[0]}..{exp.status_range[1]}"
+                    if exp.status_range is not None
+                    else "any"
+                )
+            )
+            rows.append(
+                {
+                    "status": "PENDING",
+                    "category": "network",
+                    "name": exp.description or f"{exp.method or 'ANY'} {exp.url_pattern}",
+                    "expected": f"calls >= {exp.min_calls}, status={status_desc}",
+                    "actual": "not evaluated",
+                    "message": "Verification report was not attached.",
+                }
+            )
+
+    passed_count = sum(1 for r in rows if r["status"] == "PASS")
+    failed_count = sum(1 for r in rows if r["status"] == "FAIL")
+
+    if not rows:
+        body = '<p class="empty-state">No invariants or human assertions recorded.</p>'
+    else:
+        tr_html: list[str] = []
+        for row in rows:
+            status = row["status"]
+            if status == "PASS":
+                badge_cls = "badge-pass"
+                row_cls = "row-pass"
+            elif status == "FAIL":
+                badge_cls = "badge-fail"
+                row_cls = "row-fail"
+            else:
+                badge_cls = "badge-warn"
+                row_cls = ""
+            tr_html.append(
+                f'<tr class="{row_cls}">'
+                f'<td><span class="badge {badge_cls}">{esc(status)}</span></td>'
+                f'<td><span class="cat-pill">{esc(row["category"])}</span></td>'
+                f'<td class="mono">{esc(row["name"])}</td>'
+                f'<td class="mono cell-wrap">{esc(row["expected"])}</td>'
+                f'<td class="mono cell-wrap">{esc(row["actual"])}</td>'
+                f'<td class="cell-wrap">{esc(row["message"])}</td>'
+                f"</tr>"
+            )
+        body = (
+            '<div class="table-wrap">'
+            '<table class="data-table oracle-table">'
+            "<thead><tr>"
+            "<th>Verdict</th><th>Category</th><th>Rule / Assertion</th>"
+            "<th>Expected</th><th>Actual</th><th>Details</th>"
+            "</tr></thead>"
+            f"<tbody>{''.join(tr_html)}</tbody>"
+            "</table></div>"
+        )
+
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>Human Assertions &amp; Invariants (Zero-Trust Oracle)</h3>"
+        f'<span class="section-meta">{passed_count} passed · {failed_count} failed</span>'
+        "</div>"
+        f"{body}"
+        "</section>"
+    )
+
+
+def _render_runtime_errors_section(ev: TestEvidence) -> str:
+    if not ev.console_errors and not ev.page_errors:
+        return ""
+    blocks: list[str] = []
+    if ev.console_errors:
+        items = "".join(f"<li class='mono'>{esc(err)}</li>" for err in ev.console_errors)
+        blocks.append(
+            f'<div class="error-box">'
+            f"<strong>Console Errors ({len(ev.console_errors)})</strong>"
+            f"<ul>{items}</ul></div>"
+        )
+    if ev.page_errors:
+        items = "".join(f"<li class='mono'>{esc(err)}</li>" for err in ev.page_errors)
+        blocks.append(
+            f'<div class="error-box">'
+            f"<strong>Uncaught Page Errors ({len(ev.page_errors)})</strong>"
+            f"<ul>{items}</ul></div>"
+        )
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>Runtime Console &amp; Page Errors</h3>"
+        f'<span class="section-meta badge badge-fail">'
+        f"{len(ev.console_errors) + len(ev.page_errors)} error(s)</span>"
+        "</div>"
+        f"{''.join(blocks)}"
+        "</section>"
+    )
+
+
+def _render_svg_overlay(
+    x: float | None,
+    y: float | None,
+    width: int,
+    height: int,
+    label: str,
+) -> str:
+    if x is None or y is None:
+        return ""
+    r_outer = max(14.0, min(width, height) * 0.025)
+    r_inner = max(5.0, r_outer * 0.35)
+    cross = r_outer * 1.45
+    # Position coordinate pill safely inside viewport bounds
+    pill_x = min(max(x + r_outer + 8.0, 8.0), max(8.0, width - 170.0))
+    pill_y = min(max(y - 12.0, 20.0), max(20.0, height - 12.0))
+    return (
+        f'<svg class="action-overlay" viewBox="0 0 {width} {height}" '
+        f'preserveAspectRatio="xMidYMid meet" aria-hidden="true">'
+        f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r_outer:.1f}" '
+        f'fill="rgba(239,68,68,0.18)" stroke="#ef4444" stroke-width="3" />'
+        f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r_inner:.1f}" '
+        f'fill="#ef4444" stroke="#ffffff" stroke-width="2" />'
+        f'<line x1="{x - cross:.1f}" y1="{y:.1f}" x2="{x - r_inner - 2:.1f}" y2="{y:.1f}" '
+        f'stroke="#ef4444" stroke-width="2" />'
+        f'<line x1="{x + r_inner + 2:.1f}" y1="{y:.1f}" x2="{x + cross:.1f}" y2="{y:.1f}" '
+        f'stroke="#ef4444" stroke-width="2" />'
+        f'<line x1="{x:.1f}" y1="{y - cross:.1f}" x2="{x:.1f}" y2="{y - r_inner - 2:.1f}" '
+        f'stroke="#ef4444" stroke-width="2" />'
+        f'<line x1="{x:.1f}" y1="{y + r_inner + 2:.1f}" x2="{x:.1f}" y2="{y + cross:.1f}" '
+        f'stroke="#ef4444" stroke-width="2" />'
+        f'<rect x="{pill_x - 6:.1f}" y="{pill_y - 14:.1f}" rx="5" ry="5" '
+        f'width="156" height="22" fill="rgba(15,23,42,0.88)" stroke="#ef4444" stroke-width="1.2" />'
+        f'<text x="{pill_x:.1f}" y="{pill_y + 1:.1f}" fill="#f8fafc" '
+        f'font-family="monospace" font-size="12" font-weight="700">{esc(label)}</text>'
+        f"</svg>"
+    )
+
+
+def _render_step_card(step: StepRecord, metadata: dict[str, Any], test_idx: int) -> str:
+    action_type = (
+        step.action.action.value
+        if isinstance(step.action.action, ActionType)
+        else str(step.action.action)
+    )
+    action_upper = action_type.upper()
+
+    target_x = step.outcome.target_x if step.outcome.target_x is not None else step.action.x
+    target_y = step.outcome.target_y if step.outcome.target_y is not None else step.action.y
+
+    # Build concise detail chips
+    meta_chips: list[str] = []
+    if step.from_cache:
+        meta_chips.append('<span class="badge cache-badge">CACHE HIT</span>')
+    if step.healed:
+        meta_chips.append('<span class="badge healed-badge">HEALED</span>')
+    if step.action.mark_id is not None:
+        meta_chips.append(f'<span class="chip">Mark #{step.action.mark_id}</span>')
+    if target_x is not None and target_y is not None:
+        meta_chips.append(f'<span class="chip mono">({target_x:.0f}, {target_y:.0f})</span>')
+    if step.outcome.target_description:
+        meta_chips.append(
+            f'<span class="chip" title="Target element">{esc(step.outcome.target_description)}</span>'
+        )
+    if step.token_usage is not None and (
+        step.token_usage.total_tokens > 0 or step.token_usage.cost_usd > 0
+    ):
+        meta_chips.append(
+            f'<span class="chip mono">{step.token_usage.total_tokens} tok · '
+            f"${step.token_usage.cost_usd:.4f}</span>"
+        )
+
+    # Input value / parameters
+    param_parts: list[str] = []
+    if step.action.text is not None:
+        if _is_sensitive_input(step, metadata):
+            param_parts.append(
+                '<span class="param-label">Input:</span> '
+                '<code class="masked-val">••••••••</code> <span class="muted">(masked)</span>'
+            )
+        else:
+            param_parts.append(
+                f'<span class="param-label">Input:</span> <code>{esc(step.action.text)}</code>'
+            )
+    if step.action.key is not None:
+        param_parts.append(
+            f'<span class="param-label">Key:</span> <code>{esc(step.action.key)}</code>'
+        )
+    if step.action.url is not None:
+        param_parts.append(
+            f'<span class="param-label">Navigate:</span> <code>{esc(step.action.url)}</code>'
+        )
+    if step.action.direction is not None:
+        amt = f" ({step.action.amount}px)" if step.action.amount is not None else ""
+        param_parts.append(
+            f'<span class="param-label">Scroll:</span> <code>{esc(step.action.direction)}{esc(amt)}</code>'
+        )
+    if step.action.duration_ms is not None:
+        param_parts.append(
+            f'<span class="param-label">Wait:</span> <code>{step.action.duration_ms} ms</code>'
+        )
+    if step.action.target_mark_id is not None:
+        param_parts.append(
+            f'<span class="param-label">Drop Mark:</span> <code>#{step.action.target_mark_id}</code>'
+        )
+    if step.action.file_paths:
+        files_str = ", ".join(step.action.file_paths)
+        param_parts.append(f'<span class="param-label">Files:</span> <code>{esc(files_str)}</code>')
+    if step.action.dialog_action is not None:
+        param_parts.append(
+            f'<span class="param-label">Dialog:</span> <code>{esc(step.action.dialog_action)}</code>'
+        )
+    if step.action.tab_index is not None:
+        param_parts.append(
+            f'<span class="param-label">Tab:</span> <code>#{step.action.tab_index}</code>'
+        )
+
+    params_html = (
+        f'<div class="step-params">{" &nbsp;·&nbsp; ".join(param_parts)}</div>'
+        if param_parts
+        else ""
+    )
+
+    # URL transition
+    url_after = step.url_after or step.outcome.url_after or step.url_before
+    if url_after and url_after != step.url_before:
+        url_html = (
+            f'<div class="step-url mono">'
+            f"<span>{esc(step.url_before)}</span>"
+            f' <span class="arrow">→</span> '
+            f"<span>{esc(url_after)}</span>"
+            f"</div>"
+        )
+    else:
+        url_html = f'<div class="step-url mono">{esc(step.url_before)}</div>'
+
+    rationale_html = (
+        f'<div class="step-reason"><span class="param-label">Rationale:</span> {esc(step.action.reason)}</div>'
+        if step.action.reason
+        else ""
+    )
+
+    error_html = (
+        f'<div class="step-error"><strong>Action Error:</strong> {esc(step.outcome.error)}</div>'
+        if step.outcome.error
+        else ""
+    )
+
+    # Collect screenshots (annotated, post-action, raw)
+    views: list[tuple[str, str]] = []
+    annotated_b64 = _sanitize_b64(step.annotated_screenshot_b64)
+    outcome_b64 = _sanitize_b64(step.outcome.screenshot_b64)
+    raw_b64 = _sanitize_b64(step.screenshot_b64)
+
+    if annotated_b64:
+        views.append(("Annotated", annotated_b64))
+    if outcome_b64 and outcome_b64 != annotated_b64:
+        views.append(("After", outcome_b64))
+    if raw_b64 and raw_b64 != annotated_b64 and raw_b64 != outcome_b64:
+        views.append(("Raw", raw_b64))
+
+    screenshot_html = ""
+    if views:
+        default_vw = int(metadata.get("viewport_width", 1280) or 1280)
+        default_vh = int(metadata.get("viewport_height", 720) or 720)
+        primary_label, primary_b64 = views[0]
+        img_w, img_h = _png_dimensions(primary_b64, default=(default_vw, default_vh))
+        overlay_label = (
+            f"{action_upper} ({target_x:.0f},{target_y:.0f})"
+            if target_x is not None and target_y is not None
+            else action_upper
+        )
+        svg_overlay = _render_svg_overlay(target_x, target_y, img_w, img_h, overlay_label)
+
+        switcher_html = ""
+        if len(views) > 1:
+            buttons: list[str] = []
+            for idx, (v_label, v_b64) in enumerate(views):
+                active_cls = " active" if idx == 0 else ""
+                buttons.append(
+                    f'<button type="button" class="shot-tab{active_cls}" '
+                    f'data-src="data:image/png;base64,{v_b64}">{esc(v_label)}</button>'
+                )
+            switcher_html = f'<div class="shot-tabs">{"".join(buttons)}</div>'
+
+        caption = (
+            f"Step #{step.step_index} — {action_upper}: "
+            f"{step.outcome.target_description or step.goal}"
+        )
+        step_dom_id = f"shot-{test_idx}-{step.step_index}"
+        screenshot_html = (
+            f'<div class="step-shot-wrap" id="{step_dom_id}">'
+            f"{switcher_html}"
+            f'<div class="shot-stage" data-zoom-caption="{esc(caption)}" title="Click to zoom">'
+            f'<img class="step-shot" src="data:image/png;base64,{primary_b64}" '
+            f'alt="Screenshot for step {step.step_index} ({esc(primary_label)})" loading="lazy" />'
+            f"{svg_overlay}"
+            f'<span class="zoom-hint">Click to zoom</span>'
+            f"</div>"
+            f"</div>"
+        )
+
+    outcome_badge = (
+        '<span class="badge badge-pass">OK</span>'
+        if step.outcome.success
+        else '<span class="badge badge-fail">FAILED</span>'
+    )
+    action_cls = f"action-{action_type.lower()}"
+
+    return (
+        '<div class="step-card">'
+        '<div class="step-header">'
+        '<div class="step-header-left">'
+        f'<span class="step-num">#{step.step_index}</span>'
+        f'<span class="action-badge {action_cls}">{esc(action_upper)}</span>'
+        f"{outcome_badge}"
+        f"{''.join(meta_chips)}"
+        "</div>"
+        f'<span class="step-duration mono">{_format_duration(step.duration_ms)}</span>'
+        "</div>"
+        '<div class="step-body">'
+        '<div class="step-info">'
+        f"{url_html}"
+        f"{params_html}"
+        f"{rationale_html}"
+        f"{error_html}"
+        "</div>"
+        f"{screenshot_html}"
+        "</div>"
+        "</div>"
+    )
+
+
+def _render_timeline_section(ev: TestEvidence, test_idx: int) -> str:
+    if not ev.steps:
+        body = '<p class="empty-state">No AI driving steps recorded.</p>'
+    else:
+        cards = [_render_step_card(step, ev.metadata, test_idx) for step in ev.steps]
+        body = f'<div class="timeline">{"".join(cards)}</div>'
+
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>AI Action Timeline</h3>"
+        f'<span class="section-meta">{len(ev.steps)} step(s)</span>'
+        "</div>"
+        f"{body}"
+        "</section>"
+    )
+
+
+def _render_extractions_section(ev: TestEvidence) -> str:
+    if not ev.extractions:
+        return ""
+
+    rows: list[str] = []
+    for ext in ev.extractions:
+        status_badge = (
+            '<span class="badge badge-pass">VALID</span>'
+            if ext.succeeded
+            else '<span class="badge badge-fail">SCHEMA ERROR</span>'
+        )
+        payload = ext.validated_output if ext.succeeded else ext.raw_output
+        payload_pretty = _format_json_pretty(payload)
+        err_html = f'<div class="inline-error">{esc(ext.error)}</div>' if ext.error else ""
+        rows.append(
+            "<tr>"
+            f"<td>{status_badge}</td>"
+            f'<td><span class="cat-pill mono">{esc(ext.schema_name)}</span></td>'
+            f'<td class="cell-wrap">{esc(ext.prompt)}'
+            f'<div class="muted mono small">{esc(ext.url)}</div></td>'
+            f'<td class="mono">{_format_duration(ext.duration_ms)}</td>'
+            f'<td><pre class="json-pre">{esc(payload_pretty)}</pre>{err_html}</td>'
+            "</tr>"
+        )
+
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>Typed Sensor Extractions (<code>ai.read</code>)</h3>"
+        f'<span class="section-meta">{len(ev.extractions)} extraction(s)</span>'
+        "</div>"
+        '<div class="table-wrap">'
+        '<table class="data-table">'
+        "<thead><tr>"
+        "<th>Status</th><th>Schema</th><th>Prompt &amp; URL</th>"
+        "<th>Duration</th><th>Validated Payload</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody>"
+        "</table></div>"
+        "</section>"
+    )
+
+
+def _render_network_section(ev: TestEvidence) -> str:
+    waterfall_html = render_network_waterfall_svg(ev.network) if ev.network else ""
+    if not ev.network:
+        body = '<p class="empty-state">No network traffic captured.</p>'
+    else:
+        rows: list[str] = []
+        for rec in ev.network:
+            status_val = rec.status
+            if rec.failed or (status_val is not None and status_val >= 500):
+                status_cls = "badge-fail"
+                row_cls = "row-fail"
+            elif status_val is not None and status_val >= 400:
+                status_cls = "badge-warn"
+                row_cls = "row-warn"
+            elif status_val is not None and 200 <= status_val < 300:
+                status_cls = "badge-pass"
+                row_cls = ""
+            else:
+                status_cls = "badge-neutral"
+                row_cls = ""
+
+            status_text = (
+                f"FAILED ({rec.failure_text})"
+                if rec.failed and rec.failure_text
+                else (
+                    "FAILED" if rec.failed else (str(status_val) if status_val is not None else "—")
+                )
+            )
+            content_type = _content_type_from_headers(rec.response_headers)
+            matched = _match_network_contracts(rec, ev.network_expectations)
+            contract_pills = [f'<span class="contract-pill">{esc(m)}</span>' for m in matched]
+            if rec.graphql_operation:
+                contract_pills.append(
+                    f'<span class="cat-pill mono">gql:{esc(rec.graphql_operation)}</span>'
+                )
+            if rec.source and rec.source != "browser":
+                contract_pills.append(f'<span class="cat-pill">{esc(rec.source)}</span>')
+            contract_html = (
+                "".join(contract_pills) if contract_pills else '<span class="muted">—</span>'
+            )
+
+            has_detail = bool(
+                rec.request_headers
+                or rec.response_headers
+                or rec.request_body is not None
+                or rec.response_body is not None
+            )
+            if has_detail:
+                detail_parts: list[str] = []
+                if rec.request_body is not None:
+                    detail_parts.append(
+                        f'<div class="payload-block"><strong>Request Body</strong>'
+                        f'<pre class="json-pre">{esc(_format_json_pretty(rec.request_body))}</pre></div>'
+                    )
+                if rec.response_body is not None:
+                    detail_parts.append(
+                        f'<div class="payload-block"><strong>Response Body</strong>'
+                        f'<pre class="json-pre">{esc(_format_json_pretty(rec.response_body))}</pre></div>'
+                    )
+                if rec.request_headers:
+                    detail_parts.append(
+                        f'<div class="payload-block"><strong>Request Headers</strong>'
+                        f'<pre class="json-pre">{esc(_format_json_pretty(rec.request_headers))}</pre></div>'
+                    )
+                if rec.response_headers:
+                    detail_parts.append(
+                        f'<div class="payload-block"><strong>Response Headers</strong>'
+                        f'<pre class="json-pre">{esc(_format_json_pretty(rec.response_headers))}</pre></div>'
+                    )
+                payload_cell = (
+                    '<details class="payload-details">'
+                    "<summary>Inspect</summary>"
+                    f'<div class="payload-grid">{"".join(detail_parts)}</div>'
+                    "</details>"
+                )
+            else:
+                payload_cell = '<span class="muted">—</span>'
+
+            rows.append(
+                f'<tr class="{row_cls}">'
+                f'<td><span class="method-pill">{esc(rec.method.upper())}</span></td>'
+                f'<td><span class="badge {status_cls}">{esc(status_text)}</span></td>'
+                f'<td class="mono cell-wrap">{esc(rec.url)}</td>'
+                f'<td class="mono small">{esc(content_type)}</td>'
+                f'<td class="mono">{_format_duration(rec.duration_ms)}</td>'
+                f"<td>{contract_html}</td>"
+                f"<td>{payload_cell}</td>"
+                "</tr>"
+            )
+        body = (
+            f"{waterfall_html}"
+            '<div class="table-wrap">'
+            '<table class="data-table network-table">'
+            "<thead><tr>"
+            "<th>Method</th><th>Status</th><th>URL</th>"
+            "<th>Content-Type</th><th>Duration</th><th>Contract</th><th>Payload</th>"
+            "</tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody>"
+            "</table></div>"
+        )
+
+    ws_html = ""
+    if ev.ws_messages:
+        ws_rows = "".join(
+            "<tr>"
+            f'<td><span class="cat-pill">{esc(msg.event_type)}</span></td>'
+            f'<td><span class="method-pill">{esc(msg.direction)}</span></td>'
+            f'<td class="mono cell-wrap">{esc(msg.url)}</td>'
+            f'<td><pre class="json-pre">{esc(_format_json_pretty(msg.payload if msg.payload is not None else msg.raw_text))}</pre></td>'
+            "</tr>"
+            for msg in ev.ws_messages
+        )
+        ws_html = (
+            '<div class="section-header" style="margin-top:16px;">'
+            "<h3>WebSocket / SSE Messages</h3>"
+            f'<span class="section-meta">{len(ev.ws_messages)} frame(s)</span>'
+            "</div>"
+            '<div class="table-wrap"><table class="data-table">'
+            "<thead><tr><th>Type</th><th>Direction</th><th>URL</th><th>Payload</th></tr></thead>"
+            f"<tbody>{ws_rows}</tbody></table></div>"
+        )
+
+    err_count = sum(1 for n in ev.network if n.failed or (n.status is not None and n.status >= 400))
+    meta_suffix = f" · {err_count} error(s)" if err_count else ""
+
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>Captured Network Traffic &amp; Waterfall</h3>"
+        f'<span class="section-meta">{len(ev.network)} request(s){meta_suffix}</span>'
+        "</div>"
+        f"{body}"
+        f"{ws_html}"
+        "</section>"
+    )
+
+
+def _render_contracts_section(ev: TestEvidence) -> str:
+    violations = _collect_contracts(ev)
+    cdc_contracts = ev.cdc_contracts
+    if not violations and not cdc_contracts:
+        return (
+            '<section class="evidence-section">'
+            '<div class="section-header"><h3>API &amp; Realtime Contracts</h3></div>'
+            '<p class="empty-state">No contract violations or CDC contracts recorded.</p>'
+            "</section>"
+        )
+
+    parts: list[str] = []
+    if violations:
+        rows: list[str] = []
+        for cv in violations:
+            sev = (cv.severity or "error").lower()
+            sev_cls = "badge-fail" if sev == "error" else "badge-warn"
+            rows.append(
+                '<tr class="row-fail">'
+                f'<td><span class="badge {sev_cls}">{esc(sev.upper())}</span></td>'
+                f'<td><span class="cat-pill mono">{esc(cv.kind)}</span></td>'
+                f'<td class="mono">{esc(cv.method.upper() if cv.method else "—")} {esc(cv.endpoint or "—")}</td>'
+                f'<td class="mono small">{esc(cv.path or "—")}</td>'
+                f'<td class="mono cell-wrap">{esc(_format_compact_value(cv.expected))}</td>'
+                f'<td class="mono cell-wrap">{esc(_format_compact_value(cv.actual))}</td>'
+                f'<td class="cell-wrap">{esc(cv.message)}</td>'
+                "</tr>"
+            )
+        parts.append(
+            '<div class="table-wrap"><table class="data-table">'
+            "<thead><tr><th>Severity</th><th>Kind</th><th>Endpoint</th>"
+            "<th>Path</th><th>Expected</th><th>Actual</th><th>Message</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table></div>"
+        )
+    else:
+        parts.append('<p class="empty-state">0 contract violations detected.</p>')
+
+    if cdc_contracts:
+        cdc_rows = "".join(
+            "<tr>"
+            f'<td class="mono">{esc(c.consumer)}</td>'
+            f'<td class="mono">{esc(c.provider)}</td>'
+            f'<td class="mono">{esc(c.version)}</td>'
+            f'<td class="mono">{len(c.interactions)}</td>'
+            "</tr>"
+            for c in cdc_contracts
+        )
+        parts.append(
+            '<div class="section-header" style="margin-top:16px;">'
+            "<h3>Consumer-Driven Contracts (CDC)</h3>"
+            f'<span class="section-meta">{len(cdc_contracts)} contract(s)</span>'
+            "</div>"
+            '<div class="table-wrap"><table class="data-table">'
+            "<thead><tr><th>Consumer</th><th>Provider</th><th>Version</th><th>Interactions</th></tr></thead>"
+            f"<tbody>{cdc_rows}</tbody></table></div>"
+        )
+
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>API &amp; Realtime Contracts</h3>"
+        f'<span class="section-meta">{len(violations)} violation(s) · {len(cdc_contracts)} CDC</span>'
+        "</div>"
+        f"{''.join(parts)}"
+        "</section>"
+    )
+
+
+def _render_performance_section(ev: TestEvidence) -> str:
+    load_results = _collect_load_results(ev)
+    if not ev.web_vitals and not load_results:
+        return (
+            '<section class="evidence-section">'
+            '<div class="section-header"><h3>Performance, Web Vitals &amp; SLA</h3></div>'
+            '<p class="empty-state">No Web Vitals or load test SLA results recorded.</p>'
+            "</section>"
+        )
+
+    parts: list[str] = []
+    if ev.web_vitals:
+        parts.append(
+            '<div class="section-header">'
+            "<h3>Core Web Vitals</h3>"
+            f'<span class="section-meta">{len(ev.web_vitals)} capture(s)</span>'
+            "</div>"
+            f"{render_web_vitals_cards_html(ev.web_vitals)}"
+        )
+
+    if load_results:
+        load_blocks: list[str] = []
+        for res in load_results:
+            sla_badge = (
+                '<span class="badge badge-pass">SLA PASS</span>'
+                if res.sla_passed
+                else '<span class="badge badge-fail">SLA FAIL</span>'
+            )
+            viol_html = ""
+            if res.sla_violations:
+                v_items = "".join(f"<li>{esc(v)}</li>" for v in res.sla_violations)
+                viol_html = f'<div class="error-box"><strong>SLA Violations</strong><ul>{v_items}</ul></div>'
+            load_blocks.append(
+                '<div class="audit-card">'
+                '<div class="audit-header">'
+                f'<div><strong>{esc(res.name)}</strong> <span class="cat-pill">{esc(res.profile.value)}</span></div>'
+                f'<div>{sla_badge} <span class="chip mono">{res.total_requests} reqs · '
+                f"{res.rps:.1f} RPS · err {res.error_rate:.2%}</span></div>"
+                "</div>"
+                f"{viol_html}"
+                f"{render_percentile_bar_svg(res)}"
+                "</div>"
+            )
+        parts.append(
+            '<div class="section-header" style="margin-top:16px;">'
+            "<h3>HTTP Load &amp; SLA Results</h3>"
+            f'<span class="section-meta">{len(load_results)} run(s)</span>'
+            "</div>"
+            f"{''.join(load_blocks)}"
+        )
+
+    return f'<section class="evidence-section">{"".join(parts)}</section>'
+
+
+def _render_a11y_security_section(ev: TestEvidence) -> str:
+    a11y_reports = _collect_a11y_reports(ev)
+    sec_reports = _collect_security_reports(ev)
+    if not a11y_reports and not sec_reports:
+        return (
+            '<section class="evidence-section">'
+            '<div class="section-header"><h3>Accessibility &amp; Security Audits</h3></div>'
+            '<p class="empty-state">No Accessibility or Security audits recorded.</p>'
+            "</section>"
+        )
+
+    parts: list[str] = []
+    if a11y_reports:
+        a11y_cards: list[str] = []
+        for rep in a11y_reports:
+            badge = (
+                '<span class="badge badge-pass">A11Y PASS</span>'
+                if rep.passed
+                else '<span class="badge badge-fail">A11Y FAIL</span>'
+            )
+            if rep.violations:
+                rows = "".join(
+                    '<tr class="row-fail">'
+                    f'<td><span class="badge badge-fail">{esc(v.impact.value.upper())}</span></td>'
+                    f'<td class="mono">{esc(v.rule_id)}</td>'
+                    f'<td class="mono">{esc(v.wcag)}</td>'
+                    f'<td class="mono small cell-wrap">{esc(v.selector or "—")}</td>'
+                    f'<td class="cell-wrap">{esc(v.message)}'
+                    + (
+                        f'<pre class="json-pre" style="margin-top:4px;">{esc(v.html_snippet)}</pre>'
+                        if v.html_snippet
+                        else ""
+                    )
+                    + "</td>"
+                    "</tr>"
+                    for v in rep.violations
+                )
+                body = (
+                    '<div class="table-wrap"><table class="data-table">'
+                    "<thead><tr><th>Impact</th><th>Rule</th><th>WCAG</th><th>Selector</th><th>Details</th></tr></thead>"
+                    f"<tbody>{rows}</tbody></table></div>"
+                )
+            else:
+                body = '<p class="empty-state">0 accessibility violations detected.</p>'
+            a11y_cards.append(
+                '<div class="audit-card">'
+                '<div class="audit-header">'
+                f'<span class="mono small">{esc(rep.url or "Current Page")}</span>'
+                f'<div>{badge} <span class="chip">min: {esc(rep.min_impact.value)}</span></div>'
+                "</div>"
+                f"{body}"
+                "</div>"
+            )
+        parts.append(
+            '<div class="section-header">'
+            "<h3>WCAG 2.1 Accessibility Audits</h3>"
+            f'<span class="section-meta">{len(a11y_reports)} audit(s)</span>'
+            "</div>"
+            f"{''.join(a11y_cards)}"
+        )
+
+    if sec_reports:
+        sec_cards: list[str] = []
+        for rep in sec_reports:
+            badge = (
+                '<span class="badge badge-pass">SECURITY PASS</span>'
+                if rep.passed
+                else '<span class="badge badge-fail">SECURITY FAIL</span>'
+            )
+            header_pills = ""
+            if rep.headers_checked:
+                pills = "".join(
+                    f'<span class="badge {"badge-pass" if ok else "badge-fail"}">'
+                    f"{esc(hdr)}: {'OK' if ok else 'MISSING'}</span>"
+                    for hdr, ok in rep.headers_checked.items()
+                )
+                header_pills = f'<div class="pill-row">{pills}</div>'
+            if rep.findings:
+                rows = "".join(
+                    '<tr class="row-fail">'
+                    f'<td><span class="badge badge-fail">{esc(f.severity.value.upper())}</span></td>'
+                    f'<td class="mono">{esc(f.rule_id)}</td>'
+                    f'<td><span class="cat-pill">{esc(f.category)}</span></td>'
+                    f'<td class="mono small cell-wrap">{esc(f.location or "—")}</td>'
+                    f'<td class="cell-wrap">{esc(f.message)}</td>'
+                    f'<td class="mono small cell-wrap"><code>{esc(f.redacted_evidence or "—")}</code></td>'
+                    "</tr>"
+                    for f in rep.findings
+                )
+                body = (
+                    '<div class="table-wrap"><table class="data-table">'
+                    "<thead><tr><th>Severity</th><th>Rule</th><th>Category</th>"
+                    "<th>Location</th><th>Message</th><th>Redacted Evidence</th></tr></thead>"
+                    f"<tbody>{rows}</tbody></table></div>"
+                )
+            else:
+                body = '<p class="empty-state">0 security findings detected.</p>'
+            sec_cards.append(
+                '<div class="audit-card">'
+                '<div class="audit-header">'
+                f'<span class="mono small">{esc(rep.url or "Audited Target")}</span>'
+                f'<div>{badge} <span class="chip">cookies: {rep.cookies_checked}</span> '
+                f'<span class="chip">scans: {rep.secrets_scanned}</span></div>'
+                "</div>"
+                f"{header_pills}"
+                f"{body}"
+                "</div>"
+            )
+        parts.append(
+            '<div class="section-header" style="margin-top:16px;">'
+            "<h3>Security &amp; Secret Leak Audits</h3>"
+            f'<span class="section-meta">{len(sec_reports)} audit(s)</span>'
+            "</div>"
+            f"{''.join(sec_cards)}"
+        )
+
+    return '<section class="evidence-section">' + "".join(parts) + "</section>"
+
+
+def _render_visual_diff_section(ev: TestEvidence) -> str:
+    diffs = _collect_visual_diffs(ev)
+    if not diffs:
+        return (
+            '<section class="evidence-section">'
+            '<div class="section-header"><h3>Visual Regression Diffs</h3></div>'
+            '<p class="empty-state">No visual regression checks recorded.</p>'
+            "</section>"
+        )
+
+    cards: list[str] = []
+    for diff in diffs:
+        if diff.baseline_updated:
+            badge = '<span class="badge cache-badge">BASELINE UPDATED</span>'
+        elif diff.passed:
+            badge = '<span class="badge badge-pass">MATCH</span>'
+        else:
+            badge = '<span class="badge badge-fail">DIFF DETECTED</span>'
+
+        img_b64 = _sanitize_b64(diff.diff_image_b64)
+        img_html = ""
+        if img_b64:
+            img_html = (
+                f'<div class="shot-stage" data-zoom-caption="{esc(diff.name)}" title="Click to zoom">'
+                f'<img class="step-shot" src="data:image/png;base64,{img_b64}" '
+                f'alt="Visual diff for {esc(diff.name)}" loading="lazy" />'
+                '<span class="zoom-hint">Click to zoom</span>'
+                "</div>"
+            )
+
+        msg_html = f'<p class="small muted">{esc(diff.message)}</p>' if diff.message else ""
+        base_html = (
+            f'<div class="mono small muted">Baseline: {esc(diff.baseline_path)}</div>'
+            if diff.baseline_path
+            else ""
+        )
+        cards.append(
+            '<div class="visual-diff-card">'
+            '<div class="visual-diff-header">'
+            f'<strong class="mono">{esc(diff.name)}</strong>'
+            f"{badge}"
+            "</div>"
+            f'<div class="pill-row"><span class="chip mono">mismatch: {diff.mismatch_ratio:.2%} '
+            f"(limit {diff.threshold:.2%})</span>"
+            f'<span class="chip mono">{diff.diff_pixels}/{diff.total_pixels} px</span></div>'
+            f"{base_html}{msg_html}{img_html}"
+            "</div>"
+        )
+
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>Visual Regression Diffs</h3>"
+        f'<span class="section-meta">{len(diffs)} comparison(s)</span>'
+        "</div>"
+        f'<div class="visual-diff-grid">{"".join(cards)}</div>'
+        "</section>"
+    )
+
+
+def _render_llm_cost_section(ev: TestEvidence) -> str:
+    agg = _aggregate_token_usage(ev)
+    cache_hits = sum(1 for s in ev.steps if s.from_cache)
+    healed_steps = sum(1 for s in ev.steps if s.healed)
+
+    kpis = (
+        '<div class="cost-kpi-row">'
+        f'<div class="vital-tile"><div class="vital-label">Total Cost</div><div class="vital-val mono">${agg.cost_usd:.4f}</div></div>'
+        f'<div class="vital-tile"><div class="vital-label">Total Tokens</div><div class="vital-val mono">{agg.total_tokens}</div></div>'
+        f'<div class="vital-tile"><div class="vital-label">Prompt / Completion</div><div class="vital-val mono">{agg.prompt_tokens} / {agg.completion_tokens}</div></div>'
+        f'<div class="vital-tile"><div class="vital-label">Cache Hits / Healed</div><div class="vital-val mono">{cache_hits} / {healed_steps}</div></div>'
+        f'<div class="vital-tile"><div class="vital-label">Provider / Model</div><div class="vital-val mono small">{esc(agg.provider or "—")} / {esc(agg.model or "—")}</div></div>'
+        "</div>"
+    )
+
+    rows: list[str] = []
+    for step in ev.steps:
+        if step.token_usage is None and not step.from_cache and not step.healed:
+            continue
+        tu = step.token_usage
+        mode = "CACHE HIT" if step.from_cache else ("HEALED" if step.healed else "LLM")
+        rows.append(
+            "<tr>"
+            f'<td class="mono">Step #{step.step_index}</td>'
+            f'<td><span class="cat-pill">{mode}</span></td>'
+            f'<td class="mono">{esc(tu.model if tu else "—")}</td>'
+            f'<td class="mono">{tu.prompt_tokens if tu else 0}</td>'
+            f'<td class="mono">{tu.completion_tokens if tu else 0}</td>'
+            f'<td class="mono">{tu.total_tokens if tu else 0}</td>'
+            f'<td class="mono">${tu.cost_usd if tu else 0.0:.4f}</td>'
+            "</tr>"
+        )
+    for idx, ext in enumerate(ev.extractions, start=1):
+        if ext.token_usage is None:
+            continue
+        tu = ext.token_usage
+        rows.append(
+            "<tr>"
+            f'<td class="mono">ai.read #{idx} ({esc(ext.schema_name)})</td>'
+            '<td><span class="cat-pill">SENSOR</span></td>'
+            f'<td class="mono">{esc(tu.model or "—")}</td>'
+            f'<td class="mono">{tu.prompt_tokens}</td>'
+            f'<td class="mono">{tu.completion_tokens}</td>'
+            f'<td class="mono">{tu.total_tokens}</td>'
+            f'<td class="mono">${tu.cost_usd:.4f}</td>'
+            "</tr>"
+        )
+
+    table_html = (
+        '<div class="table-wrap"><table class="data-table">'
+        "<thead><tr><th>Operation</th><th>Mode</th><th>Model</th><th>Prompt</th><th>Completion</th><th>Total</th><th>Cost (USD)</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table></div>"
+        if rows
+        else '<p class="empty-state">No per-step LLM token telemetry recorded.</p>'
+    )
+
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>LLM Token &amp; Cost Telemetry</h3>"
+        f'<span class="section-meta">${agg.cost_usd:.4f} · {agg.total_tokens} tokens</span>'
+        "</div>"
+        f"{kpis}"
+        f"{table_html}"
+        "</section>"
+    )
+
+
+def _render_test_card(ev: TestEvidence, test_idx: int, total_tests: int) -> str:
+    zt_violation = _is_zero_trust_violation(ev)
+    if ev.status == TestStatus.PASSED and not zt_violation:
+        badge_text = "PASSED"
+        badge_cls = "badge-pass"
+        filter_status = "passed"
+    elif zt_violation:
+        badge_text = "ZERO-TRUST VIOLATION"
+        badge_cls = "badge-zt"
+        filter_status = "failed"
+    elif ev.status == TestStatus.ERROR:
+        badge_text = "ERROR"
+        badge_cls = "badge-fail"
+        filter_status = "failed"
+    else:
+        badge_text = "FAILED"
+        badge_cls = "badge-fail"
+        filter_status = "failed"
+
+    open_attr = " open" if (filter_status == "failed" or total_tests <= 5) else ""
+
+    # Error / Failure banner
+    banner_lines: list[str] = []
+    if ev.error_message:
+        banner_lines.append(ev.error_message)
+    if ev.verification is not None:
+        for failure in ev.verification.all_failures:
+            if failure not in banner_lines:
+                banner_lines.append(failure)
+
+    error_banner = ""
+    if banner_lines:
+        items = "".join(f"<li>{esc(line)}</li>" for line in banner_lines)
+        banner_title = "Zero-Trust Oracle Rejected Test" if zt_violation else "Test Failure Details"
+        error_banner = (
+            '<div class="error-banner">'
+            f'<div class="error-banner-title">{esc(banner_title)}</div>'
+            f"<ul>{items}</ul>"
+            "</div>"
+        )
+
+    # Goals block
+    goals_html = ""
+    if ev.goals:
+        goal_items = "".join(
+            f'<li><span class="goal-idx">{idx}</span><span>{esc(g)}</span></li>'
+            for idx, g in enumerate(ev.goals, start=1)
+        )
+        goals_html = (
+            '<section class="evidence-section">'
+            '<div class="section-header">'
+            "<h3>AI Driving Goals (<code>ai.achieve</code>)</h3>"
+            f'<span class="section-meta">{len(ev.goals)} goal(s)</span>'
+            "</div>"
+            f'<ol class="goals-list">{goal_items}</ol>'
+            "</section>"
+        )
+
+    oracle_html = _render_oracle_section(ev)
+    runtime_err_html = _render_runtime_errors_section(ev)
+    timeline_html = _render_timeline_section(ev, test_idx)
+    extractions_html = _render_extractions_section(ev)
+    network_html = _render_network_section(ev)
+    contracts_html = _render_contracts_section(ev)
+    perf_html = _render_performance_section(ev)
+    a11y_sec_html = _render_a11y_security_section(ev)
+    visual_html = _render_visual_diff_section(ev)
+    llm_cost_html = _render_llm_cost_section(ev)
+
+    contracts_count = len(_collect_contracts(ev)) + len(ev.cdc_contracts)
+    perf_count = len(ev.web_vitals) + len(_collect_load_results(ev))
+    a11y_sec_count = sum(len(r.violations) for r in _collect_a11y_reports(ev)) + sum(
+        len(r.findings) for r in _collect_security_reports(ev)
+    )
+    visual_count = len(_collect_visual_diffs(ev))
+    agg_tokens = _aggregate_token_usage(ev)
+
+    tabs: list[tuple[str, str, str, str]] = [
+        (
+            "timeline",
+            "UI Timeline",
+            str(len(ev.steps) + len(ev.extractions)),
+            timeline_html + extractions_html,
+        ),
+        ("network", "API & Waterfall", str(len(ev.network) + len(ev.ws_messages)), network_html),
+        ("contracts", "Contracts", str(contracts_count), contracts_html),
+        ("performance", "Performance", str(perf_count), perf_html),
+        ("a11y-security", "A11y & Security", str(a11y_sec_count), a11y_sec_html),
+        ("visual", "Visual Diff", str(visual_count), visual_html),
+        ("llm-cost", "LLM Cost", f"${agg_tokens.cost_usd:.4f}", llm_cost_html),
+    ]
+
+    tab_buttons: list[str] = []
+    tab_panels: list[str] = []
+    for idx, (tab_id, tab_label, count_label, panel_content) in enumerate(tabs):
+        is_active = idx == 0
+        active_cls = " active" if is_active else ""
+        aria_sel = "true" if is_active else "false"
+        hidden_attr = "" if is_active else ' hidden="hidden"'
+        tab_buttons.append(
+            f'<button type="button" role="tab" aria-selected="{aria_sel}" '
+            f'class="card-tab-btn{active_cls}" data-tab-target="{tab_id}">'
+            f'{esc(tab_label)}<span class="tab-count">{esc(count_label)}</span></button>'
+        )
+        tab_panels.append(
+            f'<div role="tabpanel" class="card-tab-panel{active_cls}" '
+            f'data-tab-panel="{tab_id}"{hidden_attr}>{panel_content}</div>'
+        )
+
+    tabs_html = (
+        f'<div class="card-tabs" role="tablist">{"".join(tab_buttons)}</div>'
+        f'<div class="card-tab-panels">{"".join(tab_panels)}</div>'
+    )
+
+    return (
+        f'<details class="test-card status-{filter_status}" '
+        f'data-status="{filter_status}" '
+        f'data-zt="{"true" if zt_violation else "false"}" '
+        f'data-name="{esc(ev.test_name.lower())}"{open_attr}>'
+        '<summary class="test-card-summary">'
+        '<div class="test-title-group">'
+        f'<span class="badge {badge_cls}">{esc(badge_text)}</span>'
+        f'<span class="test-name mono">{esc(ev.test_name)}</span>'
+        "</div>"
+        '<div class="test-kpis">'
+        f"<span>{len(ev.goals)} goals</span>"
+        f"<span>{len(ev.steps)} steps</span>"
+        f"<span>{len(ev.network)} reqs</span>"
+        f'<span class="mono">{_format_duration(ev.duration_ms)}</span>'
+        "</div>"
+        "</summary>"
+        '<div class="test-card-body">'
+        f"{error_banner}"
+        f"{goals_html}"
+        f"{oracle_html}"
+        f"{runtime_err_html}"
+        f"{tabs_html}"
+        "</div>"
+        "</details>"
+    )

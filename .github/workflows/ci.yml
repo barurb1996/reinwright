@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
       - name: Checkout repository
@@ -31,10 +31,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Install package and dev dependencies
+      - name: Install package, dev, and contracts dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev,contracts]"
 
       - name: Lint with Ruff
         run: ruff check src tests examples
@@ -42,36 +42,98 @@ jobs:
       - name: Run offline test suite
         run: pytest
 
-      - name: Verify standalone HTML Evidence Report generation
+      - name: Verify HTML5 v2, JUnit XML, and SARIF 2.1.0 report generation
         run: |
           python - <<'PY'
           import base64
+          import json
+          import xml.etree.ElementTree as ET
           from pathlib import Path
 
           from reinwright import (
+              A11yImpact,
+              A11yReport,
+              A11yViolation,
               ActionOutcome,
               ActionType,
               AgentAction,
               AssertionResult,
+              ContractViolation,
               ExtractionRecord,
               InvariantViolation,
+              JUnitXMLSink,
+              LoadProfile,
+              LoadTestResult,
               NetworkRecord,
+              SARIFSink,
+              SecurityFinding,
+              SecurityReport,
+              SecuritySeverity,
               StepRecord,
               TestEvidence,
               TestStatus,
+              TokenUsage,
               VerificationReport,
+              WebVitalsReport,
               format_terminal_summary,
               generate_html_report,
               load_evidence,
               save_evidence,
           )
 
-          # Minimal valid 1x1 PNG
           tiny_png = base64.b64encode(
               b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
               b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
               b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
           ).decode("ascii")
+
+          a11y_rep = A11yReport(
+              url="https://example.test/checkout",
+              passed=False,
+              min_impact=A11yImpact.SERIOUS,
+              violations=[
+                  A11yViolation(
+                      rule_id="img-alt",
+                      wcag="2.1-A",
+                      impact=A11yImpact.CRITICAL,
+                      selector="img.hero",
+                      message="Missing alt attribute",
+                  )
+              ],
+          )
+          sec_rep = SecurityReport(
+              url="https://example.test/checkout",
+              passed=False,
+              findings=[
+                  SecurityFinding(
+                      rule_id="missing-header-strict-transport-security",
+                      category="headers",
+                      severity=SecuritySeverity.HIGH,
+                      location="https://example.test/checkout",
+                      message="Missing strict-transport-security",
+                      redacted_evidence="missing:strict-transport-security",
+                  )
+              ],
+          )
+          load_res = LoadTestResult(
+              name="ci_smoke_load",
+              profile=LoadProfile.CONSTANT_VUS,
+              total_requests=20,
+              success_count=20,
+              rps=40.0,
+              p50_ms=12.0,
+              p90_ms=22.0,
+              p95_ms=28.0,
+              p99_ms=35.0,
+              sla_passed=True,
+          )
+          contract_viol = ContractViolation(
+              kind="openapi_type_mismatch",
+              endpoint="/api/orders",
+              method="POST",
+              path="$.total_cents",
+              message="Expected integer",
+          )
 
           evidences = [
               TestEvidence(
@@ -100,6 +162,7 @@ jobs:
                           ),
                           duration_ms=110.0,
                           screenshot_b64=tiny_png,
+                          from_cache=True,
                       )
                   ],
                   extractions=[
@@ -120,8 +183,26 @@ jobs:
                           response_headers={"content-type": "application/json"},
                           response_body={"order_id": "ord_123"},
                           duration_ms=54.0,
+                          source="api",
                       )
                   ],
+                  web_vitals=[
+                      WebVitalsReport(
+                          url="https://example.test/done",
+                          lcp_ms=980.0,
+                          cls=0.01,
+                          ttfb_ms=75.0,
+                      )
+                  ],
+                  load_results=[load_res],
+                  token_usage=TokenUsage(
+                      prompt_tokens=100,
+                      completion_tokens=20,
+                      total_tokens=120,
+                      cost_usd=0.0005,
+                      model="gpt-4o-mini",
+                      provider="mock",
+                  ),
                   verification=VerificationReport(
                       passed=True,
                       network_results=[
@@ -134,6 +215,7 @@ jobs:
                               message="Matched 1 call(s)",
                           )
                       ],
+                      sla_results=[load_res],
                   ),
                   metadata={"provider": "mock", "model": "ci-smoke"},
               ),
@@ -143,6 +225,9 @@ jobs:
                   duration_ms=210.0,
                   goals=["Trigger broken page"],
                   console_errors=["TypeError: undefined is not a function"],
+                  contract_violations=[contract_viol],
+                  a11y_reports=[a11y_rep],
+                  security_reports=[sec_rep],
                   verification=VerificationReport(
                       passed=False,
                       invariant_violations=[
@@ -151,6 +236,9 @@ jobs:
                               message="1 console error captured",
                           )
                       ],
+                      contract_violations=[contract_viol],
+                      a11y_reports=[a11y_rep],
+                      security_reports=[sec_rep],
                   ),
                   error_message="Zero-Trust verification failed",
               ),
@@ -165,8 +253,22 @@ jobs:
           content = html_path.read_text(encoding="utf-8")
           assert "<!DOCTYPE html>" in content
           assert "ZERO-TRUST VIOLATION" in content
+          assert "UI Timeline" in content
+          assert "API &amp; Waterfall" in content
+          assert "Performance" in content
+          assert "A11y &amp; Security" in content
+          assert "<svg" in content
           assert "data:image/png;base64," in content
           assert "http://cdn" not in content and "https://cdn" not in content
+
+          junit_path = JUnitXMLSink().write(reloaded, out_dir / "ci-junit.xml")
+          junit_root = ET.fromstring(junit_path.read_text(encoding="utf-8"))
+          assert junit_root.tag == "testsuites"
+
+          sarif_path = SARIFSink().write(reloaded, out_dir / "ci-results.sarif")
+          sarif_doc = json.loads(sarif_path.read_text(encoding="utf-8"))
+          assert sarif_doc["version"] == "2.1.0"
+          assert len(sarif_doc["runs"][0]["results"]) >= 3
 
           summary = format_terminal_summary(reloaded, report_path=html_path)
           print(summary)

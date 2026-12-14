@@ -12,15 +12,19 @@ import base64
 import json
 import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import urlparse
 
 from pydantic import TypeAdapter, ValidationError
 
 from reinwright.core.grounding import draw_action_marker
+from reinwright.core.replay_cache import ReplayCacheStore
 from reinwright.exceptions import (
     ActionExecutionError,
     GoalTimeoutError,
     MaxStepsExceededError,
+    ReplayCacheError,
     SensorValidationError,
 )
 from reinwright.protocols import BrowserDriver, HarnessHook, LLMProvider
@@ -29,10 +33,12 @@ from reinwright.types import (
     ActionType,
     AgentAction,
     AgentConfig,
+    CacheMode,
     ExtractionRecord,
     GoalResult,
     PageSnapshot,
     StepRecord,
+    TokenUsage,
 )
 
 T = TypeVar("T")
@@ -64,9 +70,7 @@ def _annotate_step_screenshot(
 ) -> str | None:
     """Return a base64 PNG annotated with Set-of-Mark boxes and an action target marker."""
     base_b64 = (
-        snapshot.annotated_screenshot_b64
-        or snapshot.screenshot_b64
-        or outcome.screenshot_b64
+        snapshot.annotated_screenshot_b64 or snapshot.screenshot_b64 or outcome.screenshot_b64
     )
     if outcome.target_x is None or outcome.target_y is None:
         return snapshot.annotated_screenshot_b64 or outcome.screenshot_b64
@@ -92,6 +96,29 @@ def _annotate_step_screenshot(
         return base_b64
 
 
+def _aggregate_token_usage(steps: Sequence[StepRecord]) -> TokenUsage | None:
+    """Aggregate per-step `TokenUsage` into a single `GoalResult.token_usage` summary."""
+    usages = [s.token_usage for s in steps if s.token_usage is not None]
+    if not usages:
+        return None
+    prompt_tokens = sum(u.prompt_tokens for u in usages)
+    completion_tokens = sum(u.completion_tokens for u in usages)
+    total_tokens = sum(u.total_tokens for u in usages)
+    cost_usd = sum(u.cost_usd for u in usages)
+    model = next((u.model for u in reversed(usages) if u.model), "")
+    provider = next((u.provider for u in reversed(usages) if u.provider), "")
+    all_cached = all(u.cached for u in usages)
+    return TokenUsage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        cost_usd=cost_usd,
+        model=model,
+        provider=provider,
+        cached=all_cached,
+    )
+
+
 class AIDriver:
     """Bounded browser actuator (`achieve`) and typed data sensor (`read`)."""
 
@@ -102,15 +129,83 @@ class AIDriver:
         *,
         config: AgentConfig | None = None,
         hooks: Sequence[HarnessHook] | None = None,
+        cache_store: ReplayCacheStore | None = None,
+        test_name: str = "default",
     ) -> None:
         self.driver = driver
         self.provider = provider
         self.config = config or AgentConfig()
         self._hooks: list[HarnessHook] = list(hooks or ())
+        self._test_name = test_name
+        if cache_store is None and self.config.cache_mode != CacheMode.OFF:
+            self._cache_store: ReplayCacheStore | None = ReplayCacheStore(self.config.cache_dir)
+        else:
+            self._cache_store = cache_store
 
     def add_hook(self, hook: HarnessHook) -> None:
         """Register an additional lifecycle hook."""
         self._hooks.append(hook)
+
+    def _execute_with_guardrails(
+        self,
+        action: AgentAction,
+        snapshot: PageSnapshot,
+        url_before: str,
+    ) -> ActionOutcome:
+        """Apply deterministic pre-execution security guardrails before driving the browser."""
+        if action.action == ActionType.UPLOAD_FILE:
+            allowed_dirs = [Path(d).resolve() for d in self.config.allowed_upload_dirs]
+            if not allowed_dirs:
+                return ActionOutcome(
+                    success=False,
+                    error=(
+                        "UPLOAD_FILE blocked by Zero-Trust guardrail: configure "
+                        "AgentConfig(allowed_upload_dirs=[...]) to allow file uploads"
+                    ),
+                    url_after=self.driver.current_url() or url_before,
+                    duration_ms=0.0,
+                )
+            for raw_path in action.file_paths:
+                if not raw_path or "\x00" in raw_path or ".." in Path(raw_path).parts:
+                    return ActionOutcome(
+                        success=False,
+                        error=f"UPLOAD_FILE blocked: invalid path {raw_path!r}",
+                        url_after=self.driver.current_url() or url_before,
+                        duration_ms=0.0,
+                    )
+                resolved = Path(raw_path).resolve()
+                if not any(resolved.is_relative_to(root) for root in allowed_dirs):
+                    return ActionOutcome(
+                        success=False,
+                        error=f"UPLOAD_FILE blocked: {raw_path!r} is outside allowed_upload_dirs",
+                        url_after=self.driver.current_url() or url_before,
+                        duration_ms=0.0,
+                    )
+        elif action.action == ActionType.NAVIGATE and action.url:
+            scheme = urlparse(action.url.strip()).scheme.lower()
+            if scheme not in ("http", "https"):
+                return ActionOutcome(
+                    success=False,
+                    error=(
+                        f"NAVIGATE blocked by Zero-Trust guardrail: scheme {scheme!r} "
+                        "is not allowed (only http/https)"
+                    ),
+                    url_after=self.driver.current_url() or url_before,
+                    duration_ms=0.0,
+                )
+        return self.driver.execute_action(action, snapshot.marks)
+
+    def _read_provider_token_usage(self) -> TokenUsage | None:
+        usage = getattr(self.provider, "last_token_usage", None)
+        return usage if isinstance(usage, TokenUsage) else None
+
+    def _emit_token_usage(self, usage: TokenUsage | None) -> None:
+        if usage is None:
+            return
+        for hook in self._hooks:
+            cb = getattr(hook, "on_token_usage", None)
+            if callable(cb):
+                cb(usage)
 
     def goto(self, url: str) -> None:
         """Navigate the browser to `url`."""
@@ -133,12 +228,16 @@ class AIDriver:
         effective_max_steps = max_steps if max_steps is not None else self.config.max_steps
         effective_timeout_s = timeout_s if timeout_s is not None else self.config.timeout_s
         effective_context = _merge_context(context, data)
+        cache_mode = self.config.cache_mode
+        cache_store = self._cache_store
 
         for hook in self._hooks:
             hook.on_goal_start(goal)
 
         goal_start = time.perf_counter()
         steps: list[StepRecord] = []
+        cache_hits = 0
+        healed_steps = 0
 
         for step_index in range(1, effective_max_steps + 1):
             elapsed_s = time.perf_counter() - goal_start
@@ -149,6 +248,8 @@ class AIDriver:
                     steps=steps,
                     goal_start=goal_start,
                     final_reason=f"Timed out after {effective_timeout_s:.1f}s",
+                    cache_hits=cache_hits,
+                    healed_steps=healed_steps,
                 )
                 raise GoalTimeoutError(goal, effective_timeout_s)
 
@@ -156,14 +257,106 @@ class AIDriver:
             snapshot = self.driver.snapshot()
             url_before = snapshot.url
 
-            action = self.provider.decide_action(
-                goal=goal,
-                snapshot=snapshot,
-                history=tuple(steps),
-                context=effective_context,
+            cache_key = (
+                cache_store.compute_key(
+                    goal=goal,
+                    url=url_before,
+                    step_index=step_index,
+                    marks=snapshot.marks,
+                )
+                if cache_store is not None and cache_mode != CacheMode.OFF
+                else None
             )
 
+            from_cache = False
+            healed = False
+            should_cache = False
+            pre_outcome: ActionOutcome | None = None
+            step_token_usage: TokenUsage | None = None
+
+            if cache_mode == CacheMode.REPLAY:
+                if cache_store is None or cache_key is None:
+                    raise ReplayCacheError("Replay cache store is not configured")
+                cached_action = cache_store.get_action(self._test_name, cache_key)
+                if cached_action is None:
+                    self._notify_goal_end(
+                        goal=goal,
+                        completed=False,
+                        steps=steps,
+                        goal_start=goal_start,
+                        final_reason=f"Replay cache miss at step {step_index}",
+                        cache_hits=cache_hits,
+                        healed_steps=healed_steps,
+                    )
+                    raise ReplayCacheError(
+                        f"Replay cache miss for test={self._test_name!r}, "
+                        f"step={step_index}, url={url_before!r}"
+                    )
+                action = cached_action
+                from_cache = True
+                cache_hits += 1
+                step_token_usage = TokenUsage(cached=True)
+
+            elif cache_mode == CacheMode.HEAL and cache_store is not None and cache_key is not None:
+                cached_action = cache_store.get_action(self._test_name, cache_key)
+                if cached_action is not None and cached_action.action == ActionType.DONE:
+                    action = cached_action
+                    from_cache = True
+                    cache_hits += 1
+                    step_token_usage = TokenUsage(cached=True)
+                elif cached_action is not None and cached_action.action != ActionType.FAIL:
+                    candidate_outcome = self._execute_with_guardrails(
+                        cached_action, snapshot, url_before
+                    )
+                    if candidate_outcome.success:
+                        action = cached_action
+                        pre_outcome = candidate_outcome
+                        from_cache = True
+                        cache_hits += 1
+                        step_token_usage = TokenUsage(cached=True)
+                    else:
+                        action = self.provider.decide_action(
+                            goal=goal,
+                            snapshot=snapshot,
+                            history=tuple(steps),
+                            context=effective_context,
+                        )
+                        step_token_usage = self._read_provider_token_usage()
+                        healed = True
+                        healed_steps += 1
+                        should_cache = action.action != ActionType.FAIL
+                else:
+                    action = self.provider.decide_action(
+                        goal=goal,
+                        snapshot=snapshot,
+                        history=tuple(steps),
+                        context=effective_context,
+                    )
+                    step_token_usage = self._read_provider_token_usage()
+                    healed = True
+                    healed_steps += 1
+                    should_cache = action.action != ActionType.FAIL
+
+            else:
+                action = self.provider.decide_action(
+                    goal=goal,
+                    snapshot=snapshot,
+                    history=tuple(steps),
+                    context=effective_context,
+                )
+                step_token_usage = self._read_provider_token_usage()
+                should_cache = (
+                    cache_mode == CacheMode.RECORD
+                    and cache_store is not None
+                    and cache_key is not None
+                    and action.action != ActionType.FAIL
+                )
+
+            self._emit_token_usage(step_token_usage)
+
             if action.action == ActionType.DONE:
+                if should_cache and cache_store is not None and cache_key is not None:
+                    cache_store.put_action(self._test_name, cache_key, action)
                 step_duration_ms = (time.perf_counter() - step_start) * 1000.0
                 url_after = self.driver.current_url() or url_before
                 outcome = ActionOutcome(
@@ -182,6 +375,9 @@ class AIDriver:
                     duration_ms=step_duration_ms,
                     screenshot_b64=snapshot.screenshot_b64,
                     annotated_screenshot_b64=snapshot.annotated_screenshot_b64,
+                    token_usage=step_token_usage,
+                    from_cache=from_cache,
+                    healed=healed,
                 )
                 steps.append(step)
                 for hook in self._hooks:
@@ -193,6 +389,8 @@ class AIDriver:
                     steps=steps,
                     goal_start=goal_start,
                     final_reason=action.reason,
+                    cache_hits=cache_hits,
+                    healed_steps=healed_steps,
                 )
                 return result
 
@@ -217,6 +415,9 @@ class AIDriver:
                     duration_ms=step_duration_ms,
                     screenshot_b64=snapshot.screenshot_b64,
                     annotated_screenshot_b64=snapshot.annotated_screenshot_b64,
+                    token_usage=step_token_usage,
+                    from_cache=from_cache,
+                    healed=healed,
                 )
                 steps.append(step)
                 for hook in self._hooks:
@@ -228,6 +429,8 @@ class AIDriver:
                     steps=steps,
                     goal_start=goal_start,
                     final_reason=reason,
+                    cache_hits=cache_hits,
+                    healed_steps=healed_steps,
                 )
                 raise ActionExecutionError(reason)
 
@@ -239,10 +442,23 @@ class AIDriver:
                     steps=steps,
                     goal_start=goal_start,
                     final_reason=f"Timed out after {effective_timeout_s:.1f}s",
+                    cache_hits=cache_hits,
+                    healed_steps=healed_steps,
                 )
                 raise GoalTimeoutError(goal, effective_timeout_s)
 
-            outcome = self.driver.execute_action(action, snapshot.marks)
+            outcome = (
+                pre_outcome
+                if pre_outcome is not None
+                else self._execute_with_guardrails(action, snapshot, url_before)
+            )
+            if (
+                outcome.success
+                and should_cache
+                and cache_store is not None
+                and cache_key is not None
+            ):
+                cache_store.put_action(self._test_name, cache_key, action)
             step_duration_ms = (time.perf_counter() - step_start) * 1000.0
             url_after = outcome.url_after or self.driver.current_url() or url_before
             annotated_b64 = _annotate_step_screenshot(snapshot, action, outcome)
@@ -258,6 +474,9 @@ class AIDriver:
                 duration_ms=step_duration_ms,
                 screenshot_b64=raw_b64,
                 annotated_screenshot_b64=annotated_b64,
+                token_usage=step_token_usage,
+                from_cache=from_cache,
+                healed=healed,
             )
             steps.append(step)
             for hook in self._hooks:
@@ -274,6 +493,8 @@ class AIDriver:
             steps=steps,
             goal_start=goal_start,
             final_reason=f"Exceeded max_steps={effective_max_steps}",
+            cache_hits=cache_hits,
+            healed_steps=healed_steps,
         )
         raise MaxStepsExceededError(goal, effective_max_steps)
 
@@ -285,6 +506,8 @@ class AIDriver:
         steps: list[StepRecord],
         goal_start: float,
         final_reason: str,
+        cache_hits: int = 0,
+        healed_steps: int = 0,
     ) -> GoalResult:
         final_url = self.driver.current_url() or (steps[-1].url_after if steps else "")
         result = GoalResult(
@@ -295,6 +518,9 @@ class AIDriver:
             duration_ms=(time.perf_counter() - goal_start) * 1000.0,
             final_reason=final_reason,
             steps=list(steps),
+            token_usage=_aggregate_token_usage(steps),
+            cache_hits=cache_hits,
+            healed_steps=healed_steps,
         )
         for hook in self._hooks:
             hook.on_goal_end(result)
@@ -333,6 +559,8 @@ class AIDriver:
             snapshot=snapshot,
             include_screenshot=include_screenshot,
         )
+        extract_token_usage = self._read_provider_token_usage()
+        self._emit_token_usage(extract_token_usage)
 
         candidate = (
             raw_output["value"]
@@ -356,6 +584,7 @@ class AIDriver:
                 succeeded=False,
                 error=str(exc),
                 duration_ms=duration_ms,
+                token_usage=extract_token_usage,
             )
             for hook in self._hooks:
                 hook.on_extraction(record)
@@ -375,6 +604,7 @@ class AIDriver:
             succeeded=True,
             error=None,
             duration_ms=duration_ms,
+            token_usage=extract_token_usage,
         )
         for hook in self._hooks:
             hook.on_extraction(record)

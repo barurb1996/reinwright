@@ -9,7 +9,7 @@ Every failure mode distinguishes between:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from reinwright.types import AssertionResult, InvariantViolation, VerificationReport
@@ -107,3 +107,81 @@ class ProviderError(ReinwrightError):
         super().__init__(message)
         self.provider = provider
         self.status_code = status_code
+
+
+class ContractViolationError(ZeroTrustViolationError):
+    """Raised when deterministic OpenAPI, CDC, or realtime contract checks fail."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        violations: list[Any] | None = None,
+        report: VerificationReport | None = None,
+    ) -> None:
+        super().__init__(message, report=report)
+        self.violations = violations or []
+
+
+class SLABudgetError(ZeroTrustViolationError):
+    """Raised when a load test or Web Vitals budget breaches its deterministic SLA."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        violations: list[str] | None = None,
+        report: VerificationReport | None = None,
+    ) -> None:
+        super().__init__(message, report=report)
+        self.violations = violations or []
+
+
+class AccessibilityViolationError(ZeroTrustViolationError):
+    """Raised when deterministic WCAG accessibility checks detect violations."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        violations: list[Any] | None = None,
+        report: VerificationReport | None = None,
+    ) -> None:
+        super().__init__(message, report=report)
+        self.violations = violations or []
+
+
+class SecurityViolationError(ZeroTrustViolationError):
+    """Raised when deterministic security audits detect headers, cookies, or secret leaks."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        findings: list[Any] | None = None,
+        report: VerificationReport | None = None,
+    ) -> None:
+        super().__init__(message, report=report)
+        self.findings = findings or []
+
+
+class VisualRegressionError(ZeroTrustViolationError):
+    """Raised when deterministic screenshot comparison exceeds the mismatch threshold."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        diffs: list[Any] | None = None,
+        report: VerificationReport | None = None,
+    ) -> None:
+        super().__init__(message, report=report)
+        self.diffs = diffs or []
+
+
+class ReplayCacheError(ReinwrightError):
+    """Raised when the deterministic replay cache is missing or corrupt in strict mode."""
+
+
+class ContractSchemaError(ReinwrightError):
+    """Raised when an OpenAPI or CDC contract file is missing, invalid, or unparseable."""

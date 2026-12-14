@@ -87,6 +87,20 @@ class GeminiProvider(BaseHTTPProvider):
         url = f"{self._base_url}/models/{self._model}:generateContent"
         data = self._post_json(url, headers=headers, payload=payload)
 
+        usage = data.get("usageMetadata")
+        if isinstance(usage, dict):
+            self._record_usage(
+                prompt_tokens=int(usage.get("promptTokenCount") or 0),
+                completion_tokens=int(usage.get("candidatesTokenCount") or 0),
+                total_tokens=(
+                    int(usage["totalTokenCount"])
+                    if usage.get("totalTokenCount") is not None
+                    else None
+                ),
+            )
+        else:
+            self._clear_last_usage()
+
         candidates = data.get("candidates")
         if not isinstance(candidates, list) or not candidates:
             raise ProviderError(

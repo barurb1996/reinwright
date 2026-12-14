@@ -10,11 +10,19 @@ from reinwright.core.providers.anthropic import (
     DEFAULT_ANTHROPIC_MODEL,
     AnthropicProvider,
 )
+from reinwright.core.providers.base import (
+    MODEL_PRICING_PER_1M,
+    estimate_cost_usd,
+)
 from reinwright.core.providers.gemini import (
     DEFAULT_GEMINI_MODEL,
     GeminiProvider,
 )
 from reinwright.core.providers.mock import MockProvider
+from reinwright.core.providers.ollama import (
+    DEFAULT_OLLAMA_MODEL,
+    OllamaProvider,
+)
 from reinwright.core.providers.openai import (
     DEFAULT_OPENAI_MODEL,
     OpenAIProvider,
@@ -27,6 +35,7 @@ DEFAULT_MODELS: dict[ProviderName, str] = {
     ProviderName.OPENAI: DEFAULT_OPENAI_MODEL,
     ProviderName.ANTHROPIC: DEFAULT_ANTHROPIC_MODEL,
     ProviderName.GEMINI: DEFAULT_GEMINI_MODEL,
+    ProviderName.OLLAMA: DEFAULT_OLLAMA_MODEL,
     ProviderName.MOCK: "mock",
 }
 
@@ -50,6 +59,8 @@ def _detect_provider_from_env() -> ProviderName:
         return ProviderName.ANTHROPIC
     if os.environ.get("GEMINI_API_KEY"):
         return ProviderName.GEMINI
+    if os.environ.get("OLLAMA_HOST"):
+        return ProviderName.OLLAMA
     return ProviderName.OPENAI
 
 
@@ -95,6 +106,8 @@ def create_provider(
         return AnthropicProvider(effective_config, transport=transport)
     if provider_name == ProviderName.GEMINI:
         return GeminiProvider(effective_config, transport=transport)
+    if provider_name == ProviderName.OLLAMA:
+        return OllamaProvider(effective_config, transport=transport)
 
     raise ProviderError(
         f"Unsupported LLM provider: {provider_name!r}",
@@ -106,7 +119,10 @@ __all__ = [
     "AnthropicProvider",
     "DEFAULT_MODELS",
     "GeminiProvider",
+    "MODEL_PRICING_PER_1M",
     "MockProvider",
+    "OllamaProvider",
     "OpenAIProvider",
     "create_provider",
+    "estimate_cost_usd",
 ]

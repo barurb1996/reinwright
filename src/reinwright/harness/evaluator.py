@@ -1,8 +1,10 @@
 """Deterministic Zero-Trust evaluator for Reinwright.
 
 Evaluates runtime browser invariants, declarative network contracts (including
-Pydantic v2 request/response schema validation), and explicit human assertions
-without ever trusting AI self-reported completion.
+Pydantic v2 request/response schema validation and latency budgets), LLM token/cost
+budgets, Web Vitals, accessibility, security hygiene, contracts, visual diffs,
+load SLAs, and explicit human assertions without ever trusting AI self-reported
+completion.
 """
 
 from __future__ import annotations
@@ -10,24 +12,45 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
 from pydantic import TypeAdapter, ValidationError
 
+from reinwright.audits.security import (
+    _redact_inline_secrets,
+    audit_cookies,
+    run_security_audit,
+)
 from reinwright.types import (
+    A11yImpact,
+    A11yReport,
     AssertionResult,
+    ContractViolation,
     InvariantConfig,
     InvariantViolation,
+    LoadTestResult,
     NetworkExpectation,
     NetworkRecord,
+    SecurityFinding,
+    SecurityReport,
     StepRecord,
+    TokenUsage,
     VerificationReport,
+    VisualDiffResult,
+    WebVitalsReport,
 )
 
 _REGEX_ONLY_TOKENS = (".*", ".+", "\\", "^", "$", "(", ")", "{", "}", "|", "+")
+
+_A11Y_IMPACT_ORDER: dict[A11yImpact, int] = {
+    A11yImpact.MINOR: 0,
+    A11yImpact.MODERATE: 1,
+    A11yImpact.SERIOUS: 2,
+    A11yImpact.CRITICAL: 3,
+}
 
 
 @dataclass(slots=True)
@@ -52,8 +75,10 @@ def matches_pattern(text: str, pattern: str) -> bool:
 
     has_glob = "*" in pattern or "?" in pattern
     has_regex_only = any(tok in pattern for tok in _REGEX_ONLY_TOKENS)
-    if has_glob and not has_regex_only and (
-        fnmatch.fnmatchcase(text, pattern) or fnmatch.fnmatchcase(text, f"*{pattern}*")
+    if (
+        has_glob
+        and not has_regex_only
+        and (fnmatch.fnmatchcase(text, pattern) or fnmatch.fnmatchcase(text, f"*{pattern}*"))
     ):
         return True
 
@@ -113,6 +138,57 @@ def _is_ignored(text: str, ignore_patterns: Sequence[str]) -> bool:
     return any(matches_pattern(text, pat) for pat in ignore_patterns)
 
 
+def _is_graphql_record(rec: NetworkRecord) -> bool:
+    if rec.graphql_operation is not None:
+        return True
+    if "graphql" in rec.url.lower():
+        return True
+    return isinstance(rec.request_body, dict) and "query" in rec.request_body
+
+
+def _resolve_token_totals(
+    token_usage: TokenUsage | None,
+    steps: Sequence[StepRecord],
+) -> tuple[float, int]:
+    if token_usage is not None:
+        return float(token_usage.cost_usd), int(token_usage.total_tokens)
+    step_usages = [step.token_usage for step in steps if step.token_usage is not None]
+    return (
+        sum(float(u.cost_usd) for u in step_usages),
+        sum(int(u.total_tokens) for u in step_usages),
+    )
+
+
+def _maybe_redact(text: str, *, redact: bool) -> str:
+    return _redact_inline_secrets(text) if redact else text
+
+
+def _maybe_redact_value(value: Any, *, redact: bool) -> Any:
+    if not redact:
+        return value
+    if isinstance(value, str):
+        return _redact_inline_secrets(value)
+    if isinstance(value, list):
+        return [_maybe_redact_value(item, redact=True) for item in value]
+    if isinstance(value, tuple):
+        return [_maybe_redact_value(item, redact=True) for item in value]
+    if isinstance(value, Mapping):
+        return {k: _maybe_redact_value(v, redact=True) for k, v in value.items()}
+    return value
+
+
+def _dedupe_findings(findings: Sequence[SecurityFinding]) -> list[SecurityFinding]:
+    seen: set[tuple[str, str, str]] = set()
+    unique: list[SecurityFinding] = []
+    for item in findings:
+        key = (item.rule_id, item.location, item.redacted_evidence)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
+
+
 class ZeroTrustEvaluator:
     """Pure, deterministic evaluator producing a :class:`VerificationReport`."""
 
@@ -128,8 +204,18 @@ class ZeroTrustEvaluator:
         assertions: Sequence[AssertionResult],
         ignore_http_urls: Sequence[str] = (),
         ignore_console_patterns: Sequence[str] = (),
+        token_usage: TokenUsage | None = None,
+        web_vitals: Sequence[WebVitalsReport] = (),
+        a11y_reports: Sequence[A11yReport] = (),
+        security_reports: Sequence[SecurityReport] = (),
+        contract_violations: Sequence[ContractViolation] = (),
+        visual_diffs: Sequence[VisualDiffResult] = (),
+        sla_results: Sequence[LoadTestResult] = (),
+        cookies: Sequence[Mapping[str, Any]] = (),
+        current_url: str = "",
+        local_storage: Mapping[str, str] | None = None,
     ) -> VerificationReport:
-        """Evaluate all invariants, network contracts, and human assertions."""
+        """Evaluate all invariants, network contracts, pillars, and human assertions."""
         invariant_violations = self._evaluate_invariants(
             invariants=invariants,
             network_records=network_records,
@@ -138,22 +224,44 @@ class ZeroTrustEvaluator:
             steps=steps,
             ignore_http_urls=ignore_http_urls,
             ignore_console_patterns=ignore_console_patterns,
+            token_usage=token_usage,
+            web_vitals=web_vitals,
+            a11y_reports=a11y_reports,
+            security_reports=security_reports,
+            cookies=cookies,
+            current_url=current_url,
+            local_storage=local_storage,
         )
         network_results = [
             self._evaluate_network_rule(rule, network_records) for rule in network_rules
         ]
         assertion_results = list(assertions)
+        contracts_list = list(contract_violations)
+        visuals_list = list(visual_diffs)
+        sla_list = list(sla_results)
+        a11y_list = list(a11y_reports)
+        security_list = list(security_reports)
 
         passed = (
             len(invariant_violations) == 0
             and all(result.passed for result in network_results)
             and all(result.passed for result in assertion_results)
+            and len(contracts_list) == 0
+            and all(diff.passed for diff in visuals_list)
+            and all(res.sla_passed for res in sla_list)
+            and all(rep.passed for rep in a11y_list)
+            and all(rep.passed for rep in security_list)
         )
         return VerificationReport(
             passed=passed,
             invariant_violations=invariant_violations,
             network_results=network_results,
             assertion_results=assertion_results,
+            contract_violations=contracts_list,
+            visual_diffs=visuals_list,
+            sla_results=sla_list,
+            a11y_reports=a11y_list,
+            security_reports=security_list,
         )
 
     def _evaluate_invariants(
@@ -166,46 +274,60 @@ class ZeroTrustEvaluator:
         steps: Sequence[StepRecord],
         ignore_http_urls: Sequence[str],
         ignore_console_patterns: Sequence[str],
+        token_usage: TokenUsage | None = None,
+        web_vitals: Sequence[WebVitalsReport] = (),
+        a11y_reports: Sequence[A11yReport] = (),
+        security_reports: Sequence[SecurityReport] = (),
+        cookies: Sequence[Mapping[str, Any]] = (),
+        current_url: str = "",
+        local_storage: Mapping[str, str] | None = None,
     ) -> list[InvariantViolation]:
         violations: list[InvariantViolation] = []
+        redact_secrets = bool(invariants.no_secret_leaks)
 
         # 1. Console errors
-        if invariants.no_console_errors:
-            active_console_errors = [
-                msg for msg in console_errors if not _is_ignored(msg, ignore_console_patterns)
+        active_console_errors = [
+            msg for msg in console_errors if not _is_ignored(msg, ignore_console_patterns)
+        ]
+        if invariants.no_console_errors and active_console_errors:
+            display_console_errors = [
+                _maybe_redact(msg, redact=redact_secrets) for msg in active_console_errors
             ]
-            if active_console_errors:
-                preview = "; ".join(active_console_errors[:3])
-                suffix = (
-                    f" (+{len(active_console_errors) - 3} more)"
-                    if len(active_console_errors) > 3
-                    else ""
+            preview = "; ".join(display_console_errors[:3])
+            suffix = (
+                f" (+{len(display_console_errors) - 3} more)"
+                if len(display_console_errors) > 3
+                else ""
+            )
+            violations.append(
+                InvariantViolation(
+                    rule="no_console_errors",
+                    message=(
+                        f"Detected {len(display_console_errors)} browser console error(s): "
+                        f"{preview}{suffix}"
+                    ),
+                    details={
+                        "count": len(display_console_errors),
+                        "errors": display_console_errors,
+                    },
                 )
-                violations.append(
-                    InvariantViolation(
-                        rule="no_console_errors",
-                        message=(
-                            f"Detected {len(active_console_errors)} browser console error(s): "
-                            f"{preview}{suffix}"
-                        ),
-                        details={
-                            "count": len(active_console_errors),
-                            "errors": active_console_errors,
-                        },
-                    )
-                )
+            )
 
         # 2. Uncaught JS page errors
         if invariants.no_page_errors and page_errors:
-            preview = "; ".join(page_errors[:3])
-            suffix = f" (+{len(page_errors) - 3} more)" if len(page_errors) > 3 else ""
+            display_page_errors = [_maybe_redact(msg, redact=redact_secrets) for msg in page_errors]
+            preview = "; ".join(display_page_errors[:3])
+            suffix = (
+                f" (+{len(display_page_errors) - 3} more)" if len(display_page_errors) > 3 else ""
+            )
             violations.append(
                 InvariantViolation(
                     rule="no_page_errors",
                     message=(
-                        f"Detected {len(page_errors)} uncaught page error(s): {preview}{suffix}"
+                        f"Detected {len(display_page_errors)} uncaught page error(s): "
+                        f"{preview}{suffix}"
                     ),
-                    details={"count": len(page_errors), "errors": list(page_errors)},
+                    details={"count": len(display_page_errors), "errors": display_page_errors},
                 )
             )
 
@@ -223,7 +345,8 @@ class ZeroTrustEvaluator:
             ]
             if server_errors:
                 summary = ", ".join(
-                    f"{rec.method} {rec.url} -> {rec.status}" for rec in server_errors[:3]
+                    f"{rec.method} {_maybe_redact(rec.url, redact=redact_secrets)} -> {rec.status}"
+                    for rec in server_errors[:3]
                 )
                 violations.append(
                     InvariantViolation(
@@ -232,7 +355,11 @@ class ZeroTrustEvaluator:
                         details={
                             "count": len(server_errors),
                             "requests": [
-                                {"method": r.method, "url": r.url, "status": r.status}
+                                {
+                                    "method": r.method,
+                                    "url": _maybe_redact(r.url, redact=redact_secrets),
+                                    "status": r.status,
+                                }
                                 for r in server_errors
                             ],
                         },
@@ -248,7 +375,8 @@ class ZeroTrustEvaluator:
             ]
             if client_errors:
                 summary = ", ".join(
-                    f"{rec.method} {rec.url} -> {rec.status}" for rec in client_errors[:3]
+                    f"{rec.method} {_maybe_redact(rec.url, redact=redact_secrets)} -> {rec.status}"
+                    for rec in client_errors[:3]
                 )
                 violations.append(
                     InvariantViolation(
@@ -257,7 +385,11 @@ class ZeroTrustEvaluator:
                         details={
                             "count": len(client_errors),
                             "requests": [
-                                {"method": r.method, "url": r.url, "status": r.status}
+                                {
+                                    "method": r.method,
+                                    "url": _maybe_redact(r.url, redact=redact_secrets),
+                                    "status": r.status,
+                                }
                                 for r in client_errors
                             ],
                         },
@@ -269,7 +401,8 @@ class ZeroTrustEvaluator:
             failed_requests = [rec for rec in checked_network if rec.failed]
             if len(failed_requests) > invariants.max_failed_requests:
                 summary = ", ".join(
-                    f"{rec.method} {rec.url} ({rec.failure_text or 'failed'})"
+                    f"{rec.method} {_maybe_redact(rec.url, redact=redact_secrets)} "
+                    f"({_maybe_redact(rec.failure_text, redact=redact_secrets) if rec.failure_text else 'failed'})"
                     for rec in failed_requests[:3]
                 )
                 violations.append(
@@ -285,8 +418,12 @@ class ZeroTrustEvaluator:
                             "requests": [
                                 {
                                     "method": r.method,
-                                    "url": r.url,
-                                    "failure_text": r.failure_text,
+                                    "url": _maybe_redact(r.url, redact=redact_secrets),
+                                    "failure_text": (
+                                        _maybe_redact(r.failure_text, redact=redact_secrets)
+                                        if r.failure_text is not None
+                                        else None
+                                    ),
                                 }
                                 for r in failed_requests
                             ],
@@ -306,16 +443,20 @@ class ZeroTrustEvaluator:
                     ):
                         disallowed_urls.append(url)
             if disallowed_urls:
+                display_disallowed = [
+                    _maybe_redact(u, redact=redact_secrets) for u in disallowed_urls
+                ]
                 violations.append(
                     InvariantViolation(
                         rule="allowed_domains",
                         message=(
                             f"Visited URL(s) outside allowed domains "
-                            f"{list(invariants.allowed_domains)}: {', '.join(disallowed_urls[:3])}"
+                            f"{list(invariants.allowed_domains)}: "
+                            f"{', '.join(display_disallowed[:3])}"
                         ),
                         details={
                             "allowed_domains": list(invariants.allowed_domains),
-                            "disallowed_urls": disallowed_urls,
+                            "disallowed_urls": display_disallowed,
                         },
                     )
                 )
@@ -337,7 +478,12 @@ class ZeroTrustEvaluator:
                 for pattern in invariants.forbidden_url_patterns:
                     if matches_pattern(url, pattern) and (url, pattern) not in seen_hits:
                         seen_hits.add((url, pattern))
-                        forbidden_hits.append({"url": url, "pattern": pattern})
+                        forbidden_hits.append(
+                            {
+                                "url": _maybe_redact(url, redact=redact_secrets),
+                                "pattern": pattern,
+                            }
+                        )
 
             if forbidden_hits:
                 summary = ", ".join(
@@ -379,7 +525,350 @@ class ZeroTrustEvaluator:
                     )
                 )
 
+        # 9. LLM cost & token budgets
+        if invariants.max_llm_cost_usd is not None or invariants.max_llm_tokens is not None:
+            total_cost_usd, total_tokens = _resolve_token_totals(token_usage, steps)
+            if (
+                invariants.max_llm_cost_usd is not None
+                and total_cost_usd > invariants.max_llm_cost_usd
+            ):
+                violations.append(
+                    InvariantViolation(
+                        rule="max_llm_cost_usd",
+                        message=(
+                            f"LLM cost ${total_cost_usd:.6f} exceeded "
+                            f"max_llm_cost_usd=${invariants.max_llm_cost_usd:.6f}"
+                        ),
+                        details={
+                            "cost_usd": total_cost_usd,
+                            "max_llm_cost_usd": invariants.max_llm_cost_usd,
+                        },
+                    )
+                )
+            if invariants.max_llm_tokens is not None and total_tokens > invariants.max_llm_tokens:
+                violations.append(
+                    InvariantViolation(
+                        rule="max_llm_tokens",
+                        message=(
+                            f"LLM token usage {total_tokens} exceeded "
+                            f"max_llm_tokens={invariants.max_llm_tokens}"
+                        ),
+                        details={
+                            "total_tokens": total_tokens,
+                            "max_llm_tokens": invariants.max_llm_tokens,
+                        },
+                    )
+                )
+
+        # 10. GraphQL errors
+        if invariants.no_graphql_errors:
+            gql_errors: list[dict[str, Any]] = []
+            for rec in checked_network:
+                if not _is_graphql_record(rec):
+                    continue
+                if isinstance(rec.response_body, dict) and rec.response_body.get("errors"):
+                    gql_errors.append(
+                        {
+                            "url": _maybe_redact(rec.url, redact=redact_secrets),
+                            "operation": (
+                                _maybe_redact(rec.graphql_operation, redact=redact_secrets)
+                                if rec.graphql_operation is not None
+                                else None
+                            ),
+                            "errors": _maybe_redact_value(
+                                rec.response_body.get("errors"),
+                                redact=redact_secrets,
+                            ),
+                        }
+                    )
+            if gql_errors:
+                summary = ", ".join(
+                    f"{item.get('operation') or 'graphql'} ({item['url']})"
+                    for item in gql_errors[:3]
+                )
+                violations.append(
+                    InvariantViolation(
+                        rule="no_graphql_errors",
+                        message=f"Detected {len(gql_errors)} GraphQL response error(s): {summary}",
+                        details={"count": len(gql_errors), "graphql_errors": gql_errors},
+                    )
+                )
+
+        # 11. Web Vitals budgets
+        if web_vitals:
+            self._check_web_vitals_invariants(invariants, web_vitals, violations)
+
+        # 12. Accessibility invariant
+        if invariants.no_a11y_violations and a11y_reports:
+            min_rank = _A11Y_IMPACT_ORDER[invariants.a11y_min_impact]
+            matched_a11y = [
+                v
+                for rep in a11y_reports
+                for v in rep.violations
+                if _A11Y_IMPACT_ORDER[v.impact] >= min_rank
+            ]
+            failed_empty = [rep for rep in a11y_reports if not rep.passed and not rep.violations]
+            if matched_a11y or failed_empty:
+                preview = ", ".join(f"{v.rule_id} ({v.impact.value})" for v in matched_a11y[:3])
+                violations.append(
+                    InvariantViolation(
+                        rule="no_a11y_violations",
+                        message=(
+                            f"Detected {len(matched_a11y)} accessibility violation(s) "
+                            f"(min_impact={invariants.a11y_min_impact.value})"
+                            + (f": {preview}" if preview else "")
+                        ),
+                        details={
+                            "count": len(matched_a11y),
+                            "min_impact": invariants.a11y_min_impact.value,
+                            "rules": [v.rule_id for v in matched_a11y],
+                        },
+                    )
+                )
+
+        # 13. Security invariants
+        if any(
+            (
+                invariants.require_security_headers,
+                invariants.no_secret_leaks,
+                invariants.https_only,
+                invariants.secure_cookies,
+            )
+        ):
+            self._check_security_invariants(
+                invariants=invariants,
+                checked_network=checked_network,
+                console_errors=active_console_errors,
+                page_errors=page_errors,
+                steps=steps,
+                security_reports=security_reports,
+                cookies=cookies,
+                current_url=current_url,
+                local_storage=local_storage,
+                violations=violations,
+            )
+
         return violations
+
+    def _check_web_vitals_invariants(
+        self,
+        invariants: InvariantConfig,
+        web_vitals: Sequence[WebVitalsReport],
+        violations: list[InvariantViolation],
+    ) -> None:
+        checks = (
+            ("max_lcp_ms", "lcp_ms", invariants.max_lcp_ms, "ms"),
+            ("max_cls", "cls", invariants.max_cls, ""),
+            ("max_ttfb_ms", "ttfb_ms", invariants.max_ttfb_ms, "ms"),
+            ("max_transfer_kb", "transfer_kb", invariants.max_transfer_kb, "KB"),
+        )
+        for rule_name, field_name, threshold, unit in checks:
+            if threshold is None:
+                continue
+            breaches: list[dict[str, Any]] = []
+            for report in web_vitals:
+                val = getattr(report, field_name, None)
+                if val is not None and val > threshold:
+                    breaches.append(
+                        {
+                            "url": _maybe_redact(
+                                report.url,
+                                redact=bool(invariants.no_secret_leaks),
+                            ),
+                            field_name: val,
+                        }
+                    )
+            if breaches:
+                first_val = breaches[0][field_name]
+                violations.append(
+                    InvariantViolation(
+                        rule=rule_name,
+                        message=(
+                            f"Web Vitals {field_name}={first_val:.3f}{unit} exceeded "
+                            f"{rule_name}={threshold}{unit}"
+                        ),
+                        details={"threshold": threshold, "breaches": breaches},
+                    )
+                )
+
+    def _check_security_invariants(
+        self,
+        *,
+        invariants: InvariantConfig,
+        checked_network: Sequence[NetworkRecord],
+        console_errors: Sequence[str],
+        page_errors: Sequence[str],
+        steps: Sequence[StepRecord],
+        security_reports: Sequence[SecurityReport],
+        cookies: Sequence[Mapping[str, Any]],
+        current_url: str,
+        local_storage: Mapping[str, str] | None = None,
+        violations: list[InvariantViolation],
+    ) -> None:
+        existing_findings = [f for rep in security_reports for f in rep.findings]
+        redact_secrets = bool(invariants.no_secret_leaks)
+
+        if invariants.require_security_headers:
+            header_findings = [
+                f
+                for f in existing_findings
+                if f.category == "headers" or f.rule_id.startswith("missing-header-")
+            ]
+            has_checked_headers = any(bool(rep.headers_checked) for rep in security_reports)
+            if not has_checked_headers and checked_network:
+                auto_rep = run_security_audit(
+                    url=current_url,
+                    network_records=checked_network,
+                    check_headers=True,
+                    check_cookies=False,
+                    check_secrets=False,
+                    check_https=False,
+                )
+                header_findings.extend(auto_rep.findings)
+            header_findings = _dedupe_findings(header_findings)
+            if header_findings:
+                summary = ", ".join(f.rule_id for f in header_findings[:5])
+                violations.append(
+                    InvariantViolation(
+                        rule="require_security_headers",
+                        message=(
+                            f"Missing {len(header_findings)} required security header(s): {summary}"
+                        ),
+                        details={
+                            "count": len(header_findings),
+                            "missing": [f.rule_id for f in header_findings],
+                        },
+                    )
+                )
+
+        if invariants.no_secret_leaks:
+            secret_findings = [
+                f
+                for f in existing_findings
+                if f.category in ("secret", "information-disclosure")
+                or f.rule_id.startswith("secret-")
+            ]
+            auto_rep = run_security_audit(
+                url=current_url,
+                network_records=checked_network,
+                local_storage=local_storage or {},
+                console_errors=console_errors,
+                page_errors=page_errors,
+                check_headers=False,
+                check_cookies=False,
+                check_secrets=True,
+                check_https=False,
+            )
+            secret_findings.extend(auto_rep.findings)
+            secret_findings = _dedupe_findings(secret_findings)
+            if secret_findings:
+                summary = ", ".join(
+                    f"{f.rule_id} ({_redact_inline_secrets(f.location) or 'unknown'})"
+                    for f in secret_findings[:3]
+                )
+                violations.append(
+                    InvariantViolation(
+                        rule="no_secret_leaks",
+                        message=(
+                            f"Detected {len(secret_findings)} potential secret/stack leak(s): "
+                            f"{summary}"
+                        ),
+                        details={
+                            "count": len(secret_findings),
+                            "findings": [
+                                {
+                                    "rule_id": f.rule_id,
+                                    "location": _redact_inline_secrets(f.location),
+                                    "redacted_evidence": _redact_inline_secrets(
+                                        f.redacted_evidence
+                                    ),
+                                }
+                                for f in secret_findings
+                            ],
+                        },
+                    )
+                )
+
+        if invariants.https_only:
+            insecure_urls: list[str] = []
+            for f in existing_findings:
+                if f.category == "transport" or f.rule_id in (
+                    "insecure-http-page",
+                    "mixed-content",
+                ):
+                    loc = f.location or f.redacted_evidence or "http://"
+                    if loc not in insecure_urls:
+                        insecure_urls.append(loc)
+
+            candidate_urls: list[str] = []
+            if current_url:
+                candidate_urls.append(current_url)
+            for step in steps:
+                for u in (step.url_before, step.url_after):
+                    if u:
+                        candidate_urls.append(u)
+            for rec in checked_network:
+                if rec.url:
+                    candidate_urls.append(rec.url)
+
+            for url in candidate_urls:
+                if urlparse(url).scheme.lower() in ("http", "ws") and url not in insecure_urls:
+                    insecure_urls.append(url)
+
+            if insecure_urls:
+                display_insecure = [_maybe_redact(u, redact=redact_secrets) for u in insecure_urls]
+                violations.append(
+                    InvariantViolation(
+                        rule="https_only",
+                        message=(
+                            f"Detected {len(display_insecure)} insecure HTTP URL(s): "
+                            f"{', '.join(display_insecure[:3])}"
+                        ),
+                        details={"count": len(display_insecure), "urls": display_insecure},
+                    )
+                )
+
+        if invariants.secure_cookies:
+            cookie_findings = [
+                f
+                for f in existing_findings
+                if f.category == "cookies" or f.rule_id.startswith("cookie-missing-")
+            ]
+            has_checked_cookies = any(rep.cookies_checked > 0 for rep in security_reports)
+            if not has_checked_cookies and cookies:
+                cookie_findings.extend(audit_cookies(cookies, is_https=True))
+            cookie_findings = _dedupe_findings(cookie_findings)
+            if cookie_findings:
+                summary = ", ".join(
+                    f"{f.rule_id} ({_maybe_redact(f.location, redact=redact_secrets)})"
+                    for f in cookie_findings[:3]
+                )
+                violations.append(
+                    InvariantViolation(
+                        rule="secure_cookies",
+                        message=(
+                            f"Detected {len(cookie_findings)} insecure cookie attribute(s): "
+                            f"{summary}"
+                        ),
+                        details={
+                            "count": len(cookie_findings),
+                            "findings": [
+                                {
+                                    "rule_id": f.rule_id,
+                                    "location": _maybe_redact(
+                                        f.location,
+                                        redact=redact_secrets,
+                                    ),
+                                    "redacted_evidence": _maybe_redact(
+                                        f.redacted_evidence,
+                                        redact=redact_secrets,
+                                    ),
+                                }
+                                for f in cookie_findings
+                            ],
+                        },
+                    )
+                )
 
     def _evaluate_network_rule(
         self,
@@ -425,6 +914,12 @@ class ZeroTrustEvaluator:
                 errors.append(
                     f"{prefix}: status {rec.status} not in allowed statuses "
                     f"{list(rule.allowed_statuses)}"
+                )
+
+            if exp.max_duration_ms is not None and rec.duration_ms > exp.max_duration_ms:
+                errors.append(
+                    f"{prefix}: duration {rec.duration_ms:.2f}ms exceeded "
+                    f"max_duration_ms={exp.max_duration_ms:.2f}ms"
                 )
 
             if rule.request_schema is not None:
@@ -482,6 +977,8 @@ class ZeroTrustEvaluator:
             expected_summary["allowed_statuses"] = list(rule.allowed_statuses)
         if exp.max_calls is not None:
             expected_summary["max_calls"] = exp.max_calls
+        if exp.max_duration_ms is not None:
+            expected_summary["max_duration_ms"] = exp.max_duration_ms
         if exp.request_schema_name is not None:
             expected_summary["request_schema"] = exp.request_schema_name
         if exp.response_schema_name is not None:
@@ -494,9 +991,7 @@ class ZeroTrustEvaluator:
 
         passed = len(errors) == 0
         message = (
-            f"Matched {len(matched)} call(s) satisfying contract."
-            if passed
-            else "; ".join(errors)
+            f"Matched {len(matched)} call(s) satisfying contract." if passed else "; ".join(errors)
         )
         return AssertionResult(
             name=label,

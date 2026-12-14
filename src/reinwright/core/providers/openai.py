@@ -89,6 +89,18 @@ class OpenAIProvider(BaseHTTPProvider):
             payload=payload,
         )
 
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            self._record_usage(
+                prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                completion_tokens=int(usage.get("completion_tokens") or 0),
+                total_tokens=(
+                    int(usage["total_tokens"]) if usage.get("total_tokens") is not None else None
+                ),
+            )
+        else:
+            self._clear_last_usage()
+
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ProviderError(

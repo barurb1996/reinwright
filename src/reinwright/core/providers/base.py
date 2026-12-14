@@ -12,7 +12,53 @@ from pydantic import ValidationError
 
 from reinwright.core.grounding import format_marks_for_prompt
 from reinwright.exceptions import ProviderError
-from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepRecord
+from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepRecord, TokenUsage
+
+MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    # OpenAI (input USD / 1M, output USD / 1M)
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1-nano": (0.10, 0.40),
+    "o3-mini": (1.10, 4.40),
+    # Anthropic
+    "claude-3-5-sonnet-latest": (3.00, 15.00),
+    "claude-3-5-sonnet": (3.00, 15.00),
+    "claude-3-7-sonnet-latest": (3.00, 15.00),
+    "claude-3-7-sonnet": (3.00, 15.00),
+    "claude-sonnet-4": (3.00, 15.00),
+    "claude-3-5-haiku-latest": (0.80, 4.00),
+    "claude-3-5-haiku": (0.80, 4.00),
+    "claude-opus-4": (15.00, 75.00),
+    # Google Gemini
+    "gemini-2.5-flash": (0.15, 0.60),
+    "gemini-2.5-pro": (1.25, 10.00),
+    "gemini-2.0-flash": (0.10, 0.40),
+    "gemini-1.5-flash": (0.075, 0.30),
+    "gemini-1.5-pro": (1.25, 5.00),
+}
+
+
+def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+    """Estimate USD cost for a single LLM call using `MODEL_PRICING_PER_1M`."""
+    normalized = model.strip().lower()
+    if not normalized or normalized == "mock":
+        return 0.0
+    rates = MODEL_PRICING_PER_1M.get(normalized)
+    if rates is None:
+        # Longest prefix match for dated/versioned model IDs (e.g. gpt-4o-mini-2024-07-18)
+        best_key = ""
+        for key in MODEL_PRICING_PER_1M:
+            if normalized.startswith(key) and len(key) > len(best_key):
+                best_key = key
+        if best_key:
+            rates = MODEL_PRICING_PER_1M[best_key]
+    if rates is None:
+        return 0.0
+    in_rate, out_rate = rates
+    return (max(0, prompt_tokens) * in_rate + max(0, completion_tokens) * out_rate) / 1_000_000.0
+
 
 ACTION_SYSTEM_PROMPT = """You are Reinwright's browser actuator ("AI Drives, Human Judges").
 Your job is ONLY to drive the browser UI step-by-step toward the user's goal.
@@ -25,8 +71,8 @@ You receive:
 
 Return ONLY a single valid JSON object matching this exact schema (no markdown prose):
 {
-  "action": "click" | "fill" | "type" | "select" | "press" | "scroll" | "navigate" | "wait" | "done" | "fail",
-  "mark_id": <int or null, required for click/fill/select targeting an element>,
+  "action": "click" | "fill" | "type" | "select" | "press" | "scroll" | "navigate" | "wait" | "hover" | "double_click" | "right_click" | "drag_and_drop" | "upload_file" | "handle_dialog" | "switch_tab" | "done" | "fail",
+  "mark_id": <int or null, required for click/fill/select/hover/double_click/right_click/upload_file targeting an element>,
   "x": <float or null, fallback viewport coordinate if mark_id unavailable>,
   "y": <float or null, fallback viewport coordinate if mark_id unavailable>,
   "text": <string or null, required for fill/type/select>,
@@ -35,6 +81,13 @@ Return ONLY a single valid JSON object matching this exact schema (no markdown p
   "direction": <"down" | "up" | "left" | "right" or null, for scroll>,
   "amount": <int pixels or null, for scroll>,
   "duration_ms": <int ms or null, for wait>,
+  "target_mark_id": <int or null, destination element mark for drag_and_drop>,
+  "target_x": <float or null, destination coordinate for drag_and_drop>,
+  "target_y": <float or null, destination coordinate for drag_and_drop>,
+  "file_paths": <list of file path strings or null, for upload_file>,
+  "dialog_action": <"accept" | "dismiss" or null, for handle_dialog>,
+  "dialog_prompt_text": <string or null, optional prompt reply for handle_dialog>,
+  "tab_index": <int or null, zero-based tab index for switch_tab>,
   "reason": "<brief 1-sentence explanation of why you chose this action>"
 }
 
@@ -94,7 +147,9 @@ def parse_json_payload(raw_text: str, *, provider: str, secret: str | None = Non
         ) from None
 
 
-def parse_agent_action(raw_payload: Any, *, provider: str, secret: str | None = None) -> AgentAction:
+def parse_agent_action(
+    raw_payload: Any, *, provider: str, secret: str | None = None
+) -> AgentAction:
     """Validate a parsed JSON payload or raw JSON string into an `AgentAction`."""
     data = (
         parse_json_payload(raw_payload, provider=provider, secret=secret)
@@ -152,7 +207,9 @@ def build_action_user_prompt(
             )
         sections.append("RECENT HISTORY:\n" + "\n".join(hist_lines))
 
-    sections.append("INTERACTIVE ELEMENTS (Set-of-Mark):\n" + format_marks_for_prompt(snapshot.marks))
+    sections.append(
+        "INTERACTIVE ELEMENTS (Set-of-Mark):\n" + format_marks_for_prompt(snapshot.marks)
+    )
 
     if snapshot.text_excerpt:
         sections.append("VISIBLE PAGE TEXT EXCERPT:\n" + snapshot.text_excerpt[:2500])
@@ -185,7 +242,9 @@ def select_action_screenshot_b64(snapshot: PageSnapshot) -> str | None:
     return snapshot.annotated_screenshot_b64 or snapshot.screenshot_b64
 
 
-def select_extract_screenshot_b64(snapshot: PageSnapshot, *, include_screenshot: bool) -> str | None:
+def select_extract_screenshot_b64(
+    snapshot: PageSnapshot, *, include_screenshot: bool
+) -> str | None:
     """Prefer clean raw screenshot for data extraction when screenshots are enabled."""
     if not include_screenshot:
         return None
@@ -214,6 +273,8 @@ class BaseHTTPProvider:
             timeout=config.timeout_s,
             transport=transport,
         )
+        self._last_token_usage: TokenUsage | None = None
+        self._total_token_usage = TokenUsage(model=model, provider=self.provider_name)
 
     @property
     def name(self) -> str:
@@ -222,6 +283,50 @@ class BaseHTTPProvider:
     @property
     def model(self) -> str:
         return self._model
+
+    @property
+    def last_token_usage(self) -> TokenUsage | None:
+        return self._last_token_usage
+
+    @property
+    def total_token_usage(self) -> TokenUsage:
+        return self._total_token_usage
+
+    def _clear_last_usage(self) -> None:
+        self._last_token_usage = None
+
+    def _record_usage(
+        self,
+        *,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int | None = None,
+        cost_usd: float | None = None,
+    ) -> TokenUsage:
+        pt = max(0, int(prompt_tokens))
+        ct = max(0, int(completion_tokens))
+        tt = max(0, int(total_tokens)) if total_tokens is not None else (pt + ct)
+        cost = float(cost_usd) if cost_usd is not None else estimate_cost_usd(self._model, pt, ct)
+        usage = TokenUsage(
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            total_tokens=tt,
+            cost_usd=cost,
+            model=self._model,
+            provider=self.provider_name,
+            cached=False,
+        )
+        self._last_token_usage = usage
+        self._total_token_usage = TokenUsage(
+            prompt_tokens=self._total_token_usage.prompt_tokens + pt,
+            completion_tokens=self._total_token_usage.completion_tokens + ct,
+            total_tokens=self._total_token_usage.total_tokens + tt,
+            cost_usd=self._total_token_usage.cost_usd + cost,
+            model=self._model,
+            provider=self.provider_name,
+            cached=False,
+        )
+        return usage
 
     def _post_json(
         self,

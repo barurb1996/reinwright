@@ -7,11 +7,11 @@ from collections.abc import Sequence
 from typing import Any
 
 from reinwright.exceptions import ProviderError
-from reinwright.types import ActionType, AgentAction, PageSnapshot, StepRecord
+from reinwright.types import ActionType, AgentAction, PageSnapshot, StepRecord, TokenUsage
 
 
 class MockProvider:
-    """Offline scripted implementation of `LLMProvider`."""
+    """Offline scripted implementation of `LLMProvider` and `TokenAwareProvider`."""
 
     def __init__(
         self,
@@ -19,19 +19,56 @@ class MockProvider:
         extractions: Sequence[Any] = (),
         *,
         exhausted_action: AgentAction | None = None,
+        token_usages: Sequence[TokenUsage | dict[str, Any]] = (),
     ) -> None:
         self._actions: deque[AgentAction] = deque(
-            a if isinstance(a, AgentAction) else AgentAction.model_validate(a)
-            for a in actions
+            a if isinstance(a, AgentAction) else AgentAction.model_validate(a) for a in actions
         )
         self._extractions: deque[Any] = deque(extractions)
         self._exhausted_action = exhausted_action
+        self._token_usages: deque[TokenUsage] = deque(
+            u if isinstance(u, TokenUsage) else TokenUsage.model_validate(u) for u in token_usages
+        )
+        self._last_token_usage: TokenUsage | None = None
+        self._total_token_usage = TokenUsage(model="mock", provider="mock")
         self.action_calls: list[dict[str, Any]] = []
         self.extract_calls: list[dict[str, Any]] = []
 
     @property
     def name(self) -> str:
         return "mock"
+
+    @property
+    def last_token_usage(self) -> TokenUsage | None:
+        return self._last_token_usage
+
+    @property
+    def total_token_usage(self) -> TokenUsage:
+        return self._total_token_usage
+
+    def _consume_token_usage(self) -> None:
+        if not self._token_usages:
+            self._last_token_usage = None
+            return
+        usage = self._token_usages.popleft()
+        if usage.total_tokens == 0 and (usage.prompt_tokens or usage.completion_tokens):
+            usage = usage.model_copy(
+                update={"total_tokens": usage.prompt_tokens + usage.completion_tokens}
+            )
+        if not usage.provider:
+            usage = usage.model_copy(update={"provider": "mock"})
+        if not usage.model:
+            usage = usage.model_copy(update={"model": "mock"})
+        self._last_token_usage = usage
+        self._total_token_usage = TokenUsage(
+            prompt_tokens=self._total_token_usage.prompt_tokens + usage.prompt_tokens,
+            completion_tokens=self._total_token_usage.completion_tokens + usage.completion_tokens,
+            total_tokens=self._total_token_usage.total_tokens + usage.total_tokens,
+            cost_usd=self._total_token_usage.cost_usd + usage.cost_usd,
+            model=usage.model,
+            provider="mock",
+            cached=False,
+        )
 
     def decide_action(
         self,
@@ -49,6 +86,7 @@ class MockProvider:
                 "context": context,
             }
         )
+        self._consume_token_usage()
         if self._actions:
             return self._actions.popleft()
         if self._exhausted_action is not None:
@@ -74,6 +112,7 @@ class MockProvider:
                 "include_screenshot": include_screenshot,
             }
         )
+        self._consume_token_usage()
         if not self._extractions:
             raise ProviderError(
                 "MockProvider has no scripted extraction remaining.",

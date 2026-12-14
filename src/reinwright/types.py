@@ -1,8 +1,9 @@
 """Shared Pydantic v2 models, enums, and configuration types for Reinwright.
 
-All subsystems (`core`, `harness`, `reporter`) exchange data exclusively through
-the contracts defined in this module to preserve strict separation of powers
-("AI Drives, Human Judges") and avoid circular dependencies.
+All subsystems (`core`, `api`, `contracts`, `perf`, `audits`, `harness`,
+`reporter`) exchange data exclusively through the contracts defined in this
+module to preserve strict separation of powers ("AI Drives & Probes, Human
+Judges") and avoid circular dependencies.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ class ProviderName(StrEnum):
     OPENAI = "openai"
     ANTHROPIC = "anthropic"
     GEMINI = "gemini"
+    OLLAMA = "ollama"
     MOCK = "mock"
 
 
@@ -42,6 +44,13 @@ class ActionType(StrEnum):
     WAIT = "wait"
     DONE = "done"
     FAIL = "fail"
+    HOVER = "hover"
+    DOUBLE_CLICK = "double_click"
+    RIGHT_CLICK = "right_click"
+    DRAG_AND_DROP = "drag_and_drop"
+    UPLOAD_FILE = "upload_file"
+    HANDLE_DIALOG = "handle_dialog"
+    SWITCH_TAB = "switch_tab"
 
 
 class TestStatus(StrEnum):
@@ -54,6 +63,56 @@ class TestStatus(StrEnum):
     ERROR = "error"
 
 
+class CacheMode(StrEnum):
+    """Execution mode for deterministic AI action replay caching."""
+
+    OFF = "off"
+    RECORD = "record"
+    REPLAY = "replay"
+    HEAL = "heal"
+
+
+class LoadProfile(StrEnum):
+    """Supported HTTP load generation profiles."""
+
+    CONSTANT_VUS = "constant_vus"
+    RAMP_UP = "ramp_up"
+    SPIKE = "spike"
+    FIXED_ITERATIONS = "fixed_iterations"
+
+
+class A11yImpact(StrEnum):
+    """WCAG accessibility violation impact severity."""
+
+    MINOR = "minor"
+    MODERATE = "moderate"
+    SERIOUS = "serious"
+    CRITICAL = "critical"
+
+
+class SecuritySeverity(StrEnum):
+    """Deterministic security audit finding severity."""
+
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+class TokenUsage(BaseModel):
+    """LLM token and cost telemetry for a single step or aggregated run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cost_usd: float = 0.0
+    model: str = ""
+    provider: str = ""
+    cached: bool = False
+
+
 class ProviderConfig(BaseModel):
     """Configuration for instantiating an LLMProvider adapter."""
 
@@ -61,7 +120,7 @@ class ProviderConfig(BaseModel):
 
     provider: ProviderName = ProviderName.OPENAI
     model: str | None = None
-    api_key: str | None = None
+    api_key: str | None = Field(default=None, repr=False)
     base_url: str | None = None
     timeout_s: float = Field(default=60.0, gt=0)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
@@ -79,6 +138,11 @@ class AgentConfig(BaseModel):
     include_screenshots: bool = True
     annotate_som: bool = True
     max_dom_elements: int = Field(default=120, ge=1)
+    cache_mode: CacheMode = CacheMode.OFF
+    cache_dir: str = ".reinwright-cache"
+    pierce_shadow_dom: bool = True
+    pierce_iframes: bool = True
+    allowed_upload_dirs: list[str] = Field(default_factory=list)
 
 
 class BoundingBox(BaseModel):
@@ -119,6 +183,8 @@ class ElementMark(BaseModel):
     bbox: BoundingBox
     disabled: bool = False
     visible: bool = True
+    frame_path: list[str] = Field(default_factory=list)
+    in_shadow_dom: bool = False
 
 
 class PageSnapshot(BaseModel):
@@ -167,6 +233,13 @@ class AgentAction(BaseModel):
     amount: int | None = None
     duration_ms: int | None = None
     reason: str = ""
+    target_mark_id: int | None = None
+    target_x: float | None = None
+    target_y: float | None = None
+    file_paths: list[str] | None = None
+    dialog_action: str | None = None
+    dialog_prompt_text: str | None = None
+    tab_index: int | None = None
 
 
 class ActionOutcome(BaseModel):
@@ -199,6 +272,9 @@ class StepRecord(BaseModel):
     screenshot_b64: str | None = None
     annotated_screenshot_b64: str | None = None
     timestamp: datetime = Field(default_factory=utc_now)
+    token_usage: TokenUsage | None = None
+    from_cache: bool = False
+    healed: bool = False
 
 
 class GoalResult(BaseModel):
@@ -217,6 +293,9 @@ class GoalResult(BaseModel):
     duration_ms: float
     final_reason: str = ""
     steps: list[StepRecord] = Field(default_factory=list)
+    token_usage: TokenUsage | None = None
+    cache_hits: int = 0
+    healed_steps: int = 0
 
 
 class ExtractionRecord(BaseModel):
@@ -233,10 +312,11 @@ class ExtractionRecord(BaseModel):
     error: str | None = None
     duration_ms: float = 0.0
     timestamp: datetime = Field(default_factory=utc_now)
+    token_usage: TokenUsage | None = None
 
 
 class NetworkRecord(BaseModel):
-    """Captured HTTP request/response observed directly from the browser runtime."""
+    """Captured HTTP request/response observed directly from the browser or API runtime."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -252,6 +332,9 @@ class NetworkRecord(BaseModel):
     failure_text: str | None = None
     duration_ms: float = 0.0
     timestamp: datetime = Field(default_factory=utc_now)
+    graphql_operation: str | None = None
+    source: str = "browser"
+    started_offset_ms: float = 0.0
 
 
 class NetworkExpectation(BaseModel):
@@ -268,6 +351,294 @@ class NetworkExpectation(BaseModel):
     response_schema_name: str | None = None
     min_calls: int = Field(default=1, ge=0)
     max_calls: int | None = Field(default=None, ge=0)
+    max_duration_ms: float | None = None
+
+
+class MockRouteConfig(BaseModel):
+    """Deterministic Playwright route interception and mock response configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url_pattern: str
+    method: str | None = None
+    status: int = 200
+    headers: dict[str, str] = Field(default_factory=dict)
+    json_body: Any = None
+    body: str | None = None
+    delay_ms: int = Field(default=0, ge=0)
+    abort: bool = False
+
+
+class MaskRegion(BaseModel):
+    """Pixel rectangle masked out prior to visual regression comparison."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+class VisualDiffResult(BaseModel):
+    """Deterministic pixel-comparison result against a screenshot baseline."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    passed: bool
+    mismatch_ratio: float = 0.0
+    threshold: float = 0.01
+    diff_pixels: int = 0
+    total_pixels: int = 0
+    baseline_path: str = ""
+    diff_image_b64: str | None = None
+    baseline_updated: bool = False
+    message: str = ""
+
+
+class WebSocketMessageRecord(BaseModel):
+    """Captured WebSocket or Server-Sent Events message frame."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    direction: str = "received"
+    payload: Any = None
+    raw_text: str = ""
+    event_type: str = "websocket"
+    timestamp: datetime = Field(default_factory=utc_now)
+
+
+class APIExploreConfig(BaseModel):
+    """Safety guardrails for bounded AI-driven API exploration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    goal: str
+    allowed_methods: list[str] = Field(default_factory=lambda: ["GET"])
+    allowed_paths: list[str] = Field(default_factory=list)
+    max_requests: int = Field(default=10, ge=1)
+
+
+class APIExploreReport(BaseModel):
+    """Summary of probes dispatched during an AI API exploration run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    goal: str
+    requests_sent: int = 0
+    endpoints_probed: list[str] = Field(default_factory=list)
+    stopped_reason: str = ""
+    records: list[NetworkRecord] = Field(default_factory=list)
+
+
+class ContractViolation(BaseModel):
+    """Deterministic OpenAPI, CDC, or realtime message contract violation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str
+    endpoint: str = ""
+    method: str = ""
+    message: str
+    path: str = ""
+    expected: Any = None
+    actual: Any = None
+    severity: str = "error"
+
+
+class CDCInteraction(BaseModel):
+    """Single consumer-driven contract interaction recorded from HTTP traffic."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    description: str = ""
+    method: str
+    path: str
+    query: dict[str, Any] = Field(default_factory=dict)
+    request_headers: dict[str, str] = Field(default_factory=dict)
+    request_body: Any = None
+    response_status: int = 200
+    response_headers: dict[str, str] = Field(default_factory=dict)
+    response_body: Any = None
+
+
+class CDCContract(BaseModel):
+    """Consumer-Driven Contract bundle exchanged between consumer and provider."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    consumer: str
+    provider: str
+    version: str = "1.0.0"
+    created_at: datetime = Field(default_factory=utc_now)
+    interactions: list[CDCInteraction] = Field(default_factory=list)
+
+
+class SchemaDriftItem(BaseModel):
+    """Detected difference between a baseline traffic schema and current traffic."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    endpoint: str
+    method: str
+    change_type: str
+    field_path: str
+    breaking: bool = True
+    previous: Any = None
+    current: Any = None
+    message: str = ""
+
+
+class WebVitalsReport(BaseModel):
+    """Captured browser Core Web Vitals and page resource metrics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = ""
+    lcp_ms: float | None = None
+    cls: float | None = None
+    inp_ms: float | None = None
+    fcp_ms: float | None = None
+    ttfb_ms: float | None = None
+    dom_nodes: int | None = None
+    js_heap_mb: float | None = None
+    transfer_kb: float | None = None
+    captured_at: datetime = Field(default_factory=utc_now)
+
+
+class LoadTarget(BaseModel):
+    """Single HTTP request template for concurrent load testing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    method: str = "GET"
+    url: str
+    headers: dict[str, str] = Field(default_factory=dict)
+    json_body: Any = None
+    body: str | None = None
+    name: str = ""
+
+
+class LoadTestConfig(BaseModel):
+    """Execution parameters for the HTTP load runner."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    profile: LoadProfile = LoadProfile.CONSTANT_VUS
+    vus: int = Field(default=5, ge=1)
+    duration_s: float = Field(default=2.0, gt=0)
+    iterations: int | None = Field(default=None, ge=1)
+    ramp_up_s: float = Field(default=0.0, ge=0)
+    timeout_s: float = Field(default=10.0, gt=0)
+
+
+class SLABudget(BaseModel):
+    """Deterministic latency, error-rate, and throughput thresholds."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_p50_ms: float | None = None
+    max_p90_ms: float | None = None
+    max_p95_ms: float | None = None
+    max_p99_ms: float | None = None
+    max_error_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    min_rps: float | None = Field(default=None, ge=0.0)
+
+
+class LoadTestResult(BaseModel):
+    """Aggregated latency percentiles, throughput, and SLA evaluation result."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = "load_test"
+    profile: LoadProfile = LoadProfile.CONSTANT_VUS
+    total_requests: int = 0
+    success_count: int = 0
+    error_count: int = 0
+    error_rate: float = 0.0
+    rps: float = 0.0
+    duration_ms: float = 0.0
+    min_ms: float = 0.0
+    max_ms: float = 0.0
+    mean_ms: float = 0.0
+    p50_ms: float = 0.0
+    p90_ms: float = 0.0
+    p95_ms: float = 0.0
+    p99_ms: float = 0.0
+    status_counts: dict[str, int] = Field(default_factory=dict)
+    sla_passed: bool = True
+    sla_violations: list[str] = Field(default_factory=list)
+
+
+class PerfRegressionDiff(BaseModel):
+    """Comparison between baseline and current load test performance results."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    baseline_p95_ms: float
+    current_p95_ms: float
+    p95_delta_pct: float
+    baseline_rps: float
+    current_rps: float
+    rps_delta_pct: float
+    baseline_error_rate: float
+    current_error_rate: float
+    regressed: bool = False
+    reasons: list[str] = Field(default_factory=list)
+
+
+class A11yViolation(BaseModel):
+    """Single deterministic WCAG 2.1 accessibility rule violation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rule_id: str
+    wcag: str = "2.1-A"
+    impact: A11yImpact = A11yImpact.SERIOUS
+    selector: str = ""
+    html_snippet: str = ""
+    message: str
+    help_url: str = ""
+
+
+class A11yReport(BaseModel):
+    """Aggregated accessibility audit report for a page."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = ""
+    violations: list[A11yViolation] = Field(default_factory=list)
+    min_impact: A11yImpact = A11yImpact.SERIOUS
+    passed: bool = True
+    checked_rules: list[str] = Field(default_factory=list)
+
+
+class SecurityFinding(BaseModel):
+    """Single deterministic security hygiene finding (never stores raw secrets)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rule_id: str
+    category: str
+    severity: SecuritySeverity = SecuritySeverity.HIGH
+    location: str = ""
+    message: str
+    redacted_evidence: str = ""
+
+
+class SecurityReport(BaseModel):
+    """Aggregated security audit report for headers, cookies, HTTPS, and secrets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = ""
+    findings: list[SecurityFinding] = Field(default_factory=list)
+    passed: bool = True
+    headers_checked: dict[str, bool] = Field(default_factory=dict)
+    cookies_checked: int = 0
+    secrets_scanned: int = 0
 
 
 class InvariantConfig(BaseModel):
@@ -283,6 +654,19 @@ class InvariantConfig(BaseModel):
     allowed_domains: list[str] | None = None
     forbidden_url_patterns: list[str] = Field(default_factory=list)
     max_step_duration_ms: float | None = None
+    max_llm_cost_usd: float | None = None
+    max_llm_tokens: int | None = None
+    no_graphql_errors: bool = False
+    max_lcp_ms: float | None = None
+    max_cls: float | None = None
+    max_ttfb_ms: float | None = None
+    max_transfer_kb: float | None = None
+    no_a11y_violations: bool = False
+    a11y_min_impact: A11yImpact = A11yImpact.SERIOUS
+    require_security_headers: bool = False
+    no_secret_leaks: bool = False
+    https_only: bool = False
+    secure_cookies: bool = False
 
 
 class InvariantViolation(BaseModel):
@@ -319,6 +703,11 @@ class VerificationReport(BaseModel):
     invariant_violations: list[InvariantViolation] = Field(default_factory=list)
     network_results: list[AssertionResult] = Field(default_factory=list)
     assertion_results: list[AssertionResult] = Field(default_factory=list)
+    contract_violations: list[ContractViolation] = Field(default_factory=list)
+    visual_diffs: list[VisualDiffResult] = Field(default_factory=list)
+    sla_results: list[LoadTestResult] = Field(default_factory=list)
+    a11y_reports: list[A11yReport] = Field(default_factory=list)
+    security_reports: list[SecurityReport] = Field(default_factory=list)
 
     @property
     def all_failures(self) -> list[str]:
@@ -331,6 +720,23 @@ class VerificationReport(BaseModel):
         for r in self.assertion_results:
             if not r.passed:
                 failures.append(f"[{r.category}:{r.name}] {r.message}")
+        for c in self.contract_violations:
+            failures.append(f"[contract:{c.kind}] {c.message}")
+        for v in self.visual_diffs:
+            if not v.passed:
+                msg = v.message or f"mismatch {v.mismatch_ratio:.2%}"
+                failures.append(f"[visual:{v.name}] {msg}")
+        for s in self.sla_results:
+            if not s.sla_passed:
+                failures.append(f"[sla:{s.name}] {'; '.join(s.sla_violations)}")
+        for r in self.a11y_reports:
+            if not r.passed:
+                for a in r.violations:
+                    failures.append(f"[a11y:{a.rule_id}] {a.message}")
+        for r in self.security_reports:
+            if not r.passed:
+                for f in r.findings:
+                    failures.append(f"[security:{f.rule_id}] {f.message}")
         return failures
 
 
@@ -356,3 +762,12 @@ class TestEvidence(BaseModel):
     verification: VerificationReport | None = None
     error_message: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    token_usage: TokenUsage | None = None
+    ws_messages: list[WebSocketMessageRecord] = Field(default_factory=list)
+    web_vitals: list[WebVitalsReport] = Field(default_factory=list)
+    load_results: list[LoadTestResult] = Field(default_factory=list)
+    visual_diffs: list[VisualDiffResult] = Field(default_factory=list)
+    contract_violations: list[ContractViolation] = Field(default_factory=list)
+    a11y_reports: list[A11yReport] = Field(default_factory=list)
+    security_reports: list[SecurityReport] = Field(default_factory=list)
+    cdc_contracts: list[CDCContract] = Field(default_factory=list)

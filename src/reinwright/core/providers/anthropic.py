@@ -93,6 +93,15 @@ class AnthropicProvider(BaseHTTPProvider):
             payload=payload,
         )
 
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            self._record_usage(
+                prompt_tokens=int(usage.get("input_tokens") or 0),
+                completion_tokens=int(usage.get("output_tokens") or 0),
+            )
+        else:
+            self._clear_last_usage()
+
         blocks = data.get("content")
         if not isinstance(blocks, list) or not blocks:
             raise ProviderError(

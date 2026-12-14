@@ -16,10 +16,12 @@ from reinwright.types import (
     ElementMark,
     ExtractionRecord,
     GoalResult,
+    MockRouteConfig,
     NetworkRecord,
     PageSnapshot,
     StepRecord,
     TestEvidence,
+    TokenUsage,
 )
 
 
@@ -141,4 +143,49 @@ class EvidenceSink(Protocol):
         output_path: str | Path,
     ) -> Path:
         """Persist or render evidence records to `output_path` and return the written path."""
+        ...
+
+
+@runtime_checkable
+class TokenAwareProvider(Protocol):
+    """Optional protocol for LLM providers that expose token and cost telemetry."""
+
+    @property
+    def last_token_usage(self) -> TokenUsage | None:
+        """Token usage recorded by the most recent LLM call, if available."""
+        ...
+
+    @property
+    def total_token_usage(self) -> TokenUsage:
+        """Cumulative token usage across all calls on this provider instance."""
+        ...
+
+
+@runtime_checkable
+class RouteMockableDriver(Protocol):
+    """Optional protocol for browser drivers supporting network route interception."""
+
+    def mock_route(self, config: MockRouteConfig) -> None:
+        """Register a deterministic route mock or abort rule."""
+        ...
+
+    def clear_routes(self) -> None:
+        """Remove all registered route mocks."""
+        ...
+
+
+@runtime_checkable
+class APIClientProtocol(Protocol):
+    """Contract implemented by deterministic HTTP/API test clients."""
+
+    def get(self, path: str, **kwargs: Any) -> Any:
+        """Dispatch an HTTP GET request to `path`."""
+        ...
+
+    def post(self, path: str, **kwargs: Any) -> Any:
+        """Dispatch an HTTP POST request to `path`."""
+        ...
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        """Dispatch an HTTP request with the given `method` and `path`."""
         ...

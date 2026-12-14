@@ -1,46 +1,52 @@
 # Reinwright
 
-**Zero-Trust AI E2E testing for Python — *"AI Drives, Human Judges."***
+**Zero-Trust AI Testing Platform for Python — *"AI Drives & Probes, Human Judges."***
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![Version 1.0.0](https://img.shields.io/badge/version-1.0.0-0A9EDC)](https://github.com/barurb1996/reinwright)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![CI](https://github.com/reinwright/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/reinwright/reinwright/actions/workflows/ci.yml)
+[![CI](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml)
 [![Pytest Plugin](https://img.shields.io/badge/pytest-plugin-0A9EDC?logo=pytest&logoColor=white)](https://docs.pytest.org/)
 
-> **AI clicks through the UI so you never write fragile CSS/XPath selectors again.**
-> **Deterministic Python code, runtime browser invariants, and Pydantic v2 contracts render every PASS/FAIL verdict.**
+> **AI drives the UI and probes APIs so you never write brittle selectors or boilerplate.**
+> **Deterministic Python code, runtime invariants, contracts, SLAs, and security/a11y guardrails render every PASS/FAIL verdict.**
 
 ---
 
-## The Manifesto: "AI Drives, Human Judges"
+## The Manifesto: "AI Drives & Probes, Human Judges"
 
-End-to-end browser testing is trapped between two bad options:
+Automated testing is trapped between two bad options:
 
-1. **Traditional selector-driven tests (CSS / XPath / brittle locators)** break every time a designer tweaks a class name, wraps a button in a `<div>`, or refactors a component library. Teams burn hours fixing test plumbing instead of shipping features.
-2. **"AI-everything" tools (`aiAssert`, `aiVerify`, LLM-as-a-judge)** swing too far in the other direction. Letting a vision model grade its own homework invites **silent false positives**: an LLM happily reports *"Checkout looks successful!"* while a `500 Internal Server Error` fired in the background, an uncaught `TypeError` broke analytics, or the API silently dropped a required field.
+1. **Traditional selector-driven tests (CSS / XPath / brittle locators)** break whenever a class name changes or a component wrapper shifts, forcing teams to maintain test plumbing instead of shipping features.
+2. **"AI-everything" tools (`aiAssert`, `aiVerify`, LLM-as-a-judge)** invite **silent false positives**: an LLM happily reports *"Checkout looks successful!"* while a `500 Internal Server Error` fired in the background, an uncaught `TypeError` crashed analytics, an API response broke its schema, or a secret key leaked into `localStorage`.
 
-**Reinwright enforces a strict Zero-Trust separation of powers:**
+**Reinwright v1.0.0 enforces a strict Zero-Trust separation of powers across 6 pillars:**
 
-- **Untrusted AI Actuator (`ai`)**: `ai.achieve(goal)` navigates and interacts with the browser via Set-of-Mark visual + DOM grounding, and `ai.read(prompt, schema)` acts strictly as a typed data sensor validated by Pydantic v2.
-  - **There is deliberately NO `ai.assert_that()` or `ai.verify()` API.**
-  - `ai.achieve()` returning `GoalResult(completed=True)` **never** means a test passed—it only means the clicker stopped clicking.
-- **Deterministic Human Oracle (`harness`)**: Observes the real Playwright runtime directly (HTTP traffic, `console.error`, uncaught `pageerror`, URL, cookies, `localStorage`, DOM text), validates API payloads against strict **Pydantic v2** schemas, and automatically runs Zero-Trust verification at `pytest` teardown so forgetting `harness.verify()` can never create a silent pass.
-- **Audit-Grade Evidence Report**: Every test run emits a **100% self-contained single-file HTML5 Evidence Report** with embedded base64 screenshots, SVG click/action markers, captured network payloads, `ai.read()` sensor records, and a full Zero-Trust PASS/FAIL oracle table.
+- **Untrusted AI Actuators & Probes (`ai`, `ai_api`)**:
+  - `ai.achieve(goal)` drives the browser via Set-of-Mark visual + DOM grounding (Shadow DOM, iframes, Replay Cache, Self-Healing).
+  - `ai.read(prompt, schema)` acts strictly as a typed data sensor validated by Pydantic v2 `TypeAdapter`.
+  - `ai_api.explore(goal, ...)` proposes API probes strictly inside deterministic `allowed_methods`, `allowed_paths`, and `max_requests` bounds.
+  - **There is deliberately NO `ai.assert_that()`, `ai.verify()`, `ai.ai_assert()`, or `judge()` anywhere in `core/` or `api/`.**
+- **Deterministic Human Oracle (`harness`)**:
+  - Observes browser and API runtime directly (HTTP traffic, GraphQL errors, WebSocket frames, `console.error`, uncaught `pageerror`, URL, cookies, `localStorage`, DOM text).
+  - Enforces OpenAPI 3.0/3.1 conformance, Consumer-Driven Contracts (CDC), pixel-level Visual Regression Diffs, Core Web Vitals, concurrent HTTP Load SLA budgets, WCAG 2.1 Level A/AA accessibility rules, and Security/Secret-Leak hygiene.
+  - Automatically runs Zero-Trust verification at `pytest` teardown so forgetting `harness.verify()` can never create a silent pass.
+- **Audit-Grade Offline Reporting v2**:
+  - Self-contained single-file **HTML5 v2 Evidence Report** with 7 dynamic tabs, inline SVG Network Waterfall & Latency Percentile charts, zero external CDNs, full XSS escaping, and redacted secret evidence.
+  - Native **JUnit XML**, **SARIF 2.1.0** (for GitHub Security / Code Scanning), and **`pytest-xdist`** parallel worker evidence merging.
 
 ---
 
-## How Reinwright Compares
+## The 6 Pillars of Reinwright v1.0.0
 
-| Capability | **Reinwright** | Playwright | Midscene | Stagehand | Shortest / Magnitude |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Selectors Required** | **Zero** (Set-of-Mark + Vision) | Manual CSS / ARIA / TestIDs | Natural language | Natural language + DOM | Natural language |
-| **Pass / Fail Oracle** | **100% Deterministic Human Code** | Deterministic | LLM (`aiAssert`) + code | Hybrid / LLM | Primarily LLM |
-| **Hallucination Risk in Verdicts** | **Zero** (AI cannot judge) | Zero | High on `aiAssert` | Medium–High | High |
-| **Network + Pydantic v2 Contracts** | **Built-in (`expect_network`)** | Manual interception | No | No | No |
-| **Background Runtime Invariants** | **Built-in** (`console`, `pageerror`, 5xx/4xx, domains) | Manual listeners | No | No | Limited |
-| **Multi-LLM Support** | **Native REST (`httpx`)**: OpenAI, Anthropic, Gemini + Mock | N/A | Multi-provider | OpenAI / Anthropic | Anthropic / Multi |
-| **Self-Contained HTML Evidence Report** | **Yes** (single HTML file, embedded PNGs + SVG markers + network + oracle) | Trace Viewer / HTML report | Report UI | Logging | Basic logs |
-| **Ecosystem** | **Native Python + `pytest` plugin** | JS / Python / .NET / Java | JS / TS | JS / TS | JS / TS |
+| Pillar | Package | Key Capabilities |
+| :--- | :--- | :--- |
+| **1. UI Pro & Grounding** | `reinwright.core` | Set-of-Mark + Shadow DOM & `<iframe>` piercing, DOM-only `--reinwright-no-screenshots` mode, extended actions (`hover`, `double_click`, `right_click`, `drag_and_drop`, `upload_file`, `handle_dialog`, `switch_tab`), route mocking (`mock_network`), **Replay Cache + Self-Healing** (`off\|record\|replay\|heal`), **Pillow Visual Diff** with `MaskRegion`, native `httpx` adapters for **OpenAI, Anthropic, Gemini, local Ollama** (`llama3.2-vision`), and LLM token/cost telemetry. |
+| **2. Zero-Trust API & GraphQL** | `reinwright.api` | Browserless `(api, harness)` fixtures (Playwright never starts), `ReinwrightAPIClient` with `bearer_auth`/`basic_auth`/`api_key_auth` and automatic `Authorization`/`X-API-Key`/`Cookie` redaction, fluent `APIResponse` (`expect_status`, `expect_schema`, `expect_json_path`, `expect_header`, `expect_latency_under`, `expect_no_graphql_errors`), and bounded `AIAPIExplorer`. |
+| **3. Contract Testing** | `reinwright.contracts` | Dependency-free **OpenAPI 3.0 / 3.1** validator (`$ref`, `/orders/{id}`, `allOf`/`oneOf`/`anyOf`, optional YAML via `[contracts]`), **Schema Drift** breaking-change detector (`detect_schema_drift`), **Consumer-Driven Contracts** (`ContractRecorder` with PII/secret anonymization + deterministic `ContractVerifier` + `reinwright verify-contract`), and **WebSocket / SSE** stream validation. |
+| **4. Performance & SLA** | `reinwright.perf` | **Core Web Vitals** (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`, DOM nodes, JS heap, transfer KB), native `ThreadPoolExecutor` + `httpx` **LoadRunner** (`constant_vus`, `ramp_up`, `spike`, `fixed_iterations`, `p50/p90/p95/p99`, RPS, error rate), **`SLAGate`** (`SLABudgetError`), baseline comparison (`compare_perf_baselines` + `reinwright perf-compare`), and **AI-to-Load Journey Bridge** (`records_to_load_targets`). |
+| **5. Accessibility & Security** | `reinwright.audits` | Deterministic **WCAG 2.1 A/AA** JS auditor (`img-alt`, `form-label`, `button-name`, `link-name`, `html-has-lang`, `duplicate-id`, `heading-order`, `color-contrast`), Security Headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`), Cookie flags (`Secure`, `HttpOnly`, `SameSite`), Mixed Content (`https_only`), and **Secret / Stack-Trace Leak Scanner** (`no_secret_leaks`, always masked in `redacted_evidence`). |
+| **6. Reporting v2 & CI/CD** | `reinwright.reporter` | Modular **HTML5 v2 Report** with 7 tabs & inline SVG charts (zero CDN), **JUnit XML** (`JUnitXMLSink`), **SARIF 2.1.0** (`SARIFSink`), **`pytest-xdist` worker merge** (`save_worker_evidence` / `merge_evidences`), and CLI v2 (`init`, `report`, `verify-contract`, `perf-compare`, `doctor`). |
 
 ---
 
@@ -53,18 +59,21 @@ Using [`uv`](https://docs.astral.sh/uv/) (recommended):
 ```bash
 uv add --dev reinwright
 uv run playwright install chromium
+
+# Optional: YAML OpenAPI spec support
+uv add --dev "reinwright[contracts]"
 ```
 
 Or with `pip`:
 
 ```bash
-pip install reinwright
+pip install "reinwright[contracts]"
 playwright install chromium
 ```
 
-### 2. Configure an LLM Provider
+> **Zero-Bloat Core:** Reinwright's core dependencies remain strictly `playwright`, `pydantic`, `httpx`, and `pillow`. Optional extras like `pyyaml` live in `[project.optional-dependencies]`.
 
-Reinwright ships with zero-bloat native `httpx` adapters for **OpenAI**, **Anthropic Claude**, and **Google Gemini**—no bloated multi-SDK dependency conflicts. Set **one** API key:
+### 2. Configure an LLM Provider (or Local Ollama)
 
 ```bash
 # OpenAI (default provider, default model: gpt-4o-mini)
@@ -77,185 +86,173 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 # Or Google Gemini (default model: gemini-2.5-flash)
 export REINWRIGHT_PROVIDER="gemini"
 export GEMINI_API_KEY="..."
+
+# Or Local Ollama (default model: llama3.2-vision, zero API key required!)
+export REINWRIGHT_PROVIDER="ollama"
+export OLLAMA_HOST="http://localhost:11434"
 ```
 
-### 3. Scaffold & Run Your First Test
+### 3. Scaffold & Run
 
 ```bash
-reinwright init
-pytest --reinwright-provider openai
+reinwright init --template full
+reinwright doctor
+pytest --reinwright-provider openai --reinwright-cache=record
 ```
 
-After the run, open `.reinwright-report/report.html` in any browser for the full interactive Zero-Trust Evidence Report.
+Re-run in CI with **zero LLM calls** using the recorded cache:
+
+```bash
+pytest --reinwright-cache=replay --reinwright-junit=.reinwright-report/junit.xml --reinwright-sarif=.reinwright-report/results.sarif
+```
+
+Open `.reinwright-report/report.html` in any browser to inspect all 7 interactive Zero-Trust Evidence tabs.
 
 ---
 
 ## Examples
 
-### Full Zero-Trust Checkout Test (Driving + Typed Sensing + Network Contracts + Invariants)
-
-Zero CSS selectors. Zero AI assertions. 100% deterministic verification.
+### Hybrid UI + API + Contracts + Performance + A11y/Security
 
 ```python
 from pydantic import BaseModel, Field
-
-
-class OrderRequest(BaseModel):
-    item_id: str
-    quantity: int = Field(ge=1)
-
-
-class OrderResponse(BaseModel):
-    order_id: str
-    status: str
-    total_cents: int = Field(gt=0)
+from reinwright import A11yImpact, LoadProfile, LoadTestConfig, SLABudget
+from reinwright.api import bearer_auth
 
 
 class CartSummary(BaseModel):
-    item_count: int
-    subtotal: float
-    tax: float
-    total: float
+    item_count: int = Field(ge=1)
+    total: float = Field(gt=0)
 
 
-def test_checkout_flow(ai, harness):
-    # 1. Configure deterministic runtime invariants (enforced automatically!)
+def test_checkout_all_pillars(api, ai, harness):
+    # 1. Deterministic runtime & cross-pillar invariants
     harness.invariants(
         no_console_errors=True,
         no_page_errors=True,
         no_5xx=True,
-        no_4xx=True,
-        allowed_domains=["shop.example.com", "api.shop.example.com"],
+        no_graphql_errors=True,
+        max_llm_cost_usd=0.05,
+        max_lcp_ms=2500.0,
+        max_cls=0.10,
+        no_a11y_violations=True,
+        a11y_min_impact=A11yImpact.SERIOUS,
+        require_security_headers=True,
+        no_secret_leaks=True,
+        https_only=True,
+        secure_cookies=True,
     )
+    harness.expect_openapi_conformance("openapi.json")
 
-    # 2. Register strict Pydantic v2 network contracts
-    harness.expect_network(
-        r"/api/v1/orders$",
-        method="POST",
-        status=201,
-        request_schema=OrderRequest,
-        response_schema=OrderResponse,
-        response_validator=lambda body: body["status"] == "confirmed",
-        description="Order creation API returns confirmed 201 payload",
-    )
+    # 2. Seed test data via API (Authorization header automatically redacted)
+    seed = api.post("/api/sessions", headers=bearer_auth("demo-token"), json={"item": "keyboard"})
+    seed.expect_status(201).expect_json_path("session_id", exists=True)
 
-    # 3. Let the untrusted AI drive the browser (no selectors!)
-    ai.achieve("Go to https://shop.example.com, log in as demo@example.com / demo123, and add the Pro Keyboard to the cart")
-    ai.achieve("Open the cart and review the order summary")
-
-    # 4. Use AI strictly as a typed sensor validated by Pydantic v2
-    summary = ai.read("Extract item count, subtotal, tax, and total from the cart summary", schema=CartSummary)
+    # 3. Untrusted AI drives UI without selectors & reads typed state
+    ai.achieve("Open https://shop.example.com/cart and proceed to checkout")
+    summary = ai.read("Extract item count and total", schema=CartSummary)
     assert summary.item_count == 1
-    assert round(summary.subtotal + summary.tax, 2) == round(summary.total, 2)
 
-    # 5. Complete checkout
-    ai.achieve("Click Complete Order and wait for the confirmation screen")
+    # 4. Deterministic Visual Diff, Web Vitals, Load SLA, A11y & Security
+    assert harness.expect_visual_match("checkout_summary", threshold=0.01).passed
+    harness.collect_web_vitals()
+    load_res = harness.run_load_test(
+        config=LoadTestConfig(profile=LoadProfile.FIXED_ITERATIONS, vus=4, iterations=20),
+        sla=SLABudget(max_p95_ms=400.0, max_error_rate=0.01),
+    )
+    assert load_res.sla_passed
+    assert harness.audit_a11y().passed
+    assert harness.audit_security(check_https=True).passed
 
-    # 6. Deterministic browser state assertions (queried directly from Playwright)
-    harness.expect_url("/order-confirmed")
-    harness.expect_text("Thank you for your order")
-    harness.expect_cookie("session_id", exists=True)
-    harness.expect_local_storage("cart_items", value="[]")
-
-    # 7. Explicit verification (also runs automatically at pytest teardown!)
+    # 5. Deterministic verification (also runs automatically at pytest teardown)
     harness.verify()
 ```
 
-### Typed Primitive Extraction (`ai.read`)
-
-`ai.read()` uses Pydantic's `TypeAdapter`, so `schema` can be any Pydantic `BaseModel` **or** any Python primitive/generic (`int`, `float`, `str`, `bool`, `list[str]`, `dict[str, float]`):
+### Browserless API & Bounded AI Exploration (`Playwright` Never Starts)
 
 ```python
-unread_count = ai.read("How many unread notifications are shown in the top bar?", schema=int)
-assert unread_count == 3
+def test_api_only(api, ai_api, harness):
+    harness.invariants(no_5xx=True, no_graphql_errors=True, no_secret_leaks=True)
+    api.get("/health").expect_status(200).expect_json_path("status", "ok")
 
-visible_tags = ai.read("List all filter chip labels currently active", schema=list[str])
-assert "In Stock" in visible_tags
+    # AI proposes probes strictly within allowlisted methods/paths/budget
+    ai_api.explore("Probe /api/orders edge cases", allowed_methods=["GET"], allowed_paths=["/api/orders*"], max_requests=5)
 ```
 
-### What a Zero-Trust Failure Looks Like
-
-Even if the AI actuator reports `GoalResult(completed=True)`, Reinwright rejects the test when any runtime invariant or network contract fails:
-
-```text
-FAILED tests/test_checkout.py::test_checkout_flow - reinwright.exceptions.InvariantViolationError:
-Zero-Trust verification failed (2 violation(s)):
-  • [invariant:no_console_errors] Captured 1 console error(s): TypeError: Cannot read properties of undefined (reading 'trackPurchase')
-  • [network:Order creation API returns confirmed 201 payload] Response schema validation failed for OrderResponse:
-      total_cents: Input should be greater than 0 (got 0)
-```
-
-And the terminal summary points straight to the standalone HTML report:
-
-```text
-========================================================================
-Reinwright Zero-Trust Evidence Summary (AI Drives, Human Judges)
-========================================================================
-Tests: 3 total | 2 passed | 1 failed | 0 error | Zero-Trust violations: 1
-Activity: 14 AI steps | 29 network calls | Duration: 18.42s
-------------------------------------------------------------------------
-[PASS] tests/test_login.py::test_valid_login  (steps=4, checks=3/3, net=8, invariants_broken=0, 4.81s)
-[PASS] tests/test_cart.py::test_add_item  (steps=5, checks=2/2, net=10, invariants_broken=0, 6.12s)
-[ZERO-TRUST FAIL] tests/test_checkout.py::test_checkout_flow  (steps=5, checks=4/5, net=11, invariants_broken=1, 7.49s)
-    -> [invariant:no_console_errors] Captured 1 console error(s)...
-    -> [network:Order creation API returns confirmed 201 payload] Response schema validation failed...
-------------------------------------------------------------------------
-HTML Evidence Report: /path/to/.reinwright-report/report.html
-```
+See [`examples/`](examples/README.md) for runnable UI, API/Contracts, and Hybrid examples.
 
 ---
 
 ## CLI & Pytest Options Reference
 
-### CLI Commands
+### CLI v2 Commands
 
 ```bash
-# Scaffold starter test + .env.example in the current directory (or target path)
-reinwright init [DIRECTORY] [--force]
+# Scaffold starter UI, API, or full tests + .env.example
+reinwright init [--dir PATH] [--template ui|api|full] [--force]
 
-# Render a standalone HTML Evidence Report from saved JSON evidence and print terminal summary
-reinwright report <EVIDENCE_JSON_OR_DIR> [--output report.html] [--title "My Suite"]
+# Render HTML5 v2, JUnit XML, and SARIF 2.1.0 from evidence.json or xdist workers/
+reinwright report [EVIDENCE_JSON_OR_DIR] [-o report.html] [--title "..."] [--junit out.xml] [--sarif out.sarif]
+
+# Verify a CDC contract or OpenAPI 3.0/3.1 spec deterministically (0 LLM calls)
+reinwright verify-contract <CONTRACT_OR_SPEC> --base-url https://api.example.com [--header "X-Env: ci"]
+
+# Compare baseline vs. current load test results against regression thresholds
+reinwright perf-compare baseline.json current.json --max-p95-pct 20 --max-rps-drop-pct 20
+
+# Inspect Python, dependencies, and LLM env var presence (never prints secret values)
+reinwright doctor
 ```
 
 ### Pytest Plugin Options
 
-Reinwright registers automatically as a native `pytest11` plugin providing the `ai`, `harness`, `reinwright_driver`, `reinwright_provider_config`, and `reinwright_agent_config` fixtures. Playwright is launched **lazily**—plain unit tests that do not request Reinwright fixtures incur zero browser startup cost.
+Reinwright registers automatically as a `pytest11` plugin. Both Playwright (`reinwright_driver`) and HTTP clients are lazy—plain unit tests and browserless `(api, harness)` tests incur **zero browser startup cost**.
 
 | Flag | Default / Env Var | Description |
 | :--- | :--- | :--- |
-| `--reinwright-provider` | `REINWRIGHT_PROVIDER` or `openai` | LLM backend: `openai`, `anthropic`, `gemini`, or `mock` |
-| `--reinwright-model` | `REINWRIGHT_MODEL` or provider default | Model override (e.g. `gpt-4o`, `claude-3-5-sonnet-latest`, `gemini-2.5-flash`) |
+| `--reinwright-provider` | `REINWRIGHT_PROVIDER` or `openai` | LLM backend: `openai`, `anthropic`, `gemini`, `ollama`, or `mock` |
+| `--reinwright-model` | `REINWRIGHT_MODEL` or provider default | Model override (e.g. `gpt-4o`, `claude-3-5-sonnet-latest`, `gemini-2.5-flash`, `llama3.2-vision`) |
 | `--reinwright-api-key` | Provider env var | Explicit API key override (never logged or written to reports) |
-| `--reinwright-base-url` | Provider default | Custom OpenAI/Anthropic/Gemini-compatible API endpoint |
+| `--reinwright-base-url` | Provider default | Custom REST base URL for LLM provider |
+| `--reinwright-api-base-url` | `REINWRIGHT_API_BASE_URL` | Base URL for `api` (`ReinwrightAPIClient`) fixture |
 | `--reinwright-browser` | `chromium` | Playwright browser engine: `chromium`, `firefox`, or `webkit` |
 | `--reinwright-headed` | `False` | Run browser in visible headed mode |
 | `--reinwright-max-steps` | `15` | Default max AI actions per `ai.achieve()` call |
 | `--reinwright-timeout` | `90.0` | Default wall-clock timeout (seconds) per `ai.achieve()` call |
-| `--reinwright-report-dir` | `.reinwright-report` | Output directory for `evidence.json` and `report.html` |
+| `--reinwright-cache` | `REINWRIGHT_CACHE` or `off` | Replay cache mode: `off`, `record`, `replay`, or `heal` |
+| `--reinwright-update-baselines` | `False` | Update Visual Diff baseline PNGs instead of failing on mismatch |
+| `--reinwright-no-screenshots` | `False` | Disable screenshots for DOM-only grounding mode |
+| `--reinwright-report-dir` | `.reinwright-report` | Output directory for `evidence.json`, `workers/*.json`, and `report.html` |
+| `--reinwright-junit` | `None` | Optional output path for JUnit XML report |
+| `--reinwright-sarif` | `None` | Optional output path for SARIF 2.1.0 report |
 | `--reinwright-no-auto-verify` | `False` | Disable automatic `harness.verify()` at test teardown |
 
 ---
 
 ## Architecture
 
-Reinwright maintains a strict, acyclic 4-layer architecture:
+Reinwright enforces a strict, acyclic dependency graph guarded by AST tests (`tests/test_architecture_imports.py`):
 
 ```text
-src/reinwright/
-├── types.py          # Shared Pydantic v2 contracts (zero internal deps)
-├── protocols.py      # Structural Protocols: LLMProvider, BrowserDriver, HarnessHook, EvidenceSink
-├── exceptions.py     # ZeroTrustViolationError, InvariantViolationError, NetworkContractError, ...
-├── core/             # Untrusted AI actuator, Set-of-Mark grounding, PlaywrightDriver, httpx LLM adapters
-├── harness/          # Deterministic AssertionHarness, ZeroTrustEvaluator, pytest plugin, CLI
-└── reporter/         # Self-contained HTML5 Evidence Report, JSON persistence, terminal summary
+Foundation Layer (stdlib + pydantic ONLY):
+  types.py  |  protocols.py  |  exceptions.py
+       │
+       ├──► core/       (AIDriver, PlaywrightDriver, Grounding, ReplayCache, Visual, Providers)
+       ├──► api/        (ReinwrightAPIClient, APIResponse, AIAPIExplorer)
+       ├──► contracts/  (OpenAPIValidator, Schema Drift, CDC Pact-lite, Realtime WS)
+       ├──► perf/       (Web Vitals, LoadRunner, SLAGate, Journey Bridge)
+       ├──► audits/     (WCAG 2.1 A/AA Auditor, Security Headers/Cookies/Secrets)
+       ├──► reporter/   (HTML5 v2 + Inline SVG, JUnit XML, SARIF 2.1.0, xdist merge)
+       │
+       └──► harness/    (Wiring Layer: AssertionHarness, ZeroTrustEvaluator, pytest11, CLI)
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete specification and data-flow diagram.
+None of the 6 independent pillars (`core/`, `api/`, `contracts/`, `perf/`, `audits/`, `reporter/`) ever import each other or `harness/`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete specification.
 
 ---
 
 ## Contributing & License
 
-Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for local development setup with `uv`, linting with `ruff`, and running the 100% offline test suite.
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for local development setup with `uv`, the AST Architecture Guard, linting with `ruff`, and running the 100% offline test suite.
 
 Released under the [MIT License](LICENSE).

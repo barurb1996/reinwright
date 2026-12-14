@@ -5,6 +5,46 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-14
+
+### Added
+- **Zero-Trust AI Testing Platform ("AI Drives & Probes, Human Judges")**:
+  - Expanded from a UI-only prototype (`v0.1.0`) into a 6-pillar production testing platform while preserving strict Zero-Trust separation of powers, 100% backward compatibility with `v0.1.0` payloads/tests, and a 4-package core (`playwright`, `pydantic`, `httpx`, `pillow`).
+- **UI Pro, Replay Cache, Visual Regression & Local Ollama (`reinwright.core`)**:
+  - Open `shadowRoot` and child `<iframe>` traversal in `extract_page_snapshot`, plus DOM-only grounding (`include_screenshots=False` / `--reinwright-no-screenshots`).
+  - 7 new `PlaywrightDriver` actions (`hover`, `double_click`, `right_click`, `drag_and_drop`, `upload_file`, `handle_dialog`, `switch_tab`), deterministic route mocking (`mock_route` / `clear_routes` / `harness.mock_network`), and WebSocket frame observation.
+  - Deterministic file-backed `ReplayCacheStore` (`--reinwright-cache=off|record|replay|heal`): 0 LLM calls in `replay` mode and single-step recovery in `heal` mode.
+  - Pillow pixel-level Visual Regression (`compare_screenshots` / `harness.expect_visual_match`) with `MaskRegion`, mismatch threshold, base64 diff output, and `--reinwright-update-baselines`.
+  - Native `OllamaProvider` (`llama3.2-vision`, zero API key) plus `TokenUsage` & USD cost telemetry across all providers and `max_llm_cost_usd` / `max_llm_tokens` invariants.
+- **Zero-Trust API & GraphQL Testing (`reinwright.api`)**:
+  - Synchronous `ReinwrightAPIClient` (`httpx.Client`) with `bearer_auth`, `basic_auth`, `api_key_auth`, `graphql()`, and automatic `redact_headers` masking (`Authorization`, `X-API-Key`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`) before `NetworkRecord` creation.
+  - Fluent `APIResponse` deterministic assertions (`expect_status`, `expect_schema`, `expect_json_path`, `expect_header`, `expect_latency_under`, `expect_no_graphql_errors`) and `no_graphql_errors` invariant.
+  - Bounded `AIAPIExplorer` (`ai_api` fixture) proposing probes strictly inside deterministic `allowed_methods`, `allowed_paths`, host isolation, and `max_requests` guardrails.
+- **Contract Testing (`reinwright.contracts`)**:
+  - Dependency-free `OpenAPIValidator` supporting OpenAPI 3.0 & 3.1 (`$ref`, path templates, `allOf`/`oneOf`/`anyOf`, nullable types; optional YAML support via `reinwright[contracts]`).
+  - Schema Drift & Breaking-Change detector (`infer_json_schema`, `snapshot_traffic_schemas`, `detect_schema_drift`).
+  - Consumer-Driven Contracts (`anonymize_value`, `ContractRecorder`, deterministic `ContractVerifier` with 0 LLM calls, `harness.record_contract`).
+  - WebSocket / SSE contract matcher (`RealtimeContractRule`, `RealtimeContractMatcher`, `harness.expect_ws_message`).
+- **Performance & SLA Testing (`reinwright.perf`)**:
+  - Core Web Vitals collector (`collect_web_vitals` for LCP, CLS, INP, FCP, TTFB, DOM nodes, JS heap, transfer KB) and invariants (`max_lcp_ms`, `max_cls`, `max_ttfb_ms`, `max_transfer_kb`, per-endpoint `max_duration_ms`).
+  - Concurrent `LoadRunner` (`constant_vus`, `ramp_up`, `spike`, `fixed_iterations`, `p50/p90/p95/p99`, RPS, error rate), `SLAGate` (`SLABudgetError`), baseline regression diff (`compare_perf_baselines`), and AI-to-Load Journey Bridge (`records_to_load_targets`).
+- **Accessibility & Security Guardrails (`reinwright.audits`)**:
+  - Deterministic WCAG 2.1 Level A/AA JS auditor (`img-alt`, `form-label`, `button-name`, `link-name`, `html-has-lang`, `duplicate-id`, `heading-order`, `color-contrast`), `harness.audit_a11y()`, `no_a11y_violations`, and `AccessibilityViolationError`.
+  - Security hygiene auditor (`audit_security_headers`, `audit_cookies`, `audit_mixed_content`, `scan_secrets` for AWS/OpenAI/Anthropic/GitHub keys, PEM private keys, hardcoded passwords, and stack traces) with mandatory `mask_secret_match` redaction in `redacted_evidence` and `SecurityViolationError`.
+- **Reporting v2, Pytest-xdist & CLI v2 (`reinwright.reporter`, `reinwright.harness`)**:
+  - Modular HTML5 v2 Evidence Report (`styles.py`, `scripts.py`, `sections.py`, `svg_charts.py`, `html_report.py`) with 7 dynamic tabs, inline SVG Network Waterfall & Latency Percentile charts, Replay Cache badges, zero external CDNs, and strict XSS escaping.
+  - `JUnitXMLSink`, `SARIFSink` (SARIF 2.1.0), and `save_worker_evidence` / `merge_evidences` for `pytest-xdist`.
+  - Decoupled `harness` & `api` fixtures (Playwright never starts for browserless API tests), xdist controller/worker lifecycle, and CLI v2 (`init --template ui|api|full`, `report --junit --sarif`, `verify-contract`, `perf-compare`, `doctor`).
+- **Release Readiness, Guardrails, Examples & CI/CD**:
+  - AST Architecture Guard (`tests/test_architecture_imports.py`) enforcing foundation isolation, acyclic pillar boundaries, Zero-Trust absence of oracle methods in `core/`/`api/`, and 4-package core Zero-Bloat packaging.
+  - Full offline cross-pillar E2E integration test (`tests/test_e2e_integration.py`).
+  - New examples (`examples/test_api_and_contracts.py`, `examples/test_hybrid_ui_api_perf.py`) and updated `examples/README.md`.
+  - GitHub Actions CI matrix across Python 3.11 / 3.12 / 3.13 (`ci.yml`) and PyPI Trusted Publishing workflow (`release.yml`).
+
+### Changed
+- Updated repository URLs across `pyproject.toml`, `README.md`, and `CONTRIBUTING.md` to `https://github.com/barurb1996/reinwright`.
+- Promoted package classifier in `pyproject.toml` from `3 - Alpha` to `5 - Production/Stable`.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

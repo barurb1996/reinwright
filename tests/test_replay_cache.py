@@ -1,0 +1,243 @@
+"""Offline unit tests for ReplayCacheStore and AIDriver record/replay/heal modes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from reinwright.core.agent import AIDriver
+from reinwright.core.providers import MockProvider
+from reinwright.core.replay_cache import ReplayCacheStore
+from reinwright.exceptions import ReplayCacheError
+from reinwright.types import (
+    ActionType,
+    AgentAction,
+    AgentConfig,
+    BoundingBox,
+    CacheMode,
+    ElementMark,
+)
+from tests.conftest import FakeBrowserDriver
+
+
+class TestReplayCacheStore:
+    def test_compute_key_deterministic_and_sensitive_to_changes(self) -> None:
+        store = ReplayCacheStore()
+        m1 = ElementMark(
+            mark_id=1,
+            tag="input",
+            name="username",
+            selector="#username",
+            bbox=BoundingBox(x=10, y=10, width=100, height=20),
+        )
+        m2 = ElementMark(
+            mark_id=2,
+            tag="button",
+            name="Login",
+            selector="#login",
+            bbox=BoundingBox(x=10, y=40, width=80, height=24),
+        )
+
+        k_a = store.compute_key(
+            goal="  Log   Into App ",
+            url="https://staging.example.com/login?token=abc",
+            step_index=1,
+            marks=[m1, m2],
+        )
+        k_b = store.compute_key(
+            goal="log into app",
+            url="http://localhost:8000/login?token=xyz",
+            step_index=1,
+            marks=[m2, m1],
+        )
+        assert k_a == k_b
+
+        k_diff_step = store.compute_key(
+            goal="log into app",
+            url="http://localhost:8000/login",
+            step_index=2,
+            marks=[m1, m2],
+        )
+        assert k_diff_step != k_a
+
+        k_diff_path = store.compute_key(
+            goal="log into app",
+            url="http://localhost:8000/checkout",
+            step_index=1,
+            marks=[m1, m2],
+        )
+        assert k_diff_path != k_a
+
+    def test_put_get_invalidate_and_corrupt_json(self, tmp_path: Path) -> None:
+        store = ReplayCacheStore(tmp_path)
+        action = AgentAction(action=ActionType.CLICK, mark_id=3, reason="Click Login")
+
+        written_path = store.put_action("tests/test_app.py::test_login", "key_1", action)
+        assert written_path.exists()
+        assert written_path.parent == tmp_path
+
+        loaded = store.get_action("tests/test_app.py::test_login", "key_1")
+        assert loaded == action
+        assert store.get_action("tests/test_app.py::test_login", "missing") is None
+
+        store.invalidate("tests/test_app.py::test_login")
+        assert not written_path.exists()
+        assert store.get_action("tests/test_app.py::test_login", "key_1") is None
+
+        corrupt_path = store.path_for("corrupt_test")
+        corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+        corrupt_path.write_text("{not valid json", encoding="utf-8")
+        with pytest.raises(ReplayCacheError):
+            store.get_action("corrupt_test", "any_key")
+
+
+class TestAIDriverReplayCacheIntegration:
+    def test_record_then_replay_zero_llm_calls(self, tmp_path: Path) -> None:
+        driver_rec = FakeBrowserDriver()
+        rec_provider = MockProvider(
+            actions=[
+                AgentAction(action=ActionType.FILL, mark_id=1, text="alice", reason="Username"),
+                AgentAction(action=ActionType.CLICK, mark_id=3, reason="Submit"),
+                AgentAction(action=ActionType.DONE, reason="Completed"),
+            ]
+        )
+        ai_rec = AIDriver(
+            driver_rec,
+            rec_provider,
+            config=AgentConfig(
+                step_delay_ms=0,
+                cache_mode=CacheMode.RECORD,
+                cache_dir=str(tmp_path),
+            ),
+            test_name="test_login_flow",
+        )
+        rec_result = ai_rec.achieve("Log into the application")
+        assert rec_result.completed is True
+        assert len(rec_provider.action_calls) == 3
+
+        # Replay with an empty MockProvider that would fail/exhaust if called; verify 0 LLM calls
+        driver_rep = FakeBrowserDriver()
+        rep_provider = MockProvider(
+            actions=[AgentAction(action=ActionType.FAIL, reason="Must never call LLM in replay")]
+        )
+        ai_rep = AIDriver(
+            driver_rep,
+            rep_provider,
+            config=AgentConfig(
+                step_delay_ms=0,
+                cache_mode=CacheMode.REPLAY,
+                cache_dir=str(tmp_path),
+            ),
+            test_name="test_login_flow",
+        )
+        rep_result = ai_rep.achieve("Log into the application")
+
+        assert rep_result.completed is True
+        assert rep_result.steps_taken == 3
+        assert rep_result.cache_hits == 3
+        assert rep_result.healed_steps == 0
+        assert len(rep_provider.action_calls) == 0
+        assert all(step.from_cache for step in rep_result.steps)
+        assert all(
+            step.token_usage is not None and step.token_usage.cached for step in rep_result.steps
+        )
+
+    def test_replay_miss_raises_replay_cache_error(self, tmp_path: Path) -> None:
+        ai = AIDriver(
+            FakeBrowserDriver(),
+            MockProvider(),
+            config=AgentConfig(
+                step_delay_ms=0,
+                cache_mode=CacheMode.REPLAY,
+                cache_dir=str(tmp_path),
+            ),
+            test_name="uncached_test",
+        )
+        with pytest.raises(ReplayCacheError):
+            ai.achieve("Click button")
+
+    def test_heal_mode_repairs_only_broken_step(self, tmp_path: Path) -> None:
+        store = ReplayCacheStore(tmp_path)
+        driver = FakeBrowserDriver()
+        marks = driver.snapshot().marks
+
+        # Pre-seed step 1 (valid), step 2 (broken mark_id=999), step 3 (DONE)
+        k1 = store.compute_key(
+            goal="Sign in",
+            url="https://app.example.com/login",
+            step_index=1,
+            marks=marks,
+        )
+        k2 = store.compute_key(
+            goal="Sign in",
+            url="https://app.example.com/login",
+            step_index=2,
+            marks=marks,
+        )
+        k3 = store.compute_key(
+            goal="Sign in",
+            url="https://app.example.com/login",
+            step_index=3,
+            marks=marks,
+        )
+        store.put_action(
+            "heal_test",
+            k1,
+            AgentAction(action=ActionType.FILL, mark_id=1, text="alice", reason="Cached fill"),
+        )
+        store.put_action(
+            "heal_test",
+            k2,
+            AgentAction(action=ActionType.CLICK, mark_id=999, reason="Stale broken mark"),
+        )
+        store.put_action(
+            "heal_test",
+            k3,
+            AgentAction(action=ActionType.DONE, reason="Cached done"),
+        )
+
+        heal_provider = MockProvider(
+            actions=[
+                AgentAction(action=ActionType.CLICK, mark_id=3, reason="Healed login click"),
+            ]
+        )
+        ai_heal = AIDriver(
+            driver,
+            heal_provider,
+            config=AgentConfig(
+                step_delay_ms=0,
+                cache_mode=CacheMode.HEAL,
+                cache_dir=str(tmp_path),
+            ),
+            test_name="heal_test",
+        )
+        heal_result = ai_heal.achieve("Sign in")
+
+        assert heal_result.completed is True
+        assert heal_result.steps_taken == 3
+        assert heal_result.cache_hits == 2
+        assert heal_result.healed_steps == 1
+        assert len(heal_provider.action_calls) == 1
+        assert heal_result.steps[0].from_cache is True
+        assert heal_result.steps[0].healed is False
+        assert heal_result.steps[1].from_cache is False
+        assert heal_result.steps[1].healed is True
+        assert heal_result.steps[2].from_cache is True
+
+        # Subsequent strict REPLAY succeeds with 0 LLM calls using healed cache entry
+        driver_replay = FakeBrowserDriver()
+        ai_replay = AIDriver(
+            driver_replay,
+            MockProvider(),
+            config=AgentConfig(
+                step_delay_ms=0,
+                cache_mode=CacheMode.REPLAY,
+                cache_dir=str(tmp_path),
+            ),
+            test_name="heal_test",
+        )
+        replay_result = ai_replay.achieve("Sign in")
+        assert replay_result.completed is True
+        assert replay_result.cache_hits == 3
+        assert replay_result.steps[1].action.mark_id == 3

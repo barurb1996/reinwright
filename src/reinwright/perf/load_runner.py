@@ -1,0 +1,295 @@
+"""Concurrent HTTP load runner using ThreadPoolExecutor and httpx.Client."""
+
+from __future__ import annotations
+
+import math
+import time
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+import httpx
+
+from reinwright.perf.sla import SLAGate
+from reinwright.types import (
+    LoadProfile,
+    LoadTarget,
+    LoadTestConfig,
+    LoadTestResult,
+    SLABudget,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestSample:
+    latency_ms: float
+    status_key: str
+    success: bool
+
+
+def compute_percentile(sorted_values: Sequence[float], pct: float) -> float:
+    """Compute a linearly interpolated percentile in [0, 100] from sorted values."""
+    if pct < 0.0 or pct > 100.0:
+        raise ValueError(f"Percentile must be between 0 and 100, got {pct}")
+    n = len(sorted_values)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(sorted_values[0])
+
+    rank = (pct / 100.0) * (n - 1)
+    lower = math.floor(rank)
+    upper = math.ceil(rank)
+    if lower == upper:
+        return float(sorted_values[lower])
+    weight = rank - lower
+    return float(sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight)
+
+
+def _execute_request(client: httpx.Client, target: LoadTarget) -> _RequestSample:
+    """Execute one HTTP request and record deterministic latency and outcome."""
+    kwargs: dict[str, object] = {}
+    if target.headers:
+        kwargs["headers"] = target.headers
+    if target.json_body is not None:
+        kwargs["json"] = target.json_body
+    elif target.body is not None:
+        kwargs["content"] = target.body
+
+    start = time.perf_counter()
+    try:
+        response = client.request(target.method.upper(), target.url, **kwargs)  # type: ignore[arg-type]
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        ok = 200 <= response.status_code < 400
+        return _RequestSample(
+            latency_ms=elapsed_ms,
+            status_key=str(response.status_code),
+            success=ok,
+        )
+    except httpx.HTTPError:
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        return _RequestSample(
+            latency_ms=elapsed_ms,
+            status_key="error",
+            success=False,
+        )
+
+
+class _NonClosingTransport(httpx.BaseTransport):
+    """Thin proxy preventing per-worker `httpx.Client.close()` from closing a shared transport."""
+
+    def __init__(self, inner: httpx.BaseTransport) -> None:
+        self._inner = inner
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return self._inner.handle_request(request)
+
+    def close(self) -> None:
+        return None
+
+
+class LoadRunner:
+    """Deterministic concurrent HTTP load generator backed by `httpx.Client`."""
+
+    def __init__(self, *, transport: httpx.BaseTransport | None = None) -> None:
+        self._transport = transport
+
+    def _build_client(self, timeout_s: float) -> httpx.Client:
+        transport = _NonClosingTransport(self._transport) if self._transport is not None else None
+        return httpx.Client(transport=transport, timeout=timeout_s)
+
+    def _run_fixed_iterations(
+        self,
+        targets: Sequence[LoadTarget],
+        cfg: LoadTestConfig,
+    ) -> list[_RequestSample]:
+        total_iters = cfg.iterations if cfg.iterations is not None else cfg.vus
+        base_count, remainder = divmod(total_iters, cfg.vus)
+
+        def _worker(worker_idx: int) -> list[_RequestSample]:
+            iters = base_count + (1 if worker_idx < remainder else 0)
+            if iters <= 0:
+                return []
+            samples: list[_RequestSample] = []
+            target_idx = worker_idx % len(targets)
+            with self._build_client(cfg.timeout_s) as client:
+                for _ in range(iters):
+                    samples.append(_execute_request(client, targets[target_idx]))
+                    target_idx = (target_idx + 1) % len(targets)
+            return samples
+
+        results: list[_RequestSample] = []
+        with ThreadPoolExecutor(max_workers=cfg.vus) as pool:
+            for worker_samples in pool.map(_worker, range(cfg.vus)):
+                results.extend(worker_samples)
+        return results
+
+    def _run_constant_vus(
+        self,
+        targets: Sequence[LoadTarget],
+        cfg: LoadTestConfig,
+    ) -> list[_RequestSample]:
+        deadline = time.perf_counter() + cfg.duration_s
+
+        def _worker(worker_idx: int) -> list[_RequestSample]:
+            samples: list[_RequestSample] = []
+            target_idx = worker_idx % len(targets)
+            with self._build_client(cfg.timeout_s) as client:
+                while True:
+                    samples.append(_execute_request(client, targets[target_idx]))
+                    target_idx = (target_idx + 1) % len(targets)
+                    if time.perf_counter() >= deadline:
+                        break
+            return samples
+
+        results: list[_RequestSample] = []
+        with ThreadPoolExecutor(max_workers=cfg.vus) as pool:
+            for worker_samples in pool.map(_worker, range(cfg.vus)):
+                results.extend(worker_samples)
+        return results
+
+    def _run_ramp_up(
+        self,
+        targets: Sequence[LoadTarget],
+        cfg: LoadTestConfig,
+    ) -> list[_RequestSample]:
+        start_time = time.perf_counter()
+        deadline = start_time + cfg.duration_s
+        ramp_window = cfg.ramp_up_s if cfg.ramp_up_s > 0.0 else cfg.duration_s * 0.5
+        ramp_window = min(ramp_window, cfg.duration_s)
+
+        def _worker(worker_idx: int) -> list[_RequestSample]:
+            if cfg.vus > 1 and ramp_window > 0.0:
+                delay = (worker_idx / cfg.vus) * ramp_window
+                target_start = start_time + delay
+                remaining_to_start = target_start - time.perf_counter()
+                if remaining_to_start > 0.0:
+                    time.sleep(min(remaining_to_start, max(0.0, deadline - time.perf_counter())))
+
+            samples: list[_RequestSample] = []
+            target_idx = worker_idx % len(targets)
+            with self._build_client(cfg.timeout_s) as client:
+                while time.perf_counter() < deadline or (worker_idx == 0 and not samples):
+                    samples.append(_execute_request(client, targets[target_idx]))
+                    target_idx = (target_idx + 1) % len(targets)
+                    if time.perf_counter() >= deadline:
+                        break
+            return samples
+
+        results: list[_RequestSample] = []
+        with ThreadPoolExecutor(max_workers=cfg.vus) as pool:
+            for worker_samples in pool.map(_worker, range(cfg.vus)):
+                results.extend(worker_samples)
+        return results
+
+    def _run_spike(
+        self,
+        targets: Sequence[LoadTarget],
+        cfg: LoadTestConfig,
+    ) -> list[_RequestSample]:
+        start_time = time.perf_counter()
+        deadline = start_time + cfg.duration_s
+        base_vus = max(1, cfg.vus // 4)
+        spike_start = start_time + cfg.duration_s * 0.25
+        spike_end = start_time + cfg.duration_s * 0.75
+
+        def _worker(worker_idx: int) -> list[_RequestSample]:
+            is_burst = worker_idx >= base_vus
+            if is_burst:
+                wait_s = spike_start - time.perf_counter()
+                if wait_s > 0.0:
+                    time.sleep(wait_s)
+                worker_deadline = spike_end
+            else:
+                worker_deadline = deadline
+
+            samples: list[_RequestSample] = []
+            target_idx = worker_idx % len(targets)
+            with self._build_client(cfg.timeout_s) as client:
+                while time.perf_counter() < worker_deadline or (
+                    (worker_idx == 0 or is_burst) and not samples
+                ):
+                    samples.append(_execute_request(client, targets[target_idx]))
+                    target_idx = (target_idx + 1) % len(targets)
+                    if time.perf_counter() >= worker_deadline:
+                        break
+            return samples
+
+        results: list[_RequestSample] = []
+        with ThreadPoolExecutor(max_workers=cfg.vus) as pool:
+            for worker_samples in pool.map(_worker, range(cfg.vus)):
+                results.extend(worker_samples)
+        return results
+
+    def run(
+        self,
+        targets: Sequence[LoadTarget] | LoadTarget,
+        config: LoadTestConfig | None = None,
+        *,
+        sla: SLABudget | None = None,
+        name: str = "load_test",
+    ) -> LoadTestResult:
+        """Run a load test across one or more targets and return aggregated percentiles."""
+        target_list = [targets] if isinstance(targets, LoadTarget) else list(targets)
+        if not target_list:
+            raise ValueError("LoadRunner.run requires at least one LoadTarget")
+
+        cfg = config or LoadTestConfig()
+        wall_start = time.perf_counter()
+
+        if cfg.profile == LoadProfile.FIXED_ITERATIONS:
+            samples = self._run_fixed_iterations(target_list, cfg)
+        elif cfg.profile == LoadProfile.RAMP_UP:
+            samples = self._run_ramp_up(target_list, cfg)
+        elif cfg.profile == LoadProfile.SPIKE:
+            samples = self._run_spike(target_list, cfg)
+        else:
+            samples = self._run_constant_vus(target_list, cfg)
+
+        wall_s = max(time.perf_counter() - wall_start, 1e-9)
+        wall_ms = wall_s * 1000.0
+
+        total_requests = len(samples)
+        success_count = sum(1 for s in samples if s.success)
+        error_count = total_requests - success_count
+        error_rate = (error_count / total_requests) if total_requests > 0 else 0.0
+        rps = (total_requests / wall_s) if total_requests > 0 else 0.0
+
+        status_counts: dict[str, int] = {}
+        for sample in samples:
+            status_counts[sample.status_key] = status_counts.get(sample.status_key, 0) + 1
+
+        latencies = sorted(s.latency_ms for s in samples)
+        if latencies:
+            min_ms = latencies[0]
+            max_ms = latencies[-1]
+            mean_ms = sum(latencies) / len(latencies)
+            p50_ms = compute_percentile(latencies, 50.0)
+            p90_ms = compute_percentile(latencies, 90.0)
+            p95_ms = compute_percentile(latencies, 95.0)
+            p99_ms = compute_percentile(latencies, 99.0)
+        else:
+            min_ms = max_ms = mean_ms = p50_ms = p90_ms = p95_ms = p99_ms = 0.0
+
+        result = LoadTestResult(
+            name=name,
+            profile=cfg.profile,
+            total_requests=total_requests,
+            success_count=success_count,
+            error_count=error_count,
+            error_rate=error_rate,
+            rps=rps,
+            duration_ms=wall_ms,
+            min_ms=min_ms,
+            max_ms=max_ms,
+            mean_ms=mean_ms,
+            p50_ms=p50_ms,
+            p90_ms=p90_ms,
+            p95_ms=p95_ms,
+            p99_ms=p99_ms,
+            status_counts=status_counts,
+        )
+
+        if sla is not None:
+            result = SLAGate().evaluate(result, sla)
+        return result

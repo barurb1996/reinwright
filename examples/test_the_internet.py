@@ -19,9 +19,7 @@ import pytest
 from reinwright import AIDriver, AssertionHarness, InvariantViolationError
 
 
-def test_form_authentication_and_secure_area(
-    ai: AIDriver, harness: AssertionHarness
-) -> None:
+def test_form_authentication_and_secure_area(ai: AIDriver, harness: AssertionHarness) -> None:
     """Authenticate on /login and verify URL, text, and runtime invariants."""
     harness.invariants(
         no_console_errors=True,
@@ -45,9 +43,7 @@ def test_form_authentication_and_secure_area(
     harness.verify()
 
 
-def test_dynamic_loading_extracts_loaded_message(
-    ai: AIDriver, harness: AssertionHarness
-) -> None:
+def test_dynamic_loading_extracts_loaded_message(ai: AIDriver, harness: AssertionHarness) -> None:
     """Trigger dynamic loading and extract the revealed text via typed `ai.read`."""
     harness.invariants(
         no_console_errors=True,
@@ -106,9 +102,7 @@ def test_zero_trust_catches_http_500_even_when_ai_completes(
     harness.invariants(no_5xx=False)
 
 
-def test_zero_trust_catches_uncaught_js_pageerror(
-    ai: AIDriver, harness: AssertionHarness
-) -> None:
+def test_zero_trust_catches_uncaught_js_pageerror(ai: AIDriver, harness: AssertionHarness) -> None:
     """Prove Zero-Trust catches uncaught JavaScript errors on broken pages."""
     harness.invariants(no_page_errors=True, no_console_errors=False)
 

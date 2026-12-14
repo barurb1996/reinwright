@@ -1,80 +1,110 @@
-# Reinwright Live E2E Examples
+# Reinwright Examples
 
-These examples run against real public demo web applications using **zero CSS or XPath selectors**.
-Every test follows Reinwright's **"AI Drives, Human Judges"** architecture:
+These examples showcase Reinwright v1.0.0's **"AI Drives & Probes, Human Judges"** Zero-Trust architecture across all 6 platform pillars:
 
-- `ai.achieve(...)` drives the browser through Set-of-Mark vision grounding.
+- `ai.achieve(...)` drives the browser via Set-of-Mark vision + DOM grounding (zero CSS/XPath selectors).
 - `ai.read(..., schema)` extracts typed data validated strictly by Pydantic v2.
-- `harness` (`AssertionHarness`) enforces deterministic invariants (console errors, uncaught JS `pageerror`s, HTTP 5xx/4xx, domain allowlists), network contracts, and browser state checks (`url`, `title`, `cookies`, `local_storage`, `text`).
+- `api` (`ReinwrightAPIClient`) & `ai_api` (`AIAPIExplorer`) probe REST & GraphQL APIs without launching Playwright.
+- `harness` (`AssertionHarness`) deterministically enforces runtime invariants, OpenAPI/CDC/WebSocket contracts, Visual Diff, Web Vitals & Load SLA budgets, WCAG 2.1 A/AA Accessibility, and Security/Secret-Leak guardrails.
 
 ## Included Examples
 
-| File | Target Site | What It Demonstrates |
+| File | Pillar Focus | What It Demonstrates |
 | :--- | :--- | :--- |
-| `test_saucedemo.py` | https://www.saucedemo.com/ | Login, add to cart, checkout form, typed `CheckoutSummary` extraction + deterministic subtotal/tax/total math assertions. |
-| `test_the_internet.py` | https://the-internet.herokuapp.com/ | Form auth, dynamic loading, and **Zero-Trust proof**: catching HTTP 500 and uncaught JS `pageerror` even when AI reports `completed=True`. |
-| `test_todomvc.py` | https://demo.playwright.dev/todomvc/ | Adding, completing, and filtering todos + deterministic `localStorage` JSON persistence verification. |
+| `test_saucedemo.py` | UI Pro + Typed Sensing | Login, add to cart, checkout form, typed `CheckoutSummary` extraction + deterministic subtotal/tax/total math assertions. |
+| `test_the_internet.py` | UI + Zero-Trust Proof | Form auth, dynamic loading, and **Zero-Trust proof**: catching HTTP 500 and uncaught JS `pageerror` even when AI reports `completed=True`. |
+| `test_todomvc.py` | UI + State Persistence | Adding, completing, and filtering todos + deterministic `localStorage` JSON persistence verification. |
+| `test_api_and_contracts.py` | API, GraphQL & Contracts | Browserless `(api, harness)` testing, Bearer header redaction, Pydantic & OpenAPI 3.0 conformance, CDC `record_contract` + `ContractVerifier`, and bounded `AIAPIExplorer`. |
+| `test_hybrid_ui_api_perf.py` | All 6 Pillars Hybrid | API seed -> UI driving with Replay Cache -> Visual Diff -> Web Vitals & bridged Load SLA -> WCAG 2.1 A11y & Security audits. |
 
 ## Prerequisites
 
-1. Install Reinwright and Playwright's Chromium browser:
+1. Install Reinwright (including `[contracts]` if loading YAML OpenAPI specs) and Chromium:
 
 ```bash
-uv pip install -e ".[dev]"
+uv pip install -e ".[dev,contracts]"
 playwright install chromium
 ```
 
-2. Export an API key for your preferred LLM provider (never commit real keys).
-
-## Running Against OpenAI
+2. Export an API key for your preferred LLM provider (or run a local Ollama model with zero API keys):
 
 ```bash
-# Bash / macOS / Linux
+# OpenAI (default: gpt-4o-mini)
 export OPENAI_API_KEY="sk-..."
-pytest examples/test_saucedemo.py --reinwright-provider=openai --reinwright-headed
 
-# PowerShell (Windows)
-$env:OPENAI_API_KEY = "sk-..."
-pytest examples/test_saucedemo.py --reinwright-provider=openai --reinwright-headed
-```
-
-Default model: `gpt-4o-mini` (override with `--reinwright-model=gpt-4o`).
-
-## Running Against Anthropic Claude
-
-```bash
-# Bash / macOS / Linux
+# Anthropic Claude (default: claude-3-5-sonnet-latest)
+export REINWRIGHT_PROVIDER="anthropic"
 export ANTHROPIC_API_KEY="sk-ant-..."
-pytest examples/test_the_internet.py --reinwright-provider=anthropic --reinwright-headed
 
-# PowerShell (Windows)
-$env:ANTHROPIC_API_KEY = "sk-ant-..."
-pytest examples/test_the_internet.py --reinwright-provider=anthropic --reinwright-headed
-```
-
-Default model: `claude-3-5-sonnet-latest` (override with `--reinwright-model=...`).
-
-## Running Against Google Gemini
-
-```bash
-# Bash / macOS / Linux
+# Google Gemini (default: gemini-2.5-flash)
+export REINWRIGHT_PROVIDER="gemini"
 export GEMINI_API_KEY="AIza..."
-pytest examples/test_todomvc.py --reinwright-provider=gemini --reinwright-headed
 
-# PowerShell (Windows)
-$env:GEMINI_API_KEY = "AIza..."
-pytest examples/test_todomvc.py --reinwright-provider=gemini --reinwright-headed
+# Local Ollama (default: llama3.2-vision, no API key required)
+export REINWRIGHT_PROVIDER="ollama"
+export OLLAMA_HOST="http://localhost:11434"
 ```
 
-Default model: `gemini-2.5-flash` (override with `--reinwright-model=gemini-2.5-pro`).
+## Running Examples
 
-## Viewing the HTML Evidence Report
-
-Every `pytest` run automatically writes `evidence.json` and a self-contained `report.html` into `.reinwright-report/` (configurable via `--reinwright-report-dir`):
+### Live UI E2E Examples
 
 ```bash
-pytest examples/ --reinwright-provider=openai --reinwright-report-dir=.reinwright-report
-reinwright report .reinwright-report/evidence.json --output .reinwright-report/report.html
+pytest examples/test_saucedemo.py --reinwright-provider=openai --reinwright-headed
+pytest examples/test_the_internet.py --reinwright-provider=anthropic --reinwright-headed
+pytest examples/test_todomvc.py --reinwright-provider=gemini --reinwright-headed
 ```
 
-Open `.reinwright-report/report.html` in any browser to inspect step-by-step annotated screenshots, network traffic, typed `ai.read()` outputs, and the deterministic Zero-Trust invariants & assertions table.
+### Zero-Cost Replay Cache (`record` -> `replay` / `heal`)
+
+Record deterministic AI actions once, then replay in CI with **0 LLM calls** (or heal only broken steps):
+
+```bash
+# 1. Record actions into .reinwright-cache/
+pytest examples/test_saucedemo.py --reinwright-provider=openai --reinwright-cache=record
+
+# 2. Replay deterministically with zero LLM calls
+pytest examples/test_saucedemo.py --reinwright-cache=replay
+
+# 3. Heal only broken steps when UI changes
+pytest examples/test_saucedemo.py --reinwright-provider=openai --reinwright-cache=heal
+```
+
+### API, Contracts & Hybrid Runs with CI Outputs
+
+```bash
+pytest examples/test_api_and_contracts.py \
+  --reinwright-api-base-url=https://api.example.com \
+  --reinwright-provider=openai
+
+pytest examples/test_hybrid_ui_api_perf.py \
+  --reinwright-api-base-url=https://shop.example.com \
+  --reinwright-provider=openai \
+  --reinwright-cache=record \
+  --reinwright-update-baselines \
+  --reinwright-no-screenshots \
+  --reinwright-junit=.reinwright-report/junit.xml \
+  --reinwright-sarif=.reinwright-report/results.sarif
+```
+
+## CLI v2 Commands
+
+```bash
+# Scaffold starter UI, API, or full Zero-Trust tests
+reinwright init --template full
+
+# Render HTML5 v2, JUnit XML, and SARIF 2.1.0 from saved evidence JSON (or xdist workers/)
+reinwright report .reinwright-report/evidence.json \
+  --output .reinwright-report/report.html \
+  --junit .reinwright-report/junit.xml \
+  --sarif .reinwright-report/results.sarif
+
+# Verify a recorded CDC contract or OpenAPI spec deterministically against a provider
+reinwright verify-contract web-to-orders.cdc.json --base-url https://api.example.com
+
+# Check for p95 latency / RPS / error-rate regressions between runs
+reinwright perf-compare baseline.json current.json --max-p95-pct 20 --max-rps-drop-pct 20
+
+# Check Python environment, packages, and LLM env vars (values are never printed)
+reinwright doctor
+```

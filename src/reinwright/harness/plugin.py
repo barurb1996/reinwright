@@ -1,13 +1,14 @@
-"""Native pytest11 plugin for Reinwright ("AI Drives, Human Judges").
+"""Native pytest11 plugin for Reinwright ("AI Drives & Probes, Human Judges").
 
 Provides:
 - CLI options & ini/environment configuration resolution.
-- Lazy `reinwright_driver` (Playwright never starts for plain unit tests).
-- `harness` (`AssertionHarness`) and `ai` (`AIDriver`) fixtures.
+- Lazy `reinwright_driver` (Playwright never starts for plain unit or API-only tests).
+- `harness` (`AssertionHarness`), `ai` (`AIDriver`), `api` (`ReinwrightAPIClient`),
+  `ai_api` (`AIAPIExplorer`), and `reinwright_api_transport` fixtures.
 - Automatic Zero-Trust verification at the end of every test call so a test
-  never silently passes when invariants or network contracts are violated.
-- Session-level `evidence.json` + standalone `report.html` generation and
-  terminal summary output.
+  never silently passes when invariants, network contracts, or pillar checks fail.
+- Session-level `evidence.json`, standalone `report.html`, optional JUnit XML &
+  SARIF 2.1.0 outputs, and `pytest-xdist` worker isolation & merging.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from reinwright.exceptions import ZeroTrustViolationError
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.types import (
     AgentConfig,
+    CacheMode,
     ProviderConfig,
     ProviderName,
     TestEvidence,
@@ -31,6 +33,10 @@ from reinwright.types import (
 )
 
 if TYPE_CHECKING:
+    import httpx
+
+    from reinwright.api.client import ReinwrightAPIClient
+    from reinwright.api.explorer import AIAPIExplorer
     from reinwright.core.agent import AIDriver
     from reinwright.protocols import BrowserDriver, LLMProvider
 
@@ -45,7 +51,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--reinwright-provider",
         action="store",
         default=None,
-        help="LLM provider: openai, anthropic, gemini, mock (env: REINWRIGHT_PROVIDER, default: openai).",
+        help="LLM provider: openai, anthropic, gemini, ollama, mock (env: REINWRIGHT_PROVIDER, default: openai).",
     )
     group.addoption(
         "--reinwright-model",
@@ -64,6 +70,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store",
         default=None,
         help="Custom REST base URL for the selected LLM provider.",
+    )
+    group.addoption(
+        "--reinwright-api-base-url",
+        action="store",
+        default=None,
+        help="Base URL for the `api` (ReinwrightAPIClient) fixture (env: REINWRIGHT_API_BASE_URL).",
     )
     group.addoption(
         "--reinwright-browser",
@@ -93,10 +105,41 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Wall-clock timeout in seconds per ai.achieve() goal (default: 90.0).",
     )
     group.addoption(
+        "--reinwright-cache",
+        action="store",
+        default=None,
+        choices=["off", "record", "replay", "heal"],
+        help="Replay cache mode for ai.achieve(): off, record, replay, heal (env: REINWRIGHT_CACHE).",
+    )
+    group.addoption(
+        "--reinwright-update-baselines",
+        action="store_true",
+        default=False,
+        help="Update visual regression baseline screenshots instead of failing on diff/missing.",
+    )
+    group.addoption(
+        "--reinwright-no-screenshots",
+        action="store_true",
+        default=False,
+        help="Disable screenshot capture in AgentConfig (DOM-only grounding mode).",
+    )
+    group.addoption(
         "--reinwright-report-dir",
         action="store",
         default=None,
         help="Directory for evidence.json and standalone HTML report (default: .reinwright-report).",
+    )
+    group.addoption(
+        "--reinwright-junit",
+        action="store",
+        default=None,
+        help="Optional output path for JUnit XML test report.",
+    )
+    group.addoption(
+        "--reinwright-sarif",
+        action="store",
+        default=None,
+        help="Optional output path for SARIF 2.1.0 report.",
     )
     group.addoption(
         "--reinwright-no-auto-verify",
@@ -107,12 +150,17 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
     parser.addini(
         "reinwright_provider",
-        "Default Reinwright LLM provider (openai, anthropic, gemini, mock).",
+        "Default Reinwright LLM provider (openai, anthropic, gemini, ollama, mock).",
         default="",
     )
     parser.addini(
         "reinwright_model",
         "Default Reinwright LLM model.",
+        default="",
+    )
+    parser.addini(
+        "reinwright_api_base_url",
+        "Default base URL for ReinwrightAPIClient fixture.",
         default="",
     )
     parser.addini(
@@ -131,20 +179,43 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default="",
     )
     parser.addini(
+        "reinwright_cache",
+        "Default replay cache mode (off, record, replay, heal).",
+        default="",
+    )
+    parser.addini(
         "reinwright_report_dir",
         "Default output directory for Reinwright evidence reports.",
+        default="",
+    )
+    parser.addini(
+        "reinwright_junit",
+        "Default output path for JUnit XML report.",
+        default="",
+    )
+    parser.addini(
+        "reinwright_sarif",
+        "Default output path for SARIF 2.1.0 report.",
         default="",
     )
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Initialize per-session evidence storage and register custom markers."""
+    """Initialize per-session evidence storage, markers, and xdist worker cleanup."""
     setattr(config, _EVIDENCES_KEY, [])
     setattr(config, _REPORT_PATHS_KEY, None)
     config.addinivalue_line(
         "markers",
         "reinwright: Zero-Trust AI E2E browser test driven by Reinwright.",
     )
+
+    if not os.environ.get("PYTEST_XDIST_WORKER"):
+        report_dir = _resolve_report_dir(config)
+        workers_dir = report_dir / "workers"
+        if workers_dir.exists() and workers_dir.is_dir():
+            for stale_file in workers_dir.glob("*.json"):
+                with contextlib.suppress(OSError):
+                    stale_file.unlink()
 
 
 def _get_ini_str(config: pytest.Config, name: str) -> str:
@@ -174,6 +245,15 @@ def _resolve_model(config: pytest.Config) -> str | None:
     return str(raw).strip() if raw else None
 
 
+def _resolve_api_base_url(config: pytest.Config) -> str:
+    raw = (
+        config.getoption("--reinwright-api-base-url")
+        or os.environ.get("REINWRIGHT_API_BASE_URL")
+        or _get_ini_str(config, "reinwright_api_base_url")
+    )
+    return str(raw).strip() if raw else ""
+
+
 def _resolve_browser(config: pytest.Config) -> str:
     raw = (
         config.getoption("--reinwright-browser")
@@ -199,6 +279,16 @@ def _resolve_timeout(config: pytest.Config) -> float:
     return float(ini_val) if ini_val else 90.0
 
 
+def _resolve_cache_mode(config: pytest.Config) -> CacheMode:
+    raw = (
+        config.getoption("--reinwright-cache")
+        or os.environ.get("REINWRIGHT_CACHE")
+        or _get_ini_str(config, "reinwright_cache")
+        or CacheMode.OFF.value
+    )
+    return CacheMode(str(raw).strip().lower())
+
+
 def _resolve_report_dir(config: pytest.Config) -> Path:
     raw = (
         config.getoption("--reinwright-report-dir")
@@ -206,6 +296,16 @@ def _resolve_report_dir(config: pytest.Config) -> Path:
         or ".reinwright-report"
     )
     return Path(str(raw))
+
+
+def _resolve_junit_path(config: pytest.Config) -> Path | None:
+    raw = config.getoption("--reinwright-junit") or _get_ini_str(config, "reinwright_junit")
+    return Path(str(raw)) if raw else None
+
+
+def _resolve_sarif_path(config: pytest.Config) -> Path | None:
+    raw = config.getoption("--reinwright-sarif") or _get_ini_str(config, "reinwright_sarif")
+    return Path(str(raw)) if raw else None
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -272,15 +372,32 @@ def reinwright_agent_config(request: pytest.FixtureRequest) -> AgentConfig:
     return AgentConfig(
         max_steps=_resolve_max_steps(cfg),
         timeout_s=_resolve_timeout(cfg),
+        cache_mode=_resolve_cache_mode(cfg),
+        include_screenshots=not bool(cfg.getoption("--reinwright-no-screenshots")),
     )
 
 
 @pytest.fixture
-def reinwright_provider(reinwright_provider_config: ProviderConfig) -> LLMProvider:
+def reinwright_provider(
+    reinwright_provider_config: ProviderConfig,
+) -> Generator[LLMProvider, None, None]:
     """Instantiate the configured :class:`LLMProvider` (overrideable in offline tests)."""
     from reinwright.core.providers import create_provider
 
-    return create_provider(reinwright_provider_config)
+    provider = create_provider(reinwright_provider_config)
+    try:
+        yield provider
+    finally:
+        close_fn = getattr(provider, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+
+
+@pytest.fixture
+def reinwright_api_transport() -> httpx.BaseTransport | None:
+    """Optional `httpx.BaseTransport` override for offline `api` / `ai_api` tests."""
+    return None
 
 
 @pytest.fixture
@@ -291,7 +408,7 @@ def reinwright_driver(
     """Lazily launch a Playwright browser and yield a :class:`PlaywrightDriver`.
 
     Override this fixture in `conftest.py` with a fake/mock driver for 100% offline
-    unit tests. Never runs unless a test requests `reinwright_driver`, `harness`, or `ai`.
+    unit tests. Never runs unless a test requests `reinwright_driver` or `ai`.
     """
     from playwright.sync_api import sync_playwright
 
@@ -314,6 +431,7 @@ def reinwright_driver(
             annotate_som=reinwright_agent_config.annotate_som,
             max_elements=reinwright_agent_config.max_dom_elements,
             include_screenshots=reinwright_agent_config.include_screenshots,
+            allowed_upload_dirs=reinwright_agent_config.allowed_upload_dirs,
         )
         yield driver
     finally:
@@ -331,29 +449,48 @@ def reinwright_driver(
 
 
 @pytest.fixture
-def harness(
-    request: pytest.FixtureRequest,
-    reinwright_driver: BrowserDriver,
-) -> Generator[AssertionHarness, None, None]:
-    """Deterministic Human Assertion Harness wired to the active browser driver."""
+def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None, None]:
+    """Deterministic Human Assertion Harness, decoupled from Playwright launch.
+
+    Automatically attaches `reinwright_driver` only when the test requests
+    `reinwright_driver` or `ai`, so API-only `(api, harness)` tests never start
+    a browser.
+    """
+    update_baselines = bool(request.config.getoption("--reinwright-update-baselines"))
     active_harness = AssertionHarness(
-        driver=reinwright_driver,
+        driver=None,
         test_name=request.node.nodeid,
+        update_visual_baselines=update_baselines,
     )
+    if "reinwright_driver" in request.fixturenames or "ai" in request.fixturenames:
+        driver: BrowserDriver = request.getfixturevalue("reinwright_driver")
+        active_harness.attach_driver(driver)
+
     request.node._reinwright_harness = active_harness  # type: ignore[attr-defined]
     request.node._reinwright_verified_in_call = False  # type: ignore[attr-defined]
     request.node._reinwright_call_error = None  # type: ignore[attr-defined]
 
     yield active_harness
 
+    rep_setup: pytest.TestReport | None = getattr(request.node, "_reinwright_rep_setup", None)
     rep_call: pytest.TestReport | None = getattr(request.node, "_reinwright_rep_call", None)
+    setup_failed = rep_setup is not None and rep_setup.failed
+    setup_skipped = rep_setup is not None and rep_setup.skipped
     call_failed = rep_call is not None and rep_call.failed
+    call_skipped = rep_call is not None and rep_call.skipped
     verified_in_call = bool(getattr(request.node, "_reinwright_verified_in_call", False))
     no_auto_verify = bool(request.config.getoption("--reinwright-no-auto-verify"))
     call_error: Exception | None = getattr(request.node, "_reinwright_call_error", None)
 
     teardown_error: ZeroTrustViolationError | None = None
-    if not call_failed and not verified_in_call and not no_auto_verify:
+    if (
+        not setup_failed
+        and not setup_skipped
+        and not call_failed
+        and not call_skipped
+        and not verified_in_call
+        and not no_auto_verify
+    ):
         try:
             active_harness.verify()
         except ZeroTrustViolationError as exc:
@@ -361,7 +498,13 @@ def harness(
 
     status: TestStatus | None = None
     error_message: str | None = None
-    if call_failed:
+    if setup_failed:
+        status = TestStatus.ERROR
+        if rep_setup is not None:
+            error_message = _extract_failure_message(rep_setup)
+    elif setup_skipped or call_skipped:
+        status = TestStatus.SKIPPED
+    elif call_failed:
         status = TestStatus.FAILED
         if call_error is not None:
             error_message = str(call_error)
@@ -390,6 +533,7 @@ def harness(
 
 @pytest.fixture
 def ai(
+    request: pytest.FixtureRequest,
     reinwright_driver: BrowserDriver,
     reinwright_provider: LLMProvider,
     reinwright_agent_config: AgentConfig,
@@ -398,29 +542,123 @@ def ai(
     """Bounded AI actuator & typed sensor wired to the active driver and harness."""
     from reinwright.core.agent import AIDriver
 
+    harness.attach_driver(reinwright_driver)
     return AIDriver(
         reinwright_driver,
         reinwright_provider,
         config=reinwright_agent_config,
         hooks=[harness],
+        test_name=request.node.nodeid,
     )
 
 
+@pytest.fixture
+def api(
+    request: pytest.FixtureRequest,
+    harness: AssertionHarness,
+    reinwright_api_transport: httpx.BaseTransport | None,
+) -> Generator[ReinwrightAPIClient, None, None]:
+    """Deterministic HTTP/GraphQL API client wired to `harness` network & assertion trails."""
+    from reinwright.api.client import ReinwrightAPIClient
+
+    base_url = _resolve_api_base_url(request.config)
+    client = ReinwrightAPIClient(
+        base_url=base_url,
+        transport=reinwright_api_transport,
+        on_record=harness.record_network,
+        on_assertion=harness.record_assertion_result,
+    )
+    try:
+        yield client
+    finally:
+        with contextlib.suppress(Exception):
+            client.close()
+
+
+@pytest.fixture
+def ai_api(
+    api: ReinwrightAPIClient,
+    reinwright_provider: LLMProvider,
+) -> AIAPIExplorer:
+    """Bounded AI API probe explorer wired to the active `api` client and LLM provider."""
+    from reinwright.api.explorer import AIAPIExplorer
+
+    return AIAPIExplorer(api, reinwright_provider)
+
+
+def _merge_local_and_worker_evidences(
+    local_evidences: list[TestEvidence],
+    workers_dir: Path,
+) -> list[TestEvidence]:
+    from reinwright.reporter.merge import merge_evidences
+
+    worker_evidences = merge_evidences(workers_dir)
+    if not local_evidences:
+        return worker_evidences
+
+    deduped: dict[tuple[str, Any], TestEvidence] = {
+        (ev.test_name, ev.started_at): ev for ev in worker_evidences
+    }
+    for ev in local_evidences:
+        deduped[(ev.test_name, ev.started_at)] = ev
+    return sorted(deduped.values(), key=lambda ev: (ev.started_at, ev.test_name))
+
+
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
-    """Persist collected TestEvidence JSON and generate standalone HTML report."""
+    """Persist collected TestEvidence JSON and generate HTML/JUnit/SARIF reports."""
     evidences: list[TestEvidence] = getattr(session.config, _EVIDENCES_KEY, [])
-    if not evidences:
+    report_dir = _resolve_report_dir(session.config)
+    worker_id = os.environ.get("PYTEST_XDIST_WORKER")
+
+    if worker_id:
+        if not evidences:
+            return
+        from reinwright.reporter.merge import save_worker_evidence
+
+        save_worker_evidence(evidences, report_dir, worker_id)
         return
 
-    report_dir = _resolve_report_dir(session.config)
+    workers_dir = report_dir / "workers"
+    has_worker_files = workers_dir.exists() and any(workers_dir.glob("*.json"))
+    if not evidences and not has_worker_files:
+        return
+
+    merged_evidences = (
+        _merge_local_and_worker_evidences(evidences, workers_dir)
+        if has_worker_files
+        else list(evidences)
+    )
+    if not merged_evidences:
+        return
+
     report_dir.mkdir(parents=True, exist_ok=True)
 
     from reinwright.reporter.html_report import generate_html_report
     from reinwright.reporter.summary import save_evidence
 
-    evidence_path = save_evidence(evidences, report_dir / "evidence.json")
-    html_path = generate_html_report(evidences, report_dir / "report.html")
-    setattr(session.config, _REPORT_PATHS_KEY, (evidence_path, html_path))
+    evidence_path = save_evidence(merged_evidences, report_dir / "evidence.json")
+    html_path = generate_html_report(merged_evidences, report_dir / "report.html")
+
+    junit_path: Path | None = None
+    junit_target = _resolve_junit_path(session.config)
+    if junit_target is not None:
+        from reinwright.reporter.junit import generate_junit_report
+
+        junit_path = generate_junit_report(merged_evidences, junit_target)
+
+    sarif_path: Path | None = None
+    sarif_target = _resolve_sarif_path(session.config)
+    if sarif_target is not None:
+        from reinwright.reporter.sarif import generate_sarif_report
+
+        sarif_path = generate_sarif_report(merged_evidences, sarif_target)
+
+    setattr(session.config, _EVIDENCES_KEY, merged_evidences)
+    setattr(
+        session.config,
+        _REPORT_PATHS_KEY,
+        (evidence_path, html_path, junit_path, sarif_path),
+    )
 
 
 def pytest_terminal_summary(
@@ -428,8 +666,25 @@ def pytest_terminal_summary(
     exitstatus: int,
     config: pytest.Config,
 ) -> None:
-    """Print a concise Zero-Trust evidence summary and report paths."""
+    """Print a concise Zero-Trust evidence summary and generated report paths."""
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        return
+
     evidences: list[TestEvidence] = getattr(config, _EVIDENCES_KEY, [])
+    if not evidences:
+        report_dir = _resolve_report_dir(config)
+        workers_dir = report_dir / "workers"
+        if workers_dir.exists() and any(workers_dir.glob("*.json")):
+            with contextlib.suppress(Exception):
+                from reinwright.reporter.merge import merge_evidences
+
+                evidences = merge_evidences(workers_dir)
+        elif (report_dir / "evidence.json").exists():
+            with contextlib.suppress(Exception):
+                from reinwright.reporter.summary import load_evidence
+
+                evidences = load_evidence(report_dir / "evidence.json")
+
     if not evidences:
         return
 
@@ -448,6 +703,10 @@ def pytest_terminal_summary(
 
     report_paths = getattr(config, _REPORT_PATHS_KEY, None)
     if report_paths is not None:
-        evidence_path, html_path = report_paths
+        evidence_path, html_path, junit_path, sarif_path = report_paths
         terminalreporter.write_line(f"Evidence JSON : {evidence_path}")
         terminalreporter.write_line(f"HTML Report   : {html_path}")
+        if junit_path is not None:
+            terminalreporter.write_line(f"JUnit XML     : {junit_path}")
+        if sarif_path is not None:
+            terminalreporter.write_line(f"SARIF Report  : {sarif_path}")

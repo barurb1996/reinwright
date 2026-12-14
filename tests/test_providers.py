@@ -138,7 +138,9 @@ class TestOpenAIProvider:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 200,
-                json={"choices": [{"message": {"role": "assistant", "content": "not valid json {{"}}]},
+                json={
+                    "choices": [{"message": {"role": "assistant", "content": "not valid json {{"}}]
+                },
             )
 
         config = ProviderConfig(provider=ProviderName.OPENAI, api_key="sk-test-key")
@@ -149,9 +151,7 @@ class TestOpenAIProvider:
 
 
 class TestAnthropicProvider:
-    def test_decide_action_headers_vision_and_parsing(
-        self, sample_snapshot: PageSnapshot
-    ) -> None:
+    def test_decide_action_headers_vision_and_parsing(self, sample_snapshot: PageSnapshot) -> None:
         captured: dict[str, Any] = {}
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -249,9 +249,7 @@ class TestAnthropicProvider:
 
 
 class TestGeminiProvider:
-    def test_decide_action_headers_vision_and_parsing(
-        self, sample_snapshot: PageSnapshot
-    ) -> None:
+    def test_decide_action_headers_vision_and_parsing(self, sample_snapshot: PageSnapshot) -> None:
         captured: dict[str, Any] = {}
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -307,9 +305,7 @@ class TestGeminiProvider:
             return httpx.Response(
                 200,
                 json={
-                    "candidates": [
-                        {"content": {"parts": [{"text": json.dumps({"value": 42.5})}]}}
-                    ]
+                    "candidates": [{"content": {"parts": [{"text": json.dumps({"value": 42.5})}]}}]
                 },
             )
 
@@ -373,19 +369,21 @@ class TestMockProviderAndFactory:
         assert len(provider.action_calls) == 2
         assert len(provider.extract_calls) == 1
 
-    def test_factory_creates_each_provider_from_env(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_factory_creates_each_provider_from_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-anthropic")
         monkeypatch.setenv("GEMINI_API_KEY", "AIza-env-gemini")
 
-        assert isinstance(create_provider(ProviderConfig(provider=ProviderName.OPENAI)), OpenAIProvider)
+        assert isinstance(
+            create_provider(ProviderConfig(provider=ProviderName.OPENAI)), OpenAIProvider
+        )
         assert isinstance(
             create_provider(ProviderConfig(provider=ProviderName.ANTHROPIC)),
             AnthropicProvider,
         )
-        assert isinstance(create_provider(ProviderConfig(provider=ProviderName.GEMINI)), GeminiProvider)
+        assert isinstance(
+            create_provider(ProviderConfig(provider=ProviderName.GEMINI)), GeminiProvider
+        )
         assert isinstance(create_provider(ProviderConfig(provider=ProviderName.MOCK)), MockProvider)
 
     @pytest.mark.parametrize(

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "reinwright"
-version = "0.1.0"
-description = "Zero-Trust AI E2E testing framework for Python: AI Drives, Human Judges."
+version = "1.0.0"
+description = "Zero-Trust AI Testing Platform for Python: AI Drives & Probes, Human Judges."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -24,7 +24,7 @@ keywords = [
     "qa",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Framework :: Pytest",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
@@ -48,6 +48,9 @@ dev = [
     "pytest>=8.0.0",
     "ruff>=0.6.0",
 ]
+contracts = [
+    "pyyaml>=6.0",
+]
 
 [project.scripts]
 reinwright = "reinwright.harness.cli:main"
@@ -56,9 +59,9 @@ reinwright = "reinwright.harness.cli:main"
 reinwright = "reinwright.harness.plugin"
 
 [project.urls]
-Homepage = "https://github.com/reinwright/reinwright"
-Repository = "https://github.com/reinwright/reinwright"
-Issues = "https://github.com/reinwright/reinwright/issues"
+Homepage = "https://github.com/barurb1996/reinwright"
+Repository = "https://github.com/barurb1996/reinwright"
+Issues = "https://github.com/barurb1996/reinwright/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/reinwright"]

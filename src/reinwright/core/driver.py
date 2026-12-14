@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from reinwright.core.grounding import draw_action_marker, extract_page_snapshot
 from reinwright.types import (
@@ -20,8 +23,10 @@ from reinwright.types import (
     ActionType,
     AgentAction,
     ElementMark,
+    MockRouteConfig,
     NetworkRecord,
     PageSnapshot,
+    WebSocketMessageRecord,
 )
 
 _SELECT_BY_POINT_JS = """([x, y, desired]) => {
@@ -97,14 +102,137 @@ def _extract_request_body(request: Any) -> Any:
     return post_data[:4000]
 
 
+_GQL_OP_RE = re.compile(r"\b(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _extract_graphql_operation(request_body: Any, url: str) -> str | None:
+    """Detect GraphQL operation name from a JSON request body when present."""
+    if not isinstance(request_body, dict) or "query" not in request_body:
+        return None
+    op_name = request_body.get("operationName")
+    if isinstance(op_name, str) and op_name.strip():
+        return op_name.strip()
+    query = request_body.get("query")
+    if isinstance(query, str):
+        match = _GQL_OP_RE.search(query)
+        if match:
+            return match.group(1)
+    if "graphql" in url.lower():
+        return "anonymous"
+    return None
+
+
+def _compile_route_pattern(url_pattern: str) -> str | re.Pattern[str]:
+    """Convert substring/regex/glob URL pattern into a Playwright `page.route` matcher."""
+    if url_pattern.startswith("regex:"):
+        return re.compile(url_pattern[6:])
+    if any(ch in url_pattern for ch in ("*", "?", "://")):
+        return url_pattern
+    if url_pattern.startswith("/"):
+        return f"**{url_pattern}*"
+    return f"**/*{url_pattern}*"
+
+
+def _decode_ws_frame(raw_frame: Any) -> tuple[str, Any]:
+    """Normalize a Playwright WebSocket frame payload to `(raw_text, parsed_payload)`."""
+    data = getattr(raw_frame, "payload", raw_frame)
+    if isinstance(data, dict) and "payload" in data and len(data) == 1:
+        data = data["payload"]
+    if isinstance(data, (bytes, bytearray)):
+        raw_text = bytes(data).decode("utf-8", errors="replace")
+    elif data is None:
+        raw_text = ""
+    else:
+        raw_text = str(data)
+    parsed: Any = raw_text
+    stripped = raw_text.lstrip()
+    if stripped.startswith(("{", "[")):
+        with contextlib.suppress(Exception):
+            parsed = json.loads(raw_text)
+    return raw_text, parsed
+
+
+_SECRET_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-auth-token",
+        "x-access-token",
+        "x-session-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "x-goog-api-key",
+        "api-key",
+    }
+)
+
+_SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
+    "auth",
+    "token",
+    "secret",
+    "api-key",
+    "apikey",
+    "cookie",
+)
+
+
+def _is_secret_header_name(name: str) -> bool:
+    lower = name.lower()
+    if lower in _SECRET_HEADER_NAMES:
+        return True
+    return any(kw in lower for kw in _SENSITIVE_HEADER_KEYWORDS)
+
+
+def _redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """Return lowercased headers with sensitive auth/cookie/token values redacted."""
+    redacted: dict[str, str] = {}
+    for k, v in headers.items():
+        lk = str(k).lower()
+        redacted[lk] = "[REDACTED]" if _is_secret_header_name(lk) else str(v)
+    return redacted
+
+
+def _validate_upload_paths(
+    file_paths: Sequence[str],
+    allowed_upload_dirs: Sequence[Path] | None,
+) -> list[str]:
+    """Validate file paths for `UPLOAD_FILE` against traversal and optional allowlist."""
+    validated: list[str] = []
+    if allowed_upload_dirs is not None and not allowed_upload_dirs:
+        raise ValueError(
+            "UPLOAD_FILE is disabled unless `allowed_upload_dirs` is explicitly configured"
+        )
+    resolved_roots = [root.resolve() for root in (allowed_upload_dirs or ())]
+
+    for raw in file_paths:
+        if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+            raise ValueError(f"Invalid upload file path: {raw!r}")
+        p = Path(raw)
+        if ".." in p.parts:
+            raise ValueError(f"Path traversal ('..') is forbidden in UPLOAD_FILE: {raw!r}")
+        if allowed_upload_dirs is not None:
+            resolved = p.resolve()
+            if not any(resolved.is_relative_to(root) for root in resolved_roots):
+                raise ValueError(
+                    f"UPLOAD_FILE path {raw!r} is outside configured allowed_upload_dirs"
+                )
+            validated.append(str(resolved))
+        else:
+            validated.append(raw)
+    return validated
+
+
 def _safe_headers(obj: Any) -> dict[str, str]:
-    """Return lowercased HTTP headers dict without ever raising."""
+    """Return lowercased, secret-redacted HTTP headers dict without ever raising."""
     try:
         raw = obj.headers
         if callable(raw):
             raw = raw()
         if isinstance(raw, dict):
-            return {str(k).lower(): str(v) for k, v in raw.items()}
+            return _redact_headers(raw)
     except Exception:
         pass
     return {}
@@ -121,6 +249,9 @@ class PlaywrightDriver:
         max_elements: int = 120,
         include_screenshots: bool = True,
         action_timeout_ms: int = 10_000,
+        pierce_shadow_dom: bool = True,
+        pierce_iframes: bool = True,
+        allowed_upload_dirs: Sequence[str | Path] | None = None,
         _owned_context: Any | None = None,
         _owned_browser: Any | None = None,
         _owned_playwright: Any | None = None,
@@ -130,16 +261,27 @@ class PlaywrightDriver:
         self._max_elements = max_elements
         self._include_screenshots = include_screenshots
         self._action_timeout_ms = action_timeout_ms
+        self._pierce_shadow_dom = pierce_shadow_dom
+        self._pierce_iframes = pierce_iframes
+        self._allowed_upload_dirs: tuple[Path, ...] | None = (
+            tuple(Path(d) for d in allowed_upload_dirs) if allowed_upload_dirs is not None else None
+        )
         self._owned_context = _owned_context
         self._owned_browser = _owned_browser
         self._owned_playwright = _owned_playwright
         self._closed = False
+        self._session_start = time.perf_counter()
 
         self._network_callbacks: list[Callable[[NetworkRecord], None]] = []
         self._console_callbacks: list[Callable[[str], None]] = []
         self._page_error_callbacks: list[Callable[[str], None]] = []
+        self._ws_callbacks: list[Callable[[WebSocketMessageRecord], None]] = []
         self._listeners_attached = False
+        self._observed_page_ids: set[int] = set()
+        self._observed_ws_ids: set[int] = set()
         self._request_start_times: dict[int, float] = {}
+        self._mocked_request_ids: set[int] = set()
+        self._registered_routes: list[tuple[Any, Any]] = []
 
     @classmethod
     def launch(
@@ -152,6 +294,8 @@ class PlaywrightDriver:
         annotate_som: bool = True,
         max_elements: int = 120,
         include_screenshots: bool = True,
+        pierce_shadow_dom: bool = True,
+        pierce_iframes: bool = True,
     ) -> PlaywrightDriver:
         """Launch a managed synchronous Playwright browser session."""
         from playwright.sync_api import sync_playwright
@@ -173,6 +317,8 @@ class PlaywrightDriver:
             max_elements=max_elements,
             include_screenshots=include_screenshots,
             action_timeout_ms=timeout_ms,
+            pierce_shadow_dom=pierce_shadow_dom,
+            pierce_iframes=pierce_iframes,
             _owned_context=context,
             _owned_browser=browser,
             _owned_playwright=pw,
@@ -194,6 +340,8 @@ class PlaywrightDriver:
             annotate_som=self._annotate_som,
             max_elements=self._max_elements,
             include_screenshot=self._include_screenshots,
+            pierce_shadow_dom=self._pierce_shadow_dom,
+            pierce_iframes=self._pierce_iframes,
         )
 
     def _resolve_target(
@@ -320,12 +468,20 @@ class PlaywrightDriver:
             elif action.action == ActionType.SELECT:
                 option = "" if action.text is None else action.text
                 if not option:
-                    raise ValueError("SELECT action requires `text` specifying the option to select")
-                if target_x is not None and target_y is not None:
+                    raise ValueError(
+                        "SELECT action requires `text` specifying the option to select"
+                    )
+                if mark is not None and mark.frame_path and mark.selector:
+                    self._select_via_locator(mark.selector, option, frame_path=mark.frame_path)
+                elif target_x is not None and target_y is not None:
                     res = self._page.evaluate(_SELECT_BY_POINT_JS, [target_x, target_y, option])
                     if not isinstance(res, dict) or not res.get("ok"):
                         if mark is not None and mark.selector:
-                            self._select_via_locator(mark.selector, option)
+                            self._select_via_locator(
+                                mark.selector,
+                                option,
+                                frame_path=mark.frame_path,
+                            )
                         else:
                             err_msg = (
                                 res.get("error")
@@ -334,7 +490,7 @@ class PlaywrightDriver:
                             )
                             raise ValueError(str(err_msg))
                 elif mark is not None and mark.selector:
-                    self._select_via_locator(mark.selector, option)
+                    self._select_via_locator(mark.selector, option, frame_path=mark.frame_path)
                 else:
                     raise ValueError("SELECT action requires a valid mark_id or (x, y) coordinates")
 
@@ -364,11 +520,93 @@ class PlaywrightDriver:
             elif action.action == ActionType.NAVIGATE:
                 if not action.url:
                     raise ValueError("NAVIGATE action requires `url`")
+                parsed_nav = urlparse(action.url.strip())
+                if parsed_nav.scheme.lower() not in ("http", "https"):
+                    raise ValueError(
+                        f"NAVIGATE action only permits http/https URLs, got scheme {parsed_nav.scheme!r}"
+                    )
                 self.goto(action.url)
 
             elif action.action == ActionType.WAIT:
                 ms = max(0, int(action.duration_ms if action.duration_ms is not None else 500))
                 self._page.wait_for_timeout(ms)
+
+            elif action.action == ActionType.HOVER:
+                if target_x is None or target_y is None:
+                    raise ValueError("HOVER action requires a valid mark_id or (x, y) coordinates")
+                self._page.mouse.move(target_x, target_y)
+
+            elif action.action == ActionType.DOUBLE_CLICK:
+                if target_x is None or target_y is None:
+                    raise ValueError(
+                        "DOUBLE_CLICK action requires a valid mark_id or (x, y) coordinates"
+                    )
+                self._page.mouse.dblclick(target_x, target_y)
+                self._settle_after_navigation()
+
+            elif action.action == ActionType.RIGHT_CLICK:
+                if target_x is None or target_y is None:
+                    raise ValueError(
+                        "RIGHT_CLICK action requires a valid mark_id or (x, y) coordinates"
+                    )
+                self._page.mouse.click(target_x, target_y, button="right")
+
+            elif action.action == ActionType.DRAG_AND_DROP:
+                if target_x is None or target_y is None:
+                    raise ValueError(
+                        "DRAG_AND_DROP action requires a valid source mark_id or (x, y) coordinates"
+                    )
+                dest_x, dest_y = self._resolve_drag_destination(action, marks)
+                self._page.mouse.move(target_x, target_y)
+                self._page.mouse.down()
+                self._page.mouse.move(dest_x, dest_y)
+                self._page.mouse.up()
+
+            elif action.action == ActionType.UPLOAD_FILE:
+                if not action.file_paths:
+                    raise ValueError("UPLOAD_FILE action requires non-empty `file_paths`")
+                safe_paths = _validate_upload_paths(action.file_paths, self._allowed_upload_dirs)
+                locator = self._resolve_upload_locator(mark)
+                locator.set_input_files(safe_paths)
+
+            elif action.action == ActionType.HANDLE_DIALOG:
+                dialog_action = (action.dialog_action or "accept").strip().lower()
+                if dialog_action not in ("accept", "dismiss"):
+                    raise ValueError(
+                        f"Unsupported dialog_action={action.dialog_action!r}; "
+                        "expected 'accept' or 'dismiss'"
+                    )
+                prompt_text = action.dialog_prompt_text
+
+                def _on_dialog(dialog: Any) -> None:
+                    if dialog_action == "accept":
+                        if prompt_text is not None:
+                            dialog.accept(prompt_text)
+                        else:
+                            dialog.accept()
+                    else:
+                        dialog.dismiss()
+
+                self._page.once("dialog", _on_dialog)
+                target_desc = target_desc or f"handle_dialog:{dialog_action}"
+
+            elif action.action == ActionType.SWITCH_TAB:
+                if action.tab_index is None:
+                    raise ValueError("SWITCH_TAB action requires `tab_index`")
+                context = getattr(self._page, "context", None)
+                pages = list(getattr(context, "pages", []) or [])
+                if action.tab_index < 0 or action.tab_index >= len(pages):
+                    raise ValueError(
+                        f"tab_index={action.tab_index} out of range (open tabs: {len(pages)})"
+                    )
+                target_page = pages[action.tab_index]
+                self._page = target_page
+                if self._listeners_attached:
+                    self._attach_page_listeners(target_page)
+                bring_to_front = getattr(target_page, "bring_to_front", None)
+                if callable(bring_to_front):
+                    bring_to_front()
+                target_desc = target_desc or f"switch_tab[{action.tab_index}]"
 
             else:
                 raise ValueError(f"Unsupported action type: {action.action}")
@@ -395,9 +633,58 @@ class PlaywrightDriver:
             screenshot_b64=self._capture_action_screenshot(action, target_x, target_y),
         )
 
-    def _select_via_locator(self, selector: str, option: str) -> None:
+    def _resolve_drag_destination(
+        self,
+        action: AgentAction,
+        marks: Sequence[ElementMark],
+    ) -> tuple[float, float]:
+        """Resolve destination `(x, y)` coordinates for `DRAG_AND_DROP`."""
+        if action.target_mark_id is not None:
+            for mark in marks:
+                if mark.mark_id == action.target_mark_id:
+                    return mark.bbox.center_x, mark.bbox.center_y
+            if action.target_x is not None and action.target_y is not None:
+                return action.target_x, action.target_y
+            raise ValueError(
+                f"Destination target_mark_id={action.target_mark_id} not found in current snapshot"
+            )
+        if action.target_x is not None and action.target_y is not None:
+            return action.target_x, action.target_y
+        raise ValueError(
+            "DRAG_AND_DROP action requires `target_mark_id` or `(target_x, target_y)` destination"
+        )
+
+    def _resolve_locator(
+        self,
+        selector: str,
+        frame_path: Sequence[str] | None = None,
+    ) -> Any:
+        """Resolve a Playwright Locator for `selector`, piercing iframes when `frame_path` is set."""
+        if frame_path:
+            last_seg = str(frame_path[-1] or "").strip()
+            if last_seg:
+                for frame in getattr(self._page, "frames", []) or []:
+                    frame_name = str(getattr(frame, "name", "") or "").strip()
+                    frame_url = str(getattr(frame, "url", "") or "").strip()
+                    if last_seg in (frame_name, frame_url):
+                        return frame.locator(selector).first
+        return self._page.locator(selector).first
+
+    def _resolve_upload_locator(self, mark: ElementMark | None) -> Any:
+        """Resolve a Playwright Locator for file upload, piercing iframes if needed."""
+        if mark is not None and mark.selector:
+            return self._resolve_locator(mark.selector, mark.frame_path)
+        return self._page.locator('input[type="file"]').first
+
+    def _select_via_locator(
+        self,
+        selector: str,
+        option: str,
+        *,
+        frame_path: Sequence[str] | None = None,
+    ) -> None:
         """Select an option on a `<select>` element by label or value."""
-        loc = self._page.locator(selector).first
+        loc = self._resolve_locator(selector, frame_path)
         try:
             loc.select_option(label=option, timeout=self._action_timeout_ms)
         except Exception:
@@ -448,12 +735,115 @@ class PlaywrightDriver:
             pass
         return {}
 
+    def mock_route(self, config: MockRouteConfig) -> None:
+        """Register a deterministic Playwright route mock or abort rule."""
+        pattern = _compile_route_pattern(config.url_pattern)
+        desired_method = config.method.upper() if config.method else None
+
+        def _handle_route(route: Any, request: Any = None) -> None:
+            req = request if request is not None else getattr(route, "request", None)
+            req_method = str(getattr(req, "method", "") or "").upper()
+            if desired_method and req_method and req_method != desired_method:
+                fallback = getattr(route, "fallback", None)
+                if callable(fallback):
+                    fallback()
+                else:
+                    route.continue_()
+                return
+
+            if config.delay_ms > 0:
+                time.sleep(config.delay_ms / 1000.0)
+
+            req_url = str(getattr(req, "url", "") or config.url_pattern)
+            req_headers = _safe_headers(req)
+            req_body = _extract_request_body(req)
+            resource_type = str(getattr(req, "resource_type", "") or "xhr")
+            gql_op = _extract_graphql_operation(req_body, req_url)
+            started_offset_ms = max(0.0, (time.perf_counter() - self._session_start) * 1000.0)
+            if len(self._mocked_request_ids) > 2000:
+                self._mocked_request_ids.clear()
+            self._mocked_request_ids.add(id(req))
+
+            if config.abort:
+                route.abort()
+                record = NetworkRecord(
+                    method=req_method or desired_method or "GET",
+                    url=req_url,
+                    status=None,
+                    resource_type=resource_type,
+                    request_headers=req_headers,
+                    response_headers={},
+                    request_body=req_body,
+                    response_body=None,
+                    failed=True,
+                    failure_text="Aborted by mock_route",
+                    duration_ms=float(config.delay_ms),
+                    started_offset_ms=started_offset_ms,
+                    graphql_operation=gql_op,
+                    source="mock",
+                )
+            else:
+                resp_headers = {str(k): str(v) for k, v in config.headers.items()}
+                if config.json_body is not None:
+                    body_str = json.dumps(config.json_body)
+                    if not any(k.lower() == "content-type" for k in resp_headers):
+                        resp_headers["content-type"] = "application/json"
+                    resp_body: Any = config.json_body
+                else:
+                    body_str = config.body if config.body is not None else ""
+                    resp_body = _safe_parse_json(body_str) if body_str else None
+
+                route.fulfill(
+                    status=config.status,
+                    headers=resp_headers,
+                    body=body_str,
+                )
+                record = NetworkRecord(
+                    method=req_method or desired_method or "GET",
+                    url=req_url,
+                    status=config.status,
+                    resource_type=resource_type,
+                    request_headers=req_headers,
+                    response_headers=_redact_headers(resp_headers),
+                    request_body=req_body,
+                    response_body=resp_body,
+                    failed=False,
+                    failure_text=None,
+                    duration_ms=float(config.delay_ms),
+                    started_offset_ms=started_offset_ms,
+                    graphql_operation=gql_op,
+                    source="mock",
+                )
+
+            for cb in list(self._network_callbacks):
+                cb(record)
+
+        self._page.route(pattern, _handle_route)
+        self._registered_routes.append((pattern, _handle_route))
+
+    def clear_routes(self) -> None:
+        """Remove all registered Playwright route mocks."""
+        unroute_all = getattr(self._page, "unroute_all", None)
+        if callable(unroute_all):
+            try:
+                unroute_all(behavior="ignoreErrors")
+            except TypeError:
+                unroute_all()
+        else:
+            unroute = getattr(self._page, "unroute", None)
+            if callable(unroute):
+                for pattern, handler in self._registered_routes:
+                    with contextlib.suppress(Exception):
+                        unroute(pattern, handler)
+        self._registered_routes.clear()
+
     def attach_observer(
         self,
         *,
         on_network: Callable[[NetworkRecord], None] | None = None,
         on_console_error: Callable[[str], None] | None = None,
         on_page_error: Callable[[str], None] | None = None,
+        on_ws_message: Callable[[WebSocketMessageRecord], None] | None = None,
     ) -> None:
         """Register deterministic runtime observers on the Playwright page."""
         if on_network is not None:
@@ -462,16 +852,26 @@ class PlaywrightDriver:
             self._console_callbacks.append(on_console_error)
         if on_page_error is not None:
             self._page_error_callbacks.append(on_page_error)
+        if on_ws_message is not None:
+            self._ws_callbacks.append(on_ws_message)
 
         if self._listeners_attached:
             return
         self._listeners_attached = True
+        self._attach_page_listeners(self._page)
 
-        self._page.on("request", self._handle_request)
-        self._page.on("response", self._handle_response)
-        self._page.on("requestfailed", self._handle_request_failed)
-        self._page.on("console", self._handle_console)
-        self._page.on("pageerror", self._handle_page_error)
+    def _attach_page_listeners(self, page: Any) -> None:
+        """Attach Playwright page event handlers once per page object."""
+        page_id = id(page)
+        if page_id in self._observed_page_ids:
+            return
+        self._observed_page_ids.add(page_id)
+        page.on("request", self._handle_request)
+        page.on("response", self._handle_response)
+        page.on("requestfailed", self._handle_request_failed)
+        page.on("console", self._handle_console)
+        page.on("pageerror", self._handle_page_error)
+        page.on("websocket", self._handle_websocket)
 
     def _handle_request(self, request: Any) -> None:
         if len(self._request_start_times) > 2000:
@@ -483,8 +883,17 @@ class PlaywrightDriver:
             return
         try:
             request = response.request
-            start = self._request_start_times.pop(id(request), None)
-            duration_ms = (time.perf_counter() - start) * 1000.0 if start is not None else 0.0
+            req_id = id(request)
+            if req_id in self._mocked_request_ids:
+                self._mocked_request_ids.discard(req_id)
+                self._request_start_times.pop(req_id, None)
+                return
+            now = time.perf_counter()
+            start = self._request_start_times.pop(req_id, None)
+            duration_ms = (now - start) * 1000.0 if start is not None else 0.0
+            started_offset_ms = max(
+                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
+            )
 
             req_headers = _safe_headers(request)
             resp_headers = _safe_headers(response)
@@ -504,18 +913,23 @@ class PlaywrightDriver:
                 except Exception:
                     response_body = None
 
+            req_body = _extract_request_body(request)
+            resp_url = str(getattr(response, "url", "") or "")
             record = NetworkRecord(
                 method=str(getattr(request, "method", "GET") or "GET").upper(),
-                url=str(getattr(response, "url", "") or ""),
+                url=resp_url,
                 status=status,
                 resource_type=str(getattr(request, "resource_type", "") or ""),
                 request_headers=req_headers,
                 response_headers=resp_headers,
-                request_body=_extract_request_body(request),
+                request_body=req_body,
                 response_body=response_body,
                 failed=False,
                 failure_text=None,
                 duration_ms=duration_ms,
+                started_offset_ms=started_offset_ms,
+                graphql_operation=_extract_graphql_operation(req_body, resp_url),
+                source="browser",
             )
         except Exception:
             return
@@ -527,22 +941,36 @@ class PlaywrightDriver:
         if not self._network_callbacks:
             return
         try:
-            start = self._request_start_times.pop(id(request), None)
-            duration_ms = (time.perf_counter() - start) * 1000.0 if start is not None else 0.0
+            req_id = id(request)
+            if req_id in self._mocked_request_ids:
+                self._mocked_request_ids.discard(req_id)
+                self._request_start_times.pop(req_id, None)
+                return
+            now = time.perf_counter()
+            start = self._request_start_times.pop(req_id, None)
+            duration_ms = (now - start) * 1000.0 if start is not None else 0.0
+            started_offset_ms = max(
+                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
+            )
             failure = getattr(request, "failure", None)
             failure_text = str(failure) if failure else "request failed"
+            req_url = str(getattr(request, "url", "") or "")
+            req_body = _extract_request_body(request)
             record = NetworkRecord(
                 method=str(getattr(request, "method", "GET") or "GET").upper(),
-                url=str(getattr(request, "url", "") or ""),
+                url=req_url,
                 status=None,
                 resource_type=str(getattr(request, "resource_type", "") or ""),
                 request_headers=_safe_headers(request),
                 response_headers={},
-                request_body=_extract_request_body(request),
+                request_body=req_body,
                 response_body=None,
                 failed=True,
                 failure_text=failure_text,
                 duration_ms=duration_ms,
+                started_offset_ms=started_offset_ms,
+                graphql_operation=_extract_graphql_operation(req_body, req_url),
+                source="browser",
             )
         except Exception:
             return
@@ -575,6 +1003,32 @@ class PlaywrightDriver:
         rendered = str(error)
         for cb in list(self._page_error_callbacks):
             cb(rendered)
+
+    def _handle_websocket(self, ws: Any) -> None:
+        ws_id = id(ws)
+        if ws_id in self._observed_ws_ids:
+            return
+        self._observed_ws_ids.add(ws_id)
+        ws_url = str(getattr(ws, "url", "") or "")
+
+        def _emit(direction: str, raw_frame: Any) -> None:
+            if not self._ws_callbacks:
+                return
+            raw_text, parsed = _decode_ws_frame(raw_frame)
+            record = WebSocketMessageRecord(
+                url=ws_url,
+                direction=direction,
+                payload=parsed,
+                raw_text=raw_text,
+                event_type="websocket",
+            )
+            for cb in list(self._ws_callbacks):
+                cb(record)
+
+        ws_on = getattr(ws, "on", None)
+        if callable(ws_on):
+            ws_on("framesent", lambda frame: _emit("sent", frame))
+            ws_on("framereceived", lambda frame: _emit("received", frame))
 
     def close(self) -> None:
         """Release browser resources cleanly (idempotent)."""
