@@ -1,0 +1,265 @@
+name: Reinwright Zero-Trust E2E
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+  workflow_dispatch:
+    inputs:
+      test_path:
+        description: "Pytest target path to self-heal"
+        required: false
+        default: "tests/"
+        type: string
+
+concurrency:
+  group: reinwright-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-replay:
+    name: Zero-Trust E2E Replay ($0.00 LLM Cost)
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install dependencies and Playwright Chromium
+        run: |
+          uv pip install --system -e ".[dev,contracts]" pytest-xdist
+          playwright install --with-deps chromium
+
+      - name: Run parallel Zero-Trust replay suite ($0.00 LLM cost)
+        id: pytest_replay
+        continue-on-error: true
+        run: |
+          pytest -n auto \
+            --reinwright-cache=replay \
+            --reinwright-cache-dir=.reinwright-cache \
+            --reinwright-screenshots=on-failure \
+            --reinwright-report-dir=.reinwright-report \
+            --reinwright-junit=.reinwright-report/junit.xml \
+            --reinwright-sarif=.reinwright-report/results.sarif
+
+      - name: Generate Markdown summary & append to GitHub Step Summary
+        if: always() && hashFiles('.reinwright-report/evidence.json') != ''
+        run: |
+          reinwright summary \
+            --evidence .reinwright-report/evidence.json \
+            --format markdown \
+            --no-fail > .reinwright-report/summary.md
+          cat .reinwright-report/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post or update Pull Request summary comment
+        if: always() && github.event_name == 'pull_request' && hashFiles('.reinwright-report/summary.md') != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const marker = "<!-- reinwright-summary -->";
+            const summary = fs.readFileSync(".reinwright-report/summary.md", "utf8");
+            const body = `${marker}\n${summary}`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+
+            const comments = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.data.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+
+      - name: Upload SARIF 2.1.0 to GitHub Code Scanning
+        if: always() && hashFiles('.reinwright-report/results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: .reinwright-report/results.sarif
+          category: reinwright-zero-trust
+
+      - name: Upload HTML Evidence Report & JUnit XML artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reinwright-replay-report-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            .reinwright-report/report.html
+            .reinwright-report/junit.xml
+            .reinwright-report/evidence.json
+            .reinwright-report/summary.md
+
+      - name: Enforce replay test outcome
+        if: steps.pytest_replay.outcome == 'failure'
+        run: exit 1
+
+  self-heal:
+    name: Self-Heal Broken Replay Caches
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'reinwright:heal'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install dependencies and Playwright Chromium
+        run: |
+          uv pip install --system -e ".[dev,contracts]" pytest-xdist
+          playwright install --with-deps chromium
+
+      - name: Run parallel Self-Heal suite (LLM repairs broken steps only)
+        id: pytest_heal
+        continue-on-error: true
+        env:
+          REINWRIGHT_PROVIDER: anthropic
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          pytest -n auto \
+            ${{ inputs.test_path || '' }} \
+            --reinwright-cache=heal \
+            --reinwright-cache-dir=.reinwright-cache \
+            --reinwright-screenshots=on-failure \
+            --reinwright-report-dir=.reinwright-report \
+            --reinwright-junit=.reinwright-report/junit.xml \
+            --reinwright-sarif=.reinwright-report/results.sarif
+
+      - name: Generate Self-Heal Markdown summary (healed steps & USD cost)
+        if: always() && hashFiles('.reinwright-report/evidence.json') != ''
+        run: |
+          reinwright summary \
+            --evidence .reinwright-report/evidence.json \
+            --format markdown \
+            --title "Reinwright Self-Heal Summary" \
+            --no-fail > .reinwright-report/summary.md
+          cat .reinwright-report/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit updated .reinwright-cache files or open healing PR
+        if: steps.pytest_heal.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$(git status --porcelain .reinwright-cache/)" ]; then
+            echo "No replay cache changes detected."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .reinwright-cache/
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git commit -m "chore(reinwright): self-heal replay cache"
+            git push
+          else
+            HEAL_BRANCH="reinwright/self-heal-${{ github.run_id }}"
+            git checkout -b "$HEAL_BRANCH"
+            git commit -m "chore(reinwright): self-heal replay cache"
+            git push -u origin "$HEAL_BRANCH"
+            gh pr create \
+              --title "chore(reinwright): self-heal replay cache" \
+              --body-file .reinwright-report/summary.md \
+              --base "${{ github.ref_name }}" \
+              --head "$HEAL_BRANCH"
+          fi
+
+      - name: Post Self-Heal summary comment on Pull Request
+        if: always() && github.event_name == 'pull_request' && hashFiles('.reinwright-report/summary.md') != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const marker = "<!-- reinwright-heal-summary -->";
+            const summary = fs.readFileSync(".reinwright-report/summary.md", "utf8");
+            const body = `${marker}\n${summary}`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+
+            const comments = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.data.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+
+      - name: Upload Self-Heal report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reinwright-heal-report-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            .reinwright-report/report.html
+            .reinwright-report/junit.xml
+            .reinwright-report/evidence.json
+            .reinwright-report/summary.md
+
+      - name: Enforce self-heal test outcome
+        if: steps.pytest_heal.outcome == 'failure'
+        run: exit 1

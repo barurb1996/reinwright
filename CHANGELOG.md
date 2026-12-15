@@ -5,6 +5,35 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-15
+
+### Added
+- **Drop-In Playwright Zero-Trust (`reinwright.harness.playwright_bridge`)**:
+  - Added `harness.attach(page)` fluent method and `PlaywrightZeroTrustBridge` / `attach_playwright_page` for existing Playwright tests with **0 LLM calls / `$0.00` cost** (never initializes `AIDriver` or `LLMProvider`, never closes the user's `Page`/`Context`/`Browser` on detach).
+  - Added `zero_trust_page` pytest fixture (reusing an existing `page` fixture if present, or lazily launching Playwright) providing automatic HTTP 5xx, `pageerror`, `console.error`, Web Vitals, WCAG 2.1 A/AA, Security, and HTML5/JUnit/SARIF reporting in 1–3 lines.
+  - Added runnable example [`examples/dropin_playwright_zero_trust.py`](examples/dropin_playwright_zero_trust.py).
+- **Turbo Replay Fast-Path & Stop Conditions (`AIDriver`, `PlaywrightDriver`)**:
+  - Added `AgentConfig.turbo_replay=True` fast-path in `CacheMode.REPLAY`: skips heavy PNG + Set-of-Mark overlays and `step_delay_ms` on cache hits (capturing screenshots on demand on miss/error or when `--reinwright-screenshots=all` is explicitly forced), reducing SauceDemo S1 replay to **`1.24s` in-browser (`4.94s` subprocess wall) at `0` LLM calls / `$0.00000`** (5.4x faster than v1.0.0).
+  - Added SPA settle polling and paint flush in `turbo_replay` for reliable React/SPA navigation transitions.
+  - Added `until_url: str | None = None` stop condition on `AIDriver.achieve()` to prevent post-navigation overshoot, plus escalated 3-repeat anti-loop corrective strategy warnings.
+- **Form Action Batching (`enable_action_batching=True`)**:
+  - Enabled safe multi-action batching (`2–4` same-page form actions per LLM turn) by default when supported by the provider, persisting each action as its own deterministic step in `ReplayCacheStore` for full `replay`/`heal` compatibility, with automatic batch invalidation on URL transitions, `<select>` reorders, or stale `mark_id` shifts. Cuts S1 cold `record` LLM calls by **55.6%** (`18 -> 8`).
+- **Anthropic Prompt Caching & Optional Vision JPEG Compression**:
+  - Added `cache_control: {"type": "ephemeral"}` for static system prompts and tool definitions in `AnthropicProvider` (`ProviderConfig.prompt_caching=True`), reporting `cache_creation_tokens` and `cache_read_tokens` in `TokenUsage` with exact Anthropic cache write (`1.25x`) and cache read (`0.10x`) pricing.
+  - Added `compress_vision_screenshot_b64()` and optional `ProviderConfig.compress_vision_jpeg` (`vision_max_width=960`, `vision_jpeg_quality=75`) for vision token reduction.
+- **First-Class `pytest-xdist` Parallelism & Atomic Cross-Process Cache (`xdist_merge`, `core.cache`)**:
+  - Added stdlib-only cross-process `FileLock` and `atomic_write_json` in `src/reinwright/core/replay_cache.py` (re-exported via `src/reinwright/core/cache.py`) to prevent race conditions under `pytest -n auto`.
+  - Added `src/reinwright/harness/xdist_merge.py` writing atomic `evidence.<worker_id>.json` shards and merging all worker shards in the controller into unified `evidence.json`, `report.html`, `junit.xml`, and `results.sarif`.
+- **PR-Ready CI Summary CLI & GitHub Actions Template**:
+  - Added `reinwright summary [--evidence PATH] --format markdown|text|json [--output FILE] [--no-fail]` rendering PASS/FAIL KPI tables, self-healed steps (`heal`), LLM token/USD spend, and Zero-Trust/A11y/Security violations for `$GITHUB_STEP_SUMMARY` and PR comments.
+  - Added turnkey workflow [`examples/ci/github-actions-reinwright.yml`](examples/ci/github-actions-reinwright.yml) and engineering guide [`docs/CI_SELF_HEALING.md`](docs/CI_SELF_HEALING.md).
+- **Live Benchmarks (`v1.0.0 -> v1.2.0`)**:
+  - Published verified head-to-head benchmark suite and audit report in [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md) and [`benchmarks/V1_BUGS_AND_FINDINGS.md`](benchmarks/V1_BUGS_AND_FINDINGS.md).
+
+### Changed
+- **Lean Reports (`RW-07`)**: Added automatic JPEG compression (`quality=72`, `max_width=960`, graceful PNG fallback without Pillow) and raw-screenshot deduplication directly in `html_report.py`, `sections.py`, and `summary.py`, plus `--reinwright-screenshots=all|on-failure|none|external|off` — cutting unified 8-test `report.html` size by **91.8%** (`28.98 MiB -> 2.38 MiB`) and `evidence.json` by **89.7%** (`21.16 MiB -> 2.18 MiB`).
+- **Grounding & Evaluator Polish (`RW-06`, `RW-08`, `RW-10`, `RW-11`)**: Improved product card context extraction with title + price while skipping `.pricebar` wrappers enclosing CTA buttons (`RW-11`), broadened `ignore_aborted_requests` to cover Chromium `net::ERR_ABORTED`, Firefox `NS_BINDING_ABORTED`, and WebKit `cancelled`, and removed artificial keystroke delay (`delay=0`) in `PlaywrightDriver` `FILL`/`TYPE`.
+
 ## [1.0.1] - 2026-12-15
 
 ### Fixed

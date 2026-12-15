@@ -146,15 +146,32 @@ class AnthropicProvider(BaseHTTPProvider):
             )
         content_blocks.append({"type": "text", "text": user_prompt})
 
+        system_value: str | list[dict[str, Any]]
+        if self.config.prompt_caching:
+            system_value = [
+                {
+                    "type": "text",
+                    "text": system_prompt,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+        else:
+            system_value = system_prompt
+
         payload: dict[str, Any] = {
             "model": self._model,
             "max_tokens": self.config.max_tokens,
             "temperature": self.config.temperature,
-            "system": system_prompt,
+            "system": system_value,
             "messages": [{"role": "user", "content": content_blocks}],
         }
         if tools is not None:
-            payload["tools"] = tools
+            if self.config.prompt_caching and tools:
+                cached_tools = [dict(tool) for tool in tools]
+                cached_tools[-1]["cache_control"] = {"type": "ephemeral"}
+                payload["tools"] = cached_tools
+            else:
+                payload["tools"] = tools
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
         headers = {
@@ -173,6 +190,8 @@ class AnthropicProvider(BaseHTTPProvider):
             self._record_usage(
                 prompt_tokens=int(usage.get("input_tokens") or 0),
                 completion_tokens=int(usage.get("output_tokens") or 0),
+                cache_creation_tokens=int(usage.get("cache_creation_input_tokens") or 0),
+                cache_read_tokens=int(usage.get("cache_read_input_tokens") or 0),
             )
         else:
             self._clear_last_usage()
@@ -219,7 +238,12 @@ class AnthropicProvider(BaseHTTPProvider):
         raw = self._messages_request(
             system_prompt=ACTION_SYSTEM_PROMPT,
             user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(snapshot),
+            screenshot_b64=select_action_screenshot_b64(
+                snapshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
+            ),
             tools=[
                 {
                     "name": "reinwright_action",
@@ -250,7 +274,12 @@ class AnthropicProvider(BaseHTTPProvider):
         raw = self._messages_request(
             system_prompt=BATCH_ACTION_SYSTEM_PROMPT,
             user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(snapshot),
+            screenshot_b64=select_action_screenshot_b64(
+                snapshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
+            ),
             tools=[
                 {
                     "name": "reinwright_actions",
@@ -287,6 +316,9 @@ class AnthropicProvider(BaseHTTPProvider):
             screenshot_b64=select_extract_screenshot_b64(
                 snapshot,
                 include_screenshot=include_screenshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
             ),
             tools=[
                 {

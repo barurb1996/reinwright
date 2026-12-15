@@ -132,9 +132,47 @@ _DOM_EXTRACT_JS = """(arg) => {
 
   const getContainerContext = (el, ownText) => {
     const ownNorm = (ownText || '').replace(/\\s+/g, ' ').trim();
+    const titleSelectors = [
+      'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+      '[class*="title"]', '[class*="name"]', '[class*="heading"]',
+      '[data-testid*="title"]', '[data-testid*="name"]',
+      '[data-test*="name"]', '[data-ui-v2*="name"]'
+    ].join(', ');
+    const priceSelectors = [
+      '[class*="price"]',
+      '[data-testid*="price"]',
+      '[data-test*="price"]',
+      '[data-ui-v2*="price"]'
+    ].join(', ');
+
+    const extractPrice = (container) => {
+      const candidates = container.querySelectorAll(priceSelectors);
+      let best = '';
+      for (const priceEl of candidates) {
+        if (!priceEl || priceEl === el || el.contains(priceEl)) continue;
+        // Skip wrapper bars (e.g. .pricebar) that enclose interactive CTAs/links.
+        if (priceEl.querySelector('button, a, input, select')) continue;
+        const priceText = (priceEl.innerText || priceEl.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (priceText && priceText.length <= 24 && priceText !== ownNorm) {
+          if (!best || priceText.length < best.length) {
+            best = priceText;
+          }
+        }
+      }
+      return best;
+    };
+
+    const formatWithPrice = (titleText, container) => {
+      const priceText = extractPrice(container);
+      if (priceText && !titleText.includes(priceText)) {
+        return `${titleText} - ${priceText}`.slice(0, 80);
+      }
+      return titleText.slice(0, 80);
+    };
+
     let cur = el.parentElement;
     let depth = 0;
-    while (cur && cur !== document.body && cur !== document.documentElement && depth < 6) {
+    while (cur && cur !== document.body && cur !== document.documentElement && depth < 8) {
       const ctag = cur.tagName.toLowerCase();
       const role = (cur.getAttribute('role') || '').toLowerCase();
       const cls = typeof cur.className === 'string' ? cur.className.toLowerCase() : '';
@@ -144,35 +182,42 @@ _DOM_EXTRACT_JS = """(arg) => {
         cur.getAttribute('data-ui-v2') ||
         ''
       ).toLowerCase();
-      const isContainer = (
+      const isListWrapper = (
+        (/(?:^|[-_\\s])(lists?|grids?|catalog|items|cards|products|rows|tiles)$/.test(cls) &&
+          !/(?:^|[-_\\s])(card|item|row|product|tile|entry)(?:$|[-_\\s])/.test(cls)) ||
+        (/(?:^|[-_\\s])(lists?|grids?|catalog|items|cards|products|rows|tiles)$/.test(dt) &&
+          !/(?:^|[-_\\s])(card|item|row|product|tile|entry)(?:$|[-_\\s])/.test(dt))
+      );
+      const isContainer = !isListWrapper && (
         ctag === 'article' ||
         ctag === 'li' ||
         ctag === 'tr' ||
         role === 'listitem' ||
         role === 'row' ||
         role === 'article' ||
-        /card|item|row|product|tile|entry/.test(cls) ||
-        /card|item|row|product|tile|entry/.test(dt)
+        /card|item|row|product|tile|entry|merch|sku|offer/.test(cls) ||
+        /card|item|row|product|tile|entry|merch|sku|offer/.test(dt)
       );
       if (isContainer) {
-        const titleSelectors = [
-          'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-          '[class*="title"]', '[class*="name"]', '[class*="heading"]',
-          '[data-testid*="title"]', '[data-testid*="name"]',
-          '[data-test*="name"]', '[data-ui-v2*="name"]'
-        ].join(', ');
         const titleEl = cur.querySelector(titleSelectors);
         if (titleEl && titleEl !== el && !el.contains(titleEl)) {
           const ctx = (titleEl.innerText || titleEl.textContent || '').replace(/\\s+/g, ' ').trim();
           if (ctx && ctx !== ownNorm) {
-            return ctx.slice(0, 60);
+            return formatWithPrice(ctx, cur);
           }
         }
         const fallbackEl = cur.querySelector('a[href], strong, b, td:first-child, th');
         if (fallbackEl && fallbackEl !== el && !el.contains(fallbackEl)) {
           const ctx = (fallbackEl.innerText || fallbackEl.textContent || '').replace(/\\s+/g, ' ').trim();
           if (ctx && ctx !== ownNorm) {
-            return ctx.slice(0, 60);
+            return formatWithPrice(ctx, cur);
+          }
+        }
+        const imgEl = cur.querySelector('img[alt]');
+        if (imgEl && imgEl !== el && !el.contains(imgEl)) {
+          const altCtx = (imgEl.getAttribute('alt') || '').replace(/\\s+/g, ' ').trim();
+          if (altCtx && altCtx !== ownNorm) {
+            return formatWithPrice(altCtx, cur);
           }
         }
       }
@@ -239,7 +284,9 @@ _DOM_EXTRACT_JS = """(arg) => {
     const placeholder = (el.getAttribute('placeholder') || '').trim();
     const inputType = tag === 'input' || tag === 'button' ? (el.getAttribute('type') || el.type || '') : '';
     const href = tag === 'a' ? (el.getAttribute('href') || '') : '';
-    const rawText = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+    const rawText = tag === 'select'
+      ? ''
+      : (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
     const labelText = getLabelText(el).replace(/\\s+/g, ' ').trim().slice(0, 120);
     const titleAttr = (el.getAttribute('title') || '').trim();
     const altAttr = (el.getAttribute('alt') || '').trim();
@@ -272,7 +319,8 @@ _DOM_EXTRACT_JS = """(arg) => {
       placeholder ||
       titleAttr ||
       altAttr ||
-      nameAttr
+      nameAttr ||
+      (tag === 'select' ? value : '')
     ).slice(0, 120);
 
     const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
@@ -512,6 +560,31 @@ def encode_compressed_screenshot(
     return base64.b64encode(out.getvalue()).decode("ascii")
 
 
+def compress_vision_screenshot_b64(
+    b64_data: str | None,
+    *,
+    max_width: int = 960,
+    quality: int = 75,
+) -> str | None:
+    """Decode a base64 screenshot and re-encode it as a compact JPEG for vision LLM payloads.
+
+    Falls back gracefully to the original `b64_data` if Pillow is unavailable or
+    decoding/compression fails (for example on synthetic dummy strings in tests).
+    """
+    if not b64_data:
+        return b64_data
+    try:
+        raw_bytes = base64.b64decode(b64_data)
+        return encode_compressed_screenshot(
+            raw_bytes,
+            fmt="jpeg",
+            quality=quality,
+            max_width=max_width,
+        )
+    except Exception:
+        return b64_data
+
+
 def format_marks_for_prompt(marks: Sequence[ElementMark]) -> str:
     """Format grounded `ElementMark` objects into a compact prompt table for LLMs."""
     if not marks:
@@ -631,7 +704,7 @@ def _append_dom_elements(
                     frame_path=path_list,
                     in_shadow_dom=bool(item.get("in_shadow_dom", False)),
                     options=_normalize_mark_options(item.get("options")),
-                    context=str(item.get("context") or "")[:60],
+                    context=str(item.get("context") or "")[:80],
                 )
             )
         except Exception:

@@ -9,6 +9,7 @@ pass/fail judgment belongs exclusively to the deterministic Human Assertion Harn
 from __future__ import annotations
 
 import base64
+import contextlib
 import inspect
 import json
 import re
@@ -46,6 +47,35 @@ from reinwright.types import (
 )
 
 T = TypeVar("T")
+
+_BATCHABLE_ACTIONS: frozenset[ActionType] = frozenset(
+    {
+        ActionType.FILL,
+        ActionType.TYPE,
+        ActionType.SELECT,
+        ActionType.CLICK,
+        ActionType.PRESS,
+        ActionType.HOVER,
+        ActionType.DONE,
+    }
+)
+
+
+def _url_matches(url: str, pattern: str) -> bool:
+    """Return True if *url* matches *pattern* by substring or regex."""
+    if not pattern:
+        return False
+    if pattern.startswith("regex:"):
+        try:
+            return bool(re.search(pattern[6:], url))
+        except re.error:
+            return False
+    if pattern in url:
+        return True
+    try:
+        return bool(re.search(pattern, url))
+    except re.error:
+        return False
 
 
 def _schema_display_name(schema: Any) -> str:
@@ -110,6 +140,8 @@ def _sum_token_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
     completion_tokens = sum(u.completion_tokens for u in usages)
     total_tokens = sum(u.total_tokens for u in usages)
     cost_usd = sum(u.cost_usd for u in usages)
+    cache_creation_tokens = sum(u.cache_creation_tokens for u in usages)
+    cache_read_tokens = sum(u.cache_read_tokens for u in usages)
     model = next((u.model for u in reversed(usages) if u.model), "")
     provider = next((u.provider for u in reversed(usages) if u.provider), "")
     all_cached = all(u.cached for u in usages)
@@ -121,6 +153,8 @@ def _sum_token_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
         model=model,
         provider=provider,
         cached=all_cached,
+        cache_creation_tokens=cache_creation_tokens,
+        cache_read_tokens=cache_read_tokens,
     )
 
 
@@ -586,6 +620,8 @@ def _aggregate_token_usage(steps: Sequence[StepRecord]) -> TokenUsage | None:
     completion_tokens = sum(u.completion_tokens for u in usages)
     total_tokens = sum(u.total_tokens for u in usages)
     cost_usd = sum(u.cost_usd for u in usages)
+    cache_creation_tokens = sum(u.cache_creation_tokens for u in usages)
+    cache_read_tokens = sum(u.cache_read_tokens for u in usages)
     model = next((u.model for u in reversed(usages) if u.model), "")
     provider = next((u.provider for u in reversed(usages) if u.provider), "")
     all_cached = all(u.cached for u in usages)
@@ -597,6 +633,8 @@ def _aggregate_token_usage(steps: Sequence[StepRecord]) -> TokenUsage | None:
         model=model,
         provider=provider,
         cached=all_cached,
+        cache_creation_tokens=cache_creation_tokens,
+        cache_read_tokens=cache_read_tokens,
     )
 
 
@@ -627,11 +665,54 @@ class AIDriver:
         """Register an additional lifecycle hook."""
         self._hooks.append(hook)
 
+    def _take_snapshot(
+        self,
+        *,
+        include_screenshot: bool | None = None,
+        annotate_som: bool | None = None,
+    ) -> PageSnapshot:
+        """Capture a PageSnapshot, forwarding screenshot/SoM overrides when supported."""
+        if include_screenshot is None and annotate_som is None:
+            return self.driver.snapshot()
+
+        kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(self.driver.snapshot)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if include_screenshot is not None and (
+                has_var_kw or "include_screenshot" in sig.parameters
+            ):
+                kwargs["include_screenshot"] = include_screenshot
+            if annotate_som is not None and (has_var_kw or "annotate_som" in sig.parameters):
+                kwargs["annotate_som"] = annotate_som
+        except (TypeError, ValueError):
+            kwargs = {}
+
+        if kwargs:
+            return self.driver.snapshot(**kwargs)  # type: ignore[call-arg]
+        return self.driver.snapshot()
+
+    def _wait_for_browser_paint(self) -> None:
+        """Flush two animation frames on live browser pages so SPA DOM transitions settle."""
+        page = getattr(self.driver, "page", None)
+        eval_fn = getattr(page, "evaluate", None)
+        if not callable(eval_fn):
+            return
+        with contextlib.suppress(Exception):
+            eval_fn(
+                "() => new Promise(resolve => requestAnimationFrame("
+                "() => requestAnimationFrame(() => resolve(true))))"
+            )
+
     def _execute_with_guardrails(
         self,
         action: AgentAction,
         snapshot: PageSnapshot,
         url_before: str,
+        *,
+        capture_screenshot: bool | None = None,
     ) -> ActionOutcome:
         """Apply deterministic pre-execution security guardrails before driving the browser."""
         if action.action == ActionType.UPLOAD_FILE:
@@ -673,6 +754,21 @@ class AIDriver:
                     ),
                     url_after=self.driver.current_url() or url_before,
                     duration_ms=0.0,
+                )
+        if capture_screenshot is not None:
+            accepts_capture = False
+            try:
+                sig = inspect.signature(self.driver.execute_action)
+                accepts_capture = "capture_screenshot" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_capture = False
+            if accepts_capture:
+                return self.driver.execute_action(
+                    action,
+                    snapshot.marks,
+                    capture_screenshot=capture_screenshot,  # type: ignore[call-arg]
                 )
         return self.driver.execute_action(action, snapshot.marks)
 
@@ -878,6 +974,7 @@ class AIDriver:
         timeout_s: float | None = None,
         context: str | None = None,
         data: dict[str, Any] | None = None,
+        until_url: str | None = None,
     ) -> GoalResult:
         """Drive the browser UI toward `goal` within strict step and timeout bounds.
 
@@ -887,8 +984,17 @@ class AIDriver:
         effective_max_steps = max_steps if max_steps is not None else self.config.max_steps
         effective_timeout_s = timeout_s if timeout_s is not None else self.config.timeout_s
         effective_context = _merge_context(context, data)
+        if until_url is not None:
+            stop_hint = (
+                f"STOP CONDITION: As soon as the current page URL matches {until_url!r}, "
+                "IMMEDIATELY return action='done' and do NOT perform any further clicks."
+            )
+            effective_context = (
+                f"{effective_context}\n\n{stop_hint}" if effective_context else stop_hint
+            )
         cache_mode = self.config.cache_mode
         cache_store = self._cache_store
+        turbo_replay_active = cache_mode == CacheMode.REPLAY and self.config.turbo_replay
 
         for hook in self._hooks:
             hook.on_goal_start(goal)
@@ -916,6 +1022,20 @@ class AIDriver:
                 )
                 raise GoalTimeoutError(goal, effective_timeout_s)
 
+            if until_url is not None:
+                cur_url = self.driver.current_url()
+                if cur_url and _url_matches(cur_url, until_url):
+                    pending_batch.clear()
+                    return self._notify_goal_end(
+                        goal=goal,
+                        completed=True,
+                        steps=steps,
+                        goal_start=goal_start,
+                        final_reason=f"Reached target URL matching {until_url!r}",
+                        cache_hits=cache_hits,
+                        healed_steps=healed_steps,
+                    )
+
             step_start = time.perf_counter()
             from_cache = False
             healed = False
@@ -923,46 +1043,91 @@ class AIDriver:
             pre_outcome: ActionOutcome | None = None
             step_token_usage: TokenUsage | None = None
             queued_action: AgentAction | None = None
+            refreshed_snapshot: PageSnapshot | None = None
 
             if pending_batch:
                 if cache_mode in (CacheMode.RECORD, CacheMode.HEAL):
-                    snapshot = self.driver.snapshot()
+                    snapshot = self._take_snapshot()
+                    refreshed_snapshot = snapshot
                     url_before = snapshot.url
                 else:
                     snapshot = (
-                        batch_snapshot if batch_snapshot is not None else self.driver.snapshot()
+                        batch_snapshot if batch_snapshot is not None else self._take_snapshot()
                     )
                     url_before = self.driver.current_url() or batch_url_before
 
                 if url_before != batch_url_before:
                     pending_batch.clear()
                 else:
-                    queued_action = pending_batch.popleft()
-                    action = queued_action
-                    cache_key = (
-                        cache_store.compute_key(
-                            goal=goal,
-                            url=url_before,
-                            step_index=step_index,
-                            marks=snapshot.marks,
+                    candidate = pending_batch[0]
+                    mark_valid = True
+                    if (
+                        refreshed_snapshot is not None
+                        and candidate.mark_id is not None
+                        and batch_snapshot is not None
+                    ):
+                        orig_mark = next(
+                            (m for m in batch_snapshot.marks if m.mark_id == candidate.mark_id),
+                            None,
                         )
-                        if cache_store is not None and cache_mode != CacheMode.OFF
-                        else None
-                    )
-                    healed = batch_healed
-                    if healed:
-                        healed_steps += 1
-                    should_cache = (
-                        cache_mode in (CacheMode.RECORD, CacheMode.HEAL)
-                        and cache_store is not None
-                        and cache_key is not None
-                        and action.action != ActionType.FAIL
-                    )
-                    step_token_usage = None
+                        cur_mark = next(
+                            (m for m in refreshed_snapshot.marks if m.mark_id == candidate.mark_id),
+                            None,
+                        )
+                        if (
+                            orig_mark is None
+                            or cur_mark is None
+                            or (cur_mark.tag, cur_mark.selector)
+                            != (orig_mark.tag, orig_mark.selector)
+                        ):
+                            mark_valid = False
+
+                    if not mark_valid:
+                        pending_batch.clear()
+                    else:
+                        queued_action = pending_batch.popleft()
+                        action = queued_action
+                        cache_key = (
+                            cache_store.compute_key(
+                                goal=goal,
+                                url=url_before,
+                                step_index=step_index,
+                                marks=snapshot.marks,
+                            )
+                            if cache_store is not None and cache_mode != CacheMode.OFF
+                            else None
+                        )
+                        healed = batch_healed
+                        if healed:
+                            healed_steps += 1
+                        should_cache = (
+                            cache_mode in (CacheMode.RECORD, CacheMode.HEAL)
+                            and cache_store is not None
+                            and cache_key is not None
+                            and action.action != ActionType.FAIL
+                        )
+                        step_token_usage = None
 
             if queued_action is None:
-                snapshot = self.driver.snapshot()
+                if refreshed_snapshot is not None:
+                    snapshot = refreshed_snapshot
+                elif turbo_replay_active:
+                    snapshot = self._take_snapshot(include_screenshot=False, annotate_som=False)
+                else:
+                    snapshot = self._take_snapshot()
                 url_before = snapshot.url
+
+                if until_url is not None and url_before and _url_matches(url_before, until_url):
+                    pending_batch.clear()
+                    return self._notify_goal_end(
+                        goal=goal,
+                        completed=True,
+                        steps=steps,
+                        goal_start=goal_start,
+                        final_reason=f"Reached target URL matching {until_url!r}",
+                        cache_hits=cache_hits,
+                        healed_steps=healed_steps,
+                    )
 
                 cache_key = (
                     cache_store.compute_key(
@@ -976,19 +1141,54 @@ class AIDriver:
                 )
 
                 step_context = effective_context
+                step_history: list[StepRecord] = list(steps)
                 if len(steps) >= 2:
-                    s1, s2 = steps[-2], steps[-1]
-                    if (
-                        s1.url_before == url_before
-                        and s2.url_before == url_before
-                        and (not s1.url_after or s1.url_after == s1.url_before)
-                        and (not s2.url_after or s2.url_after == s2.url_before)
-                        and _step_repeat_signature(s1) == _step_repeat_signature(s2)
-                    ):
+                    last_step = steps[-1]
+                    last_sig = _step_repeat_signature(last_step)
+                    repeat_count = 0
+                    for prev_step in reversed(steps):
+                        if (
+                            prev_step.url_before == url_before
+                            and (
+                                not prev_step.url_after
+                                or prev_step.url_after == prev_step.url_before
+                            )
+                            and _step_repeat_signature(prev_step) == last_sig
+                        ):
+                            repeat_count += 1
+                        else:
+                            break
+                    if repeat_count >= 3:
+                        loop_warning = (
+                            f"CRITICAL LOOP WARNING ({repeat_count} repeats): The last "
+                            f"{repeat_count} consecutive steps repeated the identical action "
+                            f"({last_step.action.action.value}, mark_id={last_step.action.mark_id}, "
+                            f"text={last_step.action.text!r}) on {url_before!r} without changing "
+                            "the URL. CORRECTIVE STRATEGY REQUIRED: DO NOT repeat this action or "
+                            f"target mark_id={last_step.action.mark_id} again. Choose a different "
+                            "element/mark_id, scroll to reveal hidden controls, use "
+                            "action='select' for <select> dropdowns, or return action='done' if "
+                            "the goal is already satisfied."
+                        )
+                        step_context = (
+                            f"{step_context}\n\n{loop_warning}" if step_context else loop_warning
+                        )
+                        last_reason = last_step.action.reason or ""
+                        hint_suffix = (
+                            f" [LOOP DETECTED x{repeat_count}: DO NOT repeat "
+                            f"{last_step.action.action.value} on "
+                            f"mark_id={last_step.action.mark_id}; try a different control/"
+                            "strategy or return done]"
+                        )
+                        annotated_action = last_step.action.model_copy(
+                            update={"reason": f"{last_reason}{hint_suffix}".strip()}
+                        )
+                        step_history[-1] = last_step.model_copy(update={"action": annotated_action})
+                    elif repeat_count == 2:
                         loop_warning = (
                             f"LOOP WARNING: The last 2 consecutive steps repeated the identical action "
-                            f"({s2.action.action.value}, mark_id={s2.action.mark_id}, "
-                            f"text={s2.action.text!r}) on {url_before!r} without changing the URL. "
+                            f"({last_step.action.action.value}, mark_id={last_step.action.mark_id}, "
+                            f"text={last_step.action.text!r}) on {url_before!r} without changing the URL. "
                             "Switch strategy immediately (e.g., use action='select' with mark_id and "
                             "an option label/value on <select> elements instead of 'click', or return "
                             "action='done' if the goal is already complete)."
@@ -998,7 +1198,7 @@ class AIDriver:
                         )
 
                 can_batch = (
-                    self.config.enable_batching
+                    self.config.batching_enabled
                     and cache_mode != CacheMode.REPLAY
                     and callable(getattr(self.provider, "decide_actions", None))
                 )
@@ -1010,7 +1210,55 @@ class AIDriver:
                     if cache_store is None or cache_key is None:
                         raise ReplayCacheError("Replay cache store is not configured")
                     cached_action = cache_store.get_action(self._test_name, cache_key)
+                    if (
+                        cached_action is None
+                        and turbo_replay_active
+                        and step_index > 1
+                        and cache_store.path_for(self._test_name).exists()
+                    ):
+                        # Turbo replay skips post-action screenshots and step_delay_ms, so
+                        # fast SPA transitions may briefly expose stale DOM marks on a new URL.
+                        # Poll briefly for DOM stabilization before treating it as a cache miss.
+                        for delay_s in (0.05, 0.10, 0.15, 0.25, 0.35):
+                            remaining_s = effective_timeout_s - (time.perf_counter() - goal_start)
+                            if remaining_s <= 0:
+                                break
+                            time.sleep(min(delay_s, remaining_s))
+                            retry_snapshot = self._take_snapshot(
+                                include_screenshot=False,
+                                annotate_som=False,
+                            )
+                            retry_url = retry_snapshot.url
+                            if (
+                                until_url is not None
+                                and retry_url
+                                and _url_matches(retry_url, until_url)
+                            ):
+                                pending_batch.clear()
+                                return self._notify_goal_end(
+                                    goal=goal,
+                                    completed=True,
+                                    steps=steps,
+                                    goal_start=goal_start,
+                                    final_reason=f"Reached target URL matching {until_url!r}",
+                                    cache_hits=cache_hits,
+                                    healed_steps=healed_steps,
+                                )
+                            retry_key = cache_store.compute_key(
+                                goal=goal,
+                                url=retry_url,
+                                step_index=step_index,
+                                marks=retry_snapshot.marks,
+                            )
+                            cached_action = cache_store.get_action(self._test_name, retry_key)
+                            if cached_action is not None:
+                                snapshot = retry_snapshot
+                                url_before = retry_url
+                                cache_key = retry_key
+                                break
                     if cached_action is None:
+                        if turbo_replay_active and self.config.include_screenshots:
+                            self._take_snapshot(include_screenshot=True, annotate_som=False)
                         self._notify_goal_end(
                             goal=goal,
                             completed=False,
@@ -1068,27 +1316,37 @@ class AIDriver:
                         batched, batch_usage = self._decide_actions_with_retry(
                             goal=goal,
                             snapshot=snapshot,
-                            history=tuple(steps),
+                            history=tuple(step_history),
                             context=step_context,
                             max_actions=self.config.max_batch_size,
                         )
                         if batched:
                             chosen_action = batched[0]
                             step_token_usage = batch_usage
-                            if len(batched) > 1 and chosen_action.action not in (
-                                ActionType.DONE,
-                                ActionType.FAIL,
+                            if (
+                                len(batched) > 1
+                                and chosen_action.action in _BATCHABLE_ACTIONS
+                                and chosen_action.action
+                                not in (ActionType.DONE, ActionType.FAIL, ActionType.SELECT)
                             ):
-                                pending_batch = deque(batched[1:])
-                                batch_snapshot = snapshot
-                                batch_url_before = url_before
-                                batch_healed = is_heal_llm
+                                safe_tail: list[AgentAction] = []
+                                for next_act in batched[1:]:
+                                    if next_act.action not in _BATCHABLE_ACTIONS:
+                                        break
+                                    safe_tail.append(next_act)
+                                    if next_act.action == ActionType.DONE:
+                                        break
+                                if safe_tail:
+                                    pending_batch = deque(safe_tail)
+                                    batch_snapshot = snapshot
+                                    batch_url_before = url_before
+                                    batch_healed = is_heal_llm
 
                     if chosen_action is None:
                         chosen_action, single_usage = self._decide_action_with_retry(
                             goal=goal,
                             snapshot=snapshot,
-                            history=tuple(steps),
+                            history=tuple(step_history),
                             context=step_context,
                         )
                         step_token_usage = single_usage
@@ -1118,9 +1376,12 @@ class AIDriver:
                     url_after=url_after,
                     duration_ms=step_duration_ms,
                 )
-                raw_b64, annotated_b64, clean_outcome = _prepare_step_screenshots(
-                    snapshot, None, outcome, self.config
-                )
+                if turbo_replay_active and from_cache:
+                    raw_b64, annotated_b64, clean_outcome = None, None, outcome
+                else:
+                    raw_b64, annotated_b64, clean_outcome = _prepare_step_screenshots(
+                        snapshot, None, outcome, self.config
+                    )
                 step = StepRecord(
                     step_index=step_index,
                     goal=goal,
@@ -1207,10 +1468,16 @@ class AIDriver:
                 )
                 raise GoalTimeoutError(goal, effective_timeout_s)
 
+            capture_action_shot = False if (turbo_replay_active and from_cache) else None
             outcome = (
                 pre_outcome
                 if pre_outcome is not None
-                else self._execute_with_guardrails(action, snapshot, url_before)
+                else self._execute_with_guardrails(
+                    action,
+                    snapshot,
+                    url_before,
+                    capture_screenshot=capture_action_shot,
+                )
             )
             if (
                 outcome.success
@@ -1221,11 +1488,36 @@ class AIDriver:
                 cache_store.put_action(self._test_name, cache_key, action)
             step_duration_ms = (time.perf_counter() - step_start) * 1000.0
             url_after = outcome.url_after or self.driver.current_url() or url_before
-            if not outcome.success or url_after != url_before:
+            if (
+                not outcome.success
+                or url_after != url_before
+                or action.action == ActionType.SELECT
+            ):
                 pending_batch.clear()
-            raw_b64, annotated_b64, clean_outcome = _prepare_step_screenshots(
-                snapshot, action, outcome, self.config
-            )
+
+            if turbo_replay_active and from_cache:
+                if outcome.success:
+                    raw_b64 = None
+                    annotated_b64 = None
+                    clean_outcome = (
+                        outcome.model_copy(update={"screenshot_b64": None})
+                        if outcome.screenshot_b64 is not None
+                        else outcome
+                    )
+                else:
+                    failure_snapshot = snapshot
+                    if self.config.include_screenshots:
+                        failure_snapshot = self._take_snapshot(
+                            include_screenshot=True,
+                            annotate_som=False,
+                        )
+                    raw_b64, annotated_b64, clean_outcome = _prepare_step_screenshots(
+                        failure_snapshot, action, outcome, self.config
+                    )
+            else:
+                raw_b64, annotated_b64, clean_outcome = _prepare_step_screenshots(
+                    snapshot, action, outcome, self.config
+                )
 
             step = StepRecord(
                 step_index=step_index,
@@ -1245,7 +1537,32 @@ class AIDriver:
             for hook in self._hooks:
                 hook.on_step_complete(step)
 
-            if self.config.step_delay_ms > 0 and step_index < effective_max_steps:
+            if until_url is not None and outcome.success and _url_matches(url_after, until_url):
+                pending_batch.clear()
+                self._wait_for_browser_paint()
+                return self._notify_goal_end(
+                    goal=goal,
+                    completed=True,
+                    steps=steps,
+                    goal_start=goal_start,
+                    final_reason=f"Reached target URL matching {until_url!r}",
+                    cache_hits=cache_hits,
+                    healed_steps=healed_steps,
+                )
+
+            if (
+                turbo_replay_active
+                and from_cache
+                and outcome.success
+                and url_after != url_before
+            ):
+                self._wait_for_browser_paint()
+
+            if (
+                self.config.step_delay_ms > 0
+                and step_index < effective_max_steps
+                and not (turbo_replay_active and from_cache and outcome.success)
+            ):
                 remaining_s = effective_timeout_s - (time.perf_counter() - goal_start)
                 if remaining_s > 0:
                     time.sleep(min(self.config.step_delay_ms / 1000.0, remaining_s))
@@ -1298,7 +1615,22 @@ class AIDriver:
     ) -> T:
         """Extract typed data from the current page and validate strictly via Pydantic v2."""
         start = time.perf_counter()
-        snapshot = self.driver.snapshot()
+        cache_mode = self.config.cache_mode
+        cache_store = self._cache_store
+        cache_enabled = (
+            cache_store is not None
+            and self.config.cache_extractions
+            and cache_mode != CacheMode.OFF
+        )
+        turbo_read = (
+            cache_enabled
+            and self.config.turbo_replay
+            and cache_mode in (CacheMode.REPLAY, CacheMode.HEAL)
+        )
+        if turbo_read:
+            snapshot = self._take_snapshot(include_screenshot=False, annotate_som=False)
+        else:
+            snapshot = self._take_snapshot()
         adapter: TypeAdapter[T] = TypeAdapter(schema)
         schema_name = _schema_display_name(schema)
 
@@ -1316,13 +1648,6 @@ class AIDriver:
         else:
             wire_schema = inner_schema
 
-        cache_mode = self.config.cache_mode
-        cache_store = self._cache_store
-        cache_enabled = (
-            cache_store is not None
-            and self.config.cache_extractions
-            and cache_mode != CacheMode.OFF
-        )
         ext_key = (
             cache_store.compute_extraction_key(
                 prompt=prompt,
@@ -1461,6 +1786,14 @@ class AIDriver:
                 for hook in self._hooks:
                     hook.on_extraction(record)
                 return validated_cached
+
+        if (
+            turbo_read
+            and include_screenshot
+            and self.config.include_screenshots
+            and snapshot.screenshot_b64 is None
+        ):
+            snapshot = self._take_snapshot(include_screenshot=True)
 
         raw_output, extract_token_usage = self._extract_with_retry(
             prompt=prompt,

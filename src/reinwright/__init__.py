@@ -115,6 +115,10 @@ if TYPE_CHECKING:
     from reinwright.core.visual import compare_screenshots
     from reinwright.harness.assertions import AssertionHarness
     from reinwright.harness.evaluator import ZeroTrustEvaluator
+    from reinwright.harness.playwright_bridge import (
+        PlaywrightZeroTrustBridge,
+        attach_playwright_page,
+    )
     from reinwright.perf.load_runner import LoadRunner
     from reinwright.perf.sla import SLAGate, compare_perf_baselines
     from reinwright.reporter.html_report import (
@@ -131,7 +135,7 @@ if TYPE_CHECKING:
         save_evidence,
     )
 
-__version__ = "1.0.1"
+__version__ = "1.2.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AIDriver": ("reinwright.core.agent", "AIDriver"),
@@ -155,6 +159,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "compare_perf_baselines": ("reinwright.perf.sla", "compare_perf_baselines"),
     "AssertionHarness": ("reinwright.harness.assertions", "AssertionHarness"),
     "ZeroTrustEvaluator": ("reinwright.harness.evaluator", "ZeroTrustEvaluator"),
+    "PlaywrightZeroTrustBridge": (
+        "reinwright.harness.playwright_bridge",
+        "PlaywrightZeroTrustBridge",
+    ),
+    "attach_playwright_page": (
+        "reinwright.harness.playwright_bridge",
+        "attach_playwright_page",
+    ),
     "HTMLReportSink": ("reinwright.reporter.html_report", "HTMLReportSink"),
     "generate_html_report": ("reinwright.reporter.html_report", "generate_html_report"),
     "render_html_report": ("reinwright.reporter.html_report", "render_html_report"),
@@ -261,6 +273,8 @@ __all__ = [
     "compare_perf_baselines",
     "AssertionHarness",
     "ZeroTrustEvaluator",
+    "PlaywrightZeroTrustBridge",
+    "attach_playwright_page",
     "HTMLReportSink",
     "generate_html_report",
     "render_html_report",

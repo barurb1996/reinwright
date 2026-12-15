@@ -11,7 +11,7 @@ import re
 import struct
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from reinwright.reporter.svg_charts import (
     render_network_waterfall_svg,
@@ -41,6 +41,12 @@ _SENSITIVE_FIELD_RE = re.compile(
     re.IGNORECASE,
 )
 _REGEX_ONLY_TOKENS = (".*", ".+", "\\", "^", "$", "(", ")", "{", "}", "|", "+")
+_DEFAULT_MIN_COMPRESS_BYTES = 16_384
+_DEFAULT_JPEG_QUALITY = 72
+_DEFAULT_MAX_WIDTH = 960
+
+ScreenshotMode = Literal["all", "on-failure", "none", "off", "external"]
+CompressMode = bool | Literal["auto"]
 
 
 def esc(value: Any) -> str:
@@ -209,24 +215,163 @@ def _image_dimensions(
     return default
 
 
+def _compress_image_b64_to_jpeg(
+    b64_data: str,
+    *,
+    quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
+    min_bytes: int = 0,
+) -> str:
+    """Compress a base64-encoded PNG image to JPEG, falling back to original PNG.
+
+    - Returns ``b64_data`` unchanged if already JPEG (``/9j/``) or WebP (``UklGR``).
+    - If ``min_bytes > 0`` and decoded size is ``< min_bytes`` with width ``<= max_width``,
+      returns ``b64_data`` unchanged so tiny synthetic PNG fixtures stay untouched.
+    - Imports Pillow lazily so missing Pillow gracefully falls back to the original PNG.
+    """
+    if not b64_data:
+        return b64_data
+    stripped = b64_data.lstrip()
+    if stripped.startswith(("/9j/", "UklGR")):
+        return b64_data
+
+    try:
+        raw = base64.b64decode(stripped, validate=False)
+    except Exception:
+        return b64_data
+    if not raw:
+        return b64_data
+
+    if min_bytes > 0 and len(raw) < min_bytes:
+        w, _ = _png_dimensions(stripped, default=(0, 0))
+        if w > 0 and (max_width <= 0 or w <= max_width):
+            return b64_data
+
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as img:
+            if (
+                min_bytes > 0
+                and len(raw) < min_bytes
+                and (max_width <= 0 or img.width <= max_width)
+            ):
+                return b64_data
+
+            work = img
+            if max_width > 0 and work.width > max_width:
+                scale = max_width / float(work.width)
+                new_h = max(1, round(work.height * scale))
+                resampling = getattr(Image, "Resampling", Image).LANCZOS
+                work = work.resize((max_width, new_h), resampling)
+
+            if work.mode in ("RGBA", "LA") or (work.mode == "P" and "transparency" in work.info):
+                rgba = work.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgb_img = bg
+            elif work.mode != "RGB":
+                rgb_img = work.convert("RGB")
+            else:
+                rgb_img = work
+
+            buf = io.BytesIO()
+            clamped_quality = max(1, min(100, int(quality)))
+            rgb_img.save(buf, format="JPEG", quality=clamped_quality, optimize=True)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return b64_data
+
+
+def _maybe_compress_b64(
+    b64_data: str | None,
+    *,
+    compress_screenshots: CompressMode = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
+    min_bytes: int = _DEFAULT_MIN_COMPRESS_BYTES,
+) -> str | None:
+    if not b64_data or compress_screenshots is False:
+        return b64_data
+    effective_min = 0 if compress_screenshots is True else min_bytes
+    return _compress_image_b64_to_jpeg(
+        b64_data,
+        quality=jpeg_quality,
+        max_width=max_width,
+        min_bytes=effective_min,
+    )
+
+
+def _strip_step_screenshots(ev: TestEvidence) -> TestEvidence:
+    if not ev.steps:
+        return ev
+    has_any = any(
+        s.screenshot_b64 is not None
+        or s.annotated_screenshot_b64 is not None
+        or s.outcome.screenshot_b64 is not None
+        for s in ev.steps
+    )
+    if not has_any:
+        return ev
+    stripped_steps = [
+        step.model_copy(
+            update={
+                "screenshot_b64": None,
+                "annotated_screenshot_b64": None,
+                "outcome": step.outcome.model_copy(update={"screenshot_b64": None}),
+            }
+        )
+        for step in ev.steps
+    ]
+    return ev.model_copy(update={"steps": stripped_steps})
+
+
+def _apply_screenshot_mode(
+    ev: TestEvidence,
+    screenshot_mode: ScreenshotMode,
+) -> TestEvidence:
+    if screenshot_mode in ("none", "off"):
+        return _strip_step_screenshots(ev)
+    if (
+        screenshot_mode == "on-failure"
+        and ev.status == TestStatus.PASSED
+        and not _is_zero_trust_violation(ev)
+    ):
+        return _strip_step_screenshots(ev)
+    return ev
+
+
 def _resolve_image_src(
     b64_data: str,
     filename_stem: str,
     assets_dir: Path | None,
+    *,
+    compress_screenshots: CompressMode = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
 ) -> str:
     """Return either a relative `assets/<file>` path or an inline `data:` URI."""
-    mime = _detect_image_mime(b64_data)
+    processed = (
+        _maybe_compress_b64(
+            b64_data,
+            compress_screenshots=compress_screenshots,
+            jpeg_quality=jpeg_quality,
+            max_width=max_width,
+        )
+        or b64_data
+    )
+    mime = _detect_image_mime(processed)
     if assets_dir is not None:
         ext = _mime_extension(mime)
         filename = f"{filename_stem}.{ext}"
         try:
-            raw = base64.b64decode(b64_data, validate=False)
+            raw = base64.b64decode(processed, validate=False)
             assets_dir.mkdir(parents=True, exist_ok=True)
             (assets_dir / filename).write_bytes(raw)
             return f"{assets_dir.name}/{filename}"
         except Exception:
             pass
-    return f"data:{mime};base64,{b64_data}"
+    return f"data:{mime};base64,{processed}"
 
 
 def _matches_pattern(text: str, pattern: str) -> bool:
@@ -425,6 +570,8 @@ def _aggregate_token_usage(ev: TestEvidence) -> TokenUsage:
     completion = 0
     total = 0
     cost = 0.0
+    cache_creation = 0
+    cache_read = 0
     model = str(ev.metadata.get("model") or "")
     provider = str(ev.metadata.get("provider") or "")
     for item in (*ev.steps, *ev.extractions):
@@ -435,6 +582,8 @@ def _aggregate_token_usage(ev: TestEvidence) -> TokenUsage:
         completion += tu.completion_tokens
         total += tu.total_tokens or (tu.prompt_tokens + tu.completion_tokens)
         cost += tu.cost_usd
+        cache_creation += tu.cache_creation_tokens
+        cache_read += tu.cache_read_tokens
         if tu.model and not model:
             model = tu.model
         if tu.provider and not provider:
@@ -446,6 +595,8 @@ def _aggregate_token_usage(ev: TestEvidence) -> TokenUsage:
         cost_usd=cost,
         model=model,
         provider=provider,
+        cache_creation_tokens=cache_creation,
+        cache_read_tokens=cache_read,
     )
 
 
@@ -812,6 +963,9 @@ def _render_step_card(
     test_idx: int,
     *,
     assets_dir: Path | None = None,
+    compress_screenshots: CompressMode = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
 ) -> str:
     action_type = (
         step.action.action.value
@@ -959,7 +1113,19 @@ def _render_step_card(
         view_srcs: list[tuple[str, str]] = []
         for v_idx, (v_label, v_b64) in enumerate(views):
             stem = f"test_{test_idx}_step_{step.step_index}_{v_idx}_{v_label.lower()}"
-            view_srcs.append((v_label, _resolve_image_src(v_b64, stem, assets_dir)))
+            view_srcs.append(
+                (
+                    v_label,
+                    _resolve_image_src(
+                        v_b64,
+                        stem,
+                        assets_dir,
+                        compress_screenshots=compress_screenshots,
+                        jpeg_quality=jpeg_quality,
+                        max_width=max_width,
+                    ),
+                )
+            )
         primary_src = view_srcs[0][1]
 
         switcher_html = ""
@@ -1026,12 +1192,23 @@ def _render_timeline_section(
     test_idx: int,
     *,
     assets_dir: Path | None = None,
+    compress_screenshots: CompressMode = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
 ) -> str:
     if not ev.steps:
         body = '<p class="empty-state">No AI driving steps recorded.</p>'
     else:
         cards = [
-            _render_step_card(step, ev.metadata, test_idx, assets_dir=assets_dir)
+            _render_step_card(
+                step,
+                ev.metadata,
+                test_idx,
+                assets_dir=assets_dir,
+                compress_screenshots=compress_screenshots,
+                jpeg_quality=jpeg_quality,
+                max_width=max_width,
+            )
             for step in ev.steps
         ]
         body = f'<div class="timeline">{"".join(cards)}</div>'
@@ -1473,6 +1650,9 @@ def _render_visual_diff_section(
     *,
     test_idx: int = 1,
     assets_dir: Path | None = None,
+    compress_screenshots: CompressMode = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
 ) -> str:
     diffs = _collect_visual_diffs(ev)
     if not diffs:
@@ -1495,7 +1675,14 @@ def _render_visual_diff_section(
         img_b64 = _sanitize_b64(diff.diff_image_b64)
         img_html = ""
         if img_b64:
-            img_src = _resolve_image_src(img_b64, f"test_{test_idx}_diff_{diff_idx}", assets_dir)
+            img_src = _resolve_image_src(
+                img_b64,
+                f"test_{test_idx}_diff_{diff_idx}",
+                assets_dir,
+                compress_screenshots=compress_screenshots,
+                jpeg_quality=jpeg_quality,
+                max_width=max_width,
+            )
             img_html = (
                 f'<div class="shot-stage" data-zoom-caption="{esc(diff.name)}" title="Click to zoom">'
                 f'<img class="step-shot" src="{esc(img_src)}" '
@@ -1608,6 +1795,9 @@ def _render_test_card(
     total_tests: int,
     *,
     assets_dir: Path | None = None,
+    compress_screenshots: CompressMode = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
 ) -> str:
     zt_violation = _is_zero_trust_violation(ev)
     if ev.status == TestStatus.PASSED and not zt_violation:
@@ -1678,13 +1868,27 @@ def _render_test_card(
 
     oracle_html = _render_oracle_section(ev)
     runtime_err_html = _render_runtime_errors_section(ev)
-    timeline_html = _render_timeline_section(ev, test_idx, assets_dir=assets_dir)
+    timeline_html = _render_timeline_section(
+        ev,
+        test_idx,
+        assets_dir=assets_dir,
+        compress_screenshots=compress_screenshots,
+        jpeg_quality=jpeg_quality,
+        max_width=max_width,
+    )
     extractions_html = _render_extractions_section(ev)
     network_html = _render_network_section(ev)
     contracts_html = _render_contracts_section(ev)
     perf_html = _render_performance_section(ev)
     a11y_sec_html = _render_a11y_security_section(ev)
-    visual_html = _render_visual_diff_section(ev, test_idx=test_idx, assets_dir=assets_dir)
+    visual_html = _render_visual_diff_section(
+        ev,
+        test_idx=test_idx,
+        assets_dir=assets_dir,
+        compress_screenshots=compress_screenshots,
+        jpeg_quality=jpeg_quality,
+        max_width=max_width,
+    )
     llm_cost_html = _render_llm_cost_section(ev)
 
     contracts_count = len(_collect_contracts(ev)) + len(ev.cdc_contracts)

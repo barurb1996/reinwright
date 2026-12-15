@@ -138,12 +138,20 @@ def _is_ignored(text: str, ignore_patterns: Sequence[str]) -> bool:
     return any(matches_pattern(text, pat) for pat in ignore_patterns)
 
 
+_ABORTED_FAILURE_MARKERS = (
+    "err_aborted",
+    "ns_binding_aborted",
+    "cancelled",
+)
+
+
 def _is_ignored_failed_request(rec: NetworkRecord, invariants: InvariantConfig) -> bool:
     failure_text = rec.failure_text or ""
+    failure_lower = failure_text.lower()
     if (
         invariants.ignore_aborted_requests
         and rec.source != "mock"
-        and "err_aborted" in failure_text.lower()
+        and any(marker in failure_lower for marker in _ABORTED_FAILURE_MARKERS)
     ):
         return True
     return bool(

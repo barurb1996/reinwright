@@ -49,6 +49,12 @@ coverage.xml
 .reinwright-report/
 reinwright-report.html
 reinwright-evidence.json
+benchmarks/reports/
+benchmarks/results/ai_stuff_artifacts/
+benchmarks/results/playwright_artifacts/
+benchmarks/**/.reinwright-cache/
+benchmarks/**/.heal-caches/
+benchmarks/**/.pytest_cache/
 
 # Playwright artifacts & traces
 test-results/

@@ -14,7 +14,7 @@ import inspect
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from reinwright.audits.a11y import run_a11y_audit
 from reinwright.audits.security import run_security_audit
@@ -38,6 +38,7 @@ from reinwright.harness.evaluator import (
     ZeroTrustEvaluator,
     _is_ignored,
 )
+from reinwright.harness.playwright_bridge import attach_playwright_page
 from reinwright.perf.journey_bridge import records_to_load_targets
 from reinwright.perf.load_runner import LoadRunner
 from reinwright.perf.web_vitals import collect_web_vitals as _collect_web_vitals
@@ -71,6 +72,9 @@ from reinwright.types import (
     utc_now,
 )
 
+if TYPE_CHECKING:
+    from reinwright.harness.playwright_bridge import PlaywrightZeroTrustBridge
+
 _UNSET: Any = object()
 
 
@@ -99,6 +103,8 @@ def _aggregate_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
     completion_tokens = sum(u.completion_tokens for u in usages)
     total_tokens = sum(u.total_tokens for u in usages)
     cost_usd = sum(u.cost_usd for u in usages)
+    cache_creation_tokens = sum(u.cache_creation_tokens for u in usages)
+    cache_read_tokens = sum(u.cache_read_tokens for u in usages)
     model = next((u.model for u in reversed(usages) if u.model), "")
     provider = next((u.provider for u in reversed(usages) if u.provider), "")
     all_cached = all(u.cached for u in usages)
@@ -110,6 +116,8 @@ def _aggregate_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
         model=model,
         provider=provider,
         cached=all_cached,
+        cache_creation_tokens=cache_creation_tokens,
+        cache_read_tokens=cache_read_tokens,
     )
 
 
@@ -131,9 +139,11 @@ class AssertionHarness:
     ) -> None:
         self._driver: BrowserDriver | None = None
         self._attached_driver_ids: set[int] = set()
+        self._playwright_bridge: PlaywrightZeroTrustBridge | None = None
         self.test_name = test_name
         self._started_at = utc_now()
         self._invariants = (invariants or InvariantConfig()).model_copy(deep=True)
+        self._invariants_customized = invariants is not None
         self._update_visual_baselines = update_visual_baselines
         self._ignore_http_urls: list[str] = []
         self._ignore_console_patterns: list[str] = []
@@ -192,6 +202,41 @@ class AssertionHarness:
         if accepts_ws:
             observer_kwargs["on_ws_message"] = self.record_ws_message
         attach_fn(**observer_kwargs)
+
+    def attach(self, page: Any, **invariant_overrides: Any) -> AssertionHarness:
+        """Attach an existing Playwright `Page` (or `BrowserDriver`) for Zero-Trust checks.
+
+        Enables drop-in 1-line usage on existing Playwright tests with 0 LLM calls
+        and `$0.00` token cost::
+
+            harness.attach(page).invariants(no_5xx=True, no_page_errors=True)
+
+        If *page* already implements :class:`BrowserDriver` (exposes both
+        ``attach_observer`` and ``execute_action``), delegates to
+        :meth:`attach_driver`. Otherwise wraps *page* via
+        :func:`attach_playwright_page` without taking ownership of the browser
+        or page lifecycle.
+        """
+        if callable(getattr(page, "attach_observer", None)) and callable(
+            getattr(page, "execute_action", None)
+        ):
+            self.attach_driver(page)
+            if invariant_overrides:
+                self.invariants(**invariant_overrides)
+            return self
+
+        bridge = attach_playwright_page(
+            page,
+            self,
+            invariants=invariant_overrides or None,
+        )
+        self._playwright_bridge = bridge
+        return self
+
+    @property
+    def playwright_bridge(self) -> PlaywrightZeroTrustBridge | None:
+        """Return the active :class:`PlaywrightZeroTrustBridge`, if attached via :meth:`attach`."""
+        return self._playwright_bridge
 
     # ------------------------------------------------------------------
     # Fluent configuration
@@ -290,11 +335,14 @@ class AssertionHarness:
 
         if updates:
             self._invariants = self._invariants.model_copy(update=updates)
+            self._invariants_customized = True
 
         if ignore_http_urls is not None:
             self._ignore_http_urls = list(ignore_http_urls)
+            self._invariants_customized = True
         if ignore_console_patterns is not None:
             self._ignore_console_patterns = list(ignore_console_patterns)
+            self._invariants_customized = True
 
         return self
 

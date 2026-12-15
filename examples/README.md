@@ -1,6 +1,6 @@
 # Reinwright Examples
 
-These examples showcase Reinwright v1.0.0's **"AI Drives & Probes, Human Judges"** Zero-Trust architecture across all 6 platform pillars:
+These examples showcase Reinwright v1.2.0's **"AI Drives & Probes, Human Judges"** Zero-Trust architecture across all 6 platform pillars:
 
 - `ai.achieve(...)` drives the browser via Set-of-Mark vision + DOM grounding (zero CSS/XPath selectors).
 - `ai.read(..., schema)` extracts typed data validated strictly by Pydantic v2.
@@ -11,6 +11,8 @@ These examples showcase Reinwright v1.0.0's **"AI Drives & Probes, Human Judges"
 
 | File | Pillar Focus | What It Demonstrates |
 | :--- | :--- | :--- |
+| `dropin_playwright_zero_trust.py` | Drop-In Playwright (`$0.00`) | Add Zero-Trust invariants, Web Vitals, WCAG 2.1 A/AA, Security audits, and HTML/JUnit/SARIF reports to existing Playwright tests via `harness.attach(page)` or `zero_trust_page` with **0 LLM calls**. |
+| `ci/github-actions-reinwright.yml` | CI/CD & Self-Healing | Turnkey GitHub Actions workflow running `pytest -n auto --reinwright-cache=replay` on PRs, posting `reinwright summary --format markdown` PR comments, uploading SARIF 2.1.0, plus an optional `self-heal` job. |
 | `test_saucedemo.py` | UI Pro + Typed Sensing | Login, add to cart, checkout form, typed `CheckoutSummary` extraction + deterministic subtotal/tax/total math assertions. |
 | `test_the_internet.py` | UI + Zero-Trust Proof | Form auth, dynamic loading, and **Zero-Trust proof**: catching HTTP 500 and uncaught JS `pageerror` even when AI reports `completed=True`. |
 | `test_todomvc.py` | UI + State Persistence | Adding, completing, and filtering todos + deterministic `localStorage` JSON persistence verification. |
@@ -98,6 +100,9 @@ reinwright report .reinwright-report/evidence.json \
   --output .reinwright-report/report.html \
   --junit .reinwright-report/junit.xml \
   --sarif .reinwright-report/results.sarif
+
+# Format a PR-ready Markdown, text, or JSON summary (great for $GITHUB_STEP_SUMMARY)
+reinwright summary --evidence .reinwright-report/evidence.json --format markdown
 
 # Verify a recorded CDC contract or OpenAPI spec deterministically against a provider
 reinwright verify-contract web-to-orders.cdc.json --base-url https://api.example.com

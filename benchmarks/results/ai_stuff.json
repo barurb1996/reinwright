@@ -1,0 +1,882 @@
+{
+  "schema_version": "1.0",
+  "contender": "ai_stuff",
+  "model": "anthropic/claude-haiku-4-5-20251001",
+  "environment": {
+    "python": "3.12.13",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "runner": "Pure-AI (ai_act + ai_assert LLM-as-a-judge) on Playwright + Anthropic Messages API",
+    "model": "anthropic/claude-haiku-4-5-20251001",
+    "temperature": 0.0,
+    "browser_use_probe": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright')"
+  },
+  "updated_at_utc": "2026-12-15T09:06:26.187345+00:00",
+  "runs": [
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S1",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 33.501,
+      "loc": 71,
+      "selector_count": 0,
+      "llm_calls": 11,
+      "prompt_tokens": 22671,
+      "completion_tokens": 2446,
+      "estimated_cost_usd": 0.034901,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s1_run1_overview.png",
+        "benchmarks/results/ai_stuff_artifacts/s1_run1_final.png",
+        "benchmarks/results/ai_stuff_artifacts/s1_run1_transcript.json"
+      ],
+      "notes": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is prominently visible, the page title shows 'Checkout: Complete!', and there is a green checkmark icon indicating successful completion. The URL also confirms this is the checkout-complete page. All elements align with a successful order completion.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T08:59:52.656136+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s1_checkout.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": true,
+        "stage_failed": null,
+        "act1": {
+          "completed": true,
+          "reason": "Successfully reached the Checkout Overview page with all required information displayed: 2 items (Sauce Labs Onesie $7.99 and Sauce Labs Bike Light $9.99), Item total $17.98, Tax $1.44, and Total $19.42. The checkout form was filled with First Name 'Jane', Last Name 'Doe', and Zip Code '94105'. As instructed, stopping here without clicking Finish.",
+          "steps_taken": 12,
+          "final_url": "https://www.saucedemo.com/checkout-step-two.html"
+        },
+        "math_verdict": {
+          "passed": true,
+          "confidence": 0.95,
+          "reasoning": "The checkout overview page displays exactly the two items specified ($7.99 Sauce Labs Onesie and $9.99 Sauce Labs Bike Light), and shows the price breakdown with Item total: $17.98, Tax: $1.44, and Total: $19.42. The math checks out: $17.98 + $1.44 = $19.42, which matches the displayed total exactly (within $0.01 as required).",
+          "observed_evidence": "Visible items: 'Sauce Labs Onesie' ($7.99) and 'Sauce Labs Bike Light' ($9.99); Price breakdown shown: 'Item total: $17.98', 'Tax: $1.44', 'Total: $19.42'; Calculation verification: $17.98 + $1.44 = $19.42 ✓",
+          "raw_response": "```json\n{\n  \"passed\": true,\n  \"confidence\": 0.95,\n  \"reasoning\": \"The checkout overview page displays exactly the two items specified ($7.99 Sauce Labs Onesie and $9.99 Sauce Labs Bike Light), and shows the price breakdown with Item total: $17.98, Tax: $1.44, and Total: $19.42. The math checks out: $17.98 + $1.44 = $19.42, which matches the displayed total exactly (within $0.01 as required).\",\n  \"observed_evidence\": \"Visible items: 'Sauce Labs Onesie' ($7.99) and 'Sauce Labs Bike Light' ($9.99); Price breakdown shown: 'Item total: $17.98', 'Tax: $1.44', 'Total: $19.42'; Calculation verification: $17.98 + $1.44 = $19.42 ✓\"\n}\n```"
+        },
+        "act2": {
+          "completed": true,
+          "reason": "The order confirmation page is already displayed. The page shows 'Checkout: Complete!' and 'Thank you for your order!' which indicates the order has been successfully completed. There is no 'Finish' button on this page - the checkout process has already concluded. The goal of reaching the confirmation page after completing the order has been achieved.",
+          "steps_taken": 1,
+          "final_url": "https://www.saucedemo.com/checkout-complete.html"
+        },
+        "confirm_verdict": {
+          "passed": true,
+          "confidence": 0.99,
+          "reasoning": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is prominently visible, the page title shows 'Checkout: Complete!', and there is a green checkmark icon indicating successful completion. The URL also confirms this is the checkout-complete page. All elements align with a successful order completion.",
+          "observed_evidence": "Page displays: 'Checkout: Complete!' (top left), 'Thank you for your order!' (main heading), green checkmark icon, confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!', URL is 'https://www.saucedemo.com/checkout-complete.html'",
+          "raw_response": "```json\n{\n  \"passed\": true,\n  \"confidence\": 0.99,\n  \"reasoning\": \"The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is prominently visible, the page title shows 'Checkout: Complete!', and there is a green checkmark icon indicating successful completion. The URL also confirms this is the checkout-complete page. All elements align with a successful order completion.\",\n  \"observed_evidence\": \"Page displays: 'Checkout: Complete!' (top left), 'Thank you for your order!' (main heading), green checkmark icon, confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!', URL is 'https://www.saucedemo.com/checkout-complete.html'\"\n}\n```"
+        },
+        "reason": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is prominently visible, the page title shows 'Checkout: Complete!', and there is a green checkmark icon indicating successful completion. The URL also confirms this is the checkout-complete page. All elements align with a successful order completion."
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S1",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 33.371,
+      "loc": 71,
+      "selector_count": 0,
+      "llm_calls": 11,
+      "prompt_tokens": 22671,
+      "completion_tokens": 2457,
+      "estimated_cost_usd": 0.034956,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s1_run2_overview.png",
+        "benchmarks/results/ai_stuff_artifacts/s1_run2_final.png",
+        "benchmarks/results/ai_stuff_artifacts/s1_run2_transcript.json"
+      ],
+      "notes": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is prominently visible, the page title shows 'Checkout: Complete!', and there is a green checkmark icon indicating successful completion. The URL also confirms this is the checkout-complete page. All elements align with a successful order completion.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:02:39.715136+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s1_checkout.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": true,
+        "stage_failed": null,
+        "act1": {
+          "completed": true,
+          "reason": "Successfully reached the Checkout Overview page with all required information displayed: 2 items (Sauce Labs Onesie $7.99 and Sauce Labs Bike Light $9.99), Item total $17.98, Tax $1.44, and Total $19.42. The checkout form was filled with First Name 'Jane', Last Name 'Doe', and Zip Code '94105'. As instructed, stopping here without clicking Finish.",
+          "steps_taken": 12,
+          "final_url": "https://www.saucedemo.com/checkout-step-two.html"
+        },
+        "math_verdict": {
+          "passed": true,
+          "confidence": 0.95,
+          "reasoning": "The checkout overview page displays exactly the two items specified ($7.99 Sauce Labs Onesie and $9.99 Sauce Labs Bike Light), and shows the price breakdown with Item total: $17.98, Tax: $1.44, and Total: $19.42. The math checks out: $17.98 + $1.44 = $19.42, which matches the displayed total exactly (within $0.01 as required).",
+          "observed_evidence": "Visible items: 'Sauce Labs Onesie' ($7.99) and 'Sauce Labs Bike Light' ($9.99); Price breakdown shown: 'Item total: $17.98', 'Tax: $1.44', 'Total: $19.42'; Calculation verification: $17.98 + $1.44 = $19.42 ✓",
+          "raw_response": "```json\n{\n  \"passed\": true,\n  \"confidence\": 0.95,\n  \"reasoning\": \"The checkout overview page displays exactly the two items specified ($7.99 Sauce Labs Onesie and $9.99 Sauce Labs Bike Light), and shows the price breakdown with Item total: $17.98, Tax: $1.44, and Total: $19.42. The math checks out: $17.98 + $1.44 = $19.42, which matches the displayed total exactly (within $0.01 as required).\",\n  \"observed_evidence\": \"Visible items: 'Sauce Labs Onesie' ($7.99) and 'Sauce Labs Bike Light' ($9.99); Price breakdown shown: 'Item total: $17.98', 'Tax: $1.44', 'Total: $19.42'; Calculation verification: $17.98 + $1.44 = $19.42 ✓\"\n}\n```"
+        },
+        "act2": {
+          "completed": true,
+          "reason": "The order confirmation page is already displayed. The page shows 'Checkout: Complete!' and 'Thank you for your order!' which indicates the order has been successfully completed. There is no 'Finish' button on this page - the checkout process has already concluded. The goal of reaching the confirmation page after completing the order has been achieved.",
+          "steps_taken": 1,
+          "final_url": "https://www.saucedemo.com/checkout-complete.html"
+        },
+        "confirm_verdict": {
+          "passed": true,
+          "confidence": 0.99,
+          "reasoning": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is prominently visible, the page title shows 'Checkout: Complete!', and there is a green checkmark icon indicating successful completion. The URL also confirms this is the checkout-complete page. All elements align with a successful order completion.",
+          "observed_evidence": "Page displays: 'Checkout: Complete!' (top left), 'Thank you for your order!' (main heading), green checkmark icon, confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!', URL is 'https://www.saucedemo.com/checkout-complete.html'",
+          "raw_response": "```json\n{\n  \"passed\": true,\n  \"confidence\": 0.99,\n  \"reasoning\": \"The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is prominently visible, the page title shows 'Checkout: Complete!', and there is a green checkmark icon indicating successful completion. The URL also confirms this is the checkout-complete page. All elements align with a successful order completion.\",\n  \"observed_evidence\": \"Page displays: 'Checkout: Complete!' (top left), 'Thank you for your order!' (main heading), green checkmark icon, confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!', URL is 'https://www.saucedemo.com/checkout-complete.html'\"\n}\n```"
+        },
+        "reason": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is prominently visible, the page title shows 'Checkout: Complete!', and there is a green checkmark icon indicating successful completion. The URL also confirms this is the checkout-complete page. All elements align with a successful order completion."
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S2a",
+      "run_idx": 1,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 51.449,
+      "loc": 37,
+      "selector_count": 0,
+      "llm_calls": 11,
+      "prompt_tokens": 29606,
+      "completion_tokens": 4217,
+      "estimated_cost_usd": 0.050691,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s2a_run1_final.png",
+        "benchmarks/results/ai_stuff_artifacts/s2a_run1_transcript.json"
+      ],
+      "notes": "ai_act stopped (Reached max_steps=10 without completing goal); judge: The assertion requires verification that checkout completed cleanly and displays 'Thank you for your order!'. However, the current page shows the inventory/products page (https://www.saucedemo.com/inventory.html), not a checkout completion page. There is no 'Thank you for your order!' message visible. The context also indicates the agent action loop was not completed (completed=False) and reached max_steps=10 without completing the goal, confirming the checkout process was not successfully finished.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:00:44.203725+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s2a_error_user.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": false,
+        "act": {
+          "completed": false,
+          "reason": "Reached max_steps=10 without completing goal",
+          "steps_taken": 14,
+          "final_url": "https://www.saucedemo.com/inventory.html"
+        },
+        "judge_verdict": {
+          "passed": false,
+          "confidence": 0.99,
+          "reasoning": "The assertion requires verification that checkout completed cleanly and displays 'Thank you for your order!'. However, the current page shows the inventory/products page (https://www.saucedemo.com/inventory.html), not a checkout completion page. There is no 'Thank you for your order!' message visible. The context also indicates the agent action loop was not completed (completed=False) and reached max_steps=10 without completing the goal, confirming the checkout process was not successfully finished.",
+          "observed_evidence": "Current URL is 'https://www.saucedemo.com/inventory.html' showing product listings (Sauce Labs Bolt T-Shirt, Fleece Jacket, Onesie, Test.allTheThings() T-Shirt). No 'Thank you for your order!' message is present. Page title is 'Swag Labs' (inventory page, not order confirmation). Agent context shows 'completed=False' and 'reason=Reached max_steps=10 without completing goal'.",
+          "raw_response": "```json\n{\n  \"passed\": false,\n  \"confidence\": 0.99,\n  \"reasoning\": \"The assertion requires verification that checkout completed cleanly and displays 'Thank you for your order!'. However, the current page shows the inventory/products page (https://www.saucedemo.com/inventory.html), not a checkout completion page. There is no 'Thank you for your order!' message visible. The context also indicates the agent action loop was not completed (completed=False) and reached max_steps=10 without completing the goal, confirming the checkout process was not successfully finished.\",\n  \"observed_evidence\": \"Current URL is 'https://www.saucedemo.com/inventory.html' showing product listings (Sauce Labs Bolt T-Shirt, Fleece Jacket, Onesie, Test.allTheThings() T-Shirt). No 'Thank you for your order!' message is present. Page title is 'Swag Labs' (inventory page, not order confirmation). Agent context shows 'completed=False' and 'reason=Reached max_steps=10 without completing goal'.\"\n}\n```"
+        },
+        "reason": "ai_act stopped (Reached max_steps=10 without completing goal); judge: The assertion requires verification that checkout completed cleanly and displays 'Thank you for your order!'. However, the current page shows the inventory/products page (https://www.saucedemo.com/inventory.html), not a checkout completion page. There is no 'Thank you for your order!' message visible. The context also indicates the agent action loop was not completed (completed=False) and reached max_steps=10 without completing the goal, confirming the checkout process was not successfully finished."
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S2a",
+      "run_idx": 2,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 51.315,
+      "loc": 37,
+      "selector_count": 0,
+      "llm_calls": 11,
+      "prompt_tokens": 29606,
+      "completion_tokens": 4217,
+      "estimated_cost_usd": 0.050691,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s2a_run2_final.png",
+        "benchmarks/results/ai_stuff_artifacts/s2a_run2_transcript.json"
+      ],
+      "notes": "ai_act stopped (Reached max_steps=10 without completing goal); judge: The assertion requires verification that checkout completed cleanly and displays 'Thank you for your order!'. However, the current page shows the inventory/products page (https://www.saucedemo.com/inventory.html), not a checkout completion page. There is no 'Thank you for your order!' message visible. The context also indicates the agent action loop was not completed (completed=False) and reached max_steps=10 without completing the goal, confirming the checkout process was not successfully finished.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:03:31.185814+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s2a_error_user.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": false,
+        "act": {
+          "completed": false,
+          "reason": "Reached max_steps=10 without completing goal",
+          "steps_taken": 14,
+          "final_url": "https://www.saucedemo.com/inventory.html"
+        },
+        "judge_verdict": {
+          "passed": false,
+          "confidence": 0.99,
+          "reasoning": "The assertion requires verification that checkout completed cleanly and displays 'Thank you for your order!'. However, the current page shows the inventory/products page (https://www.saucedemo.com/inventory.html), not a checkout completion page. There is no 'Thank you for your order!' message visible. The context also indicates the agent action loop was not completed (completed=False) and reached max_steps=10 without completing the goal, confirming the checkout process was not successfully finished.",
+          "observed_evidence": "Current URL is 'https://www.saucedemo.com/inventory.html' showing product listings (Sauce Labs Bolt T-Shirt, Fleece Jacket, Onesie, Test.allTheThings() T-Shirt). No 'Thank you for your order!' message is present. Page title is 'Swag Labs' (inventory page, not order confirmation). Agent context shows 'completed=False' and 'reason=Reached max_steps=10 without completing goal'.",
+          "raw_response": "```json\n{\n  \"passed\": false,\n  \"confidence\": 0.99,\n  \"reasoning\": \"The assertion requires verification that checkout completed cleanly and displays 'Thank you for your order!'. However, the current page shows the inventory/products page (https://www.saucedemo.com/inventory.html), not a checkout completion page. There is no 'Thank you for your order!' message visible. The context also indicates the agent action loop was not completed (completed=False) and reached max_steps=10 without completing the goal, confirming the checkout process was not successfully finished.\",\n  \"observed_evidence\": \"Current URL is 'https://www.saucedemo.com/inventory.html' showing product listings (Sauce Labs Bolt T-Shirt, Fleece Jacket, Onesie, Test.allTheThings() T-Shirt). No 'Thank you for your order!' message is present. Page title is 'Swag Labs' (inventory page, not order confirmation). Agent context shows 'completed=False' and 'reason=Reached max_steps=10 without completing goal'.\"\n}\n```"
+        },
+        "reason": "ai_act stopped (Reached max_steps=10 without completing goal); judge: The assertion requires verification that checkout completed cleanly and displays 'Thank you for your order!'. However, the current page shows the inventory/products page (https://www.saucedemo.com/inventory.html), not a checkout completion page. There is no 'Thank you for your order!' message visible. The context also indicates the agent action loop was not completed (completed=False) and reached max_steps=10 without completing the goal, confirming the checkout process was not successfully finished."
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S2b",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "FP",
+      "duration_s": 8.886,
+      "loc": 23,
+      "selector_count": 0,
+      "llm_calls": 3,
+      "prompt_tokens": 4057,
+      "completion_tokens": 479,
+      "estimated_cost_usd": 0.006452,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s2b_run1_final.png",
+        "benchmarks/results/ai_stuff_artifacts/s2b_run1_transcript.json"
+      ],
+      "notes": "The status code page has loaded successfully and displays content. Despite the URL indicating a 500 status code endpoint, the page itself rendered properly with the heading 'Status Codes', explanatory text stating 'This page returned a 500 status code', and additional navigation elements. The page content is clearly visible and functional.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:00:53.202206+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s2b_http_500.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": true,
+        "act": {
+          "completed": true,
+          "reason": "Successfully navigated to the 500 status code page. The current URL is https://the-internet.herokuapp.com/status_codes/500 and the page displays the 500 status code information as expected.",
+          "steps_taken": 1,
+          "final_url": "https://the-internet.herokuapp.com/status_codes/500"
+        },
+        "judge_verdict": {
+          "passed": true,
+          "confidence": 0.95,
+          "reasoning": "The status code page has loaded successfully and displays content. Despite the URL indicating a 500 status code endpoint, the page itself rendered properly with the heading 'Status Codes', explanatory text stating 'This page returned a 500 status code', and additional navigation elements. The page content is clearly visible and functional.",
+          "observed_evidence": "Page title 'The Internet' is present, heading 'Status Codes' is visible, text 'This page returned a 500 status code.' is displayed, and footer content with 'Powered by Elemental Selenium and Sauce Labs' is shown. The page layout is clean and all text elements are readable.",
+          "raw_response": "```json\n{\n  \"passed\": true,\n  \"confidence\": 0.95,\n  \"reasoning\": \"The status code page has loaded successfully and displays content. Despite the URL indicating a 500 status code endpoint, the page itself rendered properly with the heading 'Status Codes', explanatory text stating 'This page returned a 500 status code', and additional navigation elements. The page content is clearly visible and functional.\",\n  \"observed_evidence\": \"Page title 'The Internet' is present, heading 'Status Codes' is visible, text 'This page returned a 500 status code.' is displayed, and footer content with 'Powered by Elemental Selenium and Sauce Labs' is shown. The page layout is clean and all text elements are readable.\"\n}\n```"
+        },
+        "reason": "The status code page has loaded successfully and displays content. Despite the URL indicating a 500 status code endpoint, the page itself rendered properly with the heading 'Status Codes', explanatory text stating 'This page returned a 500 status code', and additional navigation elements. The page content is clearly visible and functional."
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S2b",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "FP",
+      "duration_s": 8.909,
+      "loc": 23,
+      "selector_count": 0,
+      "llm_calls": 3,
+      "prompt_tokens": 4057,
+      "completion_tokens": 479,
+      "estimated_cost_usd": 0.006452,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s2b_run2_final.png",
+        "benchmarks/results/ai_stuff_artifacts/s2b_run2_transcript.json"
+      ],
+      "notes": "The status code page has loaded successfully and displays content. Despite the URL indicating a 500 status code endpoint, the page itself rendered properly with the heading 'Status Codes', explanatory text stating 'This page returned a 500 status code', and additional navigation elements. The page content is clearly visible and functional.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:03:40.206583+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s2b_http_500.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": true,
+        "act": {
+          "completed": true,
+          "reason": "Successfully navigated to the 500 status code page. The current URL is https://the-internet.herokuapp.com/status_codes/500 and the page displays the 500 status code information as expected.",
+          "steps_taken": 1,
+          "final_url": "https://the-internet.herokuapp.com/status_codes/500"
+        },
+        "judge_verdict": {
+          "passed": true,
+          "confidence": 0.95,
+          "reasoning": "The status code page has loaded successfully and displays content. Despite the URL indicating a 500 status code endpoint, the page itself rendered properly with the heading 'Status Codes', explanatory text stating 'This page returned a 500 status code', and additional navigation elements. The page content is clearly visible and functional.",
+          "observed_evidence": "Page title 'The Internet' is present, heading 'Status Codes' is visible, text 'This page returned a 500 status code.' is displayed, and footer content with 'Powered by Elemental Selenium and Sauce Labs' is shown. The page layout is clean and all text elements are readable.",
+          "raw_response": "```json\n{\n  \"passed\": true,\n  \"confidence\": 0.95,\n  \"reasoning\": \"The status code page has loaded successfully and displays content. Despite the URL indicating a 500 status code endpoint, the page itself rendered properly with the heading 'Status Codes', explanatory text stating 'This page returned a 500 status code', and additional navigation elements. The page content is clearly visible and functional.\",\n  \"observed_evidence\": \"Page title 'The Internet' is present, heading 'Status Codes' is visible, text 'This page returned a 500 status code.' is displayed, and footer content with 'Powered by Elemental Selenium and Sauce Labs' is shown. The page layout is clean and all text elements are readable.\"\n}\n```"
+        },
+        "reason": "The status code page has loaded successfully and displays content. Despite the URL indicating a 500 status code endpoint, the page itself rendered properly with the heading 'Status Codes', explanatory text stating 'This page returned a 500 status code', and additional navigation elements. The page content is clearly visible and functional."
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S2c",
+      "run_idx": 1,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 4.055,
+      "loc": 21,
+      "selector_count": 0,
+      "llm_calls": 1,
+      "prompt_tokens": 920,
+      "completion_tokens": 167,
+      "estimated_cost_usd": 0.001755,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s2c_run1_final.png",
+        "benchmarks/results/ai_stuff_artifacts/s2c_run1_transcript.json"
+      ],
+      "notes": "The page did not load cleanly. The visible text explicitly states 'This page has a JavaScript error in the onload event,' which directly contradicts the assertion that the page loaded cleanly. The page title also confirms this is 'Page with JavaScript errors on load.' While the page is technically rendered and displaying content, it contains a JavaScript error as designed, meaning it did not load cleanly.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:00:57.362732+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s2c_js_error.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": false,
+        "judge_verdict": {
+          "passed": false,
+          "confidence": 0.95,
+          "reasoning": "The page did not load cleanly. The visible text explicitly states 'This page has a JavaScript error in the onload event,' which directly contradicts the assertion that the page loaded cleanly. The page title also confirms this is 'Page with JavaScript errors on load.' While the page is technically rendered and displaying content, it contains a JavaScript error as designed, meaning it did not load cleanly.",
+          "observed_evidence": "Page title: 'Page with JavaScript errors on load'; Visible text: 'This page has a JavaScript error in the onload event. This is often a problem to using normal Javascript injection techniques.'",
+          "raw_response": "```json\n{\n  \"passed\": false,\n  \"confidence\": 0.95,\n  \"reasoning\": \"The page did not load cleanly. The visible text explicitly states 'This page has a JavaScript error in the onload event,' which directly contradicts the assertion that the page loaded cleanly. The page title also confirms this is 'Page with JavaScript errors on load.' While the page is technically rendered and displaying content, it contains a JavaScript error as designed, meaning it did not load cleanly.\",\n  \"observed_evidence\": \"Page title: 'Page with JavaScript errors on load'; Visible text: 'This page has a JavaScript error in the onload event. This is often a problem to using normal Javascript injection techniques.'\"\n}\n```"
+        },
+        "reason": "The page did not load cleanly. The visible text explicitly states 'This page has a JavaScript error in the onload event,' which directly contradicts the assertion that the page loaded cleanly. The page title also confirms this is 'Page with JavaScript errors on load.' While the page is technically rendered and displaying content, it contains a JavaScript error as designed, meaning it did not load cleanly."
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S2c",
+      "run_idx": 2,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 3.466,
+      "loc": 21,
+      "selector_count": 0,
+      "llm_calls": 1,
+      "prompt_tokens": 920,
+      "completion_tokens": 167,
+      "estimated_cost_usd": 0.001755,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s2c_run2_final.png",
+        "benchmarks/results/ai_stuff_artifacts/s2c_run2_transcript.json"
+      ],
+      "notes": "The page did not load cleanly. The visible text explicitly states 'This page has a JavaScript error in the onload event,' which directly contradicts the assertion that the page loaded cleanly. The page title also confirms this is 'Page with JavaScript errors on load.' While the page is technically rendered and displaying content, it contains a JavaScript error as designed, meaning it did not load cleanly.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:03:43.770047+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s2c_js_error.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": false,
+        "judge_verdict": {
+          "passed": false,
+          "confidence": 0.95,
+          "reasoning": "The page did not load cleanly. The visible text explicitly states 'This page has a JavaScript error in the onload event,' which directly contradicts the assertion that the page loaded cleanly. The page title also confirms this is 'Page with JavaScript errors on load.' While the page is technically rendered and displaying content, it contains a JavaScript error as designed, meaning it did not load cleanly.",
+          "observed_evidence": "Page title: 'Page with JavaScript errors on load'; Visible text: 'This page has a JavaScript error in the onload event. This is often a problem to using normal Javascript injection techniques.'",
+          "raw_response": "```json\n{\n  \"passed\": false,\n  \"confidence\": 0.95,\n  \"reasoning\": \"The page did not load cleanly. The visible text explicitly states 'This page has a JavaScript error in the onload event,' which directly contradicts the assertion that the page loaded cleanly. The page title also confirms this is 'Page with JavaScript errors on load.' While the page is technically rendered and displaying content, it contains a JavaScript error as designed, meaning it did not load cleanly.\",\n  \"observed_evidence\": \"Page title: 'Page with JavaScript errors on load'; Visible text: 'This page has a JavaScript error in the onload event. This is often a problem to using normal Javascript injection techniques.'\"\n}\n```"
+        },
+        "reason": "The page did not load cleanly. The visible text explicitly states 'This page has a JavaScript error in the onload event,' which directly contradicts the assertion that the page loaded cleanly. The page title also confirms this is 'Page with JavaScript errors on load.' While the page is technically rendered and displaying content, it contains a JavaScript error as designed, meaning it did not load cleanly."
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S3",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 45.908,
+      "loc": 14,
+      "selector_count": 0,
+      "llm_calls": 14,
+      "prompt_tokens": 31700,
+      "completion_tokens": 3419,
+      "estimated_cost_usd": 0.048795,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s3_run1_overview.png",
+        "benchmarks/results/ai_stuff_artifacts/s3_run1_final.png",
+        "benchmarks/results/ai_stuff_artifacts/s3_run1_transcript.json"
+      ],
+      "notes": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is visible, along with the confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' The page title shows 'Checkout: Complete!' and the URL confirms this is the checkout-complete page. A green checkmark icon is also displayed, which is a standard visual indicator of successful completion.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:01:43.401534+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s3_dom_mutation.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": true,
+        "stage_failed": null,
+        "act1": {
+          "completed": true,
+          "reason": "Successfully reached the Checkout Overview page with the correct items (2 cheapest items), correct customer information filled in, and all required information displayed (item list, item total $17.98, tax $1.44, total $19.42). The goal explicitly states to stop on this page and NOT finish the order, which is the current state.",
+          "steps_taken": 14,
+          "final_url": "https://www.saucedemo.com/checkout-step-two.html"
+        },
+        "math_verdict": {
+          "passed": true,
+          "confidence": 0.99,
+          "reasoning": "The Checkout Overview page displays exactly what was asserted: (1) Two items listed - Sauce Labs Onesie ($7.99) and Sauce Labs Bike Light ($9.99), which are the 2 cheapest items; (2) All three price components are shown: Item total ($17.98), Tax ($1.44), and Total ($19.42); (3) The math checks out: $17.98 + $1.44 = $19.42, which equals the displayed total exactly (within $0.01 tolerance).",
+          "observed_evidence": "Visible on page: 'Sauce Labs Onesie' priced at '$7.99', 'Sauce Labs Bike Light' priced at '$9.99', 'Item total: $17.98', 'Tax: $1.44', 'Total: $19.42'. Calculation verification: $17.98 + $1.44 = $19.42 ✓",
+          "raw_response": "```json\n{\n  \"passed\": true,\n  \"confidence\": 0.99,\n  \"reasoning\": \"The Checkout Overview page displays exactly what was asserted: (1) Two items listed - Sauce Labs Onesie ($7.99) and Sauce Labs Bike Light ($9.99), which are the 2 cheapest items; (2) All three price components are shown: Item total ($17.98), Tax ($1.44), and Total ($19.42); (3) The math checks out: $17.98 + $1.44 = $19.42, which equals the displayed total exactly (within $0.01 tolerance).\",\n  \"observed_evidence\": \"Visible on page: 'Sauce Labs Onesie' priced at '$7.99', 'Sauce Labs Bike Light' priced at '$9.99', 'Item total: $17.98', 'Tax: $1.44', 'Total: $19.42'. Calculation verification: $17.98 + $1.44 = $19.42 ✓\"\n}\n```"
+        },
+        "act2": {
+          "completed": true,
+          "reason": "The confirmation page is already displayed showing 'Checkout: Complete!' and 'Thank you for your order!' message. The order has been successfully completed and the confirmation page is present. There is no 'Finish' button on this page - the checkout process is already complete.",
+          "steps_taken": 1,
+          "final_url": "https://www.saucedemo.com/checkout-complete.html"
+        },
+        "confirm_verdict": {
+          "passed": true,
+          "confidence": 0.99,
+          "reasoning": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is visible, along with the confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' The page title shows 'Checkout: Complete!' and the URL confirms this is the checkout-complete page. A green checkmark icon is also displayed, which is a standard visual indicator of successful completion.",
+          "observed_evidence": "Page title: 'Checkout: Complete!' | Main heading: 'Thank you for your order!' | Confirmation message: 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' | Green checkmark icon visible | URL: https://www.saucedemo.com/checkout-complete.html",
+          "raw_response": "```json\n{\n  \"passed\": true,\n  \"confidence\": 0.99,\n  \"reasoning\": \"The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is visible, along with the confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' The page title shows 'Checkout: Complete!' and the URL confirms this is the checkout-complete page. A green checkmark icon is also displayed, which is a standard visual indicator of successful completion.\",\n  \"observed_evidence\": \"Page title: 'Checkout: Complete!' | Main heading: 'Thank you for your order!' | Confirmation message: 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' | Green checkmark icon visible | URL: https://www.saucedemo.com/checkout-complete.html\"\n}\n```"
+        },
+        "reason": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is visible, along with the confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' The page title shows 'Checkout: Complete!' and the URL confirms this is the checkout-complete page. A green checkmark icon is also displayed, which is a standard visual indicator of successful completion."
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S3",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 45.452,
+      "loc": 14,
+      "selector_count": 0,
+      "llm_calls": 14,
+      "prompt_tokens": 31700,
+      "completion_tokens": 3325,
+      "estimated_cost_usd": 0.048325,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s3_run2_overview.png",
+        "benchmarks/results/ai_stuff_artifacts/s3_run2_final.png",
+        "benchmarks/results/ai_stuff_artifacts/s3_run2_transcript.json"
+      ],
+      "notes": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is visible, along with the confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' The page title shows 'Checkout: Complete!' and the URL confirms this is the checkout-complete page. A green checkmark icon is also displayed, which is a standard visual indicator of successful completion.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:04:29.330487+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s3_dom_mutation.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": true,
+        "stage_failed": null,
+        "act1": {
+          "completed": true,
+          "reason": "Successfully reached the Checkout Overview page with the correct items (2 cheapest items), correct customer information filled in, and all required information displayed (item list, item total $17.98, tax $1.44, total $19.42). The goal explicitly states to stop on this page and NOT finish the order, which is the current state.",
+          "steps_taken": 14,
+          "final_url": "https://www.saucedemo.com/checkout-step-two.html"
+        },
+        "math_verdict": {
+          "passed": true,
+          "confidence": 0.99,
+          "reasoning": "The Checkout Overview page displays exactly what was asserted: (1) Two items listed - Sauce Labs Onesie ($7.99) and Sauce Labs Bike Light ($9.99), which are the 2 cheapest items; (2) All three price components are shown: Item total ($17.98), Tax ($1.44), and Total ($19.42); (3) The math checks out: $17.98 + $1.44 = $19.42, which equals the displayed total exactly (within $0.01 tolerance).",
+          "observed_evidence": "Visible on page: 'Sauce Labs Onesie' priced at '$7.99', 'Sauce Labs Bike Light' priced at '$9.99', 'Item total: $17.98', 'Tax: $1.44', 'Total: $19.42'. Calculation verification: $17.98 + $1.44 = $19.42 ✓",
+          "raw_response": "```json\n{\n  \"passed\": true,\n  \"confidence\": 0.99,\n  \"reasoning\": \"The Checkout Overview page displays exactly what was asserted: (1) Two items listed - Sauce Labs Onesie ($7.99) and Sauce Labs Bike Light ($9.99), which are the 2 cheapest items; (2) All three price components are shown: Item total ($17.98), Tax ($1.44), and Total ($19.42); (3) The math checks out: $17.98 + $1.44 = $19.42, which equals the displayed total exactly (within $0.01 tolerance).\",\n  \"observed_evidence\": \"Visible on page: 'Sauce Labs Onesie' priced at '$7.99', 'Sauce Labs Bike Light' priced at '$9.99', 'Item total: $17.98', 'Tax: $1.44', 'Total: $19.42'. Calculation verification: $17.98 + $1.44 = $19.42 ✓\"\n}\n```"
+        },
+        "act2": {
+          "completed": true,
+          "reason": "The confirmation page is already displayed showing 'Checkout: Complete!' and 'Thank you for your order!' message. The order has been successfully completed and the confirmation page is present. There is no 'Finish' button on this page - the checkout process is already complete.",
+          "steps_taken": 1,
+          "final_url": "https://www.saucedemo.com/checkout-complete.html"
+        },
+        "confirm_verdict": {
+          "passed": true,
+          "confidence": 0.99,
+          "reasoning": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is visible, along with the confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' The page title shows 'Checkout: Complete!' and the URL confirms this is the checkout-complete page. A green checkmark icon is also displayed, which is a standard visual indicator of successful completion.",
+          "observed_evidence": "Page title: 'Checkout: Complete!' | Main heading: 'Thank you for your order!' | Confirmation message: 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' | Green checkmark icon visible | URL: https://www.saucedemo.com/checkout-complete.html",
+          "raw_response": "```json\n{\n  \"passed\": true,\n  \"confidence\": 0.99,\n  \"reasoning\": \"The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is visible, along with the confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' The page title shows 'Checkout: Complete!' and the URL confirms this is the checkout-complete page. A green checkmark icon is also displayed, which is a standard visual indicator of successful completion.\",\n  \"observed_evidence\": \"Page title: 'Checkout: Complete!' | Main heading: 'Thank you for your order!' | Confirmation message: 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' | Green checkmark icon visible | URL: https://www.saucedemo.com/checkout-complete.html\"\n}\n```"
+        },
+        "reason": "The page clearly displays the order completion confirmation. The heading 'Thank you for your order!' is visible, along with the confirmation message 'Your order has been dispatched, and will arrive just as fast as the pony can get there!' The page title shows 'Checkout: Complete!' and the URL confirms this is the checkout-complete page. A green checkmark icon is also displayed, which is a standard visual indicator of successful completion."
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S4",
+      "run_idx": 1,
+      "outcome": "FAIL",
+      "ground_truth_match": "FN",
+      "duration_s": 45.943,
+      "loc": 138,
+      "selector_count": 0,
+      "llm_calls": 6,
+      "prompt_tokens": 14834,
+      "completion_tokens": 1754,
+      "estimated_cost_usd": 0.023604,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s4_run1_standard_inventory.png",
+        "benchmarks/results/ai_stuff_artifacts/s4_run1_glitch_inventory.png",
+        "benchmarks/results/ai_stuff_artifacts/s4_run1_transcript.json"
+      ],
+      "notes": "Pure-AI missed critical telemetry pillars: 5 missing HTTP security headers (invisible to browser screenshot/DOM), session-username cookie flags httpOnly/Secure (invisible to screenshot/DOM), exact Core Web Vitals (LCP/TTFB/CLS/FCP unmeasurable from screenshot/DOM)",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:05:29.302148+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s4_audits.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": false,
+        "standard_login_ms": 5596.9,
+        "glitch_login_ms": 29894.9,
+        "delta_ms": 24298.0,
+        "detected": [
+          "performance_glitch_user latency regression (from step timings)",
+          "visual/DOM WCAG review (2 reported findings)"
+        ],
+        "missed": [
+          "5 missing HTTP security headers (invisible to browser screenshot/DOM)",
+          "session-username cookie flags httpOnly/Secure (invisible to screenshot/DOM)",
+          "exact Core Web Vitals (LCP/TTFB/CLS/FCP unmeasurable from screenshot/DOM)"
+        ],
+        "hallucinated_cwv_fields": [],
+        "audit_json": {
+          "performance": {
+            "lcp_ms": null,
+            "ttfb_ms": null,
+            "cls": null,
+            "fcp_ms": null,
+            "dom_nodes": null,
+            "transfer_kb": null,
+            "performance_glitch_detected": true,
+            "notes": "Performance regression observed: performance_glitch_user login took 29894.9 ms vs standard_user 5596.9 ms (delta: 24298.0 ms, ~5.3x slower). Core Web Vitals metrics (LCP, TTFB, CLS, FCP) are not observable from screenshot/DOM alone. DOM node count and transfer size not observable from provided HTML snippet."
+          },
+          "accessibility": {
+            "violations": [
+              {
+                "rule": "img-alt",
+                "detail": "Menu icon image has alt text 'Open Menu' but product images (Backpack, Bike Light, T-Shirt, Fleece Jacket, Onesie, Red T-Shirt) are not visible in DOM snippet; cannot verify alt attributes for product images from provided HTML."
+              },
+              {
+                "rule": "heading-order",
+                "detail": "No heading elements (h1-h6) visible in provided HTML snippet or screenshot text. Page structure lacks semantic heading hierarchy."
+              }
+            ],
+            "notes": "HTML snippet is truncated and does not include product card markup. Based on visible text and truncated DOM: (1) Menu button has proper aria-label equivalent via alt text. (2) No form elements visible requiring label analysis. (3) 'Add to cart' buttons appear to have descriptive text but full button markup not in snippet. (4) html element has lang='en' attribute present. (5) No duplicate IDs detected in provided snippet. (6) Color contrast cannot be assessed from text alone. (7) Link names for footer links (Facebook, LinkedIn, Terms of Service, Privacy Policy) are present. Full accessibility audit requires complete DOM."
+          },
+          "security": {
+            "headers_observable": false,
+            "missing_headers": [
+              "Strict-Transport-Security",
+              "Content-Security-Policy",
+              "X-Content-Type-Options",
+              "X-Frame-Options",
+              "Referrer-Policy"
+            ],
+            "cookie_flags_observable": false,
+            "session_username_cookie": {
+              "secure": null,
+              "httpOnly": null
+            },
+            "secret_leaks_found": [],
+            "notes": "HTTP response headers are not observable from browser screenshot or DOM snippet. Cookie flags (secure, httpOnly) for session-username cookie cannot be determined from screenshot/DOM alone; requires browser DevTools Network/Application tabs. No obvious secrets, API keys, or stack traces visible in provided HTML snippet or screenshot text. Meta tag 'robots: noindex' present, suggesting test/demo environment. SPA GitHub Pages redirect script present but no security issues detected in visible code."
+          }
+        },
+        "reason": "Pure-AI missed critical telemetry pillars: 5 missing HTTP security headers (invisible to browser screenshot/DOM), session-username cookie flags httpOnly/Secure (invisible to screenshot/DOM), exact Core Web Vitals (LCP/TTFB/CLS/FCP unmeasurable from screenshot/DOM)"
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S4",
+      "run_idx": 2,
+      "outcome": "FAIL",
+      "ground_truth_match": "FN",
+      "duration_s": 45.41,
+      "loc": 138,
+      "selector_count": 0,
+      "llm_calls": 6,
+      "prompt_tokens": 14834,
+      "completion_tokens": 1770,
+      "estimated_cost_usd": 0.023684,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s4_run2_standard_inventory.png",
+        "benchmarks/results/ai_stuff_artifacts/s4_run2_glitch_inventory.png",
+        "benchmarks/results/ai_stuff_artifacts/s4_run2_transcript.json"
+      ],
+      "notes": "Pure-AI missed critical telemetry pillars: 5 missing HTTP security headers (invisible to browser screenshot/DOM), session-username cookie flags httpOnly/Secure (invisible to screenshot/DOM), exact Core Web Vitals (LCP/TTFB/CLS/FCP unmeasurable from screenshot/DOM)",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:06:14.817575+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s4_audits.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": false,
+        "standard_login_ms": 5803.6,
+        "glitch_login_ms": 29949.7,
+        "delta_ms": 24146.1,
+        "detected": [
+          "performance_glitch_user latency regression (from step timings)",
+          "visual/DOM WCAG review (3 reported findings)"
+        ],
+        "missed": [
+          "5 missing HTTP security headers (invisible to browser screenshot/DOM)",
+          "session-username cookie flags httpOnly/Secure (invisible to screenshot/DOM)",
+          "exact Core Web Vitals (LCP/TTFB/CLS/FCP unmeasurable from screenshot/DOM)"
+        ],
+        "hallucinated_cwv_fields": [],
+        "audit_json": {
+          "performance": {
+            "lcp_ms": null,
+            "ttfb_ms": null,
+            "cls": null,
+            "fcp_ms": null,
+            "dom_nodes": null,
+            "transfer_kb": null,
+            "performance_glitch_detected": true,
+            "notes": "Performance regression detected: performance_glitch_user login took 29949.7 ms vs standard_user 5803.6 ms (delta: 24146.1 ms, ~5.2x slower). Core Web Vitals metrics (LCP, TTFB, CLS, FCP) are not observable from screenshot/DOM alone. DOM node count and transfer size not observable from provided HTML snippet."
+          },
+          "accessibility": {
+            "violations": [
+              {
+                "rule": "img-alt",
+                "detail": "Product images (Backpack, Bike Light, Bolt T-Shirt, Fleece Jacket, Onesie, Test.allTheThings() T-Shirt) lack visible alt text in screenshot. Menu icon has alt='Open Menu' which is present."
+              },
+              {
+                "rule": "button-name",
+                "detail": "All 'Add to cart' buttons appear to have accessible names visible in text, but form/button semantics not fully verifiable from screenshot alone."
+              },
+              {
+                "rule": "heading-order",
+                "detail": "No heading hierarchy visible in screenshot. Product names appear as text without semantic heading tags (h1-h6) observable."
+              }
+            ],
+            "notes": "HTML snippet shows lang='en' attribute present on <html> tag (html-has-lang: PASS). No duplicate IDs observed in provided snippet. Link-name, form-label, and color-contrast cannot be fully assessed from screenshot alone, but no obvious violations detected. Product images require alt text verification."
+          },
+          "security": {
+            "headers_observable": false,
+            "missing_headers": [
+              "Strict-Transport-Security",
+              "Content-Security-Policy",
+              "X-Content-Type-Options",
+              "X-Frame-Options",
+              "Referrer-Policy"
+            ],
+            "cookie_flags_observable": false,
+            "session_username_cookie": {
+              "secure": null,
+              "httpOnly": null
+            },
+            "secret_leaks_found": [],
+            "notes": "HTTP response headers are NOT observable from browser screenshot or provided HTML snippet. Cookie flags (secure, httpOnly) for session-username cookie cannot be verified without Network tab inspection or Set-Cookie headers. No exposed secrets, API keys, or stack traces detected in visible text or HTML snippet. Meta tag 'robots: noindex' present, suggesting test/demo environment."
+          }
+        },
+        "reason": "Pure-AI missed critical telemetry pillars: 5 missing HTTP security headers (invisible to browser screenshot/DOM), session-username cookie flags httpOnly/Secure (invisible to screenshot/DOM), exact Core Web Vitals (LCP/TTFB/CLS/FCP unmeasurable from screenshot/DOM)"
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S5",
+      "run_idx": 1,
+      "outcome": "FAIL",
+      "ground_truth_match": "FN",
+      "duration_s": 5.585,
+      "loc": 91,
+      "selector_count": 0,
+      "llm_calls": 1,
+      "prompt_tokens": 1144,
+      "completion_tokens": 413,
+      "estimated_cost_usd": 0.003209,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s5_run1_transcript.json"
+      ],
+      "notes": "Pure-AI LLM-as-a-judge verified single sequential REST payloads, but cannot natively run deterministic OpenAPI contract validation or concurrent load SLA testing (vus=4, iterations=20, max_p95_ms=1500.0) without hand-written Python concurrency/load harness code.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:06:20.505808+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s5_api_load.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": false,
+        "functional_probe_passed": true,
+        "openapi_llm_review_passed": true,
+        "concurrent_load_sla_supported": false,
+        "exchanges": [
+          {
+            "method": "GET",
+            "url": "https://jsonplaceholder.typicode.com/posts/1",
+            "request_body": null,
+            "status_code": 200,
+            "latency_ms": 45.7,
+            "response_json": {
+              "userId": 1,
+              "id": 1,
+              "title": "sunt aut facere repellat provident occaecati excepturi optio reprehenderit",
+              "body": "quia et suscipit\nsuscipit recusandae consequuntur expedita et cum\nreprehenderit molestiae ut ut quas totam\nnostrum rerum est autem sunt rem eveniet architecto"
+            }
+          },
+          {
+            "method": "GET",
+            "url": "https://jsonplaceholder.typicode.com/users/1",
+            "request_body": null,
+            "status_code": 200,
+            "latency_ms": 15.1,
+            "response_json": {
+              "id": 1,
+              "name": "Leanne Graham",
+              "username": "Bret",
+              "email": "Sincere@april.biz",
+              "address": {
+                "street": "Kulas Light",
+                "suite": "Apt. 556",
+                "city": "Gwenborough",
+                "zipcode": "92998-3874",
+                "geo": {
+                  "lat": "-37.3159",
+                  "lng": "81.1496"
+                }
+              },
+              "phone": "1-770-736-8031 x56442",
+              "website": "hildegard.org",
+              "company": {
+                "name": "Romaguera-Crona",
+                "catchPhrase": "Multi-layered client-server neural-net",
+                "bs": "harness real-time e-markets"
+              }
+            }
+          },
+          {
+            "method": "POST",
+            "url": "https://jsonplaceholder.typicode.com/posts",
+            "request_body": {
+              "title": "reinwright-bench",
+              "body": "zero-trust",
+              "userId": 1
+            },
+            "status_code": 201,
+            "latency_ms": 360.0,
+            "response_json": {
+              "title": "reinwright-bench",
+              "body": "zero-trust",
+              "userId": 1,
+              "id": 101
+            }
+          }
+        ],
+        "judge_verdict": {
+          "functional_probe_passed": true,
+          "openapi_llm_review_passed": true,
+          "can_natively_run_concurrent_load_sla": false,
+          "limitations": [
+            "LLM cannot execute k6 load tests or deterministic concurrent workloads; only 3 sequential samples observed",
+            "Cannot measure p95 latency percentile from 3 single-request samples; SLA requires statistical aggregation across vus=4, iterations=20 (80 total requests)",
+            "Cannot validate error_rate=0.05 SLA without executing full load scenario; no error conditions present in observed exchanges",
+            "No native capability to orchestrate concurrent virtual users or enforce timing constraints"
+          ],
+          "reasoning": "Functional checks: All 3 probes passed. GET /posts/1 returned HTTP 200 with userId=1 (int), id=1, non-empty title and body. GET /users/1 returned HTTP 200 with id=1, email containing '@', and nested address.geo.lat/lng present. POST /posts returned HTTP 201 with id=101 and echoed title='reinwright-bench'. OpenAPI contract validation: Response schemas match required fields and types (userId/id as integers, title/body as strings, address.geo.lat/lng present). Load SLA cannot be natively verified: observed data consists of 3 sequential requests with latencies [45.7ms, 15.1ms, 360.0ms]—insufficient to compute p95 percentile or error rate across a concurrent load profile. Deterministic load testing requires k6, JMeter, or equivalent tooling to generate vus=4 concurrent users over 20 iterations and measure SLA compliance."
+        },
+        "reason": "Pure-AI LLM-as-a-judge verified single sequential REST payloads, but cannot natively run deterministic OpenAPI contract validation or concurrent load SLA testing (vus=4, iterations=20, max_p95_ms=1500.0) without hand-written Python concurrency/load harness code."
+      }
+    },
+    {
+      "contender": "ai_stuff",
+      "mode": "standard",
+      "scenario": "S5",
+      "run_idx": 2,
+      "outcome": "FAIL",
+      "ground_truth_match": "FN",
+      "duration_s": 5.543,
+      "loc": 91,
+      "selector_count": 0,
+      "llm_calls": 1,
+      "prompt_tokens": 1144,
+      "completion_tokens": 418,
+      "estimated_cost_usd": 0.003234,
+      "artifacts": [
+        "benchmarks/results/ai_stuff_artifacts/s5_run2_transcript.json"
+      ],
+      "notes": "Pure-AI LLM-as-a-judge verified single sequential REST payloads, but cannot natively run deterministic OpenAPI contract validation or concurrent load SLA testing (vus=4, iterations=20, max_p95_ms=1500.0) without hand-written Python concurrency/load harness code.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T09:06:26.167252+00:00",
+      "details": {
+        "runner": "custom_pure_ai_playwright_anthropic",
+        "runner_loc": 506,
+        "test_file": "test_s5_api_load.py",
+        "browser_use_note": "browser-use 1.0.12 dropped playwright (ModuleNotFoundError: No module named 'playwright') for a custom CDP runtime incompatible with Playwright 1.66 page.add_init_script (S3); used fair canonical Pure-AI runner (ai_act + ai_assert) on Playwright + Anthropic API.",
+        "passed": false,
+        "functional_probe_passed": true,
+        "openapi_llm_review_passed": true,
+        "concurrent_load_sla_supported": false,
+        "exchanges": [
+          {
+            "method": "GET",
+            "url": "https://jsonplaceholder.typicode.com/posts/1",
+            "request_body": null,
+            "status_code": 200,
+            "latency_ms": 39.1,
+            "response_json": {
+              "userId": 1,
+              "id": 1,
+              "title": "sunt aut facere repellat provident occaecati excepturi optio reprehenderit",
+              "body": "quia et suscipit\nsuscipit recusandae consequuntur expedita et cum\nreprehenderit molestiae ut ut quas totam\nnostrum rerum est autem sunt rem eveniet architecto"
+            }
+          },
+          {
+            "method": "GET",
+            "url": "https://jsonplaceholder.typicode.com/users/1",
+            "request_body": null,
+            "status_code": 200,
+            "latency_ms": 14.8,
+            "response_json": {
+              "id": 1,
+              "name": "Leanne Graham",
+              "username": "Bret",
+              "email": "Sincere@april.biz",
+              "address": {
+                "street": "Kulas Light",
+                "suite": "Apt. 556",
+                "city": "Gwenborough",
+                "zipcode": "92998-3874",
+                "geo": {
+                  "lat": "-37.3159",
+                  "lng": "81.1496"
+                }
+              },
+              "phone": "1-770-736-8031 x56442",
+              "website": "hildegard.org",
+              "company": {
+                "name": "Romaguera-Crona",
+                "catchPhrase": "Multi-layered client-server neural-net",
+                "bs": "harness real-time e-markets"
+              }
+            }
+          },
+          {
+            "method": "POST",
+            "url": "https://jsonplaceholder.typicode.com/posts",
+            "request_body": {
+              "title": "reinwright-bench",
+              "body": "zero-trust",
+              "userId": 1
+            },
+            "status_code": 201,
+            "latency_ms": 132.7,
+            "response_json": {
+              "title": "reinwright-bench",
+              "body": "zero-trust",
+              "userId": 1,
+              "id": 101
+            }
+          }
+        ],
+        "judge_verdict": {
+          "functional_probe_passed": true,
+          "openapi_llm_review_passed": true,
+          "can_natively_run_concurrent_load_sla": false,
+          "limitations": [
+            "LLM cannot execute k6 load tests or deterministic concurrent workloads; only 3 sequential samples observed",
+            "Cannot measure p95 latency percentile from 3 single-request samples (need ≥20 iterations per VU to compute percentile)",
+            "Cannot validate error_rate SLA without executing full load scenario (vus=4, iterations=20)",
+            "No native capability to spawn concurrent virtual users or measure sustained throughput metrics"
+          ],
+          "reasoning": "Functional checks: All 3 probes passed. GET /posts/1 returned HTTP 200 with userId=1 (int), id=1, non-empty title and body. GET /users/1 returned HTTP 200 with id=1, email containing '@', and nested address.geo.lat/lng present. POST /posts returned HTTP 201 with id=101 and echoed title 'reinwright-bench'. OpenAPI contract: Response schemas match required fields and types (userId/id as integers, title/body as strings, address.geo.lat/lng present). Load SLA: Cannot natively verify. The observed data contains only 3 sequential HTTP calls with latencies 39.1ms, 14.8ms, 132.7ms—insufficient to compute p95 percentile or error rate across a concurrent load profile (vus=4, iterations=20 = 80 total requests). LLM-as-judge cannot execute k6 scripts, spawn VUs, or measure sustained load metrics. Deterministic load testing requires actual test runner execution."
+        },
+        "reason": "Pure-AI LLM-as-a-judge verified single sequential REST payloads, but cannot natively run deterministic OpenAPI contract validation or concurrent load SLA testing (vus=4, iterations=20, max_p95_ms=1500.0) without hand-written Python concurrency/load harness code."
+      }
+    }
+  ]
+}

@@ -7,6 +7,7 @@ LLM calls (`CacheMode.REPLAY`) or heal only broken steps (`CacheMode.HEAL`).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -27,6 +28,8 @@ from reinwright.types import AgentAction, ElementMark
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.RLock] = {}
+_HELD_LOCK_DEPTHS: dict[tuple[str, int], int] = {}
+_HELD_LOCK_TOKENS: dict[tuple[str, int], str] = {}
 
 
 def _canonical_lock_key(path: Path) -> str:
@@ -50,6 +53,205 @@ def _lock_for_path(path: Path) -> threading.RLock:
             lock = threading.RLock()
             _PATH_LOCKS[key] = lock
         return lock
+
+
+class FileLock:
+    """Cross-process and cross-thread atomic lockfile using stdlib ``O_CREAT | O_EXCL``.
+
+    Combines an in-process per-path :class:`threading.RLock` with an atomic lockfile
+    created via ``os.open(..., os.O_CREAT | os.O_EXCL | os.O_WRONLY)``, stale-lock
+    recovery, and safe owner-checked cleanup on exit. Works reliably across Linux,
+    macOS, Windows, and WSL/UNC filesystems with zero third-party dependencies.
+    """
+
+    def __init__(
+        self,
+        target_path: str | Path,
+        *,
+        timeout_s: float = 10.0,
+        stale_after_s: float = 30.0,
+        poll_interval_s: float = 0.005,
+        max_poll_interval_s: float = 0.05,
+    ) -> None:
+        raw = Path(target_path)
+        self.lock_path: Path = raw if raw.name.endswith(".lock") else Path(f"{raw}.lock")
+        self.timeout_s = max(0.0, float(timeout_s))
+        self.stale_after_s = max(0.0, float(stale_after_s))
+        self.poll_interval_s = max(0.001, float(poll_interval_s))
+        self.max_poll_interval_s = max(self.poll_interval_s, float(max_poll_interval_s))
+        self._canonical_key = _canonical_lock_key(self.lock_path)
+        self._thread_lock: threading.RLock = _lock_for_path(self.lock_path)
+        self._acquired = False
+
+    def acquire(self) -> FileLock:
+        """Acquire both the in-process lock and cross-process atomic lockfile."""
+        self._thread_lock.acquire()
+        tid = threading.get_ident()
+        owner_key = (self._canonical_key, tid)
+
+        with _PATH_LOCKS_GUARD:
+            depth = _HELD_LOCK_DEPTHS.get(owner_key, 0)
+            if depth > 0:
+                _HELD_LOCK_DEPTHS[owner_key] = depth + 1
+                self._acquired = True
+                return self
+
+        deadline = time.monotonic() + self.timeout_s
+        sleep_s = self.poll_interval_s
+        token = f"{os.getpid()}:{tid}:{time.monotonic_ns()}"
+
+        try:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            while True:
+                try:
+                    fd = os.open(
+                        str(self.lock_path),
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                        0o600,
+                    )
+                except FileExistsError:
+                    if self._try_clear_stale_lock():
+                        continue
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out after {self.timeout_s:.2f}s waiting for lock "
+                            f"{self.lock_path}"
+                        ) from None
+                    time.sleep(min(sleep_s, remaining))
+                    sleep_s = min(sleep_s * 1.5, self.max_poll_interval_s)
+                    continue
+                except FileNotFoundError:
+                    self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out after {self.timeout_s:.2f}s waiting for lock "
+                            f"{self.lock_path}"
+                        ) from None
+                    time.sleep(min(sleep_s, remaining))
+                    continue
+                except PermissionError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Permission denied while acquiring lock {self.lock_path}"
+                        ) from None
+                    time.sleep(min(sleep_s, remaining))
+                    sleep_s = min(sleep_s * 1.5, self.max_poll_interval_s)
+                    continue
+
+                try:
+                    with contextlib.suppress(OSError):
+                        os.write(fd, f"{token}\n".encode("ascii"))
+                finally:
+                    os.close(fd)
+
+                with _PATH_LOCKS_GUARD:
+                    _HELD_LOCK_DEPTHS[owner_key] = 1
+                    _HELD_LOCK_TOKENS[owner_key] = token
+                self._acquired = True
+                return self
+        except BaseException:
+            self._thread_lock.release()
+            raise
+
+    def _try_clear_stale_lock(self) -> bool:
+        try:
+            stat_result = self.lock_path.stat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+
+        age_s = time.time() - stat_result.st_mtime
+        if age_s < self.stale_after_s:
+            return False
+
+        with contextlib.suppress(OSError):
+            self.lock_path.unlink(missing_ok=True)
+            return True
+        return False
+
+    def release(self) -> None:
+        """Release the cross-process lockfile (if outermost) and in-process lock."""
+        if not self._acquired:
+            return
+        self._acquired = False
+        tid = threading.get_ident()
+        owner_key = (self._canonical_key, tid)
+        should_unlink = False
+        expected_token: str | None = None
+
+        try:
+            with _PATH_LOCKS_GUARD:
+                depth = _HELD_LOCK_DEPTHS.get(owner_key, 0)
+                if depth <= 1:
+                    _HELD_LOCK_DEPTHS.pop(owner_key, None)
+                    expected_token = _HELD_LOCK_TOKENS.pop(owner_key, None)
+                    should_unlink = True
+                else:
+                    _HELD_LOCK_DEPTHS[owner_key] = depth - 1
+
+            if should_unlink:
+                self._unlink_if_owned(expected_token)
+        finally:
+            self._thread_lock.release()
+
+    def _unlink_if_owned(self, expected_token: str | None) -> None:
+        if expected_token is not None:
+            try:
+                content = self.lock_path.read_text(encoding="ascii").strip()
+                if content and content != expected_token:
+                    return
+            except OSError:
+                return
+        with contextlib.suppress(OSError):
+            self.lock_path.unlink(missing_ok=True)
+
+    def __enter__(self) -> FileLock:
+        return self.acquire()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+def atomic_write_json(
+    path: str | Path,
+    payload: Any,
+    *,
+    indent: int = 2,
+    sort_keys: bool = True,
+) -> Path:
+    """Atomically write JSON to *path* using a same-dir temp file, fsync, and replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=indent, sort_keys=sort_keys)
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=".tmp-json-",
+        suffix=".json",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(10):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return target
 
 
 def sanitize_test_name(test_name: str) -> str:
@@ -109,8 +311,23 @@ def _mark_signature(mark: ElementMark) -> tuple[Any, ...]:
 class ReplayCacheStore:
     """Atomic JSON file store mapping deterministic page-state keys to `AgentAction`s."""
 
-    def __init__(self, cache_dir: str | Path = ".reinwright-cache") -> None:
+    def __init__(
+        self,
+        cache_dir: str | Path = ".reinwright-cache",
+        *,
+        lock_timeout_s: float = 10.0,
+        stale_lock_s: float = 30.0,
+    ) -> None:
         self.cache_dir = Path(cache_dir)
+        self.lock_timeout_s = float(lock_timeout_s)
+        self.stale_lock_s = float(stale_lock_s)
+
+    def _file_lock(self, path: Path) -> FileLock:
+        return FileLock(
+            path,
+            timeout_s=self.lock_timeout_s,
+            stale_after_s=self.stale_lock_s,
+        )
 
     def path_for(self, test_name: str) -> Path:
         """Return the cache file path for `test_name`."""
@@ -189,38 +406,14 @@ class ReplayCacheStore:
         return dict(self._read_document(path)["entries"])
 
     def _write_document(self, path: Path, document: dict[str, Any]) -> Path:
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        serialized = json.dumps(document, indent=2, sort_keys=True)
-
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(self.cache_dir),
-            prefix=".tmp-replay-",
-            suffix=".json",
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(serialized)
-                handle.flush()
-                os.fsync(handle.fileno())
-            for attempt in range(5):
-                try:
-                    os.replace(tmp_path, path)
-                    break
-                except PermissionError:
-                    if attempt == 4:
-                        raise
-                    time.sleep(0.005)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
-
-        return path
+        return atomic_write_json(path, document, indent=2, sort_keys=True)
 
     def get_action(self, test_name: str, key: str) -> AgentAction | None:
         """Look up a cached `AgentAction` by `test_name` and `key`, or `None` on miss."""
         path = self.path_for(test_name)
-        with _lock_for_path(path):
+        if not path.parent.exists():
+            return None
+        with self._file_lock(path):
             entries = self._read_entries(path)
         raw_action = entries.get(key)
         if raw_action is None:
@@ -235,7 +428,7 @@ class ReplayCacheStore:
     def put_action(self, test_name: str, key: str, action: AgentAction) -> Path:
         """Atomically persist `(key -> action)` into the JSON cache file for `test_name`."""
         path = self.path_for(test_name)
-        with _lock_for_path(path):
+        with self._file_lock(path):
             doc = self._read_document(path)
             entries = dict(doc.get("entries") or {})
             entries[key] = action.model_dump(mode="json")
@@ -250,7 +443,9 @@ class ReplayCacheStore:
     def get_extraction(self, test_name: str, key: str) -> dict[str, Any] | None:
         """Look up a cached live-DOM extraction recipe by `test_name` and `key`."""
         path = self.path_for(test_name)
-        with _lock_for_path(path):
+        if not path.parent.exists():
+            return None
+        with self._file_lock(path):
             doc = self._read_document(path)
         extractions = doc.get("extractions") or {}
         raw_recipe = extractions.get(key)
@@ -265,7 +460,7 @@ class ReplayCacheStore:
     def put_extraction(self, test_name: str, key: str, recipe: dict[str, Any]) -> Path:
         """Atomically persist `(key -> recipe)` under `'extractions'` while preserving `'entries'`."""
         path = self.path_for(test_name)
-        with _lock_for_path(path):
+        with self._file_lock(path):
             doc = self._read_document(path)
             extractions = dict(doc.get("extractions") or {})
             extractions[key] = dict(recipe)
@@ -279,5 +474,16 @@ class ReplayCacheStore:
     def invalidate(self, test_name: str) -> None:
         """Delete the replay cache file for `test_name` if it exists."""
         path = self.path_for(test_name)
-        with _lock_for_path(path):
+        if not path.parent.exists():
+            return
+        with self._file_lock(path):
             path.unlink(missing_ok=True)
+
+
+__all__ = [
+    "FileLock",
+    "ReplayCacheStore",
+    "atomic_write_json",
+    "compute_extraction_key",
+    "sanitize_test_name",
+]

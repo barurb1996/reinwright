@@ -11,11 +11,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from reinwright.protocols import EvidenceSink
 from reinwright.reporter.scripts import REPORT_JS
 from reinwright.reporter.sections import (
+    _DEFAULT_JPEG_QUALITY,
+    _DEFAULT_MAX_WIDTH,
     _aggregate_token_usage,
+    _apply_screenshot_mode,
     _extract_provider_info,
     _format_duration,
     _is_zero_trust_violation,
@@ -25,6 +29,9 @@ from reinwright.reporter.sections import (
 )
 from reinwright.reporter.sections import (
     _build_invariant_rows as _build_invariant_rows,
+)
+from reinwright.reporter.sections import (
+    _compress_image_b64_to_jpeg as _compress_image_b64_to_jpeg,
 )
 from reinwright.reporter.sections import (
     _content_type_from_headers as _content_type_from_headers,
@@ -89,9 +96,13 @@ def render_html_report(
     *,
     title: str = "Reinwright Evidence Report",
     assets_dir: str | Path | None = None,
+    compress_screenshots: bool | Literal["auto"] = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
+    screenshot_mode: Literal["all", "on-failure", "none", "off", "external"] = "all",
 ) -> str:
     """Render a 100% self-contained single-file HTML5 Evidence Report (or asset-backed report)."""
-    items = _normalize_evidences(evidences)
+    items = [_apply_screenshot_mode(ev, screenshot_mode) for ev in _normalize_evidences(evidences)]
     assets_path = Path(assets_dir) if assets_dir is not None else None
     if assets_path is not None:
         assets_path.mkdir(parents=True, exist_ok=True)
@@ -122,7 +133,15 @@ def render_html_report(
 
     cards_html = (
         "".join(
-            _render_test_card(ev, idx, total, assets_dir=assets_path)
+            _render_test_card(
+                ev,
+                idx,
+                total,
+                assets_dir=assets_path,
+                compress_screenshots=compress_screenshots,
+                jpeg_quality=jpeg_quality,
+                max_width=max_width,
+            )
             for idx, ev in enumerate(items, start=1)
         )
         if items
@@ -210,14 +229,27 @@ def generate_html_report(
     *,
     title: str = "Reinwright Evidence Report",
     external_assets: bool = False,
+    compress_screenshots: bool | Literal["auto"] = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
+    screenshot_mode: Literal["all", "on-failure", "none", "off", "external"] = "all",
 ) -> Path:
     """Render and write a standalone HTML5 Evidence Report to `output_path`."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    assets_dir = out.parent / "assets" if external_assets else None
+    use_external = external_assets or screenshot_mode == "external"
+    assets_dir = out.parent / "assets" if use_external else None
     if assets_dir is not None:
         assets_dir.mkdir(parents=True, exist_ok=True)
-    html_doc = render_html_report(evidences, title=title, assets_dir=assets_dir)
+    html_doc = render_html_report(
+        evidences,
+        title=title,
+        assets_dir=assets_dir,
+        compress_screenshots=compress_screenshots,
+        jpeg_quality=jpeg_quality,
+        max_width=max_width,
+        screenshot_mode=screenshot_mode,
+    )
     out.write_text(html_doc, encoding="utf-8")
     return out.resolve()
 
@@ -230,9 +262,17 @@ class HTMLReportSink(EvidenceSink):
         *,
         title: str = "Reinwright Evidence Report",
         external_assets: bool = False,
+        compress_screenshots: bool | Literal["auto"] = "auto",
+        jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+        max_width: int = _DEFAULT_MAX_WIDTH,
+        screenshot_mode: Literal["all", "on-failure", "none", "off", "external"] = "all",
     ) -> None:
         self.title = title
         self.external_assets = external_assets
+        self.compress_screenshots = compress_screenshots
+        self.jpeg_quality = jpeg_quality
+        self.max_width = max_width
+        self.screenshot_mode = screenshot_mode
 
     def write(
         self,
@@ -244,6 +284,10 @@ class HTMLReportSink(EvidenceSink):
             output_path,
             title=self.title,
             external_assets=self.external_assets,
+            compress_screenshots=self.compress_screenshots,
+            jpeg_quality=self.jpeg_quality,
+            max_width=self.max_width,
+            screenshot_mode=self.screenshot_mode,
         )
 
 

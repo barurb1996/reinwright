@@ -1,0 +1,1188 @@
+{
+  "schema_version": "1.0",
+  "contender": "reinwright",
+  "model": "anthropic/claude-haiku-4-5-20251001",
+  "environment": {
+    "reinwright_version": "1.2.0",
+    "python": "3.12.13",
+    "platform": "win32",
+    "provider": "anthropic",
+    "model": "claude-haiku-4-5-20251001",
+    "viewport": "1280x720"
+  },
+  "updated_at_utc": "2026-12-15T14:05:28.835237+00:00",
+  "runs": [
+    {
+      "contender": "reinwright",
+      "mode": "record",
+      "scenario": "S1",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 24.172,
+      "loc": 60,
+      "selector_count": 0,
+      "llm_calls": 8,
+      "prompt_tokens": 34735,
+      "completion_tokens": 999,
+      "estimated_cost_usd": 0.03973,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s1_record_run1/report.html",
+        "benchmarks/reports/reinwright/runs/s1_record_run1/evidence.json",
+        "benchmarks/reports/reinwright/runs/s1_record_run1/junit.xml",
+        "benchmarks/reports/reinwright/runs/s1_record_run1/results.sarif",
+        "benchmarks/reports/reinwright/runs/s1_record_run1/pytest.log"
+      ],
+      "notes": "Cold record run: 14 steps, 7 achieve LLM calls + 1 ai.read() call; deterministic math & confirmation verified.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T13:49:37.213778+00:00",
+      "details": {
+        "llm_calls": 8,
+        "achieve_llm_calls": 7,
+        "read_llm_calls": 1,
+        "prompt_tokens": 34735,
+        "uncached_prompt_tokens": 34735,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 999,
+        "exact_cost_usd": 0.03973,
+        "reinwright_reported_cost_usd": 0.03973,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 14,
+        "cache_hits": 0,
+        "healed_steps": 0,
+        "extractions_count": 1,
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 20418.15,
+        "extractions": [
+          {
+            "subtotal": 17.98,
+            "tax": 1.44,
+            "total": 19.42
+          }
+        ],
+        "cache_files": [
+          "benchmarks_reinwright_suite_test_s1_checkout.py_test_s1_saucedemo_checkout.json"
+        ]
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "record",
+      "scenario": "S1",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 20.888,
+      "loc": 60,
+      "selector_count": 0,
+      "llm_calls": 8,
+      "prompt_tokens": 34735,
+      "completion_tokens": 999,
+      "estimated_cost_usd": 0.03973,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s1_record_run2/report.html",
+        "benchmarks/reports/reinwright/runs/s1_record_run2/evidence.json",
+        "benchmarks/reports/reinwright/runs/s1_record_run2/junit.xml",
+        "benchmarks/reports/reinwright/runs/s1_record_run2/results.sarif",
+        "benchmarks/reports/reinwright/runs/s1_record_run2/pytest.log"
+      ],
+      "notes": "Cold record run: 14 steps, 7 achieve LLM calls + 1 ai.read() call; deterministic math & confirmation verified.",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T13:49:58.356852+00:00",
+      "details": {
+        "llm_calls": 8,
+        "achieve_llm_calls": 7,
+        "read_llm_calls": 1,
+        "prompt_tokens": 34735,
+        "uncached_prompt_tokens": 34735,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 999,
+        "exact_cost_usd": 0.03973,
+        "reinwright_reported_cost_usd": 0.03973,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 14,
+        "cache_hits": 0,
+        "healed_steps": 0,
+        "extractions_count": 1,
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 17089.17,
+        "extractions": [
+          {
+            "subtotal": 17.98,
+            "tax": 1.44,
+            "total": 19.42
+          }
+        ],
+        "cache_files": [
+          "benchmarks_reinwright_suite_test_s1_checkout.py_test_s1_saucedemo_checkout.json"
+        ]
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "replay",
+      "scenario": "S1",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 4.927,
+      "loc": 60,
+      "selector_count": 0,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s1_replay_run1/report.html",
+        "benchmarks/reports/reinwright/runs/s1_replay_run1/evidence.json",
+        "benchmarks/reports/reinwright/runs/s1_replay_run1/junit.xml",
+        "benchmarks/reports/reinwright/runs/s1_replay_run1/results.sarif",
+        "benchmarks/reports/reinwright/runs/s1_replay_run1/pytest.log"
+      ],
+      "notes": "Warm replay PASS (v1.2.0): 14/14 steps from cache and Live-DOM ai.read() recipe replayed with 0 LLM calls ($0.00000).",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T13:54:27.529240+00:00",
+      "details": {
+        "llm_calls": 0,
+        "achieve_llm_calls": 0,
+        "read_llm_calls": 0,
+        "prompt_tokens": 0,
+        "uncached_prompt_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 0,
+        "exact_cost_usd": 0.0,
+        "reinwright_reported_cost_usd": 0.0,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 14,
+        "cache_hits": 14,
+        "healed_steps": 0,
+        "extractions_count": 1,
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 1242.96,
+        "extractions": [
+          {
+            "subtotal": 17.98,
+            "tax": 1.44,
+            "total": 19.42
+          }
+        ]
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "replay",
+      "scenario": "S1",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 4.908,
+      "loc": 60,
+      "selector_count": 0,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s1_replay_run2/report.html",
+        "benchmarks/reports/reinwright/runs/s1_replay_run2/evidence.json",
+        "benchmarks/reports/reinwright/runs/s1_replay_run2/junit.xml",
+        "benchmarks/reports/reinwright/runs/s1_replay_run2/results.sarif",
+        "benchmarks/reports/reinwright/runs/s1_replay_run2/pytest.log"
+      ],
+      "notes": "Warm replay PASS (v1.2.0): 14/14 steps from cache and Live-DOM ai.read() recipe replayed with 0 LLM calls ($0.00000).",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T13:54:32.704903+00:00",
+      "details": {
+        "llm_calls": 0,
+        "achieve_llm_calls": 0,
+        "read_llm_calls": 0,
+        "prompt_tokens": 0,
+        "uncached_prompt_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 0,
+        "exact_cost_usd": 0.0,
+        "reinwright_reported_cost_usd": 0.0,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 14,
+        "cache_hits": 14,
+        "healed_steps": 0,
+        "extractions_count": 1,
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 1204.13,
+        "extractions": [
+          {
+            "subtotal": 17.98,
+            "tax": 1.44,
+            "total": 19.42
+          }
+        ]
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "replay",
+      "scenario": "S1",
+      "run_idx": 3,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 4.992,
+      "loc": 60,
+      "selector_count": 0,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s1_replay_run3/report.html",
+        "benchmarks/reports/reinwright/runs/s1_replay_run3/evidence.json",
+        "benchmarks/reports/reinwright/runs/s1_replay_run3/junit.xml",
+        "benchmarks/reports/reinwright/runs/s1_replay_run3/results.sarif",
+        "benchmarks/reports/reinwright/runs/s1_replay_run3/pytest.log"
+      ],
+      "notes": "Warm replay PASS (v1.2.0): 14/14 steps from cache and Live-DOM ai.read() recipe replayed with 0 LLM calls ($0.00000).",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T13:54:37.963774+00:00",
+      "details": {
+        "llm_calls": 0,
+        "achieve_llm_calls": 0,
+        "read_llm_calls": 0,
+        "prompt_tokens": 0,
+        "uncached_prompt_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 0,
+        "exact_cost_usd": 0.0,
+        "reinwright_reported_cost_usd": 0.0,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 14,
+        "cache_hits": 14,
+        "healed_steps": 0,
+        "extractions_count": 1,
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 1256.91,
+        "extractions": [
+          {
+            "subtotal": 17.98,
+            "tax": 1.44,
+            "total": 19.42
+          }
+        ]
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S2a",
+      "run_idx": 1,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 20.196,
+      "loc": 20,
+      "selector_count": 0,
+      "llm_calls": 8,
+      "prompt_tokens": 41926,
+      "completion_tokens": 836,
+      "estimated_cost_usd": 0.046106,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s2a_run1/report.html",
+        "benchmarks/reports/reinwright/runs/s2a_run1/evidence.json",
+        "benchmarks/reports/reinwright/runs/s2a_run1/junit.xml",
+        "benchmarks/reports/reinwright/runs/s2a_run1/results.sarif",
+        "benchmarks/reports/reinwright/runs/s2a_run1/pytest.log"
+      ],
+      "notes": "Zero-Trust caught defect (rc=1): invariants=[], page_errors=0, http_5xx=0. reinwright.exceptions.MaxStepsExceededError: AI driver exceeded max_steps=10 while attempting goal: \"Log in as username 'error_user' with password 'secret_sauce', sort items by pri",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T13:55:06.415809+00:00",
+      "details": {
+        "llm_calls": 8,
+        "achieve_llm_calls": 8,
+        "read_llm_calls": 0,
+        "prompt_tokens": 41926,
+        "uncached_prompt_tokens": 41926,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 836,
+        "exact_cost_usd": 0.046106,
+        "reinwright_reported_cost_usd": 0.046106,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 10,
+        "cache_hits": 0,
+        "healed_steps": 0,
+        "extractions_count": 0,
+        "pytest_exit_code": 1,
+        "evidence_duration_ms": 16512.96,
+        "invariant_violation_rules": [],
+        "invariant_violation_messages": [],
+        "page_errors": [],
+        "http_5xx": [],
+        "file_loc": 47
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S2a",
+      "run_idx": 2,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 21.074,
+      "loc": 20,
+      "selector_count": 0,
+      "llm_calls": 8,
+      "prompt_tokens": 41926,
+      "completion_tokens": 836,
+      "estimated_cost_usd": 0.046106,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s2a_run2/report.html",
+        "benchmarks/reports/reinwright/runs/s2a_run2/evidence.json",
+        "benchmarks/reports/reinwright/runs/s2a_run2/junit.xml",
+        "benchmarks/reports/reinwright/runs/s2a_run2/results.sarif",
+        "benchmarks/reports/reinwright/runs/s2a_run2/pytest.log"
+      ],
+      "notes": "Zero-Trust caught defect (rc=1): invariants=[], page_errors=0, http_5xx=0. reinwright.exceptions.MaxStepsExceededError: AI driver exceeded max_steps=10 while attempting goal: \"Log in as username 'error_user' with password 'secret_sauce', sort items by pri",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T13:55:27.756879+00:00",
+      "details": {
+        "llm_calls": 8,
+        "achieve_llm_calls": 8,
+        "read_llm_calls": 0,
+        "prompt_tokens": 41926,
+        "uncached_prompt_tokens": 41926,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 836,
+        "exact_cost_usd": 0.046106,
+        "reinwright_reported_cost_usd": 0.046106,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 10,
+        "cache_hits": 0,
+        "healed_steps": 0,
+        "extractions_count": 0,
+        "pytest_exit_code": 1,
+        "evidence_duration_ms": 17371.04,
+        "invariant_violation_rules": [],
+        "invariant_violation_messages": [],
+        "page_errors": [],
+        "http_5xx": [],
+        "file_loc": 47
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S2b",
+      "run_idx": 1,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 9.586,
+      "loc": 18,
+      "selector_count": 0,
+      "llm_calls": 2,
+      "prompt_tokens": 8185,
+      "completion_tokens": 176,
+      "estimated_cost_usd": 0.009065,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s2b_run1/report.html",
+        "benchmarks/reports/reinwright/runs/s2b_run1/evidence.json",
+        "benchmarks/reports/reinwright/runs/s2b_run1/junit.xml",
+        "benchmarks/reports/reinwright/runs/s2b_run1/results.sarif",
+        "benchmarks/reports/reinwright/runs/s2b_run1/pytest.log"
+      ],
+      "notes": "Zero-Trust caught defect (rc=1): invariants=['no_console_errors', 'no_5xx'], page_errors=0, http_5xx=1. Zero-Trust verification failed for 'benchmarks/reinwright_suite/test_s2_zero_trust.py::test_s2b_http_500_status_code' (2 failure(s)):\n  - [invariant:no_console_errors] Detected 1 b",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T13:55:37.623841+00:00",
+      "details": {
+        "llm_calls": 2,
+        "achieve_llm_calls": 2,
+        "read_llm_calls": 0,
+        "prompt_tokens": 8185,
+        "uncached_prompt_tokens": 8185,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 176,
+        "exact_cost_usd": 0.009065,
+        "reinwright_reported_cost_usd": 0.009065,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 2,
+        "cache_hits": 0,
+        "healed_steps": 0,
+        "extractions_count": 0,
+        "pytest_exit_code": 1,
+        "evidence_duration_ms": 5777.98,
+        "invariant_violation_rules": [
+          "no_console_errors",
+          "no_5xx"
+        ],
+        "invariant_violation_messages": [
+          "Detected 1 browser console error(s): Failed to load resource: the server responded with a status of 500 ()",
+          "Detected 1 HTTP 5xx response(s): GET https://the-internet.herokuapp.com/status_codes/500 -> 500"
+        ],
+        "page_errors": [],
+        "http_5xx": [
+          "GET https://the-internet.herokuapp.com/status_codes/500 -> 500"
+        ],
+        "file_loc": 47
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S2b",
+      "run_idx": 2,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 9.202,
+      "loc": 18,
+      "selector_count": 0,
+      "llm_calls": 2,
+      "prompt_tokens": 8185,
+      "completion_tokens": 176,
+      "estimated_cost_usd": 0.009065,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s2b_run2/report.html",
+        "benchmarks/reports/reinwright/runs/s2b_run2/evidence.json",
+        "benchmarks/reports/reinwright/runs/s2b_run2/junit.xml",
+        "benchmarks/reports/reinwright/runs/s2b_run2/results.sarif",
+        "benchmarks/reports/reinwright/runs/s2b_run2/pytest.log"
+      ],
+      "notes": "Zero-Trust caught defect (rc=1): invariants=['no_console_errors', 'no_5xx'], page_errors=0, http_5xx=1. Zero-Trust verification failed for 'benchmarks/reinwright_suite/test_s2_zero_trust.py::test_s2b_http_500_status_code' (2 failure(s)):\n  - [invariant:no_console_errors] Detected 1 b",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T13:55:47.102788+00:00",
+      "details": {
+        "llm_calls": 2,
+        "achieve_llm_calls": 2,
+        "read_llm_calls": 0,
+        "prompt_tokens": 8185,
+        "uncached_prompt_tokens": 8185,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 176,
+        "exact_cost_usd": 0.009065,
+        "reinwright_reported_cost_usd": 0.009065,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 2,
+        "cache_hits": 0,
+        "healed_steps": 0,
+        "extractions_count": 0,
+        "pytest_exit_code": 1,
+        "evidence_duration_ms": 5509.61,
+        "invariant_violation_rules": [
+          "no_console_errors",
+          "no_5xx"
+        ],
+        "invariant_violation_messages": [
+          "Detected 1 browser console error(s): Failed to load resource: the server responded with a status of 500 ()",
+          "Detected 1 HTTP 5xx response(s): GET https://the-internet.herokuapp.com/status_codes/500 -> 500"
+        ],
+        "page_errors": [],
+        "http_5xx": [
+          "GET https://the-internet.herokuapp.com/status_codes/500 -> 500"
+        ],
+        "file_loc": 47
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S2c",
+      "run_idx": 1,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 5.541,
+      "loc": 13,
+      "selector_count": 0,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s2c_run1/report.html",
+        "benchmarks/reports/reinwright/runs/s2c_run1/evidence.json",
+        "benchmarks/reports/reinwright/runs/s2c_run1/junit.xml",
+        "benchmarks/reports/reinwright/runs/s2c_run1/results.sarif",
+        "benchmarks/reports/reinwright/runs/s2c_run1/pytest.log"
+      ],
+      "notes": "Zero-Trust caught defect (rc=1): invariants=['no_page_errors'], page_errors=1, http_5xx=0. Zero-Trust verification failed for 'benchmarks/reinwright_suite/test_s2_zero_trust.py::test_s2c_javascript_error' (1 failure(s)):\n  - [invariant:no_page_errors] Detected 1 uncaught",
+      "model": "",
+      "timestamp_utc": "2026-12-15T13:55:52.925249+00:00",
+      "details": {
+        "llm_calls": 0,
+        "achieve_llm_calls": 0,
+        "read_llm_calls": 0,
+        "prompt_tokens": 0,
+        "uncached_prompt_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 0,
+        "exact_cost_usd": 0.0,
+        "reinwright_reported_cost_usd": 0.0,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 0,
+        "cache_hits": 0,
+        "healed_steps": 0,
+        "extractions_count": 0,
+        "pytest_exit_code": 1,
+        "evidence_duration_ms": 1729.06,
+        "invariant_violation_rules": [
+          "no_page_errors"
+        ],
+        "invariant_violation_messages": [
+          "Detected 1 uncaught page error(s): Cannot read properties of undefined (reading 'xyz')"
+        ],
+        "page_errors": [
+          "Cannot read properties of undefined (reading 'xyz')"
+        ],
+        "http_5xx": [],
+        "file_loc": 47
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S2c",
+      "run_idx": 2,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 5.507,
+      "loc": 13,
+      "selector_count": 0,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s2c_run2/report.html",
+        "benchmarks/reports/reinwright/runs/s2c_run2/evidence.json",
+        "benchmarks/reports/reinwright/runs/s2c_run2/junit.xml",
+        "benchmarks/reports/reinwright/runs/s2c_run2/results.sarif",
+        "benchmarks/reports/reinwright/runs/s2c_run2/pytest.log"
+      ],
+      "notes": "Zero-Trust caught defect (rc=1): invariants=['no_page_errors'], page_errors=1, http_5xx=0. Zero-Trust verification failed for 'benchmarks/reinwright_suite/test_s2_zero_trust.py::test_s2c_javascript_error' (1 failure(s)):\n  - [invariant:no_page_errors] Detected 1 uncaught",
+      "model": "",
+      "timestamp_utc": "2026-12-15T13:55:58.710233+00:00",
+      "details": {
+        "llm_calls": 0,
+        "achieve_llm_calls": 0,
+        "read_llm_calls": 0,
+        "prompt_tokens": 0,
+        "uncached_prompt_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 0,
+        "exact_cost_usd": 0.0,
+        "reinwright_reported_cost_usd": 0.0,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 0,
+        "cache_hits": 0,
+        "healed_steps": 0,
+        "extractions_count": 0,
+        "pytest_exit_code": 1,
+        "evidence_duration_ms": 1714.85,
+        "invariant_violation_rules": [
+          "no_page_errors"
+        ],
+        "invariant_violation_messages": [
+          "Detected 1 uncaught page error(s): Cannot read properties of undefined (reading 'xyz')"
+        ],
+        "page_errors": [
+          "Cannot read properties of undefined (reading 'xyz')"
+        ],
+        "http_5xx": [],
+        "file_loc": 47
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "heal",
+      "scenario": "S3",
+      "run_idx": 1,
+      "outcome": "FAIL",
+      "ground_truth_match": "FN",
+      "duration_s": 26.159,
+      "loc": 60,
+      "selector_count": 0,
+      "llm_calls": 11,
+      "prompt_tokens": 48482,
+      "completion_tokens": 1201,
+      "estimated_cost_usd": 0.054487,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s3_heal_run1/report.html",
+        "benchmarks/reports/reinwright/runs/s3_heal_run1/evidence.json",
+        "benchmarks/reports/reinwright/runs/s3_heal_run1/junit.xml",
+        "benchmarks/reports/reinwright/runs/s3_heal_run1/results.sarif",
+        "benchmarks/reports/reinwright/runs/s3_heal_run1/pytest.log"
+      ],
+      "notes": "S3 heal FAILED (rc=1, healed_steps=15): reinwright.exceptions.ZeroTrustViolationError: Zero-Trust verification failed for 'benchmarks/reinwright_suite/test_s1_checkout.py::test_s1_saucedemo_checkout' (1 failure(s)):\n  - [custom:checkout_expected_amounts] Extracted (37.98, 3.04, 41.02)",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T14:05:02.507785+00:00",
+      "details": {
+        "llm_calls": 11,
+        "achieve_llm_calls": 10,
+        "read_llm_calls": 1,
+        "prompt_tokens": 48482,
+        "uncached_prompt_tokens": 48482,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 1201,
+        "exact_cost_usd": 0.054487,
+        "reinwright_reported_cost_usd": 0.054487,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 15,
+        "cache_hits": 0,
+        "healed_steps": 15,
+        "extractions_count": 1,
+        "pytest_exit_code": 1,
+        "evidence_duration_ms": 22913.15,
+        "extractions": [
+          {
+            "subtotal": 37.98,
+            "tax": 3.04,
+            "total": 41.02
+          }
+        ],
+        "unmodified_s1_code": true,
+        "dom_mutation_script": "benchmarks/common/dom_mutation.js"
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "heal",
+      "scenario": "S3",
+      "run_idx": 2,
+      "outcome": "FAIL",
+      "ground_truth_match": "FN",
+      "duration_s": 26.033,
+      "loc": 60,
+      "selector_count": 0,
+      "llm_calls": 11,
+      "prompt_tokens": 48482,
+      "completion_tokens": 1201,
+      "estimated_cost_usd": 0.054487,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s3_heal_run2/report.html",
+        "benchmarks/reports/reinwright/runs/s3_heal_run2/evidence.json",
+        "benchmarks/reports/reinwright/runs/s3_heal_run2/junit.xml",
+        "benchmarks/reports/reinwright/runs/s3_heal_run2/results.sarif",
+        "benchmarks/reports/reinwright/runs/s3_heal_run2/pytest.log"
+      ],
+      "notes": "S3 heal FAILED (rc=1, healed_steps=15): reinwright.exceptions.ZeroTrustViolationError: Zero-Trust verification failed for 'benchmarks/reinwright_suite/test_s1_checkout.py::test_s1_saucedemo_checkout' (1 failure(s)):\n  - [custom:checkout_expected_amounts] Extracted (37.98, 3.04, 41.02)",
+      "model": "anthropic/claude-haiku-4-5-20251001",
+      "timestamp_utc": "2026-12-15T14:05:28.820228+00:00",
+      "details": {
+        "llm_calls": 11,
+        "achieve_llm_calls": 10,
+        "read_llm_calls": 1,
+        "prompt_tokens": 48482,
+        "uncached_prompt_tokens": 48482,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 1201,
+        "exact_cost_usd": 0.054487,
+        "reinwright_reported_cost_usd": 0.054487,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 15,
+        "cache_hits": 0,
+        "healed_steps": 15,
+        "extractions_count": 1,
+        "pytest_exit_code": 1,
+        "evidence_duration_ms": 22675.27,
+        "extractions": [
+          {
+            "subtotal": 37.98,
+            "tax": 3.04,
+            "total": 41.02
+          }
+        ],
+        "unmodified_s1_code": true,
+        "dom_mutation_script": "benchmarks/common/dom_mutation.js"
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S4",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 11.626,
+      "loc": 96,
+      "selector_count": 9,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s4_audits_run1/report.html",
+        "benchmarks/reports/reinwright/runs/s4_audits_run1/evidence.json",
+        "benchmarks/reports/reinwright/runs/s4_audits_run1/junit.xml",
+        "benchmarks/reports/reinwright/runs/s4_audits_run1/results.sarif",
+        "benchmarks/reports/reinwright/runs/s4_audits_run1/pytest.log"
+      ],
+      "notes": "All 3 shift-left pillars executed deterministically (0 LLM calls). Detected 5/5 missing security headers, 2 insecure cookie findings, 0 secret leaks, 4 WCAG A/AA violations across 8 rules; perf delta=standard_user=70.5ms, performance_glitch_user=5100.2ms, delta=5029.7ms. Raw pytest exited 1 because harness.verify() enforces Security/A11y gate & writes SARIF.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T13:58:15.773502+00:00",
+      "details": {
+        "llm_calls": 0,
+        "achieve_llm_calls": 0,
+        "read_llm_calls": 0,
+        "prompt_tokens": 0,
+        "uncached_prompt_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 0,
+        "exact_cost_usd": 0.0,
+        "reinwright_reported_cost_usd": 0.0,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 0,
+        "cache_hits": 0,
+        "healed_steps": 0,
+        "extractions_count": 0,
+        "pytest_exit_code": 1,
+        "evidence_duration_ms": 8268.48,
+        "zero_trust_gate_raised": true,
+        "perf_delta": {
+          "standard_ms": 70.48,
+          "glitch_ms": 5100.16
+        },
+        "web_vitals": [
+          {
+            "url": "https://www.saucedemo.com/inventory.html",
+            "lcp_ms": 308.0,
+            "cls": 0.0021591593424479167,
+            "inp_ms": 0.8999999985098839,
+            "fcp_ms": 224.0,
+            "ttfb_ms": 19.900000002235174,
+            "dom_nodes": 140,
+            "js_heap_mb": 9.5367431640625,
+            "transfer_kb": 329.5751953125,
+            "captured_at": "2026-12-15T13:58:08.746834Z"
+          },
+          {
+            "url": "https://www.saucedemo.com/inventory.html",
+            "lcp_ms": 36.0,
+            "cls": null,
+            "inp_ms": 0.5,
+            "fcp_ms": 36.0,
+            "ttfb_ms": 0.0,
+            "dom_nodes": 140,
+            "js_heap_mb": 9.5367431640625,
+            "transfer_kb": 0.0,
+            "captured_at": "2026-12-15T13:58:14.466067Z"
+          }
+        ],
+        "a11y_rules_checked": 8,
+        "a11y_violation_count": 4,
+        "a11y_violation_rules": [
+          "duplicate-id",
+          "color-contrast",
+          "color-contrast",
+          "color-contrast"
+        ],
+        "security_headers_checked": {
+          "strict-transport-security": false,
+          "content-security-policy": false,
+          "x-content-type-options": false,
+          "x-frame-options": false,
+          "referrer-policy": false
+        },
+        "security_missing_headers": [
+          "strict-transport-security",
+          "content-security-policy",
+          "x-content-type-options",
+          "x-frame-options",
+          "referrer-policy"
+        ],
+        "security_missing_headers_count": 5,
+        "security_cookie_findings_count": 2,
+        "security_cookie_finding_rules": [
+          "cookie-missing-secure",
+          "cookie-missing-httponly"
+        ],
+        "security_secret_leaks_count": 0,
+        "security_secrets_scanned": 696,
+        "security_total_findings": 7,
+        "sarif_results_count": 11
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S4",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 11.518,
+      "loc": 96,
+      "selector_count": 9,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s4_audits_run2/report.html",
+        "benchmarks/reports/reinwright/runs/s4_audits_run2/evidence.json",
+        "benchmarks/reports/reinwright/runs/s4_audits_run2/junit.xml",
+        "benchmarks/reports/reinwright/runs/s4_audits_run2/results.sarif",
+        "benchmarks/reports/reinwright/runs/s4_audits_run2/pytest.log"
+      ],
+      "notes": "All 3 shift-left pillars executed deterministically (0 LLM calls). Detected 5/5 missing security headers, 2 insecure cookie findings, 0 secret leaks, 4 WCAG A/AA violations across 8 rules; perf delta=standard_user=75.7ms, performance_glitch_user=5106.3ms, delta=5030.6ms. Raw pytest exited 1 because harness.verify() enforces Security/A11y gate & writes SARIF.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T13:58:27.552254+00:00",
+      "details": {
+        "llm_calls": 0,
+        "achieve_llm_calls": 0,
+        "read_llm_calls": 0,
+        "prompt_tokens": 0,
+        "uncached_prompt_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 0,
+        "exact_cost_usd": 0.0,
+        "reinwright_reported_cost_usd": 0.0,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 0,
+        "cache_hits": 0,
+        "healed_steps": 0,
+        "extractions_count": 0,
+        "pytest_exit_code": 1,
+        "evidence_duration_ms": 8288.13,
+        "zero_trust_gate_raised": true,
+        "perf_delta": {
+          "standard_ms": 75.71,
+          "glitch_ms": 5106.31
+        },
+        "web_vitals": [
+          {
+            "url": "https://www.saucedemo.com/inventory.html",
+            "lcp_ms": 300.0,
+            "cls": 0.0021591593424479167,
+            "inp_ms": 1.0999999977648258,
+            "fcp_ms": 220.0,
+            "ttfb_ms": 18.5,
+            "dom_nodes": 140,
+            "js_heap_mb": 9.5367431640625,
+            "transfer_kb": 329.5751953125,
+            "captured_at": "2026-12-15T13:58:20.463953Z"
+          },
+          {
+            "url": "https://www.saucedemo.com/inventory.html",
+            "lcp_ms": 32.0,
+            "cls": null,
+            "inp_ms": 0.3999999985098839,
+            "fcp_ms": 32.0,
+            "ttfb_ms": 0.0,
+            "dom_nodes": 140,
+            "js_heap_mb": 9.5367431640625,
+            "transfer_kb": 0.29296875,
+            "captured_at": "2026-12-15T13:58:26.255210Z"
+          }
+        ],
+        "a11y_rules_checked": 8,
+        "a11y_violation_count": 4,
+        "a11y_violation_rules": [
+          "duplicate-id",
+          "color-contrast",
+          "color-contrast",
+          "color-contrast"
+        ],
+        "security_headers_checked": {
+          "strict-transport-security": false,
+          "content-security-policy": false,
+          "x-content-type-options": false,
+          "x-frame-options": false,
+          "referrer-policy": false
+        },
+        "security_missing_headers": [
+          "strict-transport-security",
+          "content-security-policy",
+          "x-content-type-options",
+          "x-frame-options",
+          "referrer-policy"
+        ],
+        "security_missing_headers_count": 5,
+        "security_cookie_findings_count": 2,
+        "security_cookie_finding_rules": [
+          "cookie-missing-secure",
+          "cookie-missing-httponly"
+        ],
+        "security_secret_leaks_count": 0,
+        "security_secrets_scanned": 690,
+        "security_total_findings": 7,
+        "sarif_results_count": 11
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S4",
+      "run_idx": 3,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 11.494,
+      "loc": 96,
+      "selector_count": 9,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s4_audits_run3/report.html",
+        "benchmarks/reports/reinwright/runs/s4_audits_run3/evidence.json",
+        "benchmarks/reports/reinwright/runs/s4_audits_run3/junit.xml",
+        "benchmarks/reports/reinwright/runs/s4_audits_run3/results.sarif",
+        "benchmarks/reports/reinwright/runs/s4_audits_run3/pytest.log"
+      ],
+      "notes": "All 3 shift-left pillars executed deterministically (0 LLM calls). Detected 5/5 missing security headers, 2 insecure cookie findings, 0 secret leaks, 4 WCAG A/AA violations across 8 rules; perf delta=standard_user=79.9ms, performance_glitch_user=5099.5ms, delta=5019.6ms. Raw pytest exited 1 because harness.verify() enforces Security/A11y gate & writes SARIF.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T13:58:39.304525+00:00",
+      "details": {
+        "llm_calls": 0,
+        "achieve_llm_calls": 0,
+        "read_llm_calls": 0,
+        "prompt_tokens": 0,
+        "uncached_prompt_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "completion_tokens": 0,
+        "exact_cost_usd": 0.0,
+        "reinwright_reported_cost_usd": 0.0,
+        "cost_diff_usd": 0.0,
+        "steps_taken": 0,
+        "cache_hits": 0,
+        "healed_steps": 0,
+        "extractions_count": 0,
+        "pytest_exit_code": 1,
+        "evidence_duration_ms": 8300.73,
+        "zero_trust_gate_raised": true,
+        "perf_delta": {
+          "standard_ms": 79.88,
+          "glitch_ms": 5099.48
+        },
+        "web_vitals": [
+          {
+            "url": "https://www.saucedemo.com/inventory.html",
+            "lcp_ms": 288.0,
+            "cls": 0.0021591593424479167,
+            "inp_ms": 0.9000000022351742,
+            "fcp_ms": 224.0,
+            "ttfb_ms": 17.5,
+            "dom_nodes": 140,
+            "js_heap_mb": 9.5367431640625,
+            "transfer_kb": 329.5751953125,
+            "captured_at": "2026-12-15T13:58:32.240600Z"
+          },
+          {
+            "url": "https://www.saucedemo.com/inventory.html",
+            "lcp_ms": 28.0,
+            "cls": null,
+            "inp_ms": 0.6999999992549419,
+            "fcp_ms": 28.0,
+            "ttfb_ms": 0.10000000149011612,
+            "dom_nodes": 140,
+            "js_heap_mb": 9.5367431640625,
+            "transfer_kb": 0.0,
+            "captured_at": "2026-12-15T13:58:37.951541Z"
+          }
+        ],
+        "a11y_rules_checked": 8,
+        "a11y_violation_count": 4,
+        "a11y_violation_rules": [
+          "duplicate-id",
+          "color-contrast",
+          "color-contrast",
+          "color-contrast"
+        ],
+        "security_headers_checked": {
+          "strict-transport-security": false,
+          "content-security-policy": false,
+          "x-content-type-options": false,
+          "x-frame-options": false,
+          "referrer-policy": false
+        },
+        "security_missing_headers": [
+          "strict-transport-security",
+          "content-security-policy",
+          "x-content-type-options",
+          "x-frame-options",
+          "referrer-policy"
+        ],
+        "security_missing_headers_count": 5,
+        "security_cookie_findings_count": 2,
+        "security_cookie_finding_rules": [
+          "cookie-missing-secure",
+          "cookie-missing-httponly"
+        ],
+        "security_secret_leaks_count": 0,
+        "security_secrets_scanned": 696,
+        "security_total_findings": 7,
+        "sarif_results_count": 11
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S5",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 3.186,
+      "loc": 225,
+      "selector_count": 0,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s5_api_load_run1/report.html",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run1/evidence.json",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run1/junit.xml",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run1/results.sarif",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run1/pytest.log"
+      ],
+      "notes": "Browserless API + OpenAPI 3.0 conformance (0 violations) + Load SLA passed: reqs=20, p50=18.9ms, p95=66.3ms, rps=123.1, err_rate=0.000.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T13:58:42.737244+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "browser_launched": false,
+        "evidence_duration_ms": 486.09,
+        "api_records_count": 3,
+        "openapi_violations_count": 0,
+        "load_result": {
+          "name": "jsonplaceholder_mini_load",
+          "profile": "fixed_iterations",
+          "total_requests": 20,
+          "success_count": 20,
+          "error_count": 0,
+          "error_rate": 0.0,
+          "rps": 123.08593675560016,
+          "duration_ms": 162.4880999988818,
+          "min_ms": 14.305400000012014,
+          "max_ms": 67.5998000006075,
+          "mean_ms": 26.782100000127684,
+          "p50_ms": 18.92855000005511,
+          "p90_ms": 65.99655000172788,
+          "p95_ms": 66.28918000205886,
+          "p99_ms": 67.33767600089777,
+          "status_counts": {
+            "200": 20
+          },
+          "sla_passed": true,
+          "sla_violations": []
+        }
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S5",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 3.359,
+      "loc": 225,
+      "selector_count": 0,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s5_api_load_run2/report.html",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run2/evidence.json",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run2/junit.xml",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run2/results.sarif",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run2/pytest.log"
+      ],
+      "notes": "Browserless API + OpenAPI 3.0 conformance (0 violations) + Load SLA passed: reqs=20, p50=16.5ms, p95=57.7ms, rps=136.2, err_rate=0.000.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T13:58:46.306309+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "browser_launched": false,
+        "evidence_duration_ms": 711.79,
+        "api_records_count": 3,
+        "openapi_violations_count": 0,
+        "load_result": {
+          "name": "jsonplaceholder_mini_load",
+          "profile": "fixed_iterations",
+          "total_requests": 20,
+          "success_count": 20,
+          "error_count": 0,
+          "error_rate": 0.0,
+          "rps": 136.23310028157766,
+          "duration_ms": 146.80720000251313,
+          "min_ms": 13.218600000982406,
+          "max_ms": 57.90500000148313,
+          "mean_ms": 24.299340000106895,
+          "p50_ms": 16.510749999724794,
+          "p90_ms": 57.64166999797453,
+          "p95_ms": 57.68279499952769,
+          "p99_ms": 57.86055900109204,
+          "status_counts": {
+            "200": 20
+          },
+          "sla_passed": true,
+          "sla_violations": []
+        }
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S5",
+      "run_idx": 3,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 3.406,
+      "loc": 225,
+      "selector_count": 0,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/runs/s5_api_load_run3/report.html",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run3/evidence.json",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run3/junit.xml",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run3/results.sarif",
+        "benchmarks/reports/reinwright/runs/s5_api_load_run3/pytest.log"
+      ],
+      "notes": "Browserless API + OpenAPI 3.0 conformance (0 violations) + Load SLA passed: reqs=20, p50=16.4ms, p95=45.0ms, rps=149.1, err_rate=0.000.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T13:58:49.945250+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "browser_launched": false,
+        "evidence_duration_ms": 691.05,
+        "api_records_count": 3,
+        "openapi_violations_count": 0,
+        "load_result": {
+          "name": "jsonplaceholder_mini_load",
+          "profile": "fixed_iterations",
+          "total_requests": 20,
+          "success_count": 20,
+          "error_count": 0,
+          "error_rate": 0.0,
+          "rps": 149.1187454922336,
+          "duration_ms": 134.12130000142497,
+          "min_ms": 13.939200001914287,
+          "max_ms": 45.0940000009723,
+          "mean_ms": 21.826420000434155,
+          "p50_ms": 16.419050001786673,
+          "p90_ms": 43.24742000171682,
+          "p95_ms": 45.04650000217225,
+          "p99_ms": 45.08450000121229,
+          "status_counts": {
+            "200": 20
+          },
+          "sla_passed": true,
+          "sla_violations": []
+        }
+      }
+    }
+  ]
+}

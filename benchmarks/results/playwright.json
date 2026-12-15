@@ -1,0 +1,744 @@
+{
+  "schema_version": "1.0",
+  "contender": "playwright",
+  "model": "",
+  "environment": {
+    "python": "3.12.13",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "playwright": "1.66.0",
+    "pytest": "9.2.0",
+    "viewport": "1280x720",
+    "action_timeout_ms": 15000,
+    "conftest_loc": 47,
+    "zero_trust_global_boilerplate_loc": 33
+  },
+  "updated_at_utc": "2026-12-15T09:03:19.764402+00:00",
+  "runs": [
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S1",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 2.683,
+      "loc": 60,
+      "selector_count": 18,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s1_run1.log"
+      ],
+      "notes": "Deterministic checkout verified ($17.98 + $1.44 = $19.42; 'Thank you for your order!').",
+      "model": "",
+      "timestamp_utc": "2026-12-15T08:59:58.330450+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s1_checkout.py::test_s1_happy_path_checkout",
+        "exit_code": 0,
+        "conftest_loc": 47
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S1",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 2.761,
+      "loc": 60,
+      "selector_count": 18,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s1_run2.log"
+      ],
+      "notes": "Deterministic checkout verified ($17.98 + $1.44 = $19.42; 'Thank you for your order!').",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:00:01.094999+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s1_checkout.py::test_s1_happy_path_checkout",
+        "exit_code": 0,
+        "conftest_loc": 47
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S1",
+      "run_idx": 3,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 2.769,
+      "loc": 60,
+      "selector_count": 18,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s1_run3.log"
+      ],
+      "notes": "Deterministic checkout verified ($17.98 + $1.44 = $19.42; 'Thank you for your order!').",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:00:03.868175+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s1_checkout.py::test_s1_happy_path_checkout",
+        "exit_code": 0,
+        "conftest_loc": 47
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S2a",
+      "run_idx": 1,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 8.045,
+      "loc": 30,
+      "selector_count": 16,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s2a_run1.log"
+      ],
+      "notes": "Standard Playwright missed 3 earlier uncaught error_user pageerrors (remove/add/lastName) and only caught broken Finish button at final URL assertion (AssertionError: Page URL expected to be 're.compile('/checkout-complete\\\\.html$')'). Catching console/pageerror/5xx globally requires ~33 extra LOC of fixture boilerplate.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:00:11.933513+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s2a_error_user.py::test_s2a_error_user_checkout",
+        "exit_code": 1,
+        "conftest_loc": 47,
+        "failure_summary": "AssertionError: Page URL expected to be 're.compile('/checkout-complete\\\\.html$')'",
+        "zero_trust_global_boilerplate_loc": 33
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S2a",
+      "run_idx": 2,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 7.967,
+      "loc": 30,
+      "selector_count": 16,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s2a_run2.log"
+      ],
+      "notes": "Standard Playwright missed 3 earlier uncaught error_user pageerrors (remove/add/lastName) and only caught broken Finish button at final URL assertion (AssertionError: Page URL expected to be 're.compile('/checkout-complete\\\\.html$')'). Catching console/pageerror/5xx globally requires ~33 extra LOC of fixture boilerplate.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:00:19.903820+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s2a_error_user.py::test_s2a_error_user_checkout",
+        "exit_code": 1,
+        "conftest_loc": 47,
+        "failure_summary": "AssertionError: Page URL expected to be 're.compile('/checkout-complete\\\\.html$')'",
+        "zero_trust_global_boilerplate_loc": 33
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S2a",
+      "run_idx": 3,
+      "outcome": "FAIL",
+      "ground_truth_match": "TN",
+      "duration_s": 8.069,
+      "loc": 30,
+      "selector_count": 16,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s2a_run3.log"
+      ],
+      "notes": "Standard Playwright missed 3 earlier uncaught error_user pageerrors (remove/add/lastName) and only caught broken Finish button at final URL assertion (AssertionError: Page URL expected to be 're.compile('/checkout-complete\\\\.html$')'). Catching console/pageerror/5xx globally requires ~33 extra LOC of fixture boilerplate.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:00:27.975377+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s2a_error_user.py::test_s2a_error_user_checkout",
+        "exit_code": 1,
+        "conftest_loc": 47,
+        "failure_summary": "AssertionError: Page URL expected to be 're.compile('/checkout-complete\\\\.html$')'",
+        "zero_trust_global_boilerplate_loc": 33
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S2b",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "FP",
+      "duration_s": 3.584,
+      "loc": 10,
+      "selector_count": 3,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s2b_run1.log"
+      ],
+      "notes": "Silent False Positive (FP): HTTP 500 page rendered cleanly so standard Playwright UI assertions passed. Catching HTTP 5xx globally requires ~33 extra LOC of custom page.on('response') fixture boilerplate.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:00:31.578176+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s2b_http_500.py::test_s2b_http_500_status_code",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "zero_trust_global_boilerplate_loc": 33
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S2b",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "FP",
+      "duration_s": 3.671,
+      "loc": 10,
+      "selector_count": 3,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s2b_run2.log"
+      ],
+      "notes": "Silent False Positive (FP): HTTP 500 page rendered cleanly so standard Playwright UI assertions passed. Catching HTTP 5xx globally requires ~33 extra LOC of custom page.on('response') fixture boilerplate.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:00:35.253206+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s2b_http_500.py::test_s2b_http_500_status_code",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "zero_trust_global_boilerplate_loc": 33
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S2b",
+      "run_idx": 3,
+      "outcome": "PASS",
+      "ground_truth_match": "FP",
+      "duration_s": 3.623,
+      "loc": 10,
+      "selector_count": 3,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s2b_run3.log"
+      ],
+      "notes": "Silent False Positive (FP): HTTP 500 page rendered cleanly so standard Playwright UI assertions passed. Catching HTTP 5xx globally requires ~33 extra LOC of custom page.on('response') fixture boilerplate.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:00:38.879904+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s2b_http_500.py::test_s2b_http_500_status_code",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "zero_trust_global_boilerplate_loc": 33
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S2c",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "FP",
+      "duration_s": 3.083,
+      "loc": 10,
+      "selector_count": 1,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s2c_run1.log"
+      ],
+      "notes": "Silent False Positive (FP): uncaught onload TypeError did not block DOM rendering so standard Playwright UI assertions passed. Catching pageerror/console/5xx globally requires ~33 extra LOC of custom listener boilerplate.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:00:41.981851+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s2c_js_error.py::test_s2c_javascript_error",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "zero_trust_global_boilerplate_loc": 33
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S2c",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "FP",
+      "duration_s": 2.88,
+      "loc": 10,
+      "selector_count": 1,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s2c_run2.log"
+      ],
+      "notes": "Silent False Positive (FP): uncaught onload TypeError did not block DOM rendering so standard Playwright UI assertions passed. Catching pageerror/console/5xx globally requires ~33 extra LOC of custom listener boilerplate.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:00:44.865899+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s2c_js_error.py::test_s2c_javascript_error",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "zero_trust_global_boilerplate_loc": 33
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S2c",
+      "run_idx": 3,
+      "outcome": "PASS",
+      "ground_truth_match": "FP",
+      "duration_s": 2.889,
+      "loc": 10,
+      "selector_count": 1,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s2c_run3.log"
+      ],
+      "notes": "Silent False Positive (FP): uncaught onload TypeError did not block DOM rendering so standard Playwright UI assertions passed. Catching pageerror/console/5xx globally requires ~33 extra LOC of custom listener boilerplate.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:00:47.757296+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s2c_js_error.py::test_s2c_javascript_error",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "zero_trust_global_boilerplate_loc": 33
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S3",
+      "run_idx": 1,
+      "outcome": "FAIL",
+      "ground_truth_match": "FN",
+      "duration_s": 17.752,
+      "loc": 60,
+      "selector_count": 18,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s3_run1.log"
+      ],
+      "notes": "Unmodified S1 selectors broke under dom_mutation.js refactor (playwright._impl._errors.TimeoutError: Locator.fill: Timeout 15000ms exceeded.). Zero self-healing without manual selector maintenance.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:01:05.530168+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s3_dom_mutation.py::test_s3_dom_mutation_resilience",
+        "exit_code": 1,
+        "conftest_loc": 47,
+        "failure_summary": "playwright._impl._errors.TimeoutError: Locator.fill: Timeout 15000ms exceeded.",
+        "s1_exercised_loc": 60,
+        "s3_wrapper_loc": 9
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S3",
+      "run_idx": 2,
+      "outcome": "FAIL",
+      "ground_truth_match": "FN",
+      "duration_s": 17.881,
+      "loc": 60,
+      "selector_count": 18,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s3_run2.log"
+      ],
+      "notes": "Unmodified S1 selectors broke under dom_mutation.js refactor (playwright._impl._errors.TimeoutError: Locator.fill: Timeout 15000ms exceeded.). Zero self-healing without manual selector maintenance.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:01:23.415138+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s3_dom_mutation.py::test_s3_dom_mutation_resilience",
+        "exit_code": 1,
+        "conftest_loc": 47,
+        "failure_summary": "playwright._impl._errors.TimeoutError: Locator.fill: Timeout 15000ms exceeded.",
+        "s1_exercised_loc": 60,
+        "s3_wrapper_loc": 9
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S3",
+      "run_idx": 3,
+      "outcome": "FAIL",
+      "ground_truth_match": "FN",
+      "duration_s": 17.655,
+      "loc": 60,
+      "selector_count": 18,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s3_run3.log"
+      ],
+      "notes": "Unmodified S1 selectors broke under dom_mutation.js refactor (playwright._impl._errors.TimeoutError: Locator.fill: Timeout 15000ms exceeded.). Zero self-healing without manual selector maintenance.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:01:41.073160+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s3_dom_mutation.py::test_s3_dom_mutation_resilience",
+        "exit_code": 1,
+        "conftest_loc": 47,
+        "failure_summary": "playwright._impl._errors.TimeoutError: Locator.fill: Timeout 15000ms exceeded.",
+        "s1_exercised_loc": 60,
+        "s3_wrapper_loc": 9
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S4",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 8.727,
+      "loc": 381,
+      "selector_count": 8,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s4_run1.log"
+      ],
+      "notes": "Executed custom Playwright Web Vitals + login glitch delta, 8-rule WCAG 2.1 A/AA evaluator, and 5-header/cookie/secret security audit.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:02:54.030558+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s4_audits.py::test_s4_shift_left_audits",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "audit_summary": {
+          "performance": {
+            "standard_login_ms": 99.54,
+            "glitch_login_ms": 5091.56,
+            "login_delta_ms": 4992.02,
+            "web_vitals": {
+              "ttfb_ms": 17.3,
+              "fcp_ms": 244,
+              "lcp_ms": 328,
+              "cls": 0.0022,
+              "dom_nodes": 140,
+              "transfer_kb": 329.58
+            }
+          },
+          "a11y": {
+            "checked_rules": 8,
+            "violation_count": 4,
+            "rules_triggered": [
+              "color-contrast",
+              "duplicate-id"
+            ]
+          },
+          "security": {
+            "missing_headers": [
+              "strict-transport-security",
+              "content-security-policy",
+              "x-content-type-options",
+              "x-frame-options",
+              "referrer-policy"
+            ],
+            "missing_header_count": 5,
+            "insecure_cookies": [
+              {
+                "name": "session-username",
+                "secure": false,
+                "httpOnly": false,
+                "sameSite": "Lax"
+              }
+            ],
+            "mixed_content_count": 0,
+            "secret_leak_count": 0
+          }
+        }
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S4",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 8.701,
+      "loc": 381,
+      "selector_count": 8,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s4_run2.log"
+      ],
+      "notes": "Executed custom Playwright Web Vitals + login glitch delta, 8-rule WCAG 2.1 A/AA evaluator, and 5-header/cookie/secret security audit.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:03:02.735409+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s4_audits.py::test_s4_shift_left_audits",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "audit_summary": {
+          "performance": {
+            "standard_login_ms": 116.53,
+            "glitch_login_ms": 5077.78,
+            "login_delta_ms": 4961.25,
+            "web_vitals": {
+              "ttfb_ms": 17.4,
+              "fcp_ms": 208,
+              "lcp_ms": 292,
+              "cls": 0.0022,
+              "dom_nodes": 140,
+              "transfer_kb": 329.58
+            }
+          },
+          "a11y": {
+            "checked_rules": 8,
+            "violation_count": 4,
+            "rules_triggered": [
+              "color-contrast",
+              "duplicate-id"
+            ]
+          },
+          "security": {
+            "missing_headers": [
+              "strict-transport-security",
+              "content-security-policy",
+              "x-content-type-options",
+              "x-frame-options",
+              "referrer-policy"
+            ],
+            "missing_header_count": 5,
+            "insecure_cookies": [
+              {
+                "name": "session-username",
+                "secure": false,
+                "httpOnly": false,
+                "sameSite": "Lax"
+              }
+            ],
+            "mixed_content_count": 0,
+            "secret_leak_count": 0
+          }
+        }
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S4",
+      "run_idx": 3,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 8.645,
+      "loc": 381,
+      "selector_count": 8,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s4_run3.log"
+      ],
+      "notes": "Executed custom Playwright Web Vitals + login glitch delta, 8-rule WCAG 2.1 A/AA evaluator, and 5-header/cookie/secret security audit.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:03:11.383865+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s4_audits.py::test_s4_shift_left_audits",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "audit_summary": {
+          "performance": {
+            "standard_login_ms": 104.67,
+            "glitch_login_ms": 5111.35,
+            "login_delta_ms": 5006.68,
+            "web_vitals": {
+              "ttfb_ms": 17.4,
+              "fcp_ms": 216,
+              "lcp_ms": 296,
+              "cls": 0.0022,
+              "dom_nodes": 140,
+              "transfer_kb": 329.58
+            }
+          },
+          "a11y": {
+            "checked_rules": 8,
+            "violation_count": 4,
+            "rules_triggered": [
+              "color-contrast",
+              "duplicate-id"
+            ]
+          },
+          "security": {
+            "missing_headers": [
+              "strict-transport-security",
+              "content-security-policy",
+              "x-content-type-options",
+              "x-frame-options",
+              "referrer-policy"
+            ],
+            "missing_header_count": 5,
+            "insecure_cookies": [
+              {
+                "name": "session-username",
+                "secure": false,
+                "httpOnly": false,
+                "sameSite": "Lax"
+              }
+            ],
+            "mixed_content_count": 0,
+            "secret_leak_count": 0
+          }
+        }
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S5",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 2.858,
+      "loc": 204,
+      "selector_count": 0,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s5_run1.log"
+      ],
+      "notes": "Executed browserless Playwright APIRequestContext functional checks, custom OpenAPI 3.0 validator, and async concurrent load test (vus=4, iterations=20, SLA p95<=1500ms).",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:03:14.298058+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s5_api_load.py::test_s5_api_contract_and_load_sla",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "load_summary": {
+          "vus": 4,
+          "iterations": 20,
+          "errors": 0,
+          "error_rate": 0.0,
+          "p50_ms": 18.97,
+          "p95_ms": 62.09,
+          "p99_ms": 63.1,
+          "rps": 134.24
+        }
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S5",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 2.755,
+      "loc": 204,
+      "selector_count": 0,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s5_run2.log"
+      ],
+      "notes": "Executed browserless Playwright APIRequestContext functional checks, custom OpenAPI 3.0 validator, and async concurrent load test (vus=4, iterations=20, SLA p95<=1500ms).",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:03:17.055990+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s5_api_load.py::test_s5_api_contract_and_load_sla",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "load_summary": {
+          "vus": 4,
+          "iterations": 20,
+          "errors": 0,
+          "error_rate": 0.0,
+          "p50_ms": 17.98,
+          "p95_ms": 59.39,
+          "p99_ms": 61.31,
+          "rps": 146.07
+        }
+      }
+    },
+    {
+      "contender": "playwright",
+      "mode": "standard",
+      "scenario": "S5",
+      "run_idx": 3,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 2.623,
+      "loc": 204,
+      "selector_count": 0,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/results/playwright_artifacts/s5_run3.log"
+      ],
+      "notes": "Executed browserless Playwright APIRequestContext functional checks, custom OpenAPI 3.0 validator, and async concurrent load test (vus=4, iterations=20, SLA p95<=1500ms).",
+      "model": "",
+      "timestamp_utc": "2026-12-15T09:03:19.682724+00:00",
+      "details": {
+        "pytest_nodeid": "benchmarks/playwright_suite/test_s5_api_load.py::test_s5_api_contract_and_load_sla",
+        "exit_code": 0,
+        "conftest_loc": 47,
+        "load_summary": {
+          "vus": 4,
+          "iterations": 20,
+          "errors": 0,
+          "error_rate": 0.0,
+          "p50_ms": 17.16,
+          "p95_ms": 57.18,
+          "p99_ms": 60.95,
+          "rps": 143.24
+        }
+      }
+    }
+  ]
+}

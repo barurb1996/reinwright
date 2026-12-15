@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -127,9 +127,9 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--reinwright-screenshots",
         action="store",
         default=None,
-        choices=["all", "on-failure", "external", "off"],
+        choices=["all", "on-failure", "none", "external", "off"],
         help=(
-            "Screenshot retention mode: all, on-failure, external, off "
+            "Screenshot retention mode: all, on-failure, none, external, off "
             "(env: REINWRIGHT_SCREENSHOTS, default: all)."
         ),
     )
@@ -206,7 +206,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
     parser.addini(
         "reinwright_screenshots",
-        "Default screenshot retention mode (all, on-failure, external, off).",
+        "Default screenshot retention mode (all, on-failure, none, external, off).",
         default="",
     )
     parser.addini(
@@ -236,12 +236,10 @@ def pytest_configure(config: pytest.Config) -> None:
     )
 
     if not os.environ.get("PYTEST_XDIST_WORKER"):
+        from reinwright.harness.xdist_merge import cleanup_stale_shards
+
         report_dir = _resolve_report_dir(config)
-        workers_dir = report_dir / "workers"
-        if workers_dir.exists() and workers_dir.is_dir():
-            for stale_file in workers_dir.glob("*.json"):
-                with contextlib.suppress(OSError):
-                    stale_file.unlink()
+        cleanup_stale_shards(report_dir)
 
 
 def _get_ini_str(config: pytest.Config, name: str) -> str:
@@ -316,33 +314,51 @@ def _resolve_cache_mode(config: pytest.Config) -> CacheMode:
 
 
 def _resolve_cache_dir(config: pytest.Config) -> str:
-    raw = (
-        config.getoption("--reinwright-cache-dir")
-        or os.environ.get("REINWRIGHT_CACHE_DIR")
-        or _get_ini_str(config, "reinwright_cache_dir")
-        or ".reinwright-cache"
-    )
-    return str(raw).strip() or ".reinwright-cache"
+    for candidate in (
+        config.getoption("--reinwright-cache-dir"),
+        os.environ.get("REINWRIGHT_CACHE_DIR"),
+        _get_ini_str(config, "reinwright_cache_dir"),
+    ):
+        if candidate is not None:
+            cleaned = str(candidate).strip()
+            if cleaned:
+                return cleaned
+    return ".reinwright-cache"
 
 
-def _resolve_screenshot_mode(
-    config: pytest.Config,
-) -> Literal["all", "on-failure", "external", "off"]:
+_ScreenshotMode = Literal["all", "on-failure", "none", "external", "off"]
+_VALID_SCREENSHOT_MODES = ("all", "on-failure", "none", "external", "off")
+
+
+def _resolve_screenshot_setting(config: pytest.Config) -> tuple[_ScreenshotMode, bool]:
+    """Resolve screenshot mode and whether it was explicitly configured."""
     if config.getoption("--reinwright-no-screenshots"):
-        return "off"
-    raw = (
-        config.getoption("--reinwright-screenshots")
-        or os.environ.get("REINWRIGHT_SCREENSHOTS")
-        or _get_ini_str(config, "reinwright_screenshots")
-        or "all"
-    )
-    normalized = str(raw).strip().lower()
-    if normalized not in ("all", "on-failure", "external", "off"):
+        return "off", True
+    raw: str | None = None
+    for candidate in (
+        config.getoption("--reinwright-screenshots"),
+        os.environ.get("REINWRIGHT_SCREENSHOTS"),
+        _get_ini_str(config, "reinwright_screenshots"),
+    ):
+        if candidate is not None:
+            cleaned = str(candidate).strip()
+            if cleaned:
+                raw = cleaned
+                break
+    if raw is None:
+        return "all", False
+    normalized = raw.lower()
+    if normalized not in _VALID_SCREENSHOT_MODES:
         raise ValueError(
             f"Invalid Reinwright screenshot mode {raw!r}; "
-            "expected one of: all, on-failure, external, off."
+            "expected one of: all, on-failure, none, external, off."
         )
-    return normalized  # type: ignore[return-value]
+    return normalized, True  # type: ignore[return-value]
+
+
+def _resolve_screenshot_mode(config: pytest.Config) -> _ScreenshotMode:
+    mode, _ = _resolve_screenshot_setting(config)
+    return mode
 
 
 def _resolve_report_dir(config: pytest.Config) -> Path:
@@ -458,10 +474,11 @@ def reinwright_provider_config(request: pytest.FixtureRequest) -> ProviderConfig
 def reinwright_agent_config(request: pytest.FixtureRequest) -> AgentConfig:
     """Resolve :class:`AgentConfig` guardrails from CLI flags and pytest ini."""
     cfg = request.config
-    screenshot_mode = _resolve_screenshot_mode(cfg)
-    include_screenshots = screenshot_mode != "off" and not bool(
+    screenshot_mode, screenshot_explicit = _resolve_screenshot_setting(cfg)
+    include_screenshots = screenshot_mode not in ("none", "off") and not bool(
         cfg.getoption("--reinwright-no-screenshots")
     )
+    turbo_replay = not (screenshot_explicit and screenshot_mode == "all")
     return AgentConfig(
         max_steps=_resolve_max_steps(cfg),
         timeout_s=_resolve_timeout(cfg),
@@ -469,6 +486,7 @@ def reinwright_agent_config(request: pytest.FixtureRequest) -> AgentConfig:
         cache_dir=_resolve_cache_dir(cfg),
         include_screenshots=include_screenshots,
         screenshot_mode=screenshot_mode,
+        turbo_replay=turbo_replay,
     )
 
 
@@ -564,89 +582,205 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
     request.node._reinwright_harness = active_harness  # type: ignore[attr-defined]
     request.node._reinwright_verified_in_call = False  # type: ignore[attr-defined]
     request.node._reinwright_call_error = None  # type: ignore[attr-defined]
+    post_cleanups: list[Callable[[], None]] = []
+    request.node._reinwright_post_evidence_cleanups = post_cleanups  # type: ignore[attr-defined]
 
     yield active_harness
 
-    rep_setup: pytest.TestReport | None = getattr(request.node, "_reinwright_rep_setup", None)
-    rep_call: pytest.TestReport | None = getattr(request.node, "_reinwright_rep_call", None)
-    setup_failed = rep_setup is not None and rep_setup.failed
-    setup_skipped = rep_setup is not None and rep_setup.skipped
-    call_failed = rep_call is not None and rep_call.failed
-    call_skipped = rep_call is not None and rep_call.skipped
-    verified_in_call = bool(getattr(request.node, "_reinwright_verified_in_call", False))
-    no_auto_verify = bool(request.config.getoption("--reinwright-no-auto-verify"))
-    call_error: Exception | None = getattr(request.node, "_reinwright_call_error", None)
+    try:
+        rep_setup: pytest.TestReport | None = getattr(request.node, "_reinwright_rep_setup", None)
+        rep_call: pytest.TestReport | None = getattr(request.node, "_reinwright_rep_call", None)
+        setup_failed = rep_setup is not None and rep_setup.failed
+        setup_skipped = rep_setup is not None and rep_setup.skipped
+        call_failed = rep_call is not None and rep_call.failed
+        call_skipped = rep_call is not None and rep_call.skipped
+        verified_in_call = bool(getattr(request.node, "_reinwright_verified_in_call", False))
+        no_auto_verify = bool(request.config.getoption("--reinwright-no-auto-verify"))
+        call_error: Exception | None = getattr(request.node, "_reinwright_call_error", None)
 
-    teardown_error: ZeroTrustViolationError | None = None
-    if (
-        not setup_failed
-        and not setup_skipped
-        and not call_failed
-        and not call_skipped
-        and not verified_in_call
-        and not no_auto_verify
-    ):
+        teardown_error: ZeroTrustViolationError | None = None
+        if (
+            not setup_failed
+            and not setup_skipped
+            and not call_failed
+            and not call_skipped
+            and not verified_in_call
+            and not no_auto_verify
+        ):
+            try:
+                active_harness.verify()
+            except ZeroTrustViolationError as exc:
+                teardown_error = exc
+
+        status: TestStatus | None = None
+        error_message: str | None = None
+        skip_reason: str | None = None
+        if setup_failed:
+            status = TestStatus.ERROR
+            if rep_setup is not None:
+                error_message = _extract_failure_message(rep_setup)
+        elif setup_skipped or call_skipped:
+            status = TestStatus.SKIPPED
+            skip_reason = _extract_skip_reason(rep_setup if setup_skipped else rep_call)
+        elif call_failed:
+            status = TestStatus.FAILED
+            if call_error is not None:
+                error_message = str(call_error)
+            elif rep_call is not None:
+                error_message = _extract_failure_message(rep_call)
+        elif teardown_error is not None:
+            status = TestStatus.FAILED
+            error_message = str(teardown_error)
+
+        is_dropin = (
+            bool(getattr(request.node, "_reinwright_dropin_mode", False))
+            or active_harness.playwright_bridge is not None
+        )
+        uses_llm = (
+            "ai" in request.fixturenames
+            or "ai_api" in request.fixturenames
+            or bool(active_harness.goals)
+            or active_harness.token_usage is not None
+        )
+        provider_label = (
+            "none"
+            if (is_dropin and not uses_llm)
+            else _resolve_provider_name(request.config).value
+        )
+
+        metadata: dict[str, Any] = {
+            "nodeid": request.node.nodeid,
+            "provider": provider_label,
+            "browser": _resolve_browser(request.config),
+        }
+        if is_dropin and not uses_llm:
+            metadata["mode"] = "drop-in-zero-trust"
+        if skip_reason:
+            metadata["skip_reason"] = skip_reason
+        if active_harness._driver is not None:
+            active_driver = active_harness._driver
+            page = getattr(active_driver, "page", None) or getattr(active_driver, "_page", None)
+            vp = getattr(page, "viewport_size", None) if page is not None else None
+            if isinstance(vp, Mapping) and vp.get("width") and vp.get("height"):
+                metadata["viewport_width"] = int(vp["width"])
+                metadata["viewport_height"] = int(vp["height"])
+            elif active_harness.steps:
+                metadata["viewport_width"] = 1280
+                metadata["viewport_height"] = 720
+
+        evidence = active_harness.build_evidence(
+            status=status,
+            error_message=error_message,
+            metadata=metadata,
+        )
+        screenshot_mode = _resolve_screenshot_mode(request.config)
+        if screenshot_mode in ("none", "off") or (
+            screenshot_mode == "on-failure"
+            and evidence.status == TestStatus.PASSED
+            and (evidence.verification is None or evidence.verification.passed)
+        ):
+            evidence = _strip_step_screenshots(evidence)
+        evidences: list[TestEvidence] = getattr(request.config, _EVIDENCES_KEY, [])
+        evidences.append(evidence)
+        setattr(request.config, _EVIDENCES_KEY, evidences)
+
+        if teardown_error is not None:
+            raise teardown_error
+    finally:
+        for cleanup in reversed(post_cleanups):
+            with contextlib.suppress(Exception):
+                cleanup()
+
+
+def _has_fixture(request: pytest.FixtureRequest, name: str) -> bool:
+    """Return True if a pytest fixture named *name* is defined for this test node."""
+    if name in request.fixturenames:
+        return True
+    fm = getattr(request, "_fixturemanager", None)
+    getfixturedefs = getattr(fm, "getfixturedefs", None)
+    if callable(getfixturedefs):
         try:
-            active_harness.verify()
-        except ZeroTrustViolationError as exc:
-            teardown_error = exc
+            defs = getfixturedefs(name, request.node)
+            if defs:
+                return True
+        except TypeError:
+            with contextlib.suppress(Exception):
+                defs = getfixturedefs(name, request.node.nodeid)
+                if defs:
+                    return True
+        except Exception:
+            return False
+    return False
 
-    status: TestStatus | None = None
-    error_message: str | None = None
-    skip_reason: str | None = None
-    if setup_failed:
-        status = TestStatus.ERROR
-        if rep_setup is not None:
-            error_message = _extract_failure_message(rep_setup)
-    elif setup_skipped or call_skipped:
-        status = TestStatus.SKIPPED
-        skip_reason = _extract_skip_reason(rep_setup if setup_skipped else rep_call)
-    elif call_failed:
-        status = TestStatus.FAILED
-        if call_error is not None:
-            error_message = str(call_error)
-        elif rep_call is not None:
-            error_message = _extract_failure_message(rep_call)
-    elif teardown_error is not None:
-        status = TestStatus.FAILED
-        error_message = str(teardown_error)
 
-    metadata: dict[str, Any] = {
-        "nodeid": request.node.nodeid,
-        "provider": _resolve_provider_name(request.config).value,
-        "browser": _resolve_browser(request.config),
-    }
-    if skip_reason:
-        metadata["skip_reason"] = skip_reason
-    if active_harness._driver is not None:
-        active_driver = active_harness._driver
-        page = getattr(active_driver, "page", None) or getattr(active_driver, "_page", None)
-        vp = getattr(page, "viewport_size", None) if page is not None else None
-        if isinstance(vp, Mapping) and vp.get("width") and vp.get("height"):
-            metadata["viewport_width"] = int(vp["width"])
-            metadata["viewport_height"] = int(vp["height"])
-        elif active_harness.steps:
-            metadata["viewport_width"] = 1280
-            metadata["viewport_height"] = 720
+@pytest.fixture
+def zero_trust_page(
+    request: pytest.FixtureRequest,
+    harness: AssertionHarness,
+) -> Generator[Any, None, None]:
+    """Drop-in Zero-Trust Playwright `Page` fixture with 0 LLM calls (`$0.00`).
 
-    evidence = active_harness.build_evidence(
-        status=status,
-        error_message=error_message,
-        metadata=metadata,
-    )
-    screenshot_mode = _resolve_screenshot_mode(request.config)
-    if (
-        screenshot_mode == "on-failure"
-        and evidence.status == TestStatus.PASSED
-        and (evidence.verification is None or evidence.verification.passed)
-    ):
-        evidence = _strip_step_screenshots(evidence)
-    evidences: list[TestEvidence] = getattr(request.config, _EVIDENCES_KEY, [])
-    evidences.append(evidence)
-    setattr(request.config, _EVIDENCES_KEY, evidences)
+    Reuses an existing `page` fixture (e.g. from `pytest-playwright` or a user's
+    `conftest.py`) when available; otherwise lazily launches a standalone
+    Playwright browser/context/page and closes it cleanly after evidence capture.
 
-    if teardown_error is not None:
-        raise teardown_error
+    Never initializes `AIDriver` or any `LLMProvider`, and never closes a
+    user-provided `page`.
+    """
+    pw: Any = None
+    browser: Any = None
+    context: Any = None
+    owned_page: Any = None
+    bridge: Any = None
+    yielded = False
+
+    def _close_standalone() -> None:
+        nonlocal owned_page, context, browser, pw
+        for resource in (owned_page, context, browser):
+            if resource is not None:
+                with contextlib.suppress(Exception):
+                    resource.close()
+        owned_page = None
+        context = None
+        browser = None
+        if pw is not None:
+            with contextlib.suppress(Exception):
+                pw.stop()
+            pw = None
+
+    try:
+        if _has_fixture(request, "page"):
+            page = request.getfixturevalue("page")
+        else:
+            from playwright.sync_api import sync_playwright
+
+            browser_name = _resolve_browser(request.config)
+            headed = bool(request.config.getoption("--reinwright-headed"))
+            pw = sync_playwright().start()
+            launcher = getattr(pw, browser_name)
+            browser = launcher.launch(headless=not headed)
+            context = browser.new_context()
+            owned_page = context.new_page()
+            page = owned_page
+
+        request.node._reinwright_dropin_mode = True  # type: ignore[attr-defined]
+        harness.attach(page)
+        bridge = harness.playwright_bridge
+        yielded = True
+        yield page
+    finally:
+        if bridge is not None:
+            with contextlib.suppress(Exception):
+                bridge.detach()
+        if owned_page is not None or context is not None or browser is not None or pw is not None:
+            deferred = False
+            if yielded:
+                post_cleanups = getattr(request.node, "_reinwright_post_evidence_cleanups", None)
+                if isinstance(post_cleanups, list):
+                    post_cleanups.append(_close_standalone)
+                    deferred = True
+            if not deferred:
+                _close_standalone()
 
 
 @pytest.fixture
@@ -724,6 +858,12 @@ def _merge_local_and_worker_evidences(
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     """Persist collected TestEvidence JSON and generate HTML/JUnit/SARIF reports."""
+    from reinwright.harness.xdist_merge import (
+        discover_worker_shards,
+        generate_merged_reports,
+        save_worker_shard,
+    )
+
     evidences: list[TestEvidence] = getattr(session.config, _EVIDENCES_KEY, [])
     report_dir = _resolve_report_dir(session.config)
     worker_id = os.environ.get("PYTEST_XDIST_WORKER")
@@ -731,60 +871,28 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if worker_id:
         if not evidences:
             return
-        from reinwright.reporter.merge import save_worker_evidence
-
-        save_worker_evidence(evidences, report_dir, worker_id)
+        save_worker_shard(evidences, report_dir, worker_id, also_write_legacy_workers_dir=True)
         return
 
-    workers_dir = report_dir / "workers"
-    has_worker_files = workers_dir.exists() and any(workers_dir.glob("*.json"))
+    has_worker_files = bool(discover_worker_shards(report_dir))
     if not evidences and not has_worker_files:
         return
 
-    merged_evidences = (
-        _merge_local_and_worker_evidences(evidences, workers_dir)
-        if has_worker_files
-        else list(evidences)
+    screenshot_mode = _resolve_screenshot_mode(session.config)
+    junit_target = _resolve_junit_path(session.config)
+    sarif_target = _resolve_sarif_path(session.config)
+    merged_evidences, report_paths = generate_merged_reports(
+        report_dir,
+        local_evidences=evidences,
+        junit_path=junit_target,
+        sarif_path=sarif_target,
+        screenshot_mode=screenshot_mode,
     )
     if not merged_evidences:
         return
 
-    report_dir.mkdir(parents=True, exist_ok=True)
-
-    from reinwright.reporter.html_report import generate_html_report
-    from reinwright.reporter.summary import save_evidence
-
-    evidence_path = save_evidence(merged_evidences, report_dir / "evidence.json")
-    screenshot_mode = _resolve_screenshot_mode(session.config)
-    if screenshot_mode == "external":
-        html_path = generate_html_report(
-            merged_evidences,
-            report_dir / "report.html",
-            external_assets=True,
-        )
-    else:
-        html_path = generate_html_report(merged_evidences, report_dir / "report.html")
-
-    junit_path: Path | None = None
-    junit_target = _resolve_junit_path(session.config)
-    if junit_target is not None:
-        from reinwright.reporter.junit import generate_junit_report
-
-        junit_path = generate_junit_report(merged_evidences, junit_target)
-
-    sarif_path: Path | None = None
-    sarif_target = _resolve_sarif_path(session.config)
-    if sarif_target is not None:
-        from reinwright.reporter.sarif import generate_sarif_report
-
-        sarif_path = generate_sarif_report(merged_evidences, sarif_target)
-
     setattr(session.config, _EVIDENCES_KEY, merged_evidences)
-    setattr(
-        session.config,
-        _REPORT_PATHS_KEY,
-        (evidence_path, html_path, junit_path, sarif_path),
-    )
+    setattr(session.config, _REPORT_PATHS_KEY, report_paths)
 
 
 def pytest_terminal_summary(
@@ -798,13 +906,12 @@ def pytest_terminal_summary(
 
     evidences: list[TestEvidence] = getattr(config, _EVIDENCES_KEY, [])
     if not evidences:
-        report_dir = _resolve_report_dir(config)
-        workers_dir = report_dir / "workers"
-        if workers_dir.exists() and any(workers_dir.glob("*.json")):
-            with contextlib.suppress(Exception):
-                from reinwright.reporter.merge import merge_evidences
+        from reinwright.harness.xdist_merge import discover_worker_shards, merge_worker_shards
 
-                evidences = merge_evidences(workers_dir)
+        report_dir = _resolve_report_dir(config)
+        if discover_worker_shards(report_dir):
+            with contextlib.suppress(Exception):
+                evidences = merge_worker_shards(report_dir)
         elif (report_dir / "evidence.json").exists():
             with contextlib.suppress(Exception):
                 from reinwright.reporter.summary import load_evidence

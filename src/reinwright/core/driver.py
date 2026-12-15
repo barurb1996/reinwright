@@ -342,13 +342,22 @@ class PlaywrightDriver:
         """Navigate the active page to `url`."""
         self._page.goto(url, wait_until=wait_until, timeout=self._action_timeout_ms)
 
-    def snapshot(self) -> PageSnapshot:
+    def snapshot(
+        self,
+        *,
+        include_screenshot: bool | None = None,
+        annotate_som: bool | None = None,
+    ) -> PageSnapshot:
         """Capture current URL, title, Set-of-Mark elements, text, and screenshots."""
+        resolved_screenshot = (
+            self._include_screenshots if include_screenshot is None else include_screenshot
+        )
+        resolved_som = self._annotate_som if annotate_som is None else annotate_som
         return extract_page_snapshot(
             self._page,
-            annotate_som=self._annotate_som,
+            annotate_som=resolved_som,
             max_elements=self._max_elements,
-            include_screenshot=self._include_screenshots,
+            include_screenshot=resolved_screenshot,
             pierce_shadow_dom=self._pierce_shadow_dom,
             pierce_iframes=self._pierce_iframes,
         )
@@ -419,6 +428,8 @@ class PlaywrightDriver:
         self,
         action: AgentAction,
         marks: Sequence[ElementMark],
+        *,
+        capture_screenshot: bool | None = None,
     ) -> ActionOutcome:
         """Execute a single proposed `AgentAction` on the Playwright page."""
         start = time.perf_counter()
@@ -465,14 +476,14 @@ class PlaywrightDriver:
                 self._page.keyboard.press("ControlOrMeta+a")
                 self._page.keyboard.press("Backspace")
                 if text:
-                    self._page.keyboard.type(text, delay=10)
+                    self._page.keyboard.type(text, delay=0)
 
             elif action.action == ActionType.TYPE:
                 text = "" if action.text is None else action.text
                 if target_x is not None and target_y is not None:
                     self._page.mouse.click(target_x, target_y)
                 if text:
-                    self._page.keyboard.type(text, delay=10)
+                    self._page.keyboard.type(text, delay=0)
 
             elif action.action == ActionType.SELECT:
                 option = "" if action.text is None else action.text
@@ -621,6 +632,11 @@ class PlaywrightDriver:
                 raise ValueError(f"Unsupported action type: {action.action}")
 
         except Exception as exc:
+            shot = (
+                None
+                if capture_screenshot is False
+                else self._capture_action_screenshot(action, target_x, target_y)
+            )
             return ActionOutcome(
                 success=False,
                 error=str(exc),
@@ -629,9 +645,14 @@ class PlaywrightDriver:
                 target_description=target_desc,
                 url_after=self.current_url(),
                 duration_ms=(time.perf_counter() - start) * 1000.0,
-                screenshot_b64=self._capture_action_screenshot(action, target_x, target_y),
+                screenshot_b64=shot,
             )
 
+        shot = (
+            None
+            if capture_screenshot is False
+            else self._capture_action_screenshot(action, target_x, target_y)
+        )
         return ActionOutcome(
             success=True,
             target_x=target_x,
@@ -639,7 +660,7 @@ class PlaywrightDriver:
             target_description=target_desc,
             url_after=self.current_url(),
             duration_ms=(time.perf_counter() - start) * 1000.0,
-            screenshot_b64=self._capture_action_screenshot(action, target_x, target_y),
+            screenshot_b64=shot,
         )
 
     def _resolve_drag_destination(

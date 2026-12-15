@@ -3,7 +3,7 @@
 **Zero-Trust AI Testing Platform for Python — *"AI Drives & Probes, Human Judges."***
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![Version 1.0.0](https://img.shields.io/badge/version-1.0.0-0A9EDC)](https://github.com/barurb1996/reinwright)
+[![Version 1.2.0](https://img.shields.io/badge/version-1.2.0-0A9EDC)](https://github.com/barurb1996/reinwright)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml)
 [![Pytest Plugin](https://img.shields.io/badge/pytest-plugin-0A9EDC?logo=pytest&logoColor=white)](https://docs.pytest.org/)
@@ -20,7 +20,7 @@ Automated testing is trapped between two bad options:
 1. **Traditional selector-driven tests (CSS / XPath / brittle locators)** break whenever a class name changes or a component wrapper shifts, forcing teams to maintain test plumbing instead of shipping features.
 2. **"AI-everything" tools (`aiAssert`, `aiVerify`, LLM-as-a-judge)** invite **silent false positives**: an LLM happily reports *"Checkout looks successful!"* while a `500 Internal Server Error` fired in the background, an uncaught `TypeError` crashed analytics, an API response broke its schema, or a secret key leaked into `localStorage`.
 
-**Reinwright v1.0.0 enforces a strict Zero-Trust separation of powers across 6 pillars:**
+**Reinwright v1.2.0 enforces a strict Zero-Trust separation of powers across 6 pillars:**
 
 - **Untrusted AI Actuators & Probes (`ai`, `ai_api`)**:
   - `ai.achieve(goal)` drives the browser via Set-of-Mark visual + DOM grounding (Shadow DOM, iframes, Replay Cache, Self-Healing).
@@ -37,16 +37,41 @@ Automated testing is trapped between two bad options:
 
 ---
 
-## The 6 Pillars of Reinwright v1.0.0
+## Benchmarks: Playwright vs Reinwright v1.2.0 vs Pure-AI
+
+Live benchmark against public web apps (`saucedemo.com`, `the-internet.herokuapp.com`, `jsonplaceholder.typicode.com`) with locked model `anthropic/claude-haiku-4-5-20251001` (`temperature=0.0`, identical viewport/timeouts). Full methodology, artifacts, and v1.0.0 -> v1.2.0 deltas are published in [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md).
+
+| Metric | Playwright (Standard) | Pure-AI (LLM-as-Judge) | Reinwright v1.0.0 | **Reinwright v1.2.0** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Overall Ground Truth Accuracy** | `57.1%` (`12/21`) | `57.1%` (`8/14`) | `89.5%` (`17/19`) | **`89.5%` (`17/19`)** |
+| **Silent False Positive Rate (S2: HTTP 500, JS `pageerror`, `error_user`)** | `66.7%` (`6/9 FP`) | `33.3%` (`2/6 FP`) | `0.0%` (`0/6 FP`) | **`0.0%` (`0/6 FP`, zero workarounds)** |
+| **S1 Checkout — Cold (`record`)** | `2.74s` / `0` LLM / `18` sel. | `33.44s` / `11` LLM / `$0.0349` | `33.58s` (`29.70s` ev.) / `18` LLM / `$0.0558` | **`22.53s` (`18.75s` ev.) / `8` LLM / `$0.0397` / `0` sel.** |
+| **S1 Checkout — Warm (`replay`)** | `2.74s` / `$0.00` | n/a | `10.49s` (`6.72s` ev.) / `1` LLM / `$0.0022` | **`4.94s` (`1.24s` ev.) / `0` LLM / `$0.0000`** |
+| **S4 Shift-Left Audits (CWV + WCAG + Security)** | `3/3 PASS` (`381 LOC`) | `0/2 PASS` | `3/3 PASS` (`96 LOC`) | **`3/3 PASS` (`96 LOC`, 11 SARIF findings, `$0.00`)** |
+| **S5 Browserless API + OpenAPI 3.0 + Load SLA** | `3/3 PASS` (`2.75s`) | `0/2 PASS` | `3/3 PASS` (`4.03s` / `0.69s` ev.) | **`3/3 PASS` (`3.32s` / `0.63s` ev., `$0.00`)** |
+| **Unified 8-Test Report Size (`report.html` / `evidence.json`)** | n/a | n/a | `28.98 MiB` / `21.16 MiB` | **`2.38 MiB` (`-91.8%`) / `2.18 MiB` (`-89.7%`)** |
+
+---
+
+## New in v1.2.0: Zero-Friction CI Adoption
+
+- **Drop-In Playwright Zero-Trust (`zero_trust_page` / `harness.attach(page)`):** Add automatic HTTP 5xx, `pageerror`, `console.error`, WCAG, and Security guardrails to existing Playwright tests in **1 line** with **0 LLM calls** and **`$0.00`** cost — see [`examples/dropin_playwright_zero_trust.py`](examples/dropin_playwright_zero_trust.py).
+- **Turbo Replay + Live-DOM `ai.read()` Caching + Form Action Batching:** Replay recorded flows and typed extractions at **0 LLM calls / `$0.00`** (`1.24s` in-browser on S1), and cut cold-start LLM turns by **55.6%** (`18 -> 8` on S1) with native `until_url` and fail-fast `harness.require_url()`.
+- **First-Class `pytest-xdist` Parallelism (`pytest -n auto`):** Atomic cross-process replay cache locking plus automatic worker evidence merging into unified HTML5, JUnit XML, and SARIF 2.1.0 reports.
+- **PR-Ready CI Summaries & GitHub Actions Template:** Render concise Markdown/JSON summaries directly to `$GITHUB_STEP_SUMMARY` or PR comments with `reinwright summary --format markdown`, using the turnkey workflow at [`examples/ci/github-actions-reinwright.yml`](examples/ci/github-actions-reinwright.yml).
+
+---
+
+## The 6 Pillars of Reinwright v1.2.0
 
 | Pillar | Package | Key Capabilities |
 | :--- | :--- | :--- |
-| **1. UI Pro & Grounding** | `reinwright.core` | Set-of-Mark + Shadow DOM & `<iframe>` piercing, DOM-only `--reinwright-no-screenshots` mode, extended actions (`hover`, `double_click`, `right_click`, `drag_and_drop`, `upload_file`, `handle_dialog`, `switch_tab`), route mocking (`mock_network`), **Replay Cache + Self-Healing** (`off\|record\|replay\|heal`), **Pillow Visual Diff** with `MaskRegion`, native `httpx` adapters for **OpenAI, Anthropic, Gemini, local Ollama** (`llama3.2-vision`), and LLM token/cost telemetry. |
+| **1. UI Pro & Grounding** | `reinwright.core` | Set-of-Mark + Shadow DOM & `<iframe>` piercing, `<select>` option grounding & card context, **Form Action Batching**, **Turbo Replay** (`0` LLM / `$0.00` including Live-DOM `ai.read()`), **Self-Healing** (`off\|record\|replay\|heal`), `until_url` stop conditions, atomic cross-process cache (`FileLock`), **Pillow Visual Diff** with `MaskRegion`, native `httpx` adapters for **OpenAI, Anthropic (with Prompt Caching), Gemini, local Ollama** (`llama3.2-vision`), and LLM token/cost telemetry. |
 | **2. Zero-Trust API & GraphQL** | `reinwright.api` | Browserless `(api, harness)` fixtures (Playwright never starts), `ReinwrightAPIClient` with `bearer_auth`/`basic_auth`/`api_key_auth` and automatic `Authorization`/`X-API-Key`/`Cookie` redaction, fluent `APIResponse` (`expect_status`, `expect_schema`, `expect_json_path`, `expect_header`, `expect_latency_under`, `expect_no_graphql_errors`), and bounded `AIAPIExplorer`. |
 | **3. Contract Testing** | `reinwright.contracts` | Dependency-free **OpenAPI 3.0 / 3.1** validator (`$ref`, `/orders/{id}`, `allOf`/`oneOf`/`anyOf`, optional YAML via `[contracts]`), **Schema Drift** breaking-change detector (`detect_schema_drift`), **Consumer-Driven Contracts** (`ContractRecorder` with PII/secret anonymization + deterministic `ContractVerifier` + `reinwright verify-contract`), and **WebSocket / SSE** stream validation. |
 | **4. Performance & SLA** | `reinwright.perf` | **Core Web Vitals** (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`, DOM nodes, JS heap, transfer KB), native `ThreadPoolExecutor` + `httpx` **LoadRunner** (`constant_vus`, `ramp_up`, `spike`, `fixed_iterations`, `p50/p90/p95/p99`, RPS, error rate), **`SLAGate`** (`SLABudgetError`), baseline comparison (`compare_perf_baselines` + `reinwright perf-compare`), and **AI-to-Load Journey Bridge** (`records_to_load_targets`). |
 | **5. Accessibility & Security** | `reinwright.audits` | Deterministic **WCAG 2.1 A/AA** JS auditor (`img-alt`, `form-label`, `button-name`, `link-name`, `html-has-lang`, `duplicate-id`, `heading-order`, `color-contrast`), Security Headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`), Cookie flags (`Secure`, `HttpOnly`, `SameSite`), Mixed Content (`https_only`), and **Secret / Stack-Trace Leak Scanner** (`no_secret_leaks`, always masked in `redacted_evidence`). |
-| **6. Reporting v2 & CI/CD** | `reinwright.reporter` | Modular **HTML5 v2 Report** with 7 tabs & inline SVG charts (zero CDN), **JUnit XML** (`JUnitXMLSink`), **SARIF 2.1.0** (`SARIFSink`), **`pytest-xdist` worker merge** (`save_worker_evidence` / `merge_evidences`), and CLI v2 (`init`, `report`, `verify-contract`, `perf-compare`, `doctor`). |
+| **6. Reporting v2 & CI/CD** | `reinwright.reporter` | Modular **HTML5 v2 Report** with JPEG compression (`-91.8%` size), 7 tabs & inline SVG charts (zero CDN), **JUnit XML** (`JUnitXMLSink`), **SARIF 2.1.0** (`SARIFSink`), **Drop-In Playwright Zero-Trust** (`zero_trust_page` / `harness.attach(page)`), **`pytest-xdist` shard merging** (`evidence.<worker_id>.json`), and CLI (`init`, `report`, `summary`, `verify-contract`, `perf-compare`, `doctor`). |
 
 ---
 
@@ -111,6 +136,24 @@ Open `.reinwright-report/report.html` in any browser to inspect all 7 interactiv
 ---
 
 ## Examples
+
+### Drop-In Playwright Zero-Trust (`$0.00` / 0 LLM Calls)
+
+Upgrade any existing Playwright test with automatic HTTP 5xx, `pageerror`, `console.error`, Web Vitals, WCAG 2.1 A/AA, and Security guardrails in **1–3 lines** — no LLM API key required:
+
+```python
+def test_existing_playwright_flow_with_zero_trust(zero_trust_page, harness):
+    harness.invariants(no_5xx=True, no_page_errors=True, no_console_errors=True)
+
+    zero_trust_page.goto("https://shop.example.com/checkout")
+    zero_trust_page.get_by_role("button", name="Continue").click()
+
+    harness.collect_web_vitals()
+    assert harness.audit_a11y().passed
+    assert harness.audit_security().passed
+```
+
+Or attach to your existing `page` fixture via `harness.attach(page)`. See [`examples/dropin_playwright_zero_trust.py`](examples/dropin_playwright_zero_trust.py) and [`docs/CI_SELF_HEALING.md`](docs/CI_SELF_HEALING.md).
 
 ### Hybrid UI + API + Contracts + Performance + A11y/Security
 
@@ -179,7 +222,7 @@ def test_api_only(api, ai_api, harness):
     ai_api.explore("Probe /api/orders edge cases", allowed_methods=["GET"], allowed_paths=["/api/orders*"], max_requests=5)
 ```
 
-See [`examples/`](examples/README.md) for runnable UI, API/Contracts, and Hybrid examples.
+See [`examples/`](examples/README.md) for runnable UI, Drop-In Playwright, API/Contracts, Hybrid, and GitHub Actions CI examples, and [`docs/CI_SELF_HEALING.md`](docs/CI_SELF_HEALING.md) for the CI self-healing guide.
 
 ---
 
@@ -193,6 +236,9 @@ reinwright init [--dir PATH] [--template ui|api|full] [--force]
 
 # Render HTML5 v2, JUnit XML, and SARIF 2.1.0 from evidence.json or xdist workers/
 reinwright report [EVIDENCE_JSON_OR_DIR] [-o report.html] [--title "..."] [--junit out.xml] [--sarif out.sarif]
+
+# Format a PR-ready Markdown, text, or JSON summary (e.g. for $GITHUB_STEP_SUMMARY)
+reinwright summary [EVIDENCE_JSON_OR_DIR] --format markdown [--output $GITHUB_STEP_SUMMARY]
 
 # Verify a CDC contract or OpenAPI 3.0/3.1 spec deterministically (0 LLM calls)
 reinwright verify-contract <CONTRACT_OR_SPEC> --base-url https://api.example.com [--header "X-Env: ci"]
@@ -220,9 +266,11 @@ Reinwright registers automatically as a `pytest11` plugin. Both Playwright (`rei
 | `--reinwright-max-steps` | `15` | Default max AI actions per `ai.achieve()` call |
 | `--reinwright-timeout` | `90.0` | Default wall-clock timeout (seconds) per `ai.achieve()` call |
 | `--reinwright-cache` | `REINWRIGHT_CACHE` or `off` | Replay cache mode: `off`, `record`, `replay`, or `heal` |
+| `--reinwright-cache-dir` | `REINWRIGHT_CACHE_DIR` or `.reinwright-cache` | Directory for AI replay & Live-DOM extraction cache files |
+| `--reinwright-screenshots` | `REINWRIGHT_SCREENSHOTS` or `all` | Screenshot retention mode: `all`, `on-failure`, `none`, `external`, `off` |
 | `--reinwright-update-baselines` | `False` | Update Visual Diff baseline PNGs instead of failing on mismatch |
 | `--reinwright-no-screenshots` | `False` | Disable screenshots for DOM-only grounding mode |
-| `--reinwright-report-dir` | `.reinwright-report` | Output directory for `evidence.json`, `workers/*.json`, and `report.html` |
+| `--reinwright-report-dir` | `.reinwright-report` | Output directory for `evidence.json`, `evidence.<worker_id>.json`, and `report.html` |
 | `--reinwright-junit` | `None` | Optional output path for JUnit XML report |
 | `--reinwright-sarif` | `None` | Optional output path for SARIF 2.1.0 report |
 | `--reinwright-no-auto-verify` | `False` | Disable automatic `harness.verify()` at test teardown |

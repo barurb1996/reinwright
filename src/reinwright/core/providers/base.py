@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from reinwright.core.grounding import format_marks_for_prompt
+from reinwright.core.grounding import compress_vision_screenshot_b64, format_marks_for_prompt
 from reinwright.exceptions import ProviderError
 from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepRecord, TokenUsage
 
@@ -52,8 +52,19 @@ _WARNED_UNKNOWN_MODELS: set[str] = set()
 _PROVIDER_PREFIXES = ("anthropic/", "openai/", "google/", "gemini/")
 
 
-def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    """Estimate USD cost for a single LLM call using `MODEL_PRICING_PER_1M`."""
+def estimate_cost_usd(
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    *,
+    cache_creation_tokens: int = 0,
+    cache_read_tokens: int = 0,
+) -> float:
+    """Estimate USD cost for a single LLM call using `MODEL_PRICING_PER_1M`.
+
+    When prompt caching tokens are supplied, Anthropic-style multipliers are
+    applied: cache writes at `1.25 * in_rate` and cache reads at `0.10 * in_rate`.
+    """
     normalized = model.strip().lower()
     if not normalized or normalized == "mock" or normalized.startswith("ollama/"):
         return 0.0
@@ -83,7 +94,12 @@ def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) ->
             )
         return 0.0
     in_rate, out_rate = rates
-    return (max(0, prompt_tokens) * in_rate + max(0, completion_tokens) * out_rate) / 1_000_000.0
+    return (
+        max(0, prompt_tokens) * in_rate
+        + max(0, cache_creation_tokens) * in_rate * 1.25
+        + max(0, cache_read_tokens) * in_rate * 0.10
+        + max(0, completion_tokens) * out_rate
+    ) / 1_000_000.0
 
 
 ACTION_SYSTEM_PROMPT = """You are Reinwright's browser actuator ("AI Drives, Human Judges").
@@ -135,8 +151,8 @@ BATCH_ACTION_SYSTEM_PROMPT = """You are Reinwright's browser actuator ("AI Drive
 Your job is ONLY to drive the browser UI toward the user's goal.
 You NEVER judge whether a test passed or failed; deterministic human code performs verification.
 
-You may return a short sequence of 1 to max_actions deterministic actions that can execute consecutively on the CURRENT page (such as filling multiple form fields and clicking Submit).
-Do NOT batch actions past a navigation or modal/page change; stop the batch at the action that triggers navigation or page transition.
+You may return a short sequence of 1 to max_actions (typically 2-4) deterministic same-page actions that can execute consecutively on the CURRENT page (such as `fill` + `fill` + `click` submit on a form).
+NEVER batch actions past a navigation, modal/page change, or after a `<select>` that reorders/filters a list; stop the batch at the action that triggers navigation, page transition, or list reorder.
 
 Return ONLY a valid JSON object matching this exact schema (no markdown prose):
 {
@@ -461,18 +477,43 @@ def build_extract_user_prompt(
     return "\n\n".join(sections)
 
 
-def select_action_screenshot_b64(snapshot: PageSnapshot) -> str | None:
+def select_action_screenshot_b64(
+    snapshot: PageSnapshot,
+    *,
+    compress_jpeg: bool = False,
+    max_width: int = 960,
+    quality: int = 75,
+) -> str | None:
     """Prefer Set-of-Mark annotated screenshot for action decisions, falling back to raw."""
-    return snapshot.annotated_screenshot_b64 or snapshot.screenshot_b64
+    selected = snapshot.annotated_screenshot_b64 or snapshot.screenshot_b64
+    if compress_jpeg and selected:
+        return compress_vision_screenshot_b64(
+            selected,
+            max_width=max_width,
+            quality=quality,
+        )
+    return selected
 
 
 def select_extract_screenshot_b64(
-    snapshot: PageSnapshot, *, include_screenshot: bool
+    snapshot: PageSnapshot,
+    *,
+    include_screenshot: bool,
+    compress_jpeg: bool = False,
+    max_width: int = 960,
+    quality: int = 75,
 ) -> str | None:
     """Prefer clean raw screenshot for data extraction when screenshots are enabled."""
     if not include_screenshot:
         return None
-    return snapshot.screenshot_b64 or snapshot.annotated_screenshot_b64
+    selected = snapshot.screenshot_b64 or snapshot.annotated_screenshot_b64
+    if compress_jpeg and selected:
+        return compress_vision_screenshot_b64(
+            selected,
+            max_width=max_width,
+            quality=quality,
+        )
+    return selected
 
 
 class BaseHTTPProvider:
@@ -526,17 +567,34 @@ class BaseHTTPProvider:
         completion_tokens: int,
         total_tokens: int | None = None,
         cost_usd: float | None = None,
+        cache_creation_tokens: int = 0,
+        cache_read_tokens: int = 0,
     ) -> TokenUsage:
         pt = max(0, int(prompt_tokens))
         ct = max(0, int(completion_tokens))
-        tt = max(0, int(total_tokens)) if total_tokens is not None else (pt + ct)
+        cw = max(0, int(cache_creation_tokens))
+        cr = max(0, int(cache_read_tokens))
+        tt = max(0, int(total_tokens)) if total_tokens is not None else (pt + cw + cr + ct)
         if cost_usd is not None:
             cost = float(cost_usd)
         elif self.config.pricing_per_1m is not None:
             in_rate, out_rate = self.config.pricing_per_1m
-            cost = (pt * float(in_rate) + ct * float(out_rate)) / 1_000_000.0
+            in_rate_f = float(in_rate)
+            out_rate_f = float(out_rate)
+            cost = (
+                pt * in_rate_f
+                + cw * in_rate_f * 1.25
+                + cr * in_rate_f * 0.10
+                + ct * out_rate_f
+            ) / 1_000_000.0
         else:
-            cost = estimate_cost_usd(self._model, pt, ct)
+            cost = estimate_cost_usd(
+                self._model,
+                pt,
+                ct,
+                cache_creation_tokens=cw,
+                cache_read_tokens=cr,
+            )
         usage = TokenUsage(
             prompt_tokens=pt,
             completion_tokens=ct,
@@ -545,6 +603,8 @@ class BaseHTTPProvider:
             model=self._model,
             provider=self.provider_name,
             cached=False,
+            cache_creation_tokens=cw,
+            cache_read_tokens=cr,
         )
         self._last_token_usage = usage
         self._total_token_usage = TokenUsage(
@@ -555,6 +615,8 @@ class BaseHTTPProvider:
             model=self._model,
             provider=self.provider_name,
             cached=False,
+            cache_creation_tokens=self._total_token_usage.cache_creation_tokens + cw,
+            cache_read_tokens=self._total_token_usage.cache_read_tokens + cr,
         )
         return usage
 

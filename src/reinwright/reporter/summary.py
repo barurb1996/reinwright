@@ -6,10 +6,16 @@ import json
 import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import TypeAdapter
 
+from reinwright.reporter.sections import (
+    _DEFAULT_JPEG_QUALITY,
+    _DEFAULT_MAX_WIDTH,
+    _apply_screenshot_mode,
+    _maybe_compress_b64,
+)
 from reinwright.types import (
     A11yReport,
     LoadTestResult,
@@ -45,13 +51,22 @@ def _redact_header_map(headers: dict[str, str]) -> dict[str, str]:
     return redacted
 
 
-def _sanitize_evidence_for_disk(ev: TestEvidence) -> TestEvidence:
-    """Defensively redact sensitive headers and typed credentials before writing JSON."""
-    mask_sensitive = ev.metadata.get("mask_sensitive") is not False
-    changed = False
+def _sanitize_evidence_for_disk(
+    ev: TestEvidence,
+    *,
+    compress_screenshots: bool | Literal["auto"] = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
+    screenshot_mode: Literal["all", "on-failure", "none", "off", "external"] = "all",
+) -> TestEvidence:
+    """Redact sensitive data, deduplicate & compress screenshots before writing JSON."""
+    working = _apply_screenshot_mode(ev, screenshot_mode)
+    mask_sensitive = working.metadata.get("mask_sensitive") is not False
+    keep_raw_screenshots = working.metadata.get("keep_raw_screenshots") is True
+    changed = working is not ev
 
     new_network = []
-    for rec in ev.network:
+    for rec in working.network:
         req_h = _redact_header_map(rec.request_headers)
         resp_h = _redact_header_map(rec.response_headers)
         if req_h != rec.request_headers or resp_h != rec.response_headers:
@@ -63,7 +78,8 @@ def _sanitize_evidence_for_disk(ev: TestEvidence) -> TestEvidence:
             new_network.append(rec)
 
     new_steps = []
-    for step in ev.steps:
+    for step in working.steps:
+        step_updates: dict[str, Any] = {}
         if (
             mask_sensitive
             and step.action.text
@@ -72,18 +88,105 @@ def _sanitize_evidence_for_disk(ev: TestEvidence) -> TestEvidence:
                 f"{step.outcome.target_description} {step.action.reason} {step.goal}"
             )
         ):
-            changed = True
-            new_steps.append(
-                step.model_copy(
-                    update={"action": step.action.model_copy(update={"text": "[REDACTED]"})}
-                )
+            step_updates["action"] = step.action.model_copy(update={"text": "[REDACTED]"})
+
+        ann_b64 = step.annotated_screenshot_b64
+        raw_b64 = step.screenshot_b64
+        outcome_b64 = step.outcome.screenshot_b64
+
+        # Deduplicate screenshots: drop raw & outcome duplicates when annotated exists
+        if ann_b64 and not keep_raw_screenshots:
+            raw_b64 = None
+            outcome_b64 = None
+
+        if ann_b64:
+            ann_b64 = _maybe_compress_b64(
+                ann_b64,
+                compress_screenshots=compress_screenshots,
+                jpeg_quality=jpeg_quality,
+                max_width=max_width,
             )
+        if raw_b64:
+            raw_b64 = _maybe_compress_b64(
+                raw_b64,
+                compress_screenshots=compress_screenshots,
+                jpeg_quality=jpeg_quality,
+                max_width=max_width,
+            )
+        if outcome_b64:
+            outcome_b64 = _maybe_compress_b64(
+                outcome_b64,
+                compress_screenshots=compress_screenshots,
+                jpeg_quality=jpeg_quality,
+                max_width=max_width,
+            )
+
+        if ann_b64 != step.annotated_screenshot_b64:
+            step_updates["annotated_screenshot_b64"] = ann_b64
+        if raw_b64 != step.screenshot_b64:
+            step_updates["screenshot_b64"] = raw_b64
+        if outcome_b64 != step.outcome.screenshot_b64:
+            step_updates["outcome"] = step.outcome.model_copy(
+                update={"screenshot_b64": outcome_b64}
+            )
+
+        if step_updates:
+            changed = True
+            new_steps.append(step.model_copy(update=step_updates))
         else:
             new_steps.append(step)
 
+    new_visual_diffs = []
+    diffs_changed = False
+    for diff in working.visual_diffs:
+        if diff.diff_image_b64:
+            comp_diff = _maybe_compress_b64(
+                diff.diff_image_b64,
+                compress_screenshots=compress_screenshots,
+                jpeg_quality=jpeg_quality,
+                max_width=max_width,
+            )
+            if comp_diff != diff.diff_image_b64:
+                diffs_changed = True
+                new_visual_diffs.append(diff.model_copy(update={"diff_image_b64": comp_diff}))
+                continue
+        new_visual_diffs.append(diff)
+
+    new_verification = working.verification
+    if working.verification is not None and working.verification.visual_diffs:
+        ver_diffs = []
+        ver_diffs_changed = False
+        for diff in working.verification.visual_diffs:
+            if diff.diff_image_b64:
+                comp_diff = _maybe_compress_b64(
+                    diff.diff_image_b64,
+                    compress_screenshots=compress_screenshots,
+                    jpeg_quality=jpeg_quality,
+                    max_width=max_width,
+                )
+                if comp_diff != diff.diff_image_b64:
+                    ver_diffs_changed = True
+                    ver_diffs.append(diff.model_copy(update={"diff_image_b64": comp_diff}))
+                    continue
+            ver_diffs.append(diff)
+        if ver_diffs_changed:
+            changed = True
+            new_verification = working.verification.model_copy(update={"visual_diffs": ver_diffs})
+
+    if diffs_changed:
+        changed = True
+
     if not changed:
-        return ev
-    return ev.model_copy(update={"network": new_network, "steps": new_steps})
+        return working
+    ev_updates: dict[str, Any] = {
+        "network": new_network,
+        "steps": new_steps,
+    }
+    if diffs_changed:
+        ev_updates["visual_diffs"] = new_visual_diffs
+    if new_verification is not working.verification:
+        ev_updates["verification"] = new_verification
+    return working.model_copy(update=ev_updates)
 
 
 def _normalize_evidences(
@@ -128,6 +231,8 @@ def _ev_token_usage(ev: TestEvidence) -> TokenUsage:
     completion = 0
     total = 0
     cost = 0.0
+    cache_creation = 0
+    cache_read = 0
     for item in (*ev.steps, *ev.extractions):
         tu = item.token_usage
         if tu is None:
@@ -136,23 +241,41 @@ def _ev_token_usage(ev: TestEvidence) -> TokenUsage:
         completion += tu.completion_tokens
         total += tu.total_tokens or (tu.prompt_tokens + tu.completion_tokens)
         cost += tu.cost_usd
+        cache_creation += tu.cache_creation_tokens
+        cache_read += tu.cache_read_tokens
     return TokenUsage(
         prompt_tokens=prompt,
         completion_tokens=completion,
         total_tokens=total,
         cost_usd=cost,
+        cache_creation_tokens=cache_creation,
+        cache_read_tokens=cache_read,
     )
 
 
 def save_evidence(
     evidence: TestEvidence | Sequence[TestEvidence],
     path: str | Path,
+    *,
+    compress_screenshots: bool | Literal["auto"] = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
+    screenshot_mode: Literal["all", "on-failure", "none", "off", "external"] = "all",
 ) -> Path:
     """Serialize one or more `TestEvidence` records to indented JSON.
 
     Creates parent directories if they do not exist and returns the resolved path.
     """
-    items = [_sanitize_evidence_for_disk(ev) for ev in _normalize_evidences(evidence)]
+    items = [
+        _sanitize_evidence_for_disk(
+            ev,
+            compress_screenshots=compress_screenshots,
+            jpeg_quality=jpeg_quality,
+            max_width=max_width,
+            screenshot_mode=screenshot_mode,
+        )
+        for ev in _normalize_evidences(evidence)
+    ]
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = _EVIDENCE_LIST_ADAPTER.dump_json(items, indent=2)
@@ -224,6 +347,8 @@ def format_terminal_summary(
     usages = [_ev_token_usage(ev) for ev in items]
     total_tokens = sum(u.total_tokens for u in usages)
     total_cost_usd = sum(u.cost_usd for u in usages)
+    total_cache_creation = sum(u.cache_creation_tokens for u in usages)
+    total_cache_read = sum(u.cache_read_tokens for u in usages)
     cache_hits = sum(1 for ev in items for s in ev.steps if s.from_cache)
     healed_steps = sum(1 for ev in items for s in ev.steps if s.healed)
 
@@ -265,9 +390,22 @@ def format_terminal_summary(
         ),
     ]
 
-    if total_tokens > 0 or total_cost_usd > 0 or cache_hits > 0 or healed_steps > 0:
+    if (
+        total_tokens > 0
+        or total_cost_usd > 0
+        or total_cache_creation > 0
+        or total_cache_read > 0
+        or cache_hits > 0
+        or healed_steps > 0
+    ):
+        prompt_cache_part = ""
+        if total_cache_creation > 0 or total_cache_read > 0:
+            prompt_cache_part = (
+                f" | Prompt cache: {total_cache_read} read / {total_cache_creation} created"
+            )
         lines.append(
             f"LLM Cost: {total_tokens} tokens (${total_cost_usd:.4f})"
+            f"{prompt_cache_part}"
             f" | Cache hits: {cache_hits} | Healed: {healed_steps}"
         )
 

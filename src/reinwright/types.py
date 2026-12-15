@@ -112,6 +112,8 @@ class TokenUsage(BaseModel):
     model: str = ""
     provider: str = ""
     cached: bool = False
+    cache_creation_tokens: int = 0
+    cache_read_tokens: int = 0
 
 
 class ProviderConfig(BaseModel):
@@ -127,6 +129,10 @@ class ProviderConfig(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1024, gt=0)
     pricing_per_1m: tuple[float, float] | None = None
+    compress_vision_jpeg: bool = False
+    vision_max_width: int = Field(default=960, ge=64)
+    vision_jpeg_quality: int = Field(default=75, ge=1, le=100)
+    prompt_caching: bool = True
 
 
 class AgentConfig(BaseModel):
@@ -150,10 +156,19 @@ class AgentConfig(BaseModel):
     screenshot_format: Literal["jpeg", "webp", "png"] = "jpeg"
     screenshot_quality: int = Field(default=72, ge=1, le=100)
     screenshot_max_width: int | None = Field(default=960, ge=64)
-    screenshot_mode: Literal["all", "on-failure", "external", "off"] = "all"
+    screenshot_mode: Literal["all", "on-failure", "none", "external", "off"] = "all"
     store_raw_step_screenshot: bool = False
-    enable_batching: bool = False
+    turbo_replay: bool = True
+    enable_action_batching: bool = True
+    enable_batching: bool | None = None
     max_batch_size: int = Field(default=4, ge=1, le=10)
+
+    @property
+    def batching_enabled(self) -> bool:
+        """Return whether same-page form action batching is active."""
+        if self.enable_batching is not None:
+            return self.enable_batching
+        return self.enable_action_batching
 
 
 class BoundingBox(BaseModel):

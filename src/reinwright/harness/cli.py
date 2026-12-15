@@ -1,4 +1,4 @@
-"""CLI for Reinwright (`init`, `report`, `verify-contract`, `perf-compare`, `doctor`)."""
+"""CLI for Reinwright (`init`, `report`, `summary`, `verify-contract`, `perf-compare`, `doctor`)."""
 
 from __future__ import annotations
 
@@ -268,6 +268,467 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0 if all_passed else 1
 
 
+def _md_escape(text: str) -> str:
+    """Escape pipe characters and collapse newlines for Markdown table cells."""
+    cleaned = " ".join(str(text).splitlines()).strip()
+    return cleaned.replace("|", "\\|")
+
+
+def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
+    """Collect structured Zero-Trust, A11y, Security, Contract, and error findings for one test."""
+    from reinwright.reporter.summary import _dedup_items
+
+    findings: list[dict[str, str]] = []
+    ver = ev.verification
+
+    if ver is not None:
+        for inv in ver.invariant_violations:
+            findings.append(
+                {
+                    "category": "invariant",
+                    "rule": inv.rule,
+                    "message": inv.message,
+                }
+            )
+        for res in ver.network_results:
+            if not res.passed:
+                findings.append(
+                    {
+                        "category": "network",
+                        "rule": res.name,
+                        "message": res.message or "Network contract failed",
+                    }
+                )
+        for res in ver.assertion_results:
+            if not res.passed:
+                findings.append(
+                    {
+                        "category": res.category or "assertion",
+                        "rule": res.name,
+                        "message": res.message or "Assertion failed",
+                    }
+                )
+
+    contracts = _dedup_items(
+        ev.contract_violations,
+        ver.contract_violations if ver is not None else (),
+    )
+    for c in contracts:
+        prefix = " ".join(p for p in (c.method, c.endpoint) if p).strip()
+        msg = f"{prefix}: {c.message}" if prefix else c.message
+        findings.append(
+            {
+                "category": "contract",
+                "rule": c.kind,
+                "message": msg,
+            }
+        )
+
+    visuals = _dedup_items(
+        ev.visual_diffs,
+        ver.visual_diffs if ver is not None else (),
+    )
+    for v in visuals:
+        if not v.passed:
+            msg = v.message or f"mismatch {v.mismatch_ratio:.2%} > {v.threshold:.2%}"
+            findings.append(
+                {
+                    "category": "visual",
+                    "rule": v.name,
+                    "message": msg,
+                }
+            )
+
+    slas = _dedup_items(
+        ev.load_results,
+        ver.sla_results if ver is not None else (),
+    )
+    for s in slas:
+        if not s.sla_passed:
+            findings.append(
+                {
+                    "category": "sla",
+                    "rule": s.name,
+                    "message": "; ".join(s.sla_violations) or "SLA threshold exceeded",
+                }
+            )
+
+    a11y_reports = _dedup_items(
+        ev.a11y_reports,
+        ver.a11y_reports if ver is not None else (),
+    )
+    seen_a11y: set[str] = set()
+    for report in a11y_reports:
+        for viol in report.violations:
+            dedup_key = viol.model_dump_json()
+            if dedup_key in seen_a11y:
+                continue
+            seen_a11y.add(dedup_key)
+            loc = f" (`{viol.selector}`)" if viol.selector else ""
+            findings.append(
+                {
+                    "category": "a11y",
+                    "rule": viol.rule_id,
+                    "message": f"({viol.impact.value}, WCAG {viol.wcag}) {viol.message}{loc}",
+                }
+            )
+
+    sec_reports = _dedup_items(
+        ev.security_reports,
+        ver.security_reports if ver is not None else (),
+    )
+    seen_sec: set[str] = set()
+    for report in sec_reports:
+        for sec in report.findings:
+            dedup_key = sec.model_dump_json()
+            if dedup_key in seen_sec:
+                continue
+            seen_sec.add(dedup_key)
+            # Only ever surface redacted_evidence — never raw secrets.
+            ev_suffix = f" — evidence: `{sec.redacted_evidence}`" if sec.redacted_evidence else ""
+            loc_suffix = f" at `{sec.location}`" if sec.location else ""
+            findings.append(
+                {
+                    "category": "security",
+                    "rule": sec.rule_id,
+                    "message": (
+                        f"({sec.severity.value}, {sec.category}) {sec.message}"
+                        f"{loc_suffix}{ev_suffix}"
+                    ),
+                }
+            )
+
+    if ev.error_message and (
+        ev.status in (TestStatus.FAILED, TestStatus.ERROR) or not findings
+    ):
+        first_line = (
+            ev.error_message.splitlines()[0] if ev.error_message.splitlines() else ev.error_message
+        )
+        if not any(first_line in f["message"] for f in findings):
+            findings.append(
+                {
+                    "category": "error",
+                    "rule": ev.status.value,
+                    "message": first_line,
+                }
+            )
+
+    return findings
+
+
+def build_summary_payload(
+    evidences: TestEvidence | Sequence[TestEvidence],
+    *,
+    title: str = "Reinwright Zero-Trust Test Summary",
+) -> dict[str, Any]:
+    """Build a structured JSON-serializable summary dictionary for *evidences*."""
+    from reinwright.reporter.summary import (
+        _ev_token_usage,
+        _is_zero_trust_violation,
+        _normalize_evidences,
+    )
+
+    items = _normalize_evidences(evidences)
+    total = len(items)
+    passed = sum(
+        1 for ev in items if ev.status == TestStatus.PASSED and not _is_zero_trust_violation(ev)
+    )
+    skipped = sum(
+        1 for ev in items if ev.status == TestStatus.SKIPPED and not _is_zero_trust_violation(ev)
+    )
+    errors = sum(1 for ev in items if ev.status == TestStatus.ERROR)
+    failed = total - passed - skipped - errors
+    zt_violations = sum(1 for ev in items if _is_zero_trust_violation(ev))
+    total_duration_ms = sum(max(0.0, ev.duration_ms) for ev in items)
+    total_steps = sum(len(ev.steps) for ev in items)
+    cache_hits = sum(1 for ev in items for s in ev.steps if s.from_cache)
+    healed_steps_list: list[dict[str, Any]] = []
+    violations_list: list[dict[str, Any]] = []
+    tests_payload: list[dict[str, Any]] = []
+
+    total_tokens = 0
+    total_cost_usd = 0.0
+    total_a11y_violations = 0
+    total_security_findings = 0
+
+    for ev in items:
+        tu = _ev_token_usage(ev)
+        total_tokens += tu.total_tokens
+        total_cost_usd += tu.cost_usd
+        ev_cache_hits = sum(1 for s in ev.steps if s.from_cache)
+        ev_healed = sum(1 for s in ev.steps if s.healed)
+        zt_failed = _is_zero_trust_violation(ev)
+
+        for step in ev.steps:
+            if step.healed:
+                action_label = step.action.action.value
+                if step.action.mark_id is not None:
+                    action_label = f"{action_label} (mark #{step.action.mark_id})"
+                healed_steps_list.append(
+                    {
+                        "test_name": ev.test_name,
+                        "step_index": step.step_index,
+                        "action": action_label,
+                        "url": step.url_after or step.url_before,
+                        "reason": step.action.reason,
+                    }
+                )
+
+        ev_findings = _collect_test_violations(ev)
+        total_a11y_violations += sum(1 for f in ev_findings if f["category"] == "a11y")
+        total_security_findings += sum(1 for f in ev_findings if f["category"] == "security")
+        if ev_findings:
+            violations_list.append(
+                {
+                    "test_name": ev.test_name,
+                    "findings": ev_findings,
+                }
+            )
+
+        if ev.status == TestStatus.PASSED and not zt_failed:
+            effective_status = "passed"
+        elif zt_failed:
+            effective_status = "zero_trust_failed"
+        else:
+            effective_status = ev.status.value
+
+        tests_payload.append(
+            {
+                "test_name": ev.test_name,
+                "status": effective_status,
+                "steps": len(ev.steps),
+                "cache_hits": ev_cache_hits,
+                "healed_steps": ev_healed,
+                "total_tokens": tu.total_tokens,
+                "cost_usd": round(tu.cost_usd, 6),
+                "duration_ms": round(ev.duration_ms, 2),
+                "zero_trust_violation": zt_failed,
+                "violations": ev_findings,
+            }
+        )
+
+    all_ok = failed == 0 and errors == 0 and zt_violations == 0
+    return {
+        "title": title,
+        "status": "passed" if all_ok else "failed",
+        "summary": {
+            "total": total,
+            "passed": passed,
+            "failed": failed,
+            "error": errors,
+            "skipped": skipped,
+            "duration_ms": round(total_duration_ms, 2),
+            "steps": total_steps,
+            "cache_hits": cache_hits,
+            "healed_steps": len(healed_steps_list),
+            "total_tokens": total_tokens,
+            "cost_usd": round(total_cost_usd, 6),
+            "zero_trust_violations": zt_violations,
+            "a11y_violations": total_a11y_violations,
+            "security_findings": total_security_findings,
+        },
+        "healed_steps": healed_steps_list,
+        "violations": violations_list,
+        "tests": tests_payload,
+    }
+
+
+def format_markdown_summary(
+    evidences: TestEvidence | Sequence[TestEvidence],
+    *,
+    title: str = "Reinwright Zero-Trust Test Summary",
+) -> str:
+    """Format a PR-comment-ready Markdown summary for Reinwright `TestEvidence` records."""
+    from reinwright.reporter.summary import _format_duration
+
+    payload = build_summary_payload(evidences, title=title)
+    summary = payload["summary"]
+    overall_pass = payload["status"] == "passed"
+    status_emoji = "✅" if overall_pass else "❌"
+    status_label = "PASS" if overall_pass else "FAIL"
+
+    lines: list[str] = [
+        f"## {status_emoji} {title} — {status_label}",
+        "",
+    ]
+
+    if summary["total"] == 0:
+        lines.append("No test evidence recorded.")
+        return "\n".join(lines) + "\n"
+
+    lines.append(
+        f"**Status:** `{status_label}` | "
+        f"**Tests:** {summary['total']} total "
+        f"({summary['passed']} passed, {summary['failed']} failed, "
+        f"{summary['error']} error, {summary['skipped']} skipped) | "
+        f"**Duration:** {_format_duration(summary['duration_ms'])}"
+    )
+    lines.append(
+        f"**Cache Hits:** {summary['cache_hits']} | "
+        f"**Healed Steps (`heal`):** {summary['healed_steps']} | "
+        f"**LLM Cost:** {summary['total_tokens']:,} tokens (${summary['cost_usd']:.4f}) | "
+        f"**Zero-Trust Violations:** {summary['zero_trust_violations']}"
+    )
+    lines.extend(
+        [
+            "",
+            "| Test | Status | Steps | Cache / Heal | LLM Cost | Duration | Issues / Violations |",
+            "| --- | --- | ---: | --- | --- | ---: | --- |",
+        ]
+    )
+
+    badge_map = {
+        "passed": "✅ PASS",
+        "zero_trust_failed": "❌ ZERO-TRUST FAIL",
+        "failed": "❌ FAIL",
+        "error": "💥 ERROR",
+        "skipped": "⏭️ SKIP",
+    }
+
+    for test_row in payload["tests"]:
+        badge = badge_map.get(test_row["status"], test_row["status"].upper())
+        cache_heal = f"{test_row['cache_hits']} cached / {test_row['healed_steps']} healed"
+        cost_cell = f"{test_row['total_tokens']:,} tok (${test_row['cost_usd']:.4f})"
+        dur_cell = _format_duration(test_row["duration_ms"])
+        test_violations = test_row["violations"]
+        if not test_violations:
+            issues_cell = "—"
+        else:
+            labels = [f"`{v['category']}:{v['rule']}`" for v in test_violations[:3]]
+            extra = (
+                f" (+{len(test_violations) - 3} more)" if len(test_violations) > 3 else ""
+            )
+            issues_cell = f"{len(test_violations)}: {', '.join(labels)}{extra}"
+
+        lines.append(
+            f"| `{_md_escape(test_row['test_name'])}` | {badge} | {test_row['steps']} | "
+            f"{cache_heal} | {cost_cell} | {dur_cell} | {_md_escape(issues_cell)} |"
+        )
+
+    healed_rows = payload["healed_steps"]
+    if healed_rows:
+        lines.extend(
+            [
+                "",
+                "### Self-Healed Steps",
+                "",
+                "| Test | Step | Action | URL | Reason |",
+                "| --- | ---: | --- | --- | --- |",
+            ]
+        )
+        for h in healed_rows:
+            url_cell = f"`{_md_escape(h['url'])}`" if h["url"] else "—"
+            reason_cell = _md_escape(h["reason"]) if h["reason"] else "—"
+            lines.append(
+                f"| `{_md_escape(h['test_name'])}` | #{h['step_index']} | "
+                f"`{_md_escape(h['action'])}` | {url_cell} | {reason_cell} |"
+            )
+
+    violation_groups = payload["violations"]
+    if violation_groups:
+        lines.extend(
+            [
+                "",
+                "### Zero-Trust, A11y & Security Violations",
+                "",
+            ]
+        )
+        for group in violation_groups:
+            lines.append(f"- **`{group['test_name']}`**:")
+            for finding in group["findings"]:
+                lines.append(
+                    f"  - `[{finding['category']}:{finding['rule']}]` {finding['message']}"
+                )
+
+    return "\n".join(lines) + "\n"
+
+
+def _locate_default_summary_evidence() -> Path | None:
+    candidates = [
+        Path(".reinwright-report") / "evidence.json",
+        Path(".reinwright-report"),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _load_summary_evidences(target: Path) -> list[TestEvidence]:
+    from reinwright.harness.xdist_merge import discover_worker_shards, merge_worker_shards
+    from reinwright.reporter.merge import merge_evidences
+    from reinwright.reporter.summary import load_evidence
+
+    if target.is_dir():
+        if discover_worker_shards(target):
+            return merge_worker_shards(target)
+        if target.name == "workers" and any(target.glob("*.json")):
+            return merge_evidences(target)
+        unified = target / "evidence.json"
+        if unified.is_file():
+            return load_evidence(unified)
+        return load_evidence(target)
+    return load_evidence(target)
+
+
+def _cmd_summary(args: argparse.Namespace) -> int:
+    from reinwright.reporter.summary import _is_zero_trust_violation, format_terminal_summary
+
+    raw_path = getattr(args, "evidence_opt", None) or getattr(args, "evidence_path", None)
+    if raw_path:
+        target = Path(raw_path)
+    else:
+        located = _locate_default_summary_evidence()
+        if located is None:
+            print(
+                "Error: could not find Reinwright evidence. "
+                "Pass --evidence <path> or run pytest first.",
+                file=sys.stderr,
+            )
+            return 2
+        target = located
+
+    if not target.exists():
+        print(f"Error: evidence path does not exist: {target}", file=sys.stderr)
+        return 2
+
+    try:
+        evidences = _load_summary_evidences(target)
+    except (OSError, ValueError, json.JSONDecodeError, ValidationError) as exc:
+        print(f"Error: failed to load evidence from {target}: {exc}", file=sys.stderr)
+        return 2
+
+    fmt = getattr(args, "output_format", "markdown") or "markdown"
+    title = getattr(args, "title", "Reinwright Zero-Trust Test Summary")
+
+    if fmt == "markdown":
+        rendered = format_markdown_summary(evidences, title=title)
+    elif fmt == "text":
+        rendered = format_terminal_summary(evidences) + "\n"
+    elif fmt == "json":
+        rendered = json.dumps(build_summary_payload(evidences, title=title), indent=2) + "\n"
+    else:
+        print(f"Error: unsupported summary format: {fmt}", file=sys.stderr)
+        return 2
+
+    output_opt = getattr(args, "output", None)
+    if output_opt:
+        out_path = Path(output_opt)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+
+    sys.stdout.write(rendered)
+
+    if getattr(args, "no_fail", False):
+        return 0
+
+    all_ok = all(
+        ev.status in (TestStatus.PASSED, TestStatus.SKIPPED) and not _is_zero_trust_violation(ev)
+        for ev in evidences
+    )
+    return 0 if all_ok else 1
+
+
 def _parse_header_args(raw_headers: Sequence[str] | None) -> dict[str, str] | None:
     if not raw_headers:
         return None
@@ -535,6 +996,49 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not open the report in a web browser.",
     )
     report_parser.set_defaults(handler=_cmd_report)
+
+    # reinwright summary
+    summary_parser = subparsers.add_parser(
+        "summary",
+        help="Format a PR-ready Markdown, text, or JSON summary from Reinwright evidence.",
+    )
+    summary_parser.add_argument(
+        "evidence_path",
+        nargs="?",
+        default=None,
+        help="Path to evidence.json or report directory (default: .reinwright-report/evidence.json).",
+    )
+    summary_parser.add_argument(
+        "--evidence",
+        dest="evidence_opt",
+        default=None,
+        help="Path to evidence.json or report directory containing xdist shards.",
+    )
+    summary_parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=["markdown", "text", "json"],
+        default="markdown",
+        help="Output format: markdown, text, or json (default: markdown).",
+    )
+    summary_parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Optional file path to write the rendered summary (e.g. $GITHUB_STEP_SUMMARY).",
+    )
+    summary_parser.add_argument(
+        "--title",
+        default="Reinwright Zero-Trust Test Summary",
+        help="Headline title rendered in the summary output.",
+    )
+    summary_parser.add_argument(
+        "--no-fail",
+        action="store_true",
+        default=False,
+        help="Exit 0 even when tests failed or violated Zero-Trust invariants.",
+    )
+    summary_parser.set_defaults(handler=_cmd_summary)
 
     # reinwright verify-contract
     verify_parser = subparsers.add_parser(
