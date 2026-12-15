@@ -31,6 +31,7 @@ from benchmarks.common import (
     load_benchmark_env,
     load_results,
 )
+from reinwright import __version__
 from reinwright.reporter.html_report import generate_html_report
 from reinwright.reporter.junit import generate_junit_report
 from reinwright.reporter.sarif import generate_sarif_report
@@ -232,7 +233,7 @@ def _record_and_print(record: BenchmarkRunRecord) -> None:
         record,
         model=FULL_MODEL,
         environment={
-            "reinwright_version": "1.2.0",
+            "reinwright_version": __version__,
             "python": sys.version.split()[0],
             "platform": sys.platform,
             "provider": PROVIDER,
@@ -332,7 +333,7 @@ def run_s1_replay(n: int = 3) -> None:
         if rc == 0:
             if tel["achieve_llm_calls"] == 0 and tel["read_llm_calls"] == 0:
                 notes = (
-                    f"Warm replay PASS (v1.2.0): {tel['cache_hits']}/{tel['steps_taken']} steps from cache "
+                    f"Warm replay PASS (v{__version__}): {tel['cache_hits']}/{tel['steps_taken']} steps from cache "
                     f"and Live-DOM ai.read() recipe replayed with 0 LLM calls ($0.00000)."
                 )
             elif tel["read_llm_calls"] > 0 and tel["achieve_llm_calls"] == 0:
@@ -784,7 +785,7 @@ def print_summary() -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run Reinwright v1.2.0 benchmark suite.")
+    parser = argparse.ArgumentParser(description=f"Run Reinwright v{__version__} benchmark suite.")
     parser.add_argument(
         "--only",
         default="all",

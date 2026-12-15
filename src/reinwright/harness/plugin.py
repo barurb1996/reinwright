@@ -14,7 +14,9 @@ Provides:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
+import re
 from collections.abc import Callable, Generator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -140,6 +142,16 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Disable screenshot capture in AgentConfig (DOM-only grounding mode).",
     )
     group.addoption(
+        "--reinwright-trace",
+        action="store",
+        default=None,
+        choices=["off", "on-failure", "all"],
+        help=(
+            "Playwright trace recording mode: off, on-failure, all "
+            "(env: REINWRIGHT_TRACE, default: off)."
+        ),
+    )
+    group.addoption(
         "--reinwright-report-dir",
         action="store",
         default=None,
@@ -207,6 +219,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addini(
         "reinwright_screenshots",
         "Default screenshot retention mode (all, on-failure, none, external, off).",
+        default="",
+    )
+    parser.addini(
+        "reinwright_trace",
+        "Default Playwright trace recording mode (off, on-failure, all).",
         default="",
     )
     parser.addini(
@@ -359,6 +376,110 @@ def _resolve_screenshot_setting(config: pytest.Config) -> tuple[_ScreenshotMode,
 def _resolve_screenshot_mode(config: pytest.Config) -> _ScreenshotMode:
     mode, _ = _resolve_screenshot_setting(config)
     return mode
+
+
+_TraceMode = Literal["off", "on-failure", "all"]
+_VALID_TRACE_MODES = ("off", "on-failure", "all")
+_TRACE_FILENAME_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_TRACE_FILENAME_MAX_STEM = 80
+
+
+def _resolve_trace_mode(config: pytest.Config) -> _TraceMode:
+    """Resolve Playwright trace mode: CLI > env > ini > 'off'."""
+    raw: str | None = None
+    for candidate in (
+        config.getoption("--reinwright-trace"),
+        os.environ.get("REINWRIGHT_TRACE"),
+        _get_ini_str(config, "reinwright_trace"),
+    ):
+        if candidate is not None:
+            cleaned = str(candidate).strip()
+            if cleaned:
+                raw = cleaned
+                break
+    if raw is None:
+        return "off"
+    normalized = raw.lower()
+    if normalized not in _VALID_TRACE_MODES:
+        raise ValueError(
+            f"Invalid Reinwright trace mode {raw!r}; expected one of: off, on-failure, all."
+        )
+    return normalized  # type: ignore[return-value]
+
+
+def _sanitize_trace_filename(nodeid: str) -> str:
+    """Sanitize a pytest nodeid into a safe, collision-resistant filename stem."""
+    raw = str(nodeid or "")
+    digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:8]
+    cleaned = _TRACE_FILENAME_UNSAFE_RE.sub("_", raw).strip("_-")
+    if len(cleaned) > _TRACE_FILENAME_MAX_STEM:
+        cleaned = cleaned[:_TRACE_FILENAME_MAX_STEM].rstrip("_-")
+    if not cleaned:
+        return f"trace_{digest}"
+    return f"{cleaned}_{digest}"
+
+
+def _start_page_tracing(page: Any) -> Callable[[Path | None], Path | None] | None:
+    """Start Playwright tracing on *page*'s context and return an idempotent stopper."""
+    page_ctx = getattr(page, "context", None)
+    page_tracing = getattr(page_ctx, "tracing", None)
+    start_fn = getattr(page_tracing, "start", None)
+    stop_fn = getattr(page_tracing, "stop", None)
+    if not callable(start_fn) or not callable(stop_fn):
+        return None
+    try:
+        start_fn(screenshots=True, snapshots=True, sources=False)
+    except Exception:
+        return None
+
+    active = True
+
+    def _stop(output_path: Path | None = None) -> Path | None:
+        nonlocal active
+        if not active:
+            return None
+        active = False
+        if output_path is not None:
+            out = Path(output_path)
+            try:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                stop_fn(path=str(out))
+                return out
+            except Exception:
+                return None
+        with contextlib.suppress(Exception):
+            stop_fn()
+        return None
+
+    return _stop
+
+
+def _finalize_trace_recording(
+    request: pytest.FixtureRequest,
+    *,
+    trace_mode: _TraceMode,
+    test_failed: bool,
+) -> str | None:
+    """Stop active tracing, saving to ``traces/<sanitized>.zip`` when retained."""
+    stopper = getattr(request.node, "_reinwright_trace_stopper", None)
+    request.node._reinwright_trace_stopper = None  # type: ignore[attr-defined]
+    if not callable(stopper):
+        return None
+
+    should_save = trace_mode == "all" or (trace_mode == "on-failure" and test_failed)
+    if should_save:
+        rel_trace = f"traces/{_sanitize_trace_filename(request.node.nodeid)}.zip"
+        abs_trace = _resolve_report_dir(request.config) / rel_trace
+        saved: Any = None
+        with contextlib.suppress(Exception):
+            saved = stopper(abs_trace)
+        if abs_trace.exists() or (saved is not None and Path(saved).exists()):
+            return rel_trace
+        return None
+
+    with contextlib.suppress(Exception):
+        stopper(None)
+    return None
 
 
 def _resolve_report_dir(config: pytest.Config) -> Path:
@@ -570,14 +691,27 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
     a browser.
     """
     update_baselines = bool(request.config.getoption("--reinwright-update-baselines"))
+    trace_mode = _resolve_trace_mode(request.config)
     active_harness = AssertionHarness(
         driver=None,
         test_name=request.node.nodeid,
         update_visual_baselines=update_baselines,
     )
+    request.node._reinwright_trace_stopper = None  # type: ignore[attr-defined]
+    request.node._reinwright_trace_rel_path = None  # type: ignore[attr-defined]
+
     if "reinwright_driver" in request.fixturenames or "ai" in request.fixturenames:
         driver: BrowserDriver = request.getfixturevalue("reinwright_driver")
         active_harness.attach_driver(driver)
+        if trace_mode in ("on-failure", "all"):
+            start_tracing_fn = getattr(driver, "start_tracing", None)
+            stop_tracing_fn = getattr(driver, "stop_tracing", None)
+            if callable(start_tracing_fn) and callable(stop_tracing_fn):
+                started = False
+                with contextlib.suppress(Exception):
+                    started = bool(start_tracing_fn())
+                if started:
+                    request.node._reinwright_trace_stopper = stop_tracing_fn  # type: ignore[attr-defined]
 
     request.node._reinwright_harness = active_harness  # type: ignore[attr-defined]
     request.node._reinwright_verified_in_call = False  # type: ignore[attr-defined]
@@ -668,6 +802,33 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
                 metadata["viewport_width"] = 1280
                 metadata["viewport_height"] = 720
 
+        verification_failed = (
+            active_harness._last_report is not None and not active_harness._last_report.passed
+        )
+        if (
+            not verification_failed
+            and status is None
+            and teardown_error is None
+            and active_harness._last_report is None
+        ):
+            with contextlib.suppress(Exception):
+                verification_failed = not active_harness.evaluate().passed
+
+        test_failed = (
+            status in (TestStatus.FAILED, TestStatus.ERROR)
+            or teardown_error is not None
+            or verification_failed
+        )
+        trace_rel_path: str | None = getattr(request.node, "_reinwright_trace_rel_path", None)
+        if trace_rel_path is None:
+            trace_rel_path = _finalize_trace_recording(
+                request,
+                trace_mode=trace_mode,
+                test_failed=test_failed,
+            )
+        if trace_rel_path:
+            metadata["trace_path"] = trace_rel_path
+
         evidence = active_harness.build_evidence(
             status=status,
             error_message=error_message,
@@ -687,6 +848,11 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
         if teardown_error is not None:
             raise teardown_error
     finally:
+        leftover_stopper = getattr(request.node, "_reinwright_trace_stopper", None)
+        if callable(leftover_stopper):
+            request.node._reinwright_trace_stopper = None  # type: ignore[attr-defined]
+            with contextlib.suppress(Exception):
+                leftover_stopper(None)
         for cleanup in reversed(post_cleanups):
             with contextlib.suppress(Exception):
                 cleanup()
@@ -733,6 +899,8 @@ def zero_trust_page(
     owned_page: Any = None
     bridge: Any = None
     yielded = False
+    trace_mode = _resolve_trace_mode(request.config)
+    page_trace_stopper: Callable[[Path | None], Path | None] | None = None
 
     def _close_standalone() -> None:
         nonlocal owned_page, context, browser, pw
@@ -766,12 +934,45 @@ def zero_trust_page(
         request.node._reinwright_dropin_mode = True  # type: ignore[attr-defined]
         harness.attach(page)
         bridge = harness.playwright_bridge
+        if trace_mode in ("on-failure", "all"):
+            page_trace_stopper = _start_page_tracing(page)
+            if page_trace_stopper is not None:
+                request.node._reinwright_trace_stopper = page_trace_stopper  # type: ignore[attr-defined]
         yielded = True
         yield page
     finally:
         if bridge is not None:
             with contextlib.suppress(Exception):
                 bridge.detach()
+        if owned_page is None and page_trace_stopper is not None:
+            rep_setup: pytest.TestReport | None = getattr(
+                request.node, "_reinwright_rep_setup", None
+            )
+            rep_call: pytest.TestReport | None = getattr(
+                request.node, "_reinwright_rep_call", None
+            )
+            setup_failed = rep_setup is not None and rep_setup.failed
+            call_failed = rep_call is not None and rep_call.failed
+            skipped = (rep_setup is not None and rep_setup.skipped) or (
+                rep_call is not None and rep_call.skipped
+            )
+            zt_failed = harness._last_report is not None and not harness._last_report.passed
+            if (
+                not zt_failed
+                and not setup_failed
+                and not call_failed
+                and not skipped
+                and harness._last_report is None
+            ):
+                with contextlib.suppress(Exception):
+                    zt_failed = not harness.evaluate().passed
+            rel_trace = _finalize_trace_recording(
+                request,
+                trace_mode=trace_mode,
+                test_failed=setup_failed or call_failed or zt_failed,
+            )
+            if rel_trace:
+                request.node._reinwright_trace_rel_path = rel_trace  # type: ignore[attr-defined]
         if owned_page is not None or context is not None or browser is not None or pw is not None:
             deferred = False
             if yielded:
@@ -780,6 +981,10 @@ def zero_trust_page(
                     post_cleanups.append(_close_standalone)
                     deferred = True
             if not deferred:
+                if page_trace_stopper is not None:
+                    request.node._reinwright_trace_stopper = None  # type: ignore[attr-defined]
+                    with contextlib.suppress(Exception):
+                        page_trace_stopper(None)
                 _close_standalone()
 
 

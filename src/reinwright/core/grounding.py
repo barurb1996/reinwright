@@ -248,9 +248,13 @@ _DOM_EXTRACT_JS = """(arg) => {
   collectFromRoot(document, false);
 
   const elements = [];
+  const offscreenItems = [];
+  const MAX_OFFSCREEN_SCAN = 250;
 
   for (const entry of candidates) {
-    if (elements.length >= maxElements) break;
+    const needVisible = elements.length < maxElements;
+    const needOffscreen = offscreenItems.length < MAX_OFFSCREEN_SCAN;
+    if (!needVisible && !needOffscreen) break;
     const el = entry.el;
     const inShadow = entry.inShadow;
 
@@ -267,7 +271,81 @@ _DOM_EXTRACT_JS = """(arg) => {
 
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) continue;
-    if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) {
+
+    const isBelow = rect.top >= vh;
+    const isAbove = rect.bottom <= 0;
+    const isHorizInView = rect.right > 0 && rect.left < vw;
+
+    if (isBelow || isAbove) {
+      if (isHorizInView && needOffscreen) {
+        const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+        if (!disabled) {
+          const tag = el.tagName.toLowerCase();
+          const role = (el.getAttribute('role') || '').toLowerCase();
+          const inputType = (tag === 'input' || tag === 'button')
+            ? (el.getAttribute('type') || el.type || '').toLowerCase()
+            : '';
+          const isCtaButton = (
+            tag === 'button' ||
+            (tag === 'input' && (inputType === 'submit' || inputType === 'button')) ||
+            role === 'button'
+          );
+          const isSelect = tag === 'select';
+          const isLink = (tag === 'a' && Boolean(el.getAttribute('href'))) || role === 'link';
+
+          if (isCtaButton || isSelect || isLink) {
+            const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+            const rawText = tag === 'select'
+              ? ''
+              : (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+            const labelText = getLabelText(el).replace(/\\s+/g, ' ').trim().slice(0, 120);
+            const placeholder = (el.getAttribute('placeholder') || '').trim();
+            const titleAttr = (el.getAttribute('title') || '').trim();
+            const altAttr = (el.getAttribute('alt') || '').trim();
+            const nameAttr = (el.getAttribute('name') || '').trim();
+            let inputVal = '';
+            if (tag === 'input' && (inputType === 'submit' || inputType === 'button')) {
+              inputVal = String(el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+            }
+            let selectVal = '';
+            if (tag === 'select') {
+              const selOpt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+              selectVal = selOpt
+                ? String(selOpt.text || selOpt.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120)
+                : '';
+            }
+            const label = (
+              ariaLabel ||
+              labelText ||
+              rawText ||
+              inputVal ||
+              placeholder ||
+              titleAttr ||
+              altAttr ||
+              nameAttr ||
+              selectVal
+            ).slice(0, 80);
+
+            if (label) {
+              const ctx = getContainerContext(el, rawText || label);
+              offscreenItems.push({
+                direction: isBelow ? 'BELOW VIEWPORT' : 'ABOVE VIEWPORT',
+                tag,
+                badge: isCtaButton ? '[CTA]' : (isLink ? '[LINK]' : ''),
+                label,
+                context: ctx,
+                priority: isCtaButton ? 0 : (isSelect ? 1 : 2),
+                distance: isBelow ? (rect.top - vh) : (0 - rect.bottom),
+                order: offscreenItems.length,
+              });
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (!isHorizInView || !needVisible) {
       continue;
     }
     const visLeft = Math.max(0, rect.left);
@@ -351,6 +429,60 @@ _DOM_EXTRACT_JS = """(arg) => {
     });
   }
 
+  const offscreenGroups = new Map();
+  for (const item of offscreenItems) {
+    const key = `${item.direction}\\u0000${item.tag}\\u0000${item.label}`;
+    let group = offscreenGroups.get(key);
+    if (!group) {
+      group = {
+        direction: item.direction,
+        tag: item.tag,
+        badge: item.badge,
+        label: item.label,
+        priority: item.priority,
+        minDistance: item.distance,
+        firstOrder: item.order,
+        count: 0,
+        contexts: [],
+      };
+      offscreenGroups.set(key, group);
+    }
+    group.count += 1;
+    if (item.priority < group.priority) {
+      group.priority = item.priority;
+      group.badge = item.badge;
+    }
+    if (item.distance < group.minDistance) {
+      group.minDistance = item.distance;
+    }
+    if (
+      item.context &&
+      !item.label.toLowerCase().includes(item.context.toLowerCase()) &&
+      group.contexts.length < 3 &&
+      !group.contexts.includes(item.context)
+    ) {
+      group.contexts.push(item.context);
+    }
+  }
+
+  const sortedOffscreen = Array.from(offscreenGroups.values()).sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (a.minDistance !== b.minDistance) return a.minDistance - b.minDistance;
+    return a.firstOrder - b.firstOrder;
+  });
+
+  const offscreenSummary = sortedOffscreen.slice(0, 6).map((g) => {
+    const tagPart = g.badge ? `<${g.tag}> ${g.badge}` : `<${g.tag}>`;
+    let line = `OFF-SCREEN ${g.direction}: ${tagPart} "${g.label}"`;
+    const ctxList = g.contexts.map((c) => `"${c}"`).join(', ');
+    if (g.count > 1) {
+      line += ctxList ? ` (x${g.count}; in: ${ctxList})` : ` (x${g.count})`;
+    } else if (ctxList) {
+      line += ` (in: ${ctxList})`;
+    }
+    return line;
+  });
+
   const bodyText = document.body && document.body.innerText
     ? document.body.innerText.replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 4000)
     : '';
@@ -360,6 +492,7 @@ _DOM_EXTRACT_JS = """(arg) => {
     viewportHeight: vh,
     textExcerpt: bodyText,
     elements,
+    offscreenSummary,
   };
 }"""
 
@@ -565,9 +698,12 @@ def compress_vision_screenshot_b64(
     *,
     max_width: int = 960,
     quality: int = 75,
+    min_bytes: int | None = None,
 ) -> str | None:
     """Decode a base64 screenshot and re-encode it as a compact JPEG for vision LLM payloads.
 
+    When `min_bytes` is set, images smaller than `min_bytes` bytes whose width is
+    already at most `max_width` are returned untouched (preserving small PNGs).
     Falls back gracefully to the original `b64_data` if Pillow is unavailable or
     decoding/compression fails (for example on synthetic dummy strings in tests).
     """
@@ -575,6 +711,10 @@ def compress_vision_screenshot_b64(
         return b64_data
     try:
         raw_bytes = base64.b64decode(b64_data)
+        if min_bytes is not None and len(raw_bytes) < min_bytes:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                if img.width <= max_width:
+                    return b64_data
         return encode_compressed_screenshot(
             raw_bytes,
             fmt="jpeg",
@@ -774,6 +914,12 @@ def extract_page_snapshot(
     viewport_width = int(dom_data.get("viewportWidth") or 1280)
     viewport_height = int(dom_data.get("viewportHeight") or 720)
     text_excerpt = str(dom_data.get("textExcerpt") or "")
+    raw_offscreen = dom_data.get("offscreenSummary") or []
+    offscreen_summary: list[str] = (
+        [str(item) for item in raw_offscreen if isinstance(item, str) and item.strip()]
+        if isinstance(raw_offscreen, Sequence) and not isinstance(raw_offscreen, (str, bytes))
+        else []
+    )
 
     marks: list[ElementMark] = []
     _append_dom_elements(
@@ -860,6 +1006,7 @@ def extract_page_snapshot(
         viewport_width=viewport_width,
         viewport_height=viewport_height,
         marks=marks,
+        offscreen_summary=offscreen_summary,
         text_excerpt=text_excerpt,
         screenshot_b64=screenshot_b64,
         annotated_screenshot_b64=annotated_b64,

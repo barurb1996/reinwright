@@ -1,9 +1,31 @@
-# Raport z Benchmarku: Playwright vs Reinwright (v1.0.0 -> v1.2.0) vs Pure-AI („AI-stuff”)
+# Raport z Benchmarku: Playwright vs Reinwright (v1.0.0 -> v1.2.0 -> v1.4.0) vs Pure-AI („AI-stuff”)
 
-> **Niezależny audyt i synteza (Wave 2: `v1.0.0` + Wave 3: `v1.2.0`)**  
-> **Data wykonania:** 2026-12-15 | **Środowisko:** Windows 11, Python 3.12.13, Playwright 1.66.0, pytest 9.2.0, Reinwright `1.0.0` -> **`1.2.0`**  
+> **Niezależny audyt i synteza (Wave 2: `v1.0.0` + Wave 3: `v1.2.0` + Wave 4: `v1.4.0`)**  
+> **Data wykonania:** 2026-12-15 | **Środowisko:** Windows 11, Python 3.12.13, Playwright 1.66.0, pytest 9.2.0, Reinwright `1.0.0` -> `1.2.0` -> **`1.4.0`**  
 > **Zablokowany model LLM (identyczny dla Reinwright i Pure-AI):** `anthropic/claude-haiku-4-5-20251001` (`temperature=0.0`, cennik `$1.00 / 1M` input, `$5.00 / 1M` output)  
-> **Koszt LLM Wave 3 (Reinwright `v1.2.0`, 19 oficjalnych uruchomień w `reinwright.json`):** **`$0.29878 USD`** (limit `<= $0.35 USD` — **0 rozbieżności** względem wbudowanego `ev.token_usage.cost_usd`; łączny koszt sesji wraz z powtórnym sprawdzeniem S3 po poprawce `RW-11`: `$0.40779 USD`)
+> **Koszt LLM Wave 4 (celowany re-benchmark `S1 record`/`S1 replay`/`S3 heal`, 7 uruchomień):** **`$0.20803 USD`** (limit `<= $0.25 USD` — **0 rozbieżności** względem wbudowanego `ev.token_usage.cost_usd`, `max_cost_diff_usd = $0.00000000`; łączna suma 19 oficjalnych uruchomień w `reinwright.json`: **`$0.31837 USD`**)
+
+---
+
+## 0A. Delta v1.2.0 -> v1.4.0 (Celowany Re-Benchmark Wave 4: `S1` + `S3`)
+
+W ramach wydania `v1.4.0` (obejmującego poprawki `v1.2.1`: sygnalizację przycisków CTA poza viewportem `PageSnapshot.offscreen_summary` dla `RW-11` oraz automatyczną kompresję JPEG wizji `ProviderConfig.compress_vision_jpeg="auto"`) przeprowadzono celowaną weryfikację na żywo scenariuszy `S1 record` (`N=2`), `S1 replay` (`N=3`) oraz `S3 heal` (`N=2`) bez żadnych modyfikacji kodu testów:
+
+| Metryka / Scenariusz | Playwright (Standard) | Pure-AI („AI-stuff”) | Reinwright **v1.2.0** | Reinwright **v1.4.0** | Zmiana **v1.2.0 -> v1.4.0** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Trafność Ground Truth (całość, 19 runów)** | `57,1%` (`12/21`) | `57,1%` (`8/14`) | `89,5%` (`17/19`) | **`100,0%` (`19/19`: `13 TP + 6 TN`)** | **`+10,5 pp` (`0 FP`, `0 FN`!)** ✅ |
+| **S3 Self-Healing (Mutacja DOM, `N=2`)** | `0/3` (`0%`) | `2/2` (`100%`, `45,68s`) | `0/2` (`0%`, `RW-11`) | **`2/2` (`100%`, `34,13s` / `29,10s` ev.)** | **`RW-11` FIXED!** (`18/18` kroków, `14,0` LLM, `$0.06729`/run, szybszy od Pure-AI!) ✅ |
+| **S1 `record` — Tokeny (in / out)** | `0 / 0` | `22 671 / 2 452` | `34 735 / 999` | **`31 743 / 997`** | **`-8,6%` tokenów wejściowych** (auto-JPEG!) ✅ |
+| **S1 `record` — Wywołania LLM / Koszt** | `0` / `$0.00000` | `11,0` / `$0.03493` | `8,0` / `$0.03973` | **`8,0` (`7`+`1`) / `$0.03673`** | **`-7,6%` kosztu USD** (`-34,2%` vs v1.0.0) ✅ |
+| **S1 `record` — Czas (wall / ev.)** | `2,74s` | `33,44s` (in-proc) | `22,53s` (`18,75s` ev.) | **`25,45s` (`19,48s` ev.)** | Stabilnie (`28,37s` / `22,54s` wall) |
+| **S1 `replay` — Wywołania LLM / Koszt (`N=3`)** | `0` / `$0.00000` | n/d | `0,0` / `$0.00000` | **`0,0` (`0`+`0`) / `$0.00000`** | **100% offline replay** (`14/14` kroków + Live-DOM `ai.read()`, `1,54s` ev. / `6,51s` wall) ✅ |
+| **Zunifikowany `report.html` / `evidence.json` (8 testów)** | n/d | n/d | `2,38 MiB` / `2,18 MiB` | **`2,51 MiB` (`2 634 399 B`) / `2,31 MiB` (`2 427 151 B`)** | **`-91,3%` HTML / `-89,1%` JSON vs v1.0.0** (S3 teraz kompletne `PASS` w 18 krokach) ✅ |
+| **Zunifikowany `junit.xml` / `results.sarif`** | n/d | n/d | `7 035 B` (`5` fail) / `17 074 B` | **`6 588 B` (`4` fail: S2a–c + S4) / `17 074 B`** | S3 przeszło na `[PASS]` w JUnit XML (`9` reguł / `11` znalezisk SARIF) ✅ |
+
+### Najważniejsze wnioski Wave 4 (`v1.4.0`)
+1. **Reinwright osiąga `100,0%` (`19/19`) trafności Ground Truth — `0 FP`, `0 FN`:** Dzięki `PageSnapshot.offscreen_summary` (`RW-11`) w `S3 [heal]` (`N=2`, `0%` flakiness) model natychmiast rozpoznaje przycisk `<button>Put in basket</button>` znajdujący się poniżej viewportu (`y > 720`), przewija stronę w dół zamiast klikać link karty produktu i bezbłędnie kończy cały refaktorowany proces zakupowy (`18/18` uleczonych kroków, `14` wywołań LLM = `13` achieve + `1` read, poprawnie wyekstrahowane `$17.98 + $1.44 = $19.42` oraz potwierdzenie zamówienia) w **`34,13s` wall (`29,10s` ev.)** — o **25% szybciej niż Pure-AI (`45,68s`)** przy tej samej liczbie wywołań LLM (`14,0`) i pełnej deterministycznej weryfikacji Zero-Trust!
+2. **Automatyczna kompresja JPEG wizji (`compress_vision_jpeg="auto"`) tnie koszt zimnego przebiegu S1:** W `S1 [record]` (`N=2`) liczba tokenów wejściowych spadła z `34 735` do **`31 743` (`-8,6%`)**, a koszt z `$0.03973` do **`$0.03673` (`-7,6%`)** przy zachowaniu `8,0` wywołań LLM i `100%` powtarzalności (oba przebiegi zużyły identyczne `31 743 + 997` tokenów).
+3. **Replay `0 LLM / $0.00` potwierdzony `3/3 PASS`:** Wszystkie 3 uruchomienia `S1 [replay]` w `v1.4.0` odtworzyły `14/14` kroków oraz ekstrakcję Live-DOM `ai.read()` przy **`0` wywołań LLM i `$0.00000`** (`1,41s`–`1,77s` czasu w przeglądarce).
 
 ---
 
@@ -216,19 +238,19 @@ Wszystkie surowe logi zapisano w [audit_verification.log](audit_verification.log
 ## 7. Dowody źródłowe i artefakty
 
 - **Surowe wyniki JSON (zwalidowane schematem Pydantic):**
-  - [reinwright.json](results/reinwright.json) (Reinwright **v1.2.0**, 19 runów, `$0.29881 USD`)
+  - [reinwright.json](results/reinwright.json) (Reinwright **v1.4.0**, 19 runów, **`19/19 = 100,0%` GT**, `$0.31837 USD`)
   - [reinwright_v1_0_0.json](results/reinwright_v1_0_0.json) (archiwum przed Wave 3, 19 runów)
   - [playwright.json](results/playwright.json) (21 runów)
   - [ai_stuff.json](results/ai_stuff.json) (14 runów)
-- **Zunifikowane raporty Reinwright v1.2.0:**
-  - [report.html](reports/reinwright/report.html) (HTML5 v2, **`2,38 MiB` / `2 498 503 B`**, `-91,8%` vs v1.0.0)
-  - [junit.xml](reports/reinwright/junit.xml) (JUnit XML, `7 035 B`, 8 testcases)
+- **Zunifikowane raporty Reinwright v1.4.0:**
+  - [report.html](reports/reinwright/report.html) (HTML5 v2, **`2,51 MiB` / `2 634 399 B`**, `-91,3%` vs v1.0.0)
+  - [junit.xml](reports/reinwright/junit.xml) (JUnit XML, `6 588 B`, 8 testcases, 4 failures — S3 `[PASS]`)
   - [results.sarif](reports/reinwright/results.sarif) (SARIF 2.1.0, `17 074 B`, 9 reguł / 11 znalezisk)
-  - [evidence.json](reports/reinwright/evidence.json) (**`2,18 MiB` / `2 289 723 B`**, `-89,7%` vs v1.0.0)
+  - [evidence.json](reports/reinwright/evidence.json) (**`2,31 MiB` / `2 427 151 B`**, `-89,1%` vs v1.0.0)
 - **Transkrypty Pure-AI i logi niezależnej weryfikacji:**
   - [ai_stuff_artifacts/](results/ai_stuff_artifacts/) (w tym [s2b_run99_transcript.json](results/ai_stuff_artifacts/s2b_run99_transcript.json))
-  - [audit_verification.log](audit_verification.log) (pełny zapis weryfikacji Wave 2 `v1.0.0` oraz Wave 3 `v1.2.0`)
-- **Status błędów i usprawnień (v1.0.0 -> v1.2.0):**
+  - [audit_verification.log](audit_verification.log) (pełny zapis weryfikacji Wave 2 `v1.0.0`, Wave 3 `v1.2.0` oraz Wave 4 `v1.4.0`)
+- **Status błędów i usprawnień (v1.0.0 -> v1.4.0):**
   - [V1_BUGS_AND_FINDINGS.md](V1_BUGS_AND_FINDINGS.md)
 - **Specyfikacja i współdzielone narzędzia benchmarku:**
   - [scenarios.md](scenarios.md) | [metrics.py](common/metrics.py) | [dom_mutation.js](common/dom_mutation.js)

@@ -4,13 +4,21 @@ Public API surface:
 - AI Actuator & Sensor: `AIDriver`, `PlaywrightDriver`, `create_provider`,
   `OpenAIProvider`, `AnthropicProvider`, `GeminiProvider`, `OllamaProvider`,
   `MockProvider`, `ReplayCacheStore`, `compare_screenshots`
+- Network Chaos: `ChaosConfig`, `ChaosProfile`, `NetworkChaosController`,
+  `simulate_network`
 - API & Contract Testing: `ReinwrightAPIClient`, `APIResponse`, `AIAPIExplorer`,
   `OpenAPIValidator`, `ContractVerifier`, `detect_schema_drift`
 - Performance & SLA: `LoadRunner`, `SLAGate`, `compare_perf_baselines`
-- Human Assertion Harness: `AssertionHarness`, `ZeroTrustEvaluator`
-- Evidence Reporters: `HTMLReportSink`, `JUnitXMLSink`, `SARIFSink`,
-  `generate_html_report`, `render_html_report`, `save_evidence`,
-  `load_evidence`, `merge_evidences`, `format_terminal_summary`
+- Human Assertion Harness & State Oracles: `AssertionHarness`, `ZeroTrustEvaluator`,
+  `SQLOracle`, `WebhookCall`, `WebhookCaptureServer`, `expect_sql_row`,
+  `expect_webhook`
+- MCP Server: `ReinwrightMCPServer`, `run_stdio_server`
+- Evidence Reporters & Historical Trends: `HTMLReportSink`, `JUnitXMLSink`,
+  `SARIFSink`, `generate_html_report`, `render_html_report`, `save_evidence`,
+  `load_evidence`, `merge_evidences`, `format_terminal_summary`,
+  `RunSnapshot`, `TestTrendSummary`, `TrendReport`, `compute_trends`,
+  `discover_evidence_files`, `evaluate_trend_gates`, `format_trends_json`,
+  `format_trends_markdown`, `render_trends_html`
 - Shared Contracts: Pydantic types, Protocols, and Exceptions
 """
 
@@ -102,6 +110,12 @@ if TYPE_CHECKING:
     from reinwright.contracts.drift import detect_schema_drift
     from reinwright.contracts.openapi import OpenAPIValidator
     from reinwright.core.agent import AIDriver
+    from reinwright.core.chaos import (
+        ChaosConfig,
+        ChaosProfile,
+        NetworkChaosController,
+        simulate_network,
+    )
     from reinwright.core.driver import PlaywrightDriver
     from reinwright.core.providers import (
         AnthropicProvider,
@@ -115,6 +129,14 @@ if TYPE_CHECKING:
     from reinwright.core.visual import compare_screenshots
     from reinwright.harness.assertions import AssertionHarness
     from reinwright.harness.evaluator import ZeroTrustEvaluator
+    from reinwright.harness.mcp_server import ReinwrightMCPServer, run_stdio_server
+    from reinwright.harness.oracles import (
+        SQLOracle,
+        WebhookCall,
+        WebhookCaptureServer,
+        expect_sql_row,
+        expect_webhook,
+    )
     from reinwright.harness.playwright_bridge import (
         PlaywrightZeroTrustBridge,
         attach_playwright_page,
@@ -134,8 +156,19 @@ if TYPE_CHECKING:
         load_evidence,
         save_evidence,
     )
+    from reinwright.reporter.trends import (
+        RunSnapshot,
+        TestTrendSummary,
+        TrendReport,
+        compute_trends,
+        discover_evidence_files,
+        evaluate_trend_gates,
+        format_trends_json,
+        format_trends_markdown,
+        render_trends_html,
+    )
 
-__version__ = "1.2.0"
+__version__ = "1.4.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AIDriver": ("reinwright.core.agent", "AIDriver"),
@@ -148,6 +181,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "MockProvider": ("reinwright.core.providers", "MockProvider"),
     "ReplayCacheStore": ("reinwright.core.replay_cache", "ReplayCacheStore"),
     "compare_screenshots": ("reinwright.core.visual", "compare_screenshots"),
+    "ChaosConfig": ("reinwright.core.chaos", "ChaosConfig"),
+    "ChaosProfile": ("reinwright.core.chaos", "ChaosProfile"),
+    "NetworkChaosController": ("reinwright.core.chaos", "NetworkChaosController"),
+    "simulate_network": ("reinwright.core.chaos", "simulate_network"),
     "ReinwrightAPIClient": ("reinwright.api.client", "ReinwrightAPIClient"),
     "APIResponse": ("reinwright.api.assertions", "APIResponse"),
     "AIAPIExplorer": ("reinwright.api.explorer", "AIAPIExplorer"),
@@ -159,6 +196,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "compare_perf_baselines": ("reinwright.perf.sla", "compare_perf_baselines"),
     "AssertionHarness": ("reinwright.harness.assertions", "AssertionHarness"),
     "ZeroTrustEvaluator": ("reinwright.harness.evaluator", "ZeroTrustEvaluator"),
+    "ReinwrightMCPServer": ("reinwright.harness.mcp_server", "ReinwrightMCPServer"),
+    "run_stdio_server": ("reinwright.harness.mcp_server", "run_stdio_server"),
+    "SQLOracle": ("reinwright.harness.oracles", "SQLOracle"),
+    "WebhookCall": ("reinwright.harness.oracles", "WebhookCall"),
+    "WebhookCaptureServer": ("reinwright.harness.oracles", "WebhookCaptureServer"),
+    "expect_sql_row": ("reinwright.harness.oracles", "expect_sql_row"),
+    "expect_webhook": ("reinwright.harness.oracles", "expect_webhook"),
     "PlaywrightZeroTrustBridge": (
         "reinwright.harness.playwright_bridge",
         "PlaywrightZeroTrustBridge",
@@ -176,6 +220,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "load_evidence": ("reinwright.reporter.summary", "load_evidence"),
     "merge_evidences": ("reinwright.reporter.merge", "merge_evidences"),
     "format_terminal_summary": ("reinwright.reporter.summary", "format_terminal_summary"),
+    "RunSnapshot": ("reinwright.reporter.trends", "RunSnapshot"),
+    "TestTrendSummary": ("reinwright.reporter.trends", "TestTrendSummary"),
+    "TrendReport": ("reinwright.reporter.trends", "TrendReport"),
+    "compute_trends": ("reinwright.reporter.trends", "compute_trends"),
+    "discover_evidence_files": ("reinwright.reporter.trends", "discover_evidence_files"),
+    "evaluate_trend_gates": ("reinwright.reporter.trends", "evaluate_trend_gates"),
+    "format_trends_json": ("reinwright.reporter.trends", "format_trends_json"),
+    "format_trends_markdown": ("reinwright.reporter.trends", "format_trends_markdown"),
+    "render_trends_html": ("reinwright.reporter.trends", "render_trends_html"),
 }
 
 __all__ = [
@@ -262,6 +315,10 @@ __all__ = [
     "MockProvider",
     "ReplayCacheStore",
     "compare_screenshots",
+    "ChaosConfig",
+    "ChaosProfile",
+    "NetworkChaosController",
+    "simulate_network",
     "ReinwrightAPIClient",
     "APIResponse",
     "AIAPIExplorer",
@@ -273,6 +330,13 @@ __all__ = [
     "compare_perf_baselines",
     "AssertionHarness",
     "ZeroTrustEvaluator",
+    "ReinwrightMCPServer",
+    "run_stdio_server",
+    "SQLOracle",
+    "WebhookCall",
+    "WebhookCaptureServer",
+    "expect_sql_row",
+    "expect_webhook",
     "PlaywrightZeroTrustBridge",
     "attach_playwright_page",
     "HTMLReportSink",
@@ -284,6 +348,15 @@ __all__ = [
     "load_evidence",
     "merge_evidences",
     "format_terminal_summary",
+    "RunSnapshot",
+    "TestTrendSummary",
+    "TrendReport",
+    "compute_trends",
+    "discover_evidence_files",
+    "evaluate_trend_gates",
+    "format_trends_json",
+    "format_trends_markdown",
+    "render_trends_html",
 ]
 
 

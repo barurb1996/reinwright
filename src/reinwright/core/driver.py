@@ -272,6 +272,7 @@ class PlaywrightDriver:
         self._owned_browser = _owned_browser
         self._owned_playwright = _owned_playwright
         self._closed = False
+        self._tracing_active = False
         self._session_start = time.perf_counter()
 
         self._network_callbacks: list[Callable[[NetworkRecord], None]] = []
@@ -1060,11 +1061,57 @@ class PlaywrightDriver:
             ws_on("framesent", lambda frame: _emit("sent", frame))
             ws_on("framereceived", lambda frame: _emit("received", frame))
 
+    def start_tracing(
+        self,
+        *,
+        screenshots: bool = True,
+        snapshots: bool = True,
+        sources: bool = False,
+    ) -> bool:
+        """Start Playwright tracing on the active browser context (safe, idempotent)."""
+        if self._tracing_active:
+            return False
+        context = self._owned_context or getattr(self._page, "context", None)
+        tracing = getattr(context, "tracing", None)
+        start_fn = getattr(tracing, "start", None)
+        if not callable(start_fn):
+            return False
+        try:
+            start_fn(screenshots=screenshots, snapshots=snapshots, sources=sources)
+        except Exception:
+            return False
+        self._tracing_active = True
+        return True
+
+    def stop_tracing(self, output_path: str | Path | None = None) -> Path | None:
+        """Stop Playwright tracing, saving to *output_path* or discarding when ``None``."""
+        if not self._tracing_active:
+            return None
+        self._tracing_active = False
+        context = self._owned_context or getattr(self._page, "context", None)
+        tracing = getattr(context, "tracing", None)
+        stop_fn = getattr(tracing, "stop", None)
+        if not callable(stop_fn):
+            return None
+        if output_path is not None:
+            out = Path(output_path)
+            try:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                stop_fn(path=str(out))
+                return out
+            except Exception:
+                return None
+        with contextlib.suppress(Exception):
+            stop_fn()
+        return None
+
     def close(self) -> None:
         """Release browser resources cleanly (idempotent)."""
         if self._closed:
             return
         self._closed = True
+        if self._tracing_active:
+            self.stop_tracing(None)
 
         if self._owned_context is not None or self._owned_browser is not None:
             for resource in (self._page, self._owned_context, self._owned_browser):

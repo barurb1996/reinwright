@@ -5,6 +5,46 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-15
+
+### Added
+- **Deterministic Backend State Oracles (`reinwright.harness.oracles`)**:
+  - Added `SQLOracle` and `expect_sql_row()` / `harness.expect_sql_row(...)` for zero-LLM, parameterized SQL persistence verification over `sqlite3.Connection`, read-only SQLite file paths, or any DB-API 2.0 connection (with `expected`, `min_rows`, `max_rows`, and custom `predicate` checks).
+  - Added `WebhookCaptureServer`, `WebhookCall`, `expect_webhook()`, `harness.capture_webhooks()`, and `harness.expect_webhook(...)` — spinning up an ephemeral local HTTP capture server with automatic sensitive-header redaction (`Authorization`, `X-Webhook-Secret`, `Stripe-Signature`, etc.) and Pydantic v2 payload schema validation.
+- **Deterministic Network Chaos & Resilience (`reinwright.core.chaos`)**:
+  - Added `ChaosProfile` (`"slow_3g"`, `"offline"`, `"flaky_503"`, `"jitter"`), `ChaosConfig`, `NetworkChaosController`, `simulate_network()`, and `harness.simulate_network(...)` for seeded, reproducible Playwright route fault injection and optional Chromium CDP Slow 3G throttling without modifying production code.
+- **Historical Trends & Flakiness Tracker (`reinwright.reporter.trends`, `reinwright trends`)**:
+  - Added `RunSnapshot`, `TestTrendSummary`, `TrendReport`, `discover_evidence_files()`, `compute_trends()`, `evaluate_trend_gates()`, `format_trends_markdown()`, `format_trends_json()`, and `render_trends_html()` (offline HTML5 + inline SVG dashboard, zero CDNs).
+  - Added `reinwright trends [--history ...] [--format markdown|json|html] [--fail-on-flaky] [--max-cost-increase-pct N]` CLI command with CI failure gates for flaky tests and LLM cost regressions.
+- **Public API Exports (`reinwright`)**:
+  - Added lazy top-level exports in `reinwright` (enforced by AST Architecture Guard) for MCP Server, State Oracles, Network Chaos, and Historical Trends symbols.
+
+### Verified (Live Wave 4 Benchmark — `anthropic/claude-haiku-4-5-20251001`)
+- **Overall Ground Truth Accuracy:** **`100.0%` (`19/19`: `13 TP + 6 TN`, `0 FP`, `0 FN`)** — up from `89.5%` (`17/19`) in `v1.2.0`.
+- **S3 Self-Healing (`RW-11` verified):** **`2/2 PASS` (`100%`)** on unmodified S1 checkout code against mutated DOM (`dom_mutation.js`): `18/18` healed steps, `14.0` LLM calls (`13` achieve + `1` read), mean `34.13s` wall (`29.10s` ev.), `$0.06729`/run, `0%` flakiness.
+- **S1 Cold `record` (auto-JPEG):** **`2/2 PASS`** at `8.0` LLM calls, `31,743` prompt tokens (`-8.6%` vs `v1.2.0`'s `34,735`) + `997` completion tokens, **`$0.03673`/run (`-7.6%` vs `v1.2.0`'s `$0.03973`)**.
+- **S1 Warm `replay`:** **`3/3 PASS`** at **`0` LLM calls / `$0.00000`** (`14/14` cache hits + Live-DOM `ai.read()` recipe, mean `1.54s` in-browser / `6.51s` wall).
+
+## [1.3.0] - 2026-12-15
+
+### Added
+- **Zero-Dependency MCP Server (`reinwright.harness.mcp_server`, `reinwright mcp`)**:
+  - Added stdlib-only stdio JSON-RPC 2.0 MCP Server (`ReinwrightMCPServer`, `run_stdio_server`, protocol `2024-11-05`) with 4 deterministic tools: `probe_url_zero_trust` (`$0.00` live Chromium probe), `run_zero_trust_tests`, `inspect_evidence`, and `summarize_evidence`.
+  - Enforced strict input validation, secret redaction, stderr-only diagnostics, and published client integration guide in [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md) (Claude Code, Cursor, Antigravity).
+- **Playwright Trace on Failure (`--reinwright-trace`)**:
+  - Added `--reinwright-trace=off|on-failure|all` (`REINWRIGHT_TRACE` env var / `reinwright_trace` pytest ini) recording Playwright traces (`screenshots`, `snapshots`, `sources`) and saving `traces/<test>.zip` cleanly on failure or for all runs.
+  - Wired `evidence.metadata["trace_path"]` into the HTML5 v2 Evidence Report with a direct trace link and ready-to-copy `playwright show-trace` command.
+
+## [1.2.1] - 2026-12-15
+
+### Fixed
+- **Off-Screen CTA Grounding (`RW-11`)**:
+  - Added `PageSnapshot.offscreen_summary` in `core/grounding.py` to detect interactive CTAs positioned below/above the current viewport (`y > viewport_height` / `y < 0`) and surface them concisely in `build_action_user_prompt()`.
+  - Updated `ACTION_SYSTEM_PROMPT` and `BATCH_ACTION_SYSTEM_PROMPT` with an immediate scroll rule so the AI scrolls directly to off-screen target buttons instead of clicking visible product card links that reset sort state.
+- **Auto-JPEG Vision Compression & Multi-Provider Parity**:
+  - Added `ProviderConfig.compress_vision_jpeg="auto"` (`min_bytes=16_384`) to compress large screenshots cleanly while leaving small images untouched, reducing S1 prompt tokens by **8.6%** and USD cost by **7.6%**.
+  - Unified `decide_actions` multi-action batching and auto-JPEG screenshot wiring consistently across `AnthropicProvider`, `OpenAIProvider`, and `GeminiProvider`.
+
 ## [1.2.0] - 2026-12-15
 
 ### Added

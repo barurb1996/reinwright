@@ -3,7 +3,7 @@
 **Zero-Trust AI Testing Platform for Python — *"AI Drives & Probes, Human Judges."***
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![Version 1.2.0](https://img.shields.io/badge/version-1.2.0-0A9EDC)](https://github.com/barurb1996/reinwright)
+[![Version 1.4.0](https://img.shields.io/badge/version-1.4.0-0A9EDC)](https://github.com/barurb1996/reinwright)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml)
 [![Pytest Plugin](https://img.shields.io/badge/pytest-plugin-0A9EDC?logo=pytest&logoColor=white)](https://docs.pytest.org/)
@@ -20,7 +20,7 @@ Automated testing is trapped between two bad options:
 1. **Traditional selector-driven tests (CSS / XPath / brittle locators)** break whenever a class name changes or a component wrapper shifts, forcing teams to maintain test plumbing instead of shipping features.
 2. **"AI-everything" tools (`aiAssert`, `aiVerify`, LLM-as-a-judge)** invite **silent false positives**: an LLM happily reports *"Checkout looks successful!"* while a `500 Internal Server Error` fired in the background, an uncaught `TypeError` crashed analytics, an API response broke its schema, or a secret key leaked into `localStorage`.
 
-**Reinwright v1.2.0 enforces a strict Zero-Trust separation of powers across 6 pillars:**
+**Reinwright v1.4.0 enforces a strict Zero-Trust separation of powers across 6 pillars:**
 
 - **Untrusted AI Actuators & Probes (`ai`, `ai_api`)**:
   - `ai.achieve(goal)` drives the browser via Set-of-Mark visual + DOM grounding (Shadow DOM, iframes, Replay Cache, Self-Healing).
@@ -37,41 +37,44 @@ Automated testing is trapped between two bad options:
 
 ---
 
-## Benchmarks: Playwright vs Reinwright v1.2.0 vs Pure-AI
+## Benchmarks: Playwright vs Reinwright v1.4.0 vs Pure-AI
 
-Live benchmark against public web apps (`saucedemo.com`, `the-internet.herokuapp.com`, `jsonplaceholder.typicode.com`) with locked model `anthropic/claude-haiku-4-5-20251001` (`temperature=0.0`, identical viewport/timeouts). Full methodology, artifacts, and v1.0.0 -> v1.2.0 deltas are published in [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md).
+Live benchmark against public web apps (`saucedemo.com`, `the-internet.herokuapp.com`, `jsonplaceholder.typicode.com`) with locked model `anthropic/claude-haiku-4-5-20251001` (`temperature=0.0`, identical viewport/timeouts). Full methodology, artifacts, and `v1.0.0 -> v1.2.0 -> v1.4.0` deltas are published in [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md).
 
-| Metric | Playwright (Standard) | Pure-AI (LLM-as-Judge) | Reinwright v1.0.0 | **Reinwright v1.2.0** |
+| Metric | Playwright (Standard) | Pure-AI (LLM-as-Judge) | Reinwright v1.2.0 | **Reinwright v1.4.0** |
 | :--- | :---: | :---: | :---: | :---: |
-| **Overall Ground Truth Accuracy** | `57.1%` (`12/21`) | `57.1%` (`8/14`) | `89.5%` (`17/19`) | **`89.5%` (`17/19`)** |
+| **Overall Ground Truth Accuracy** | `57.1%` (`12/21`) | `57.1%` (`8/14`) | `89.5%` (`17/19`) | **`100.0%` (`19/19`: `13 TP + 6 TN`)** |
 | **Silent False Positive Rate (S2: HTTP 500, JS `pageerror`, `error_user`)** | `66.7%` (`6/9 FP`) | `33.3%` (`2/6 FP`) | `0.0%` (`0/6 FP`) | **`0.0%` (`0/6 FP`, zero workarounds)** |
-| **S1 Checkout — Cold (`record`)** | `2.74s` / `0` LLM / `18` sel. | `33.44s` / `11` LLM / `$0.0349` | `33.58s` (`29.70s` ev.) / `18` LLM / `$0.0558` | **`22.53s` (`18.75s` ev.) / `8` LLM / `$0.0397` / `0` sel.** |
-| **S1 Checkout — Warm (`replay`)** | `2.74s` / `$0.00` | n/a | `10.49s` (`6.72s` ev.) / `1` LLM / `$0.0022` | **`4.94s` (`1.24s` ev.) / `0` LLM / `$0.0000`** |
+| **S3 Self-Healing (DOM Mutation, unmodified S1 code)** | `0/3` (`0%`) | `2/2` (`100%`, `45.68s`) | `0/2` (`0%`, `RW-11`) | **`2/2` (`100%`, `34.13s` / `29.10s` ev., `14` LLM)** |
+| **S1 Checkout — Cold (`record`)** | `2.74s` / `0` LLM / `18` sel. | `33.44s` / `11` LLM / `$0.0349` | `22.53s` / `8` LLM / `$0.0397` | **`25.45s` (`19.48s` ev.) / `8` LLM / `$0.0367` (`-7.6%`) / `0` sel.** |
+| **S1 Checkout — Warm (`replay`)** | `2.74s` / `$0.00` | n/a | `4.94s` (`1.24s` ev.) / `0` LLM / `$0.0000` | **`6.51s` (`1.54s` ev.) / `0` LLM / `$0.0000`** |
 | **S4 Shift-Left Audits (CWV + WCAG + Security)** | `3/3 PASS` (`381 LOC`) | `0/2 PASS` | `3/3 PASS` (`96 LOC`) | **`3/3 PASS` (`96 LOC`, 11 SARIF findings, `$0.00`)** |
-| **S5 Browserless API + OpenAPI 3.0 + Load SLA** | `3/3 PASS` (`2.75s`) | `0/2 PASS` | `3/3 PASS` (`4.03s` / `0.69s` ev.) | **`3/3 PASS` (`3.32s` / `0.63s` ev., `$0.00`)** |
-| **Unified 8-Test Report Size (`report.html` / `evidence.json`)** | n/a | n/a | `28.98 MiB` / `21.16 MiB` | **`2.38 MiB` (`-91.8%`) / `2.18 MiB` (`-89.7%`)** |
+| **S5 Browserless API + OpenAPI 3.0 + Load SLA** | `3/3 PASS` (`2.75s`) | `0/2 PASS` | `3/3 PASS` (`3.32s` / `0.63s` ev.) | **`3/3 PASS` (`3.32s` / `0.63s` ev., `$0.00`)** |
+| **Unified 8-Test Report Size (`report.html` / `evidence.json`)** | n/a | n/a | `2.38 MiB` / `2.18 MiB` | **`2.51 MiB` (`-91.3%` vs v1.0) / `2.31 MiB` (`-89.1%`)** |
 
 ---
 
-## New in v1.2.0: Zero-Friction CI Adoption
+## New in v1.3.0 – v1.4.0: Agent-Native Zero-Trust, State Oracles, Chaos & Trends
 
-- **Drop-In Playwright Zero-Trust (`zero_trust_page` / `harness.attach(page)`):** Add automatic HTTP 5xx, `pageerror`, `console.error`, WCAG, and Security guardrails to existing Playwright tests in **1 line** with **0 LLM calls** and **`$0.00`** cost — see [`examples/dropin_playwright_zero_trust.py`](examples/dropin_playwright_zero_trust.py).
-- **Turbo Replay + Live-DOM `ai.read()` Caching + Form Action Batching:** Replay recorded flows and typed extractions at **0 LLM calls / `$0.00`** (`1.24s` in-browser on S1), and cut cold-start LLM turns by **55.6%** (`18 -> 8` on S1) with native `until_url` and fail-fast `harness.require_url()`.
-- **First-Class `pytest-xdist` Parallelism (`pytest -n auto`):** Atomic cross-process replay cache locking plus automatic worker evidence merging into unified HTML5, JUnit XML, and SARIF 2.1.0 reports.
-- **PR-Ready CI Summaries & GitHub Actions Template:** Render concise Markdown/JSON summaries directly to `$GITHUB_STEP_SUMMARY` or PR comments with `reinwright summary --format markdown`, using the turnkey workflow at [`examples/ci/github-actions-reinwright.yml`](examples/ci/github-actions-reinwright.yml).
+- **100% Self-Healing & Auto-JPEG Vision (`v1.2.1`):** Off-screen CTA grounding (`PageSnapshot.offscreen_summary`) resolved `RW-11` (`S3` jumped from `0/2` to **`2/2 PASS`**, `19/19 = 100.0%` overall accuracy), while `compress_vision_jpeg="auto"` reduced S1 prompt tokens by **8.6%** and USD cost by **7.6%** (`$0.03973 -> $0.03673`).
+- **Zero-Dependency MCP Server (`reinwright mcp`):** Expose `probe_url_zero_trust` (`$0.00`), `run_zero_trust_tests`, `inspect_evidence`, and `summarize_evidence` over stdio JSON-RPC 2.0 to Claude Code, Cursor, and Antigravity — see [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md).
+- **Playwright Trace on Failure (`--reinwright-trace=on-failure`):** Automatically capture interactive `traces/<test>.zip` bundles on failing tests and surface direct links + `playwright show-trace` commands in the HTML5 Evidence Report.
+- **Deterministic Backend State Oracles:** Verify real database writes via `harness.expect_sql_row(...)` (`SQLOracle`) and outbound webhooks via `with harness.capture_webhooks() as wh:` (`WebhookCaptureServer`, with automatic secret-header redaction).
+- **Deterministic Network Chaos:** Inject seeded, reproducible network faults (`slow_3g`, `offline`, `flaky_503`, `jitter`) via `with harness.simulate_network(...)` without touching production code.
+- **Historical Trends & Flakiness Tracker (`reinwright trends`):** Aggregate multi-run `evidence.json` histories into Markdown, JSON, or an offline HTML5/SVG dashboard with CI gates (`--fail-on-flaky`, `--max-cost-increase-pct`).
 
 ---
 
-## The 6 Pillars of Reinwright v1.2.0
+## The 6 Pillars of Reinwright v1.4.0
 
 | Pillar | Package | Key Capabilities |
 | :--- | :--- | :--- |
-| **1. UI Pro & Grounding** | `reinwright.core` | Set-of-Mark + Shadow DOM & `<iframe>` piercing, `<select>` option grounding & card context, **Form Action Batching**, **Turbo Replay** (`0` LLM / `$0.00` including Live-DOM `ai.read()`), **Self-Healing** (`off\|record\|replay\|heal`), `until_url` stop conditions, atomic cross-process cache (`FileLock`), **Pillow Visual Diff** with `MaskRegion`, native `httpx` adapters for **OpenAI, Anthropic (with Prompt Caching), Gemini, local Ollama** (`llama3.2-vision`), and LLM token/cost telemetry. |
+| **1. UI Pro, Grounding & Chaos** | `reinwright.core` | Set-of-Mark + Shadow DOM & `<iframe>` piercing, off-screen CTA grounding (`offscreen_summary`), `<select>` option grounding, **Form Action Batching** across OpenAI/Anthropic/Gemini, **Auto-JPEG Vision**, **Turbo Replay** (`0` LLM / `$0.00` including Live-DOM `ai.read()`), **Self-Healing** (`off\|record\|replay\|heal`), **Network Chaos** (`slow_3g`, `offline`, `flaky_503`, `jitter`), **Pillow Visual Diff**, local Ollama (`llama3.2-vision`), and LLM token/cost telemetry. |
 | **2. Zero-Trust API & GraphQL** | `reinwright.api` | Browserless `(api, harness)` fixtures (Playwright never starts), `ReinwrightAPIClient` with `bearer_auth`/`basic_auth`/`api_key_auth` and automatic `Authorization`/`X-API-Key`/`Cookie` redaction, fluent `APIResponse` (`expect_status`, `expect_schema`, `expect_json_path`, `expect_header`, `expect_latency_under`, `expect_no_graphql_errors`), and bounded `AIAPIExplorer`. |
 | **3. Contract Testing** | `reinwright.contracts` | Dependency-free **OpenAPI 3.0 / 3.1** validator (`$ref`, `/orders/{id}`, `allOf`/`oneOf`/`anyOf`, optional YAML via `[contracts]`), **Schema Drift** breaking-change detector (`detect_schema_drift`), **Consumer-Driven Contracts** (`ContractRecorder` with PII/secret anonymization + deterministic `ContractVerifier` + `reinwright verify-contract`), and **WebSocket / SSE** stream validation. |
 | **4. Performance & SLA** | `reinwright.perf` | **Core Web Vitals** (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`, DOM nodes, JS heap, transfer KB), native `ThreadPoolExecutor` + `httpx` **LoadRunner** (`constant_vus`, `ramp_up`, `spike`, `fixed_iterations`, `p50/p90/p95/p99`, RPS, error rate), **`SLAGate`** (`SLABudgetError`), baseline comparison (`compare_perf_baselines` + `reinwright perf-compare`), and **AI-to-Load Journey Bridge** (`records_to_load_targets`). |
 | **5. Accessibility & Security** | `reinwright.audits` | Deterministic **WCAG 2.1 A/AA** JS auditor (`img-alt`, `form-label`, `button-name`, `link-name`, `html-has-lang`, `duplicate-id`, `heading-order`, `color-contrast`), Security Headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`), Cookie flags (`Secure`, `HttpOnly`, `SameSite`), Mixed Content (`https_only`), and **Secret / Stack-Trace Leak Scanner** (`no_secret_leaks`, always masked in `redacted_evidence`). |
-| **6. Reporting v2 & CI/CD** | `reinwright.reporter` | Modular **HTML5 v2 Report** with JPEG compression (`-91.8%` size), 7 tabs & inline SVG charts (zero CDN), **JUnit XML** (`JUnitXMLSink`), **SARIF 2.1.0** (`SARIFSink`), **Drop-In Playwright Zero-Trust** (`zero_trust_page` / `harness.attach(page)`), **`pytest-xdist` shard merging** (`evidence.<worker_id>.json`), and CLI (`init`, `report`, `summary`, `verify-contract`, `perf-compare`, `doctor`). |
+| **6. Reporting v2, Oracles, Trends & MCP** | `reinwright.reporter`, `reinwright.harness` | Modular **HTML5 v2 Report** with JPEG compression (`-91.3%` size), 7 tabs, inline SVG charts & **Playwright Trace on Failure** links, **JUnit XML**, **SARIF 2.1.0**, **Backend State Oracles** (`SQLOracle`, `WebhookCaptureServer`), **Historical Trends & Flakiness** (`reinwright trends`), **Zero-Dependency MCP Server** (`reinwright mcp`), **Drop-In Playwright Zero-Trust**, **`pytest-xdist` shard merging**, and full CLI. |
 
 ---
 
@@ -222,7 +225,86 @@ def test_api_only(api, ai_api, harness):
     ai_api.explore("Probe /api/orders edge cases", allowed_methods=["GET"], allowed_paths=["/api/orders*"], max_requests=5)
 ```
 
-See [`examples/`](examples/README.md) for runnable UI, Drop-In Playwright, API/Contracts, Hybrid, and GitHub Actions CI examples, and [`docs/CI_SELF_HEALING.md`](docs/CI_SELF_HEALING.md) for the CI self-healing guide.
+### Zero-Dependency MCP Server (`reinwright mcp`)
+
+Connect Reinwright directly to **Claude Code**, **Cursor**, or **Antigravity** over stdio JSON-RPC 2.0 (Python stdlib only, zero extra packages) to probe live URLs at `$0.00`, run Zero-Trust pytest suites, and inspect redacted evidence:
+
+```json
+{
+  "mcpServers": {
+    "reinwright": {
+      "command": "reinwright",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+See [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md) for all 4 tools (`probe_url_zero_trust`, `run_zero_trust_tests`, `inspect_evidence`, `summarize_evidence`) and full client configurations.
+
+### Playwright Trace on Failure (`--reinwright-trace`)
+
+Capture interactive Playwright Trace Viewer archives (`traces/<test>.zip`) automatically on failures (or for every test with `all`), linked directly inside the HTML5 Evidence Report with a copyable `playwright show-trace` command:
+
+```bash
+pytest --reinwright-cache=replay --reinwright-trace=on-failure
+playwright show-trace .reinwright-report/traces/<test>.zip
+```
+
+### Backend State Oracles (`SQLOracle` & `WebhookCaptureServer`)
+
+Verify that a UI or API flow actually persisted the expected database row and emitted valid outbound webhooks (with automatic secret-header redaction) — strictly deterministic, `$0.00` LLM cost:
+
+```python
+from pydantic import BaseModel
+
+
+class OrderWebhook(BaseModel):
+    event: str
+    order_id: str
+
+
+def test_checkout_backend_oracles(ai, harness, sqlite_db_path):
+    with harness.capture_webhooks() as wh:
+        ai.achieve(f"Complete checkout sending notifications to {wh.url}/hooks/orders")
+
+        harness.expect_sql_row(
+            sqlite_db_path,
+            "SELECT status, total_cents FROM orders WHERE id = ?",
+            ("ord-1001",),
+            expected={"status": "paid", "total_cents": 1942},
+        )
+        wh.expect_webhook("/hooks/orders", method="POST", schema=OrderWebhook)
+```
+
+### Deterministic Network Chaos Resilience (`harness.simulate_network`)
+
+Stress-test retry logic, offline banners, and slow mobile networks with seeded, reproducible Playwright route fault injection (`slow_3g`, `offline`, `flaky_503`, `jitter`):
+
+```python
+def test_checkout_recovers_from_flaky_api(ai, harness):
+    with harness.simulate_network(
+        profile="flaky_503",
+        url_pattern="**/api/cart**",
+        failure_rate=0.5,
+        seed=42,
+    ) as chaos:
+        ai.achieve("Add item to cart and retry if a transient banner appears")
+    assert chaos.failed_count >= 1
+    harness.expect_text("Added to cart")
+```
+
+### Historical Trends & Flakiness Tracker (`reinwright trends`)
+
+Track pass-rate drift, flakiness scores, latency, Web Vitals, and LLM cost across chronological CI runs — with built-in CI failure gates and an offline HTML5/SVG dashboard:
+
+```bash
+# Generate offline HTML dashboard + enforce CI gates on flakiness & LLM cost spikes
+reinwright trends --history ci-history/ --format html -o .reinwright-report/trends.html \
+  --fail-on-flaky --max-cost-increase-pct 25
+```
+
+See [`examples/`](examples/README.md) for runnable UI, Drop-In Playwright, API/Contracts, Hybrid, and GitHub Actions CI examples, [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md) for MCP setup, and [`docs/CI_SELF_HEALING.md`](docs/CI_SELF_HEALING.md) for the CI self-healing guide.
 
 ---
 
@@ -239,6 +321,12 @@ reinwright report [EVIDENCE_JSON_OR_DIR] [-o report.html] [--title "..."] [--jun
 
 # Format a PR-ready Markdown, text, or JSON summary (e.g. for $GITHUB_STEP_SUMMARY)
 reinwright summary [EVIDENCE_JSON_OR_DIR] --format markdown [--output $GITHUB_STEP_SUMMARY]
+
+# Track multi-run flakiness, latency, Web Vitals, and LLM cost trends (+ CI gates)
+reinwright trends --history ci-history/ [--format markdown|json|html] [-o trends.html] [--fail-on-flaky] [--max-cost-increase-pct 25]
+
+# Start the zero-dependency stdio MCP server (JSON-RPC 2.0) for Claude Code / Cursor / Antigravity
+reinwright mcp
 
 # Verify a CDC contract or OpenAPI 3.0/3.1 spec deterministically (0 LLM calls)
 reinwright verify-contract <CONTRACT_OR_SPEC> --base-url https://api.example.com [--header "X-Env: ci"]
@@ -268,6 +356,7 @@ Reinwright registers automatically as a `pytest11` plugin. Both Playwright (`rei
 | `--reinwright-cache` | `REINWRIGHT_CACHE` or `off` | Replay cache mode: `off`, `record`, `replay`, or `heal` |
 | `--reinwright-cache-dir` | `REINWRIGHT_CACHE_DIR` or `.reinwright-cache` | Directory for AI replay & Live-DOM extraction cache files |
 | `--reinwright-screenshots` | `REINWRIGHT_SCREENSHOTS` or `all` | Screenshot retention mode: `all`, `on-failure`, `none`, `external`, `off` |
+| `--reinwright-trace` | `REINWRIGHT_TRACE` or `off` | Playwright trace recording mode: `off`, `on-failure`, `all` (`traces/<test>.zip`) |
 | `--reinwright-update-baselines` | `False` | Update Visual Diff baseline PNGs instead of failing on mismatch |
 | `--reinwright-no-screenshots` | `False` | Disable screenshots for DOM-only grounding mode |
 | `--reinwright-report-dir` | `.reinwright-report` | Output directory for `evidence.json`, `evidence.<worker_id>.json`, and `report.html` |
@@ -285,14 +374,14 @@ Reinwright enforces a strict, acyclic dependency graph guarded by AST tests (`te
 Foundation Layer (stdlib + pydantic ONLY):
   types.py  |  protocols.py  |  exceptions.py
        │
-       ├──► core/       (AIDriver, PlaywrightDriver, Grounding, ReplayCache, Visual, Providers)
+       ├──► core/       (AIDriver, PlaywrightDriver, Grounding, Chaos, ReplayCache, Visual, Providers)
        ├──► api/        (ReinwrightAPIClient, APIResponse, AIAPIExplorer)
        ├──► contracts/  (OpenAPIValidator, Schema Drift, CDC Pact-lite, Realtime WS)
        ├──► perf/       (Web Vitals, LoadRunner, SLAGate, Journey Bridge)
        ├──► audits/     (WCAG 2.1 A/AA Auditor, Security Headers/Cookies/Secrets)
-       ├──► reporter/   (HTML5 v2 + Inline SVG, JUnit XML, SARIF 2.1.0, xdist merge)
+       ├──► reporter/   (HTML5 v2 + Inline SVG, Trends, JUnit XML, SARIF 2.1.0, xdist merge)
        │
-       └──► harness/    (Wiring Layer: AssertionHarness, ZeroTrustEvaluator, pytest11, CLI)
+       └──► harness/    (Wiring Layer: AssertionHarness, Oracles, Evaluator, MCP Server, pytest11, CLI)
 ```
 
 None of the 6 independent pillars (`core/`, `api/`, `contracts/`, `perf/`, `audits/`, `reporter/`) ever import each other or `harness/`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete specification.

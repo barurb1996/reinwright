@@ -383,3 +383,75 @@ VERDICT: PASS (-91.8% HTML size, -89.7% JSON size, all 4 report formats valid).
 
 VERDICT: ALL QUALITY GATES PASSED.
 ================================================================================
+
+
+================================================================================
+WAVE 4 TARGETED LIVE BENCHMARK & RELEASE GATE LOG (v140-verifier-and-docs — v1.4.0)
+Benchmark: Reinwright v1.2.0 -> Reinwright v1.4.0 (Targeted S1 record/replay + S3 heal)
+Timestamp (UTC): 2026-12-15T16:33Z - 2026-12-15T16:41Z
+Platform: Windows-11 (Python 3.12.13, Playwright 1.66.0, pytest 9.2.0, reinwright 1.4.0)
+Model locked: anthropic/claude-haiku-4-5-20251001 ($1.00 / 1M in, $5.00 / 1M out)
+Wave 4 Targeted Live LLM Spend (7 runs): $0.20803200 USD (Budget Cap: <= $0.25 USD -> PASS)
+Full 19-Run Suite Total (reinwright.json): $0.31837400 USD | max_cost_diff_usd = $0.00000000
+Overall Ground Truth Accuracy: 19/19 (100.0%: 13 TP + 6 TN, 0 FP, 0 FN)
+================================================================================
+
+--------------------------------------------------------------------------------
+[1] VERIFICATION: S1 COLD RECORD (Auto-JPEG Vision Compression)
+--------------------------------------------------------------------------------
+- s1_record_run1: PASS (TP) | wall=28.370s | ev=21148.06ms | steps=14 | llm=8 (ach=7, rd=1) | tok=31743+997 (cc=0, cr=0) | cost=$0.03672800 | ext={'subtotal': 17.98, 'tax': 1.44, 'total': 19.42}
+- s1_record_run2: PASS (TP) | wall=22.535s | ev=17821.50ms | steps=14 | llm=8 (ach=7, rd=1) | tok=31743+997 (cc=0, cr=0) | cost=$0.03672800 | ext={'subtotal': 17.98, 'tax': 1.44, 'total': 19.42}
+- Mean S1 record v1.4.0 : 25.45s wall (19.48s ev.) | 8.0 LLM | 31,743 in + 997 out | $0.03673/run
+- Delta vs v1.2.0       : -8.6% prompt tokens (34,735 -> 31,743), -7.6% USD cost ($0.03973 -> $0.03673)
+- Delta vs v1.0.0       : -33.6% prompt tokens (47,830 -> 31,743), -55.6% LLM calls (18 -> 8), -34.2% USD cost ($0.05579 -> $0.03673)
+VERDICT: PASS (2/2 TP, 0% flakiness).
+
+--------------------------------------------------------------------------------
+[2] VERIFICATION: S1 WARM REPLAY (0 LLM / $0.00000)
+--------------------------------------------------------------------------------
+- s1_replay_run1: PASS (TP) | wall=6.152s | ev=1412.89ms | steps=14 (hits=14) | llm=0 | tok=0+0 | cost=$0.00000000
+- s1_replay_run2: PASS (TP) | wall=7.042s | ev=1769.48ms | steps=14 (hits=14) | llm=0 | tok=0+0 | cost=$0.00000000
+- s1_replay_run3: PASS (TP) | wall=6.338s | ev=1449.27ms | steps=14 (hits=14) | llm=0 | tok=0+0 | cost=$0.00000000
+- Mean S1 replay v1.4.0 : 6.51s wall (1.54s ev.) | 0.0 LLM calls (0 achieve + 0 read) | $0.00000/run
+VERDICT: PASS (3/3 TP, 0 LLM calls, $0.00000).
+
+--------------------------------------------------------------------------------
+[3] VERIFICATION: S3 SELF-HEALING ON MUTATED DOM (RW-11 FIXED & VERIFIED)
+--------------------------------------------------------------------------------
+- s3_heal_run1: PASS (TP) | wall=34.083s | ev=29108.88ms | steps=18 (healed=18) | llm=14 (ach=13, rd=1) | tok=59776+1505 (cc=0, cr=0) | cost=$0.06730100 | ext={'subtotal': 17.98, 'tax': 1.44, 'total': 19.42}
+- s3_heal_run2: PASS (TP) | wall=34.175s | ev=29084.72ms | steps=18 (healed=18) | llm=14 (ach=13, rd=1) | tok=59760+1503 (cc=0, cr=0) | cost=$0.06727500 | ext={'subtotal': 17.98, 'tax': 1.44, 'total': 19.42}
+- Mean S3 heal v1.4.0   : 2/2 PASS (100% Self-Healing, 2 TP, 0% flakiness) | 34.13s wall (29.10s ev.) | 14.0 LLM calls | $0.06729/run
+- Comparison vs Pure-AI : Same 14.0 LLM calls, 25.3% faster wall time (34.13s vs 45.68s) with full deterministic Zero-Trust verification!
+- Evidence Artifacts    : benchmarks/reports/reinwright/runs/s3_heal_run{1,2}/evidence.json
+VERDICT: PASS (2/2 TP, RW-11 100% FIXED & VERIFIED).
+
+--------------------------------------------------------------------------------
+[4] VERIFICATION: UNIFIED 8-SCENARIO REPORTS (benchmarks/reports/reinwright/)
+--------------------------------------------------------------------------------
+- report.html  : 2,634,399 B (2.51 MiB) | -91.3% vs v1.0.0 (30,388,980 B)
+- evidence.json: 2,427,151 B (2.31 MiB) | -89.1% vs v1.0.0 (22,192,005 B)
+- junit.xml    :     6,588 B            | Valid XML | testcases=8 | failures=4 (S2a/b/c + S4 expected) | errors=0 | S3 [PASS]
+- results.sarif:    17,074 B            | Valid SARIF 2.1.0 | rules=9 | results=11
+VERDICT: PASS (all 4 report formats valid, 0 secret leaks).
+
+--------------------------------------------------------------------------------
+[5] VERIFICATION: FINAL v1.4.0 RELEASE GATE (4/4 CHECKS)
+--------------------------------------------------------------------------------
+1. Package Build (uv run --no-project --with build python -m build):
+   - Built reinwright-1.4.0.tar.gz (550,160 bytes) and reinwright-1.4.0-py3-none-any.whl (246,252 bytes).
+   - dist/ removed cleanly after verification.
+   - Status: PASS
+2. Repository-Wide Secret Scan (307 text files scanned; ANTHROPIC_API_KEY loaded in memory only):
+   - Exact API key matches : 0
+   - 16-char prefix matches: 0
+   - Real credential leaks : 0 (confirmed 6 'AIza' pattern hits in S3 evidence/HTML are random base64 bytes inside annotated JPEG screenshots starting with '/9j/')
+   - Status: PASS
+3. Lint Gate (uv run --no-project --with-editable . --with ruff ruff check src tests examples):
+   - Exit code: 0 -> All checks passed!
+   - Status: PASS
+4. Full Test Suite Gate (uv run --no-project --with-editable . --with pytest --with pyyaml --with pytest-asyncio pytest tests -v --tb=short):
+   - Exit code: 0 -> 422 passed in 53.31s (100% PASS, 0 failures, 0 regressions).
+   - Status: PASS
+
+VERDICT: RELEASE v1.4.0 VERIFIED & READY TO SHIP.
+================================================================================

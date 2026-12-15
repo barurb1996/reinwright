@@ -1,0 +1,1207 @@
+"""Zero-Dependency Model Context Protocol (MCP) server over stdio (JSON-RPC 2.0).
+
+Exposes Reinwright's deterministic Zero-Trust verification tools to AI coding
+agents (Claude Code, Cursor, Antigravity, etc.) using Python stdlib only:
+
+1. ``probe_url_zero_trust`` — Live headless Chromium Zero-Trust probe at ``$0.00``
+   LLM cost (0 LLM calls): HTTP 5xx/4xx, failed requests, console & uncaught page
+   errors, Core Web Vitals, WCAG 2.1 A/AA accessibility, and security hygiene.
+2. ``run_zero_trust_tests`` — Execute pytest Zero-Trust suites safely with strict
+   argument validation and replay-first defaults.
+3. ``inspect_evidence`` — Inspect anonymized/redacted ``evidence.json`` records
+   (violations, failed requests, A11y, Security with redacted evidence only,
+   LLM token/cost telemetry, self-healed steps, and optional trace path).
+4. ``summarize_evidence`` — Render PR-ready Markdown, JSON, or terminal text
+   summaries from Reinwright evidence artifacts.
+
+Diagnostics are written strictly to ``sys.stderr``; ``sys.stdout`` is reserved
+exclusively for newline-delimited JSON-RPC 2.0 frames.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, TextIO
+from urllib.parse import urlparse
+
+from reinwright import __version__
+from reinwright.audits.security import _redact_inline_secrets
+from reinwright.core.driver import PlaywrightDriver
+from reinwright.harness.assertions import AssertionHarness
+from reinwright.harness.cli import (
+    _collect_test_violations,
+    _load_summary_evidences,
+    build_summary_payload,
+    format_markdown_summary,
+)
+from reinwright.reporter.summary import (
+    _dedup_items,
+    _ev_token_usage,
+    _is_zero_trust_violation,
+    _redact_header_map,
+    format_terminal_summary,
+)
+from reinwright.types import TestEvidence, TestStatus
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+SERVER_NAME = "reinwright"
+
+# Standard JSON-RPC 2.0 error codes
+JSONRPC_PARSE_ERROR = -32700
+JSONRPC_INVALID_REQUEST = -32600
+JSONRPC_METHOD_NOT_FOUND = -32601
+JSONRPC_INVALID_PARAMS = -32602
+JSONRPC_INTERNAL_ERROR = -32603
+
+_ALLOWED_CACHE_MODES = frozenset({"off", "record", "replay", "heal"})
+_ALLOWED_SUMMARY_FORMATS = frozenset({"markdown", "json", "text"})
+
+_STANDALONE_PYTEST_FLAGS = frozenset(
+    {
+        "-q",
+        "-v",
+        "-vv",
+        "-s",
+        "-x",
+        "--lf",
+        "--ff",
+        "--no-header",
+    }
+)
+_VALUE_PYTEST_FLAGS = frozenset(
+    {
+        "-k",
+        "-m",
+        "--maxfail",
+        "--tb",
+        "--reinwright-trace",
+        "--reinwright-screenshots",
+        "--reinwright-browser",
+        "--reinwright-max-steps",
+        "--reinwright-timeout",
+    }
+)
+_ALLOWED_TB_STYLES = frozenset({"auto", "long", "short", "line", "native", "no"})
+_ALLOWED_SCREENSHOT_MODES = frozenset({"all", "on-failure", "none", "external", "off"})
+_ALLOWED_BROWSERS = frozenset({"chromium", "firefox", "webkit"})
+_ALLOWED_TRACE_MODES = frozenset({"off", "on", "on-failure", "retain-on-failure"})
+
+_SHELL_METACHARS_RE = re.compile(r"[;|&`$<>\\\r\n\x00]")
+_PATH_METACHARS_RE = re.compile(r"[;|&`$<>\r\n\x00]")
+_POSITIVE_INT_RE = re.compile(r"^[1-9]\d*$")
+_POSITIVE_FLOAT_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)$")
+_SAFE_EXPR_RE = re.compile(r"^[A-Za-z0-9_.\-:\s()\[\]=/+*,]+$")
+
+_MAX_STDOUT_TAIL_LINES = 40
+_MAX_STDERR_TAIL_LINES = 20
+_PYTEST_TIMEOUT_SECONDS = 300
+
+
+class _InvalidParamsError(Exception):
+    """Internal exception mapped to JSON-RPC 2.0 error code -32602."""
+
+
+def _stderr_log(message: str) -> None:
+    """Emit diagnostic messages strictly to ``sys.stderr`` (never ``stdout``)."""
+    with contextlib.suppress(Exception):
+        sys.stderr.write(f"[reinwright-mcp] {message}\n")
+        sys.stderr.flush()
+
+
+def _redact_text(text: str) -> str:
+    """Apply Reinwright's secret redaction patterns to arbitrary text."""
+    if not text:
+        return text
+    return _redact_inline_secrets(text)
+
+
+def _redact_nested(value: Any) -> Any:
+    """Recursively redact potential inline secrets from nested JSON-like data."""
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, list):
+        return [_redact_nested(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _redact_nested(v) for k, v in value.items()}
+    return value
+
+
+def _tail_lines(text: str, max_lines: int) -> str:
+    """Return the last *max_lines* lines of *text*, redacted for inline secrets."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    tail = "\n".join(lines[-max_lines:])
+    return _redact_text(tail)
+
+
+def _has_path_traversal(raw_path: str) -> bool:
+    """Return True if *raw_path* contains ``..`` path traversal segments."""
+    if ".." in Path(raw_path).parts:
+        return True
+    segments = re.split(r"[/\\]+", raw_path)
+    return any(seg == ".." for seg in segments)
+
+
+def _validate_http_url(url: str) -> str:
+    """Validate that *url* uses http/https with a host and no control chars."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("URL must be a non-empty string.")
+    if any(ch in url for ch in ("\x00", "\r", "\n")):
+        raise ValueError("URL must not contain control characters.")
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(
+            f"Unsupported URL scheme {parsed.scheme!r}: only 'http' and 'https' URLs are permitted."
+        )
+    if not parsed.netloc:
+        raise ValueError(f"URL must include a hostname: {cleaned!r}")
+    return cleaned
+
+
+def _validate_target(target: str) -> str:
+    """Validate pytest target path/nodeid against traversal and flag injection."""
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("target must be a non-empty string.")
+    cleaned = target.strip()
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        raise ValueError("target must not contain null bytes or newlines.")
+    if cleaned.startswith("-"):
+        raise ValueError(f"target must not start with '-': {cleaned!r}")
+    if _PATH_METACHARS_RE.search(cleaned):
+        raise ValueError(f"target contains disallowed shell characters: {cleaned!r}")
+
+    # Split pytest nodeid suffix (`path/to/test_file.py::TestCls::test_fn`)
+    file_part = cleaned.split("::", 1)[0]
+    if _has_path_traversal(file_part) or _has_path_traversal(cleaned):
+        raise ValueError(f"Path traversal ('..') is forbidden in target: {cleaned!r}")
+    return cleaned
+
+
+def _validate_report_dir(report_dir: str) -> str:
+    """Validate report output directory against traversal and option injection."""
+    if not isinstance(report_dir, str) or not report_dir.strip():
+        raise ValueError("report_dir must be a non-empty string.")
+    cleaned = report_dir.strip()
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        raise ValueError("report_dir must not contain null bytes or newlines.")
+    if cleaned.startswith("-"):
+        raise ValueError(f"report_dir must not start with '-': {cleaned!r}")
+    if _PATH_METACHARS_RE.search(cleaned):
+        raise ValueError(f"report_dir contains disallowed characters: {cleaned!r}")
+    if _has_path_traversal(cleaned):
+        raise ValueError(f"Path traversal ('..') is forbidden in report_dir: {cleaned!r}")
+    return cleaned
+
+
+def _validate_evidence_path(path: str) -> Path:
+    """Validate evidence file or directory path."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("path must be a non-empty string.")
+    if any(ch in path for ch in ("\x00", "\r", "\n")):
+        raise ValueError("path must not contain null bytes or newlines.")
+    target = Path(path.strip())
+    if not target.exists():
+        raise FileNotFoundError(f"Evidence path does not exist: {target}")
+    return target
+
+
+def _validate_flag_value(flag: str, value: str) -> str:
+    """Validate the value portion of an allowlisted pytest CLI flag."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Flag {flag!r} requires a non-empty value.")
+    cleaned = value.strip()
+    if _SHELL_METACHARS_RE.search(cleaned):
+        raise ValueError(f"Disallowed characters in value for {flag!r}: {cleaned!r}")
+    if _has_path_traversal(cleaned):
+        raise ValueError(f"Path traversal ('..') is forbidden in value for {flag!r}: {cleaned!r}")
+
+    if flag in {"-k", "-m"}:
+        if not _SAFE_EXPR_RE.match(cleaned):
+            raise ValueError(f"Unsafe expression for {flag!r}: {cleaned!r}")
+        return cleaned
+
+    if flag in {"--maxfail", "--reinwright-max-steps"}:
+        if not _POSITIVE_INT_RE.match(cleaned):
+            raise ValueError(f"Flag {flag!r} requires a positive integer, got {cleaned!r}")
+        return cleaned
+
+    if flag == "--reinwright-timeout":
+        if not _POSITIVE_FLOAT_RE.match(cleaned) or float(cleaned) <= 0:
+            raise ValueError(f"Flag {flag!r} requires a positive number, got {cleaned!r}")
+        return cleaned
+
+    if flag == "--tb":
+        if cleaned not in _ALLOWED_TB_STYLES:
+            raise ValueError(
+                f"Flag '--tb' must be one of {sorted(_ALLOWED_TB_STYLES)}, got {cleaned!r}"
+            )
+        return cleaned
+
+    if flag == "--reinwright-screenshots":
+        if cleaned not in _ALLOWED_SCREENSHOT_MODES:
+            raise ValueError(
+                f"Flag '--reinwright-screenshots' must be one of "
+                f"{sorted(_ALLOWED_SCREENSHOT_MODES)}, got {cleaned!r}"
+            )
+        return cleaned
+
+    if flag == "--reinwright-browser":
+        if cleaned not in _ALLOWED_BROWSERS:
+            raise ValueError(
+                f"Flag '--reinwright-browser' must be one of "
+                f"{sorted(_ALLOWED_BROWSERS)}, got {cleaned!r}"
+            )
+        return cleaned
+
+    if flag == "--reinwright-trace":
+        if cleaned not in _ALLOWED_TRACE_MODES:
+            raise ValueError(
+                f"Flag '--reinwright-trace' must be one of "
+                f"{sorted(_ALLOWED_TRACE_MODES)}, got {cleaned!r}"
+            )
+        return cleaned
+
+    raise ValueError(f"Unsupported pytest flag: {flag!r}")
+
+
+def _validate_extra_args(extra_args: Sequence[str] | None) -> list[str]:
+    """Allowlist-validate optional pytest flags, rejecting dangerous or unknown arguments."""
+    if extra_args is None:
+        return []
+    if isinstance(extra_args, (str, bytes)) or not isinstance(extra_args, Sequence):
+        raise ValueError("extra_args must be a list of strings.")
+
+    validated: list[str] = []
+    idx = 0
+    items = list(extra_args)
+    while idx < len(items):
+        raw = items[idx]
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"Invalid empty extra_arg at index {idx}.")
+        token = raw.strip()
+        if _SHELL_METACHARS_RE.search(token):
+            raise ValueError(f"Disallowed shell metacharacters in extra_args: {token!r}")
+
+        if token in _STANDALONE_PYTEST_FLAGS:
+            validated.append(token)
+            idx += 1
+            continue
+
+        if "=" in token:
+            flag, val = token.split("=", 1)
+            if flag not in _VALUE_PYTEST_FLAGS:
+                raise ValueError(f"Disallowed pytest flag in extra_args: {flag!r}")
+            safe_val = _validate_flag_value(flag, val)
+            if flag in {"-k", "-m"}:
+                validated.extend([flag, safe_val])
+            else:
+                validated.append(f"{flag}={safe_val}")
+            idx += 1
+            continue
+
+        if token in _VALUE_PYTEST_FLAGS:
+            if idx + 1 >= len(items):
+                raise ValueError(f"Pytest flag {token!r} is missing its value.")
+            raw_val = items[idx + 1]
+            if not isinstance(raw_val, str):
+                raise ValueError(f"Value for pytest flag {token!r} must be a string.")
+            safe_val = _validate_flag_value(token, raw_val)
+            if token in {"-k", "-m"}:
+                validated.extend([token, safe_val])
+            else:
+                validated.append(f"{token}={safe_val}")
+            idx += 2
+            continue
+
+        raise ValueError(f"Disallowed pytest argument in extra_args: {token!r}")
+
+    return validated
+
+
+# ---------------------------------------------------------------------------
+# 4 Standalone Zero-Trust MCP Tools
+# ---------------------------------------------------------------------------
+
+
+def probe_url_zero_trust(
+    url: str,
+    check_a11y: bool = True,
+    check_security: bool = True,
+    check_web_vitals: bool = True,
+    timeout_ms: int = 15000,
+) -> dict[str, Any]:
+    """Run a live headless Zero-Trust probe against *url* with 0 LLM calls ($0.00).
+
+    Captures HTTP 5xx/4xx responses, failed requests, browser console errors,
+    uncaught JS page errors, Core Web Vitals, WCAG 2.1 A/AA accessibility
+    violations, and security hygiene findings (headers, cookies, redacted secret
+    leaks). Never invokes any LLM and always closes the browser cleanly.
+    """
+    normalized_url = _validate_http_url(url)
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
+        raise ValueError("timeout_ms must be a positive integer.")
+
+    try:
+        driver = PlaywrightDriver.launch(
+            headless=True,
+            timeout_ms=timeout_ms,
+            include_screenshots=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            "Unable to launch Playwright Chromium browser for Zero-Trust probing. "
+            "Ensure Playwright and Chromium are installed (`playwright install chromium`). "
+            f"Cause: {exc}"
+        ) from exc
+
+    try:
+        harness = AssertionHarness(driver, test_name=f"mcp_probe:{_redact_text(normalized_url)}")
+        harness.invariants(
+            no_console_errors=True,
+            no_page_errors=True,
+            no_5xx=True,
+            no_4xx=False,
+        )
+
+        driver.goto(normalized_url)
+
+        final_url = _redact_text(driver.current_url() or normalized_url)
+        title = _redact_text(driver.title() or "")
+
+        web_vitals_payload: dict[str, Any] | None = None
+        if check_web_vitals:
+            try:
+                vitals = harness.collect_web_vitals()
+                web_vitals_payload = _redact_nested(vitals.model_dump(mode="json"))
+            except Exception as exc:  # noqa: BLE001
+                _stderr_log(f"web_vitals collection skipped for {final_url}: {exc}")
+                web_vitals_payload = None
+
+        a11y_payload: dict[str, Any] | None = None
+        if check_a11y:
+            try:
+                a11y_report = harness.audit_a11y()
+                a11y_payload = {
+                    "passed": a11y_report.passed,
+                    "min_impact": a11y_report.min_impact.value,
+                    "violation_count": len(a11y_report.violations),
+                    "checked_rules": list(a11y_report.checked_rules),
+                    "violations": [
+                        {
+                            "rule_id": v.rule_id,
+                            "wcag": v.wcag,
+                            "impact": v.impact.value,
+                            "selector": v.selector,
+                            "message": _redact_text(v.message),
+                            "help_url": v.help_url,
+                        }
+                        for v in a11y_report.violations
+                    ],
+                }
+            except Exception as exc:  # noqa: BLE001
+                _stderr_log(f"a11y audit skipped for {final_url}: {exc}")
+                a11y_payload = None
+
+        security_payload: dict[str, Any] | None = None
+        if check_security:
+            try:
+                sec_report = harness.audit_security()
+                security_payload = {
+                    "passed": sec_report.passed,
+                    "finding_count": len(sec_report.findings),
+                    "headers_checked": dict(sec_report.headers_checked),
+                    "cookies_checked": sec_report.cookies_checked,
+                    "secrets_scanned": sec_report.secrets_scanned,
+                    "findings": [
+                        {
+                            "rule_id": f.rule_id,
+                            "category": f.category,
+                            "severity": f.severity.value,
+                            "location": _redact_text(f.location),
+                            "message": _redact_text(f.message),
+                            # Strictly redacted_evidence only — never raw secrets
+                            "redacted_evidence": f.redacted_evidence,
+                        }
+                        for f in sec_report.findings
+                    ],
+                }
+            except Exception as exc:  # noqa: BLE001
+                _stderr_log(f"security audit skipped for {final_url}: {exc}")
+                security_payload = None
+
+        report = harness.evaluate()
+
+        http_5xx: list[dict[str, Any]] = []
+        http_4xx: list[dict[str, Any]] = []
+        failed_requests: list[dict[str, Any]] = []
+
+        for rec in harness.network_records:
+            safe_rec_url = _redact_text(rec.url)
+            if rec.status is not None and rec.status >= 500:
+                http_5xx.append(
+                    {
+                        "method": rec.method,
+                        "url": safe_rec_url,
+                        "status": rec.status,
+                        "duration_ms": round(rec.duration_ms, 2),
+                        "resource_type": rec.resource_type,
+                    }
+                )
+            elif rec.status is not None and 400 <= rec.status < 500:
+                http_4xx.append(
+                    {
+                        "method": rec.method,
+                        "url": safe_rec_url,
+                        "status": rec.status,
+                        "duration_ms": round(rec.duration_ms, 2),
+                        "resource_type": rec.resource_type,
+                    }
+                )
+            if rec.failed:
+                failed_requests.append(
+                    {
+                        "method": rec.method,
+                        "url": safe_rec_url,
+                        "failure_text": _redact_text(rec.failure_text or ""),
+                        "resource_type": rec.resource_type,
+                    }
+                )
+
+        console_errors = [_redact_text(err) for err in harness.console_errors]
+        page_errors = [_redact_text(err) for err in harness.page_errors]
+        invariant_violations = [
+            {
+                "rule": v.rule,
+                "message": _redact_text(v.message),
+                "details": _redact_nested(v.details),
+            }
+            for v in report.invariant_violations
+        ]
+
+        return {
+            "url": _redact_text(normalized_url),
+            "final_url": final_url,
+            "title": title,
+            "passed": report.passed,
+            "cost_usd": 0.0,
+            "llm_calls": 0,
+            "http_5xx": http_5xx,
+            "http_4xx": http_4xx,
+            "failed_requests": failed_requests,
+            "console_errors": console_errors,
+            "page_errors": page_errors,
+            "web_vitals": web_vitals_payload,
+            "a11y": a11y_payload,
+            "security": security_payload,
+            "invariant_violations": invariant_violations,
+        }
+    finally:
+        with contextlib.suppress(Exception):
+            driver.close()
+
+
+def run_zero_trust_tests(
+    target: str,
+    cache_mode: str = "replay",
+    report_dir: str = ".reinwright-report",
+    extra_args: list[str] | None = None,
+) -> dict[str, Any]:
+    """Execute a Reinwright pytest target safely with strict argument validation."""
+    safe_target = _validate_target(target)
+    if not isinstance(cache_mode, str) or cache_mode not in _ALLOWED_CACHE_MODES:
+        raise ValueError(
+            f"cache_mode must be one of {sorted(_ALLOWED_CACHE_MODES)}, got {cache_mode!r}"
+        )
+    safe_report_dir = _validate_report_dir(report_dir)
+    safe_extra_args = _validate_extra_args(extra_args)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        safe_target,
+        f"--reinwright-cache={cache_mode}",
+        f"--reinwright-report-dir={safe_report_dir}",
+        *safe_extra_args,
+    ]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=_PYTEST_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"pytest execution timed out after {_PYTEST_TIMEOUT_SECONDS}s for target {safe_target!r}."
+        ) from exc
+
+    report_path = Path(safe_report_dir)
+    evidence_path = report_path / "evidence.json"
+    report_html_path = report_path / "report.html"
+
+    summary_payload: dict[str, Any] | None = None
+    if evidence_path.is_file():
+        try:
+            evidences = _load_summary_evidences(evidence_path)
+            summary_payload = _redact_nested(build_summary_payload(evidences))
+        except Exception as exc:  # noqa: BLE001
+            _stderr_log(f"failed to parse summary from {evidence_path}: {exc}")
+            summary_payload = None
+
+    return {
+        "exit_code": int(proc.returncode),
+        "passed": proc.returncode == 0,
+        "command": [_redact_text(arg) for arg in cmd],
+        "report_dir": safe_report_dir,
+        "evidence_path": str(evidence_path),
+        "report_html_path": str(report_html_path),
+        "summary": summary_payload,
+        "stdout_tail": _tail_lines(proc.stdout or "", _MAX_STDOUT_TAIL_LINES),
+        "stderr_tail": _tail_lines(proc.stderr or "", _MAX_STDERR_TAIL_LINES),
+    }
+
+
+def _inspect_single_evidence(ev: TestEvidence) -> dict[str, Any]:
+    """Build an anonymized, redacted diagnostic view of one ``TestEvidence`` record."""
+    zt_failed = _is_zero_trust_violation(ev)
+    if ev.status == TestStatus.PASSED and not zt_failed:
+        effective_status = "passed"
+    elif zt_failed:
+        effective_status = "zero_trust_failed"
+    else:
+        effective_status = ev.status.value
+
+    violations = [
+        {
+            "category": item["category"],
+            "rule": item["rule"],
+            "message": _redact_text(item["message"]),
+        }
+        for item in _collect_test_violations(ev)
+    ]
+
+    failed_requests: list[dict[str, Any]] = []
+    for rec in ev.network:
+        if rec.failed or (rec.status is not None and rec.status >= 400):
+            req_headers = {
+                k: _redact_text(v) for k, v in _redact_header_map(rec.request_headers).items()
+            }
+            resp_headers = {
+                k: _redact_text(v) for k, v in _redact_header_map(rec.response_headers).items()
+            }
+            failed_requests.append(
+                {
+                    "method": rec.method,
+                    "url": _redact_text(rec.url),
+                    "status": rec.status,
+                    "failed": rec.failed,
+                    "failure_text": _redact_text(rec.failure_text or "")
+                    if rec.failure_text
+                    else None,
+                    "duration_ms": round(rec.duration_ms, 2),
+                    "resource_type": rec.resource_type,
+                    "request_headers": req_headers,
+                    "response_headers": resp_headers,
+                }
+            )
+
+    ver = ev.verification
+    a11y_reports = _dedup_items(
+        ev.a11y_reports,
+        ver.a11y_reports if ver is not None else (),
+    )
+    seen_a11y: set[str] = set()
+    a11y_violations: list[dict[str, Any]] = []
+    for report in a11y_reports:
+        for viol in report.violations:
+            key = viol.model_dump_json()
+            if key in seen_a11y:
+                continue
+            seen_a11y.add(key)
+            a11y_violations.append(
+                {
+                    "rule_id": viol.rule_id,
+                    "wcag": viol.wcag,
+                    "impact": viol.impact.value,
+                    "selector": viol.selector,
+                    "message": _redact_text(viol.message),
+                    "help_url": viol.help_url,
+                }
+            )
+
+    sec_reports = _dedup_items(
+        ev.security_reports,
+        ver.security_reports if ver is not None else (),
+    )
+    seen_sec: set[str] = set()
+    security_findings: list[dict[str, Any]] = []
+    for report in sec_reports:
+        for finding in report.findings:
+            key = finding.model_dump_json()
+            if key in seen_sec:
+                continue
+            seen_sec.add(key)
+            # Strictly surface redacted_evidence only — never raw secrets.
+            security_findings.append(
+                {
+                    "rule_id": finding.rule_id,
+                    "category": finding.category,
+                    "severity": finding.severity.value,
+                    "location": _redact_text(finding.location),
+                    "message": _redact_text(finding.message),
+                    "redacted_evidence": finding.redacted_evidence,
+                }
+            )
+
+    tu = _ev_token_usage(ev)
+    token_telemetry = {
+        "prompt_tokens": tu.prompt_tokens,
+        "completion_tokens": tu.completion_tokens,
+        "total_tokens": tu.total_tokens,
+        "cost_usd": round(tu.cost_usd, 6),
+        "model": tu.model,
+        "provider": tu.provider,
+        "cache_creation_tokens": tu.cache_creation_tokens,
+        "cache_read_tokens": tu.cache_read_tokens,
+    }
+
+    healed_steps: list[dict[str, Any]] = []
+    for step in ev.steps:
+        if step.healed:
+            action_label = step.action.action.value
+            if step.action.mark_id is not None:
+                action_label = f"{action_label} (mark #{step.action.mark_id})"
+            healed_steps.append(
+                {
+                    "step_index": step.step_index,
+                    "action": action_label,
+                    "url": _redact_text(step.url_after or step.url_before),
+                    "reason": _redact_text(step.action.reason),
+                }
+            )
+
+    trace_path = ev.metadata.get("trace_path") if isinstance(ev.metadata, Mapping) else None
+    if not isinstance(trace_path, str) or not trace_path.strip():
+        trace_path = None
+
+    entry: dict[str, Any] = {
+        "test_name": ev.test_name,
+        "status": effective_status,
+        "zero_trust_violation": zt_failed,
+        "duration_ms": round(ev.duration_ms, 2),
+        "steps_count": len(ev.steps),
+        "cache_hits": sum(1 for s in ev.steps if s.from_cache),
+        "healed_steps": healed_steps,
+        "token_usage": token_telemetry,
+        "violations": violations,
+        "failed_requests": failed_requests,
+        "console_errors": [_redact_text(e) for e in ev.console_errors],
+        "page_errors": [_redact_text(e) for e in ev.page_errors],
+        "a11y_violations": a11y_violations,
+        "security_findings": security_findings,
+        "error_message": _redact_text(ev.error_message) if ev.error_message else None,
+    }
+    if trace_path is not None:
+        entry["trace_path"] = trace_path
+    return entry
+
+
+def inspect_evidence(
+    path: str = ".reinwright-report/evidence.json",
+    only_failed: bool = False,
+) -> dict[str, Any]:
+    """Inspect anonymized/redacted Reinwright ``evidence.json`` records."""
+    target = _validate_evidence_path(path)
+    evidences = _load_summary_evidences(target)
+    summary_payload = _redact_nested(build_summary_payload(evidences))
+
+    inspected_tests: list[dict[str, Any]] = []
+    for ev in evidences:
+        zt_failed = _is_zero_trust_violation(ev)
+        is_failed = ev.status in (TestStatus.FAILED, TestStatus.ERROR) or zt_failed
+        if only_failed and not is_failed:
+            continue
+        inspected_tests.append(_inspect_single_evidence(ev))
+
+    return {
+        "path": str(target),
+        "status": summary_payload["status"],
+        "only_failed": bool(only_failed),
+        "total_tests": len(evidences),
+        "returned_tests": len(inspected_tests),
+        "summary": summary_payload["summary"],
+        "tests": inspected_tests,
+    }
+
+
+def summarize_evidence(
+    path: str = ".reinwright-report/evidence.json",
+    format: str = "markdown",
+) -> dict[str, Any] | str:
+    """Render a PR-ready Markdown, JSON, or text summary from Reinwright evidence."""
+    if not isinstance(format, str) or format not in _ALLOWED_SUMMARY_FORMATS:
+        raise ValueError(
+            f"format must be one of {sorted(_ALLOWED_SUMMARY_FORMATS)}, got {format!r}"
+        )
+    target = _validate_evidence_path(path)
+    evidences = _load_summary_evidences(target)
+
+    if format == "markdown":
+        return _redact_text(format_markdown_summary(evidences))
+    if format == "json":
+        return _redact_nested(build_summary_payload(evidences))
+    return _redact_text(format_terminal_summary(evidences))
+
+
+# ---------------------------------------------------------------------------
+# MCP Tool Registry & JSON Schema Definitions
+# ---------------------------------------------------------------------------
+
+TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "probe_url_zero_trust",
+        "description": (
+            "Run a live headless Chromium Zero-Trust probe against an HTTP/HTTPS URL at $0.00 "
+            "LLM cost (0 LLM calls). Reports HTTP 5xx/4xx responses, failed requests, console "
+            "and uncaught page errors, Core Web Vitals, WCAG 2.1 A/AA accessibility violations, "
+            "and security hygiene findings (headers, cookies, redacted secret leaks)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Target HTTP or HTTPS URL to probe.",
+                },
+                "check_a11y": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Run WCAG 2.1 Level A/AA accessibility audit.",
+                },
+                "check_security": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Run deterministic security headers, cookies, and secret leak audit.",
+                },
+                "check_web_vitals": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Collect Core Web Vitals and page resource telemetry.",
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "default": 15000,
+                    "minimum": 1,
+                    "description": "Navigation and browser timeout in milliseconds.",
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "run_zero_trust_tests",
+        "description": (
+            "Execute Reinwright pytest Zero-Trust tests with strict argument allowlisting and "
+            "replay-first defaults (--reinwright-cache=replay)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Pytest file, directory, or nodeid target (e.g. 'tests/test_app.py').",
+                },
+                "cache_mode": {
+                    "type": "string",
+                    "enum": ["off", "record", "replay", "heal"],
+                    "default": "replay",
+                    "description": "Reinwright replay cache mode (default: 'replay').",
+                },
+                "report_dir": {
+                    "type": "string",
+                    "default": ".reinwright-report",
+                    "description": "Output directory for evidence.json and report.html.",
+                },
+                "extra_args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional allowlisted pytest flags (-k, -m, -q, -v, -vv, -s, -x, "
+                        "--maxfail=..., --tb=..., --lf, --ff, --no-header, --reinwright-trace=..., "
+                        "--reinwright-screenshots=..., --reinwright-browser=..., "
+                        "--reinwright-max-steps=..., --reinwright-timeout=...)."
+                    ),
+                },
+            },
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "inspect_evidence",
+        "description": (
+            "Inspect anonymized and secret-redacted Reinwright evidence.json records including "
+            "Zero-Trust invariant violations, failed HTTP requests, WCAG 2.1 A11y violations, "
+            "redacted security findings, LLM token/cost telemetry, healed steps, and trace paths."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "default": ".reinwright-report/evidence.json",
+                    "description": "Path to evidence.json or report directory.",
+                },
+                "only_failed": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, return only failed, errored, or Zero-Trust-violated tests.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "summarize_evidence",
+        "description": (
+            "Generate a ready-to-paste Markdown, JSON, or terminal text summary from Reinwright "
+            "evidence artifacts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "default": ".reinwright-report/evidence.json",
+                    "description": "Path to evidence.json or report directory.",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["markdown", "json", "text"],
+                    "default": "markdown",
+                    "description": "Rendered summary format: 'markdown', 'json', or 'text'.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+)
+
+_TOOL_SCHEMAS_BY_NAME: dict[str, dict[str, Any]] = {
+    tool["name"]: tool["inputSchema"] for tool in TOOL_DEFINITIONS
+}
+
+
+def _check_json_type(value: Any, expected_type: str) -> bool:
+    """Return True if *value* conforms to JSON Schema primitive *expected_type*."""
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "object":
+        return isinstance(value, dict)
+    return True
+
+
+def _validate_tool_arguments(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Validate MCP ``tools/call`` arguments against the tool's JSON Schema."""
+    schema = _TOOL_SCHEMAS_BY_NAME.get(tool_name)
+    if schema is None:
+        raise _InvalidParamsError(f"Unknown tool: {tool_name!r}")
+
+    properties: dict[str, dict[str, Any]] = schema.get("properties", {})
+    required: Sequence[str] = schema.get("required", ())
+
+    for req_key in required:
+        if req_key not in arguments:
+            raise _InvalidParamsError(f"Missing required argument {req_key!r} for tool {tool_name!r}.")
+
+    for key, val in arguments.items():
+        if key not in properties:
+            raise _InvalidParamsError(f"Unexpected argument {key!r} for tool {tool_name!r}.")
+        prop_schema = properties[key]
+        expected_type = prop_schema.get("type")
+        if expected_type and not _check_json_type(val, expected_type):
+            raise _InvalidParamsError(
+                f"Argument {key!r} for tool {tool_name!r} must be of type {expected_type!r}."
+            )
+        if expected_type == "array" and isinstance(val, list):
+            item_type = prop_schema.get("items", {}).get("type")
+            if item_type and any(not _check_json_type(item, item_type) for item in val):
+                raise _InvalidParamsError(
+                    f"All items in {key!r} for tool {tool_name!r} must be of type {item_type!r}."
+                )
+
+    return dict(arguments)
+
+
+# ---------------------------------------------------------------------------
+# JSON-RPC 2.0 MCP Server & Stdio Transport
+# ---------------------------------------------------------------------------
+
+
+def _jsonrpc_result(msg_id: Any, result: Any) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "result": result,
+    }
+
+
+def _jsonrpc_error(msg_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+    error_obj: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        error_obj["data"] = data
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": error_obj,
+    }
+
+
+class ReinwrightMCPServer:
+    """Zero-Dependency JSON-RPC 2.0 MCP server for Reinwright."""
+
+    def __init__(self) -> None:
+        self._initialized = False
+        self._tool_handlers = {
+            "probe_url_zero_trust": probe_url_zero_trust,
+            "run_zero_trust_tests": run_zero_trust_tests,
+            "inspect_evidence": inspect_evidence,
+            "summarize_evidence": summarize_evidence,
+        }
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        """Return MCP tool descriptors with JSON Schemas."""
+        return [dict(tool) for tool in TOOL_DEFINITIONS]
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Validate and dispatch a tool call, returning an MCP tool result payload."""
+        if not isinstance(name, str) or not name.strip():
+            raise _InvalidParamsError("Tool 'name' must be a non-empty string.")
+        if arguments is None:
+            resolved_args: dict[str, Any] = {}
+        elif isinstance(arguments, dict):
+            resolved_args = arguments
+        else:
+            raise _InvalidParamsError("Tool 'arguments' must be an object.")
+
+        validated_args = _validate_tool_arguments(name, resolved_args)
+        handler = self._tool_handlers[name]
+
+        try:
+            output = handler(**validated_args)
+        except Exception as exc:  # noqa: BLE001
+            _stderr_log(f"tool {name!r} failed: {exc}")
+            error_text = json.dumps({"error": _redact_text(str(exc))}, indent=2)
+            return {
+                "content": [{"type": "text", "text": error_text}],
+                "isError": True,
+            }
+
+        text = output if isinstance(output, str) else json.dumps(output, indent=2, default=str)
+
+        return {
+            "content": [{"type": "text", "text": text}],
+            "isError": False,
+        }
+
+    def handle_message(self, raw_message: str | bytes | bytearray | dict[str, Any]) -> dict[str, Any] | None:
+        """Process a single JSON-RPC 2.0 request or notification.
+
+        Returns a JSON-RPC 2.0 response dict, or ``None`` for notifications that
+        must not produce a response.
+        """
+        if isinstance(raw_message, (str, bytes, bytearray)):
+            try:
+                message: Any = json.loads(raw_message)
+            except json.JSONDecodeError as exc:
+                return _jsonrpc_error(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc.msg}")
+        else:
+            message = raw_message
+
+        if not isinstance(message, dict):
+            return _jsonrpc_error(None, JSONRPC_INVALID_REQUEST, "Invalid Request: expected JSON object.")
+
+        has_id = "id" in message
+        msg_id = message.get("id")
+
+        if "jsonrpc" in message and message["jsonrpc"] != "2.0":
+            return _jsonrpc_error(
+                msg_id if has_id else None,
+                JSONRPC_INVALID_REQUEST,
+                "Invalid Request: 'jsonrpc' must be '2.0'.",
+            )
+
+        method = message.get("method")
+        if not isinstance(method, str) or not method:
+            return _jsonrpc_error(
+                msg_id if has_id else None,
+                JSONRPC_INVALID_REQUEST,
+                "Invalid Request: 'method' must be a non-empty string.",
+            )
+
+        params = message.get("params")
+
+        if method == "notifications/initialized":
+            self._initialized = True
+            if not has_id:
+                return None
+            return _jsonrpc_result(msg_id, {})
+
+        if method == "initialize":
+            if params is not None and not isinstance(params, dict):
+                return _jsonrpc_error(msg_id, JSONRPC_INVALID_PARAMS, "Invalid params: expected object.")
+            self._initialized = True
+            result = {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {
+                    "name": SERVER_NAME,
+                    "version": __version__,
+                },
+            }
+            if not has_id:
+                return None
+            return _jsonrpc_result(msg_id, result)
+
+        if method == "ping":
+            if not has_id:
+                return None
+            return _jsonrpc_result(msg_id, {})
+
+        if method == "tools/list":
+            if params is not None and not isinstance(params, dict):
+                return _jsonrpc_error(msg_id, JSONRPC_INVALID_PARAMS, "Invalid params: expected object.")
+            if not has_id:
+                return None
+            return _jsonrpc_result(msg_id, {"tools": self.list_tools()})
+
+        if method == "tools/call":
+            if not isinstance(params, dict):
+                if not has_id:
+                    return None
+                return _jsonrpc_error(
+                    msg_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "Invalid params: 'tools/call' requires a params object with 'name'.",
+                )
+            tool_name = params.get("name")
+            tool_args = params.get("arguments")
+            try:
+                tool_result = self.call_tool(tool_name, tool_args)  # type: ignore[arg-type]
+            except _InvalidParamsError as exc:
+                if not has_id:
+                    return None
+                return _jsonrpc_error(msg_id, JSONRPC_INVALID_PARAMS, str(exc))
+            if not has_id:
+                return None
+            return _jsonrpc_result(msg_id, tool_result)
+
+        # Ignore unknown notifications without id per JSON-RPC 2.0
+        if not has_id:
+            return None
+
+        return _jsonrpc_error(msg_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method!r}")
+
+
+def _read_exact_utf8_bytes(stream: TextIO, byte_count: int) -> str:
+    """Read *byte_count* UTF-8 bytes from a text stream without overshooting."""
+    chunks: list[str] = []
+    collected_bytes = 0
+    while collected_bytes < byte_count:
+        remaining = byte_count - collected_bytes
+        # At most 4 UTF-8 bytes per Unicode code point, so remaining // 4 never overshoots.
+        chars_to_read = max(1, remaining // 4)
+        chunk = stream.read(chars_to_read)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        collected_bytes += len(chunk.encode("utf-8"))
+    return "".join(chunks)
+
+
+def _read_next_message(stream: TextIO) -> str | None:
+    """Read one newline-delimited or ``Content-Length``-framed JSON-RPC message.
+
+    Returns ``None`` on EOF.
+    """
+    while True:
+        line = stream.readline()
+        if line == "":
+            return None
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        if stripped.lower().startswith("content-length:"):
+            _, raw_len = stripped.split(":", 1)
+            try:
+                content_length = int(raw_len.strip())
+            except ValueError:
+                return stripped
+            # Consume remaining header lines until empty separator line
+            while True:
+                header_line = stream.readline()
+                if header_line == "" or header_line.strip() == "":
+                    break
+            if content_length <= 0:
+                continue
+            return _read_exact_utf8_bytes(stream, content_length)
+
+        return stripped
+
+
+def run_stdio_server(
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    *,
+    server: ReinwrightMCPServer | None = None,
+) -> None:
+    """Run the Reinwright MCP server loop over stdio until EOF."""
+    in_stream = stdin if stdin is not None else sys.stdin
+    out_stream = stdout if stdout is not None else sys.stdout
+    mcp_server = server if server is not None else ReinwrightMCPServer()
+
+    while True:
+        raw_message = _read_next_message(in_stream)
+        if raw_message is None:
+            break
+
+        response = mcp_server.handle_message(raw_message)
+        if response is None:
+            continue
+
+        out_stream.write(json.dumps(response, separators=(",", ":")) + "\n")
+        out_stream.flush()
+
+
+__all__ = [
+    "MCP_PROTOCOL_VERSION",
+    "SERVER_NAME",
+    "TOOL_DEFINITIONS",
+    "ReinwrightMCPServer",
+    "inspect_evidence",
+    "probe_url_zero_trust",
+    "run_stdio_server",
+    "run_zero_trust_tests",
+    "summarize_evidence",
+]

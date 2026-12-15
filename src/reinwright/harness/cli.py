@@ -1,4 +1,4 @@
-"""CLI for Reinwright (`init`, `report`, `summary`, `verify-contract`, `perf-compare`, `doctor`)."""
+"""CLI for Reinwright (`init`, `report`, `summary`, `trends`, `verify-contract`, `perf-compare`, `doctor`, `mcp`)."""
 
 from __future__ import annotations
 
@@ -906,6 +906,81 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    from reinwright.harness.mcp_server import run_stdio_server
+
+    run_stdio_server()
+    return 0
+
+
+def _cmd_trends(args: argparse.Namespace) -> int:
+    from reinwright.reporter.trends import (
+        compute_trends,
+        discover_evidence_files,
+        evaluate_trend_gates,
+        format_trends_json,
+        format_trends_markdown,
+        render_trends_html,
+    )
+
+    raw_sources: list[str] = []
+    if getattr(args, "history", None):
+        raw_sources.extend(args.history)
+    if getattr(args, "history_paths", None):
+        raw_sources.extend(args.history_paths)
+
+    if not raw_sources:
+        print(
+            "Error: specify one or more evidence JSON files or directories via --history <path...>.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        evidence_files = discover_evidence_files(raw_sources)
+        if not evidence_files:
+            print("Error: no evidence JSON files found in the specified history paths.", file=sys.stderr)
+            return 2
+        report = compute_trends(evidence_files, title=args.title)
+    except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError, ValidationError) as exc:
+        print(f"Error: failed to compute trends: {exc}", file=sys.stderr)
+        return 2
+
+    fmt = getattr(args, "output_format", "markdown") or "markdown"
+    if fmt == "markdown":
+        rendered = format_trends_markdown(report)
+    elif fmt == "json":
+        rendered = format_trends_json(report)
+    elif fmt == "html":
+        rendered = render_trends_html(report)
+    else:
+        print(f"Error: unsupported trends format: {fmt}", file=sys.stderr)
+        return 2
+
+    output_opt = getattr(args, "output", None)
+    if output_opt:
+        out_path = Path(output_opt)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+        if fmt == "html":
+            print(f"Trends HTML Report: {out_path.resolve()}")
+        else:
+            sys.stdout.write(rendered)
+    else:
+        sys.stdout.write(rendered)
+
+    gate_failures = evaluate_trend_gates(
+        report,
+        fail_on_flaky=bool(getattr(args, "fail_on_flaky", False)),
+        max_cost_increase_pct=getattr(args, "max_cost_increase_pct", None),
+    )
+    if gate_failures:
+        for msg in gate_failures:
+            print(f"Trend gate failed: {msg}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level Reinwright CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -1101,6 +1176,62 @@ def build_parser() -> argparse.ArgumentParser:
         help="Check Python runtime, dependencies, and environment variable presence.",
     )
     doctor_parser.set_defaults(handler=_cmd_doctor)
+
+    # reinwright mcp
+    mcp_parser = subparsers.add_parser(
+        "mcp",
+        help="Start Reinwright's Zero-Dependency MCP server over stdio (JSON-RPC 2.0).",
+    )
+    mcp_parser.set_defaults(handler=_cmd_mcp)
+
+    # reinwright trends
+    trends_parser = subparsers.add_parser(
+        "trends",
+        help="Analyze multi-run evidence history for flakiness, latency, Web Vitals, and LLM cost trends.",
+    )
+    trends_parser.add_argument(
+        "history_paths",
+        nargs="*",
+        default=None,
+        help="Evidence JSON files or directories containing chronological evidence runs.",
+    )
+    trends_parser.add_argument(
+        "--history",
+        nargs="+",
+        default=None,
+        help="Evidence JSON files or directories containing chronological evidence runs.",
+    )
+    trends_parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=["markdown", "json", "html"],
+        default="markdown",
+        help="Output format: markdown, json, or html (default: markdown).",
+    )
+    trends_parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Optional output file path for the rendered trends report.",
+    )
+    trends_parser.add_argument(
+        "--title",
+        default="Reinwright Historical Trends",
+        help="Report title rendered in Markdown/HTML output.",
+    )
+    trends_parser.add_argument(
+        "--fail-on-flaky",
+        action="store_true",
+        default=False,
+        help="Exit non-zero (1) if any flaky test is detected in the history.",
+    )
+    trends_parser.add_argument(
+        "--max-cost-increase-pct",
+        type=float,
+        default=None,
+        help="Exit non-zero (1) if total LLM cost increased by more than this percentage.",
+    )
+    trends_parser.set_defaults(handler=_cmd_trends)
 
     return parser
 

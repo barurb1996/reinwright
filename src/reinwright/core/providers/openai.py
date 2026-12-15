@@ -149,7 +149,12 @@ class OpenAIProvider(BaseHTTPProvider):
         raw_text = self._chat_json(
             system_prompt=ACTION_SYSTEM_PROMPT,
             user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(snapshot),
+            screenshot_b64=select_action_screenshot_b64(
+                snapshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
+            ),
         )
         return parse_agent_action(raw_text, provider=self.provider_name, secret=self._api_key)
 
@@ -172,7 +177,12 @@ class OpenAIProvider(BaseHTTPProvider):
         raw_text = self._chat_json(
             system_prompt=BATCH_ACTION_SYSTEM_PROMPT,
             user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(snapshot),
+            screenshot_b64=select_action_screenshot_b64(
+                snapshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
+            ),
         )
         return parse_agent_actions(
             raw_text,
@@ -200,6 +210,9 @@ class OpenAIProvider(BaseHTTPProvider):
             screenshot_b64=select_extract_screenshot_b64(
                 snapshot,
                 include_screenshot=include_screenshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
             ),
         )
         return parse_json_payload(raw_text, provider=self.provider_name, secret=self._api_key)

@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from collections.abc import Iterator, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from pydantic import ValidationError
@@ -140,6 +140,7 @@ Rules:
 - Prefer `<button>` or `<input type="submit">` CTAs over product title/image `<a>` links when adding/removing items or submitting forms, using `(in: "...")` context to pick the right item.
 - NEVER click an `<a>` [LINK] ("View details...") when looking for an "Add to cart" / "Put in basket" `<button>` [CTA], and NEVER click "Remove" / "Drop item" when looking for the Cart.
 - If the exact target `<button>` [CTA] (such as "Put in basket" for a second item, or "Finish" / "Complete order") or Cart link is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) to bring it into view rather than clicking a different element.
+- If the desired CTA button (e.g., Add to cart / Put in basket / Finish) is listed under OFF-SCREEN BELOW VIEWPORT, IMMEDIATELY scroll down instead of clicking a product title/image link (or scroll up if listed under OFF-SCREEN ABOVE VIEWPORT).
 - Verify from the visible text/cart badge and recent history that ALL required items were actually added before opening the cart or finishing.
 - Use `fill` to replace text in an input field; use `type` to append keystrokes.
 - Return `action: "done"` as soon as the requested UI driving goal has been completed.
@@ -187,6 +188,7 @@ Rules:
 - Prefer `<button>` or `<input type="submit">` CTAs over product title/image `<a>` links when adding/removing items or submitting forms, using `(in: "...")` context to pick the right item.
 - NEVER click an `<a>` [LINK] ("View details...") when looking for an "Add to cart" / "Put in basket" `<button>` [CTA], and NEVER click "Remove" / "Drop item" when looking for the Cart.
 - If the exact target `<button>` [CTA] (such as "Put in basket" for a second item, or "Finish" / "Complete order") or Cart link is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) to bring it into view rather than clicking a different element.
+- If the desired CTA button (e.g., Add to cart / Put in basket / Finish) is listed under OFF-SCREEN BELOW VIEWPORT, IMMEDIATELY scroll down instead of clicking a product title/image link (or scroll up if listed under OFF-SCREEN ABOVE VIEWPORT).
 - Verify from the visible text/cart badge and recent history that ALL required items were actually added before opening the cart or finishing.
 - Use `fill` to replace text in an input field; use `type` to append keystrokes.
 - Only include actions whose target `mark_id` already exists on the current page.
@@ -451,6 +453,11 @@ def build_action_user_prompt(
         "INTERACTIVE ELEMENTS (Set-of-Mark):\n" + format_marks_for_prompt(snapshot.marks)
     )
 
+    if snapshot.offscreen_summary:
+        sections.append(
+            "OFF-SCREEN INTERACTIVE ELEMENTS:\n" + "\n".join(snapshot.offscreen_summary)
+        )
+
     if snapshot.text_excerpt:
         sections.append("VISIBLE PAGE TEXT EXCERPT:\n" + snapshot.text_excerpt[:2500])
 
@@ -480,13 +487,22 @@ def build_extract_user_prompt(
 def select_action_screenshot_b64(
     snapshot: PageSnapshot,
     *,
-    compress_jpeg: bool = False,
+    compress_jpeg: bool | Literal["auto"] = False,
     max_width: int = 960,
     quality: int = 75,
 ) -> str | None:
     """Prefer Set-of-Mark annotated screenshot for action decisions, falling back to raw."""
     selected = snapshot.annotated_screenshot_b64 or snapshot.screenshot_b64
-    if compress_jpeg and selected:
+    if not selected:
+        return selected
+    if compress_jpeg == "auto":
+        return compress_vision_screenshot_b64(
+            selected,
+            max_width=max_width,
+            quality=quality,
+            min_bytes=16_384,
+        )
+    if compress_jpeg is True:
         return compress_vision_screenshot_b64(
             selected,
             max_width=max_width,
@@ -499,7 +515,7 @@ def select_extract_screenshot_b64(
     snapshot: PageSnapshot,
     *,
     include_screenshot: bool,
-    compress_jpeg: bool = False,
+    compress_jpeg: bool | Literal["auto"] = False,
     max_width: int = 960,
     quality: int = 75,
 ) -> str | None:
@@ -507,7 +523,16 @@ def select_extract_screenshot_b64(
     if not include_screenshot:
         return None
     selected = snapshot.screenshot_b64 or snapshot.annotated_screenshot_b64
-    if compress_jpeg and selected:
+    if not selected:
+        return selected
+    if compress_jpeg == "auto":
+        return compress_vision_screenshot_b64(
+            selected,
+            max_width=max_width,
+            quality=quality,
+            min_bytes=16_384,
+        )
+    if compress_jpeg is True:
         return compress_vision_screenshot_b64(
             selected,
             max_width=max_width,

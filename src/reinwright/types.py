@@ -129,7 +129,7 @@ class ProviderConfig(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1024, gt=0)
     pricing_per_1m: tuple[float, float] | None = None
-    compress_vision_jpeg: bool = False
+    compress_vision_jpeg: bool | Literal["auto"] = "auto"
     vision_max_width: int = Field(default=960, ge=64)
     vision_jpeg_quality: int = Field(default=75, ge=1, le=100)
     prompt_caching: bool = True
@@ -225,6 +225,7 @@ class PageSnapshot(BaseModel):
     viewport_width: int = 1280
     viewport_height: int = 720
     marks: list[ElementMark] = Field(default_factory=list)
+    offscreen_summary: list[str] = Field(default_factory=list)
     text_excerpt: str = ""
     screenshot_b64: str | None = None
     annotated_screenshot_b64: str | None = None

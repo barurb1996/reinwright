@@ -204,7 +204,7 @@ def test_zero_bloat_pyproject_dependencies_and_version() -> None:
     data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
     project = data["project"]
 
-    assert project["version"] == "1.2.0"
+    assert project["version"] == "1.4.0"
     assert reinwright.__version__ == project["version"]
 
     raw_deps: list[str] = project["dependencies"]

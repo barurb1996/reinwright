@@ -1789,6 +1789,47 @@ def _render_llm_cost_section(ev: TestEvidence) -> str:
     )
 
 
+def _safe_trace_href(trace_path: str) -> str | None:
+    """Return *trace_path* when it is a safe relative href, or ``None`` for unsafe schemes."""
+    cleaned = trace_path.strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return None
+    lowered_compact = re.sub(r"\s+", "", cleaned).lower()
+    if (
+        ":" in cleaned
+        or lowered_compact.startswith(("javascript:", "data:", "vbscript:", "//"))
+        or "\\" in cleaned
+    ):
+        return None
+    return cleaned
+
+
+def _render_trace_bar(trace_path: str) -> str:
+    """Render an XSS-safe Playwright trace download bar with CLI inspection hint."""
+    safe_href = _safe_trace_href(trace_path)
+    if safe_href is not None:
+        link_html = (
+            f'<a class="trace-link" href="{esc(safe_href)}" download '
+            'style="color:var(--accent);font-weight:600;text-decoration:none">'
+            "Playwright Trace (.zip)</a>"
+        )
+    else:
+        link_html = (
+            '<span class="trace-link" style="font-weight:600">'
+            "Playwright Trace (.zip)</span>"
+        )
+    return (
+        '<div class="trace-bar" style="display:flex;flex-wrap:wrap;align-items:center;'
+        "justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:14px;"
+        'border:1px solid var(--border);border-radius:8px;background:var(--surface-alt)">'
+        f"{link_html}"
+        f'<span class="small muted">Inspect: <code>playwright show-trace {esc(trace_path)}</code></span>'
+        "</div>"
+    )
+
+
 def _render_test_card(
     ev: TestEvidence,
     test_idx: int,
@@ -1822,6 +1863,11 @@ def _render_test_card(
         filter_status = "failed"
 
     open_attr = " open" if (filter_status == "failed" or total_tests <= 5) else ""
+
+    raw_trace_path = ev.metadata.get("trace_path")
+    trace_path = raw_trace_path.strip() if isinstance(raw_trace_path, str) else ""
+    trace_pill_html = '<span class="chip mono">Trace</span>' if trace_path else ""
+    trace_bar_html = _render_trace_bar(trace_path) if trace_path else ""
 
     # Error / Failure banner
     banner_lines: list[str] = []
@@ -1947,6 +1993,7 @@ def _render_test_card(
         f'<span class="test-name mono">{esc(ev.test_name)}</span>'
         "</div>"
         '<div class="test-kpis">'
+        f"{trace_pill_html}"
         f"<span>{len(ev.goals)} goals</span>"
         f"<span>{len(ev.steps)} steps</span>"
         f"<span>{len(ev.network)} reqs</span>"
@@ -1954,6 +2001,7 @@ def _render_test_card(
         "</div>"
         "</summary>"
         '<div class="test-card-body">'
+        f"{trace_bar_html}"
         f"{error_banner}"
         f"{goals_html}"
         f"{oracle_html}"

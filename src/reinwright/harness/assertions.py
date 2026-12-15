@@ -21,6 +21,8 @@ from reinwright.audits.security import run_security_audit
 from reinwright.contracts.cdc import ContractRecorder
 from reinwright.contracts.openapi import OpenAPIValidator
 from reinwright.contracts.realtime import RealtimeContractMatcher, RealtimeContractRule
+from reinwright.core.chaos import ChaosProfile, NetworkChaosController
+from reinwright.core.chaos import simulate_network as _simulate_network
 from reinwright.core.visual import compare_screenshots
 from reinwright.exceptions import (
     AccessibilityViolationError,
@@ -38,6 +40,8 @@ from reinwright.harness.evaluator import (
     ZeroTrustEvaluator,
     _is_ignored,
 )
+from reinwright.harness.oracles import SQLOracle, WebhookCall, WebhookCaptureServer
+from reinwright.harness.oracles import expect_webhook as _expect_webhook
 from reinwright.harness.playwright_bridge import attach_playwright_page
 from reinwright.perf.journey_bridge import records_to_load_targets
 from reinwright.perf.load_runner import LoadRunner
@@ -794,6 +798,105 @@ class AssertionHarness:
             expected={"text": text, "present": present},
             actual={"found": found},
             category="state",
+        )
+
+    def expect_sql_row(
+        self,
+        connection_or_path: Any,
+        query: str,
+        params: Sequence[Any] | Mapping[str, Any] = (),
+        *,
+        expected: Mapping[str, Any] | None = None,
+        min_rows: int = 1,
+        max_rows: int | None = None,
+        predicate: Callable[[list[dict[str, Any]]], bool] | None = None,
+        name: str | None = None,
+    ) -> AssertionResult:
+        """Execute a deterministic parameterized SQL backend oracle and record its verdict."""
+        result = SQLOracle.expect_row(
+            connection_or_path,
+            query,
+            params,
+            expected=expected,
+            min_rows=min_rows,
+            max_rows=max_rows,
+            predicate=predicate,
+            name=name,
+        )
+        return self.record_assertion_result(result)
+
+    def capture_webhooks(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        response_status: int = 200,
+        response_body: dict[str, Any] | str = '{"ok": true}',
+    ) -> WebhookCaptureServer:
+        """Create a local :class:`WebhookCaptureServer` wired to this harness's Zero-Trust oracle."""
+        return WebhookCaptureServer(
+            host=host,
+            port=port,
+            response_status=response_status,
+            response_body=response_body,
+            on_assertion=self.record_assertion_result,
+        )
+
+    def expect_webhook(
+        self,
+        calls: Sequence[WebhookCall],
+        path_pattern: str,
+        *,
+        method: str | None = "POST",
+        schema: Any | None = None,
+        predicate: Callable[[WebhookCall], bool] | None = None,
+        min_calls: int = 1,
+        max_calls: int | None = None,
+        name: str | None = None,
+    ) -> AssertionResult:
+        """Validate captured :class:`WebhookCall` records and record the deterministic verdict."""
+        result = _expect_webhook(
+            calls,
+            path_pattern,
+            method=method,
+            schema=schema,
+            predicate=predicate,
+            min_calls=min_calls,
+            max_calls=max_calls,
+            name=name,
+        )
+        return self.record_assertion_result(result)
+
+    def simulate_network(
+        self,
+        *,
+        profile: ChaosProfile,
+        url_pattern: str = "**/*",
+        seed: int = 42,
+        failure_rate: float = 0.5,
+        status_code: int = 503,
+        min_ms: int = 100,
+        max_ms: int = 600,
+        latency_ms: int = 400,
+        download_kbps: float = 400.0,
+        upload_kbps: float = 150.0,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> NetworkChaosController:
+        """Return a deterministic network chaos context manager bound to the active browser."""
+        driver = self._require_driver()
+        return _simulate_network(
+            driver,
+            profile=profile,
+            url_pattern=url_pattern,
+            seed=seed,
+            failure_rate=failure_rate,
+            status_code=status_code,
+            min_ms=min_ms,
+            max_ms=max_ms,
+            latency_ms=latency_ms,
+            download_kbps=download_kbps,
+            upload_kbps=upload_kbps,
+            sleep_fn=sleep_fn,
         )
 
     def expect_visual_match(
