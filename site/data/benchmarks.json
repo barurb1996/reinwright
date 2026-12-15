@@ -1,0 +1,253 @@
+{
+  "version": "1.5.0",
+  "updated_at": "2026-12-15",
+  "environment": "Linux WSL2 (x86_64) · Python 3.12.3 · OpenJDK 21 LTS · Maven 3.9.9 (-o) · N=3 · $0.00 LLM · 0 Browsers",
+  "api_defects": [
+    {
+      "id": "bola_idor",
+      "short": "BOLA / IDOR",
+      "title": "Bug #1 — OWASP API #1 BOLA / IDOR",
+      "detail": "GET /orders/ord-100 returns HTTP 200 (Alice's order) to user_b instead of 403 Forbidden."
+    },
+    {
+      "id": "fuzz_5xx_traceback",
+      "short": "Fuzz 500 + Trace",
+      "title": "Bug #2 — Fuzz HTTP 500 + Python Traceback",
+      "detail": "POST /orders with negative or null amount_cents crashes with HTTP 500 and leaks a full Python stack trace."
+    },
+    {
+      "id": "idempotency_race",
+      "short": "5-Way Race",
+      "title": "Bug #3 — Concurrency / Idempotency Race",
+      "detail": "Unlocked POST /payments creates 5 duplicate payment IDs (pay-1..pay-5) under a 5-way synchronized burst with identical Idempotency-Key."
+    },
+    {
+      "id": "breaking_schema_drift",
+      "short": "Schema Drift",
+      "title": "Bug #4 — Breaking Schema Drift",
+      "detail": "GET /orders/ord-100 silently drops the required `currency` field from the JSON response."
+    },
+    {
+      "id": "async_db_corruption",
+      "short": "Async DB Corrupt",
+      "title": "Bug #5 — Async Silent DB Corruption",
+      "detail": "POST /orders optimistically returns 201 {\"status\": \"paid\"} while the async background worker writes status='failed_settlement' into SQLite."
+    }
+  ],
+  "api_contenders": [
+    {
+      "id": "reinwright_asgi",
+      "name": "Reinwright v1.5.0 (In-Process ASGI)",
+      "short": "Reinwright ASGI",
+      "highlight": true,
+      "runtime": "Python 3.12 · 4 core pkgs",
+      "footprint_num": 4,
+      "footprint_label": "4 core pkgs (0 JVM / 0 Node)",
+      "loc_test": 186,
+      "loc_config": 0,
+      "wall_ms": 840.34,
+      "inner_ms": 112.53,
+      "bugs_caught": 5,
+      "silent_fp_pct": 0,
+      "sarif": "6 findings / 4 rules (0 leaked tokens)",
+      "defects": {
+        "bola_idor": true,
+        "fuzz_5xx_traceback": true,
+        "idempotency_race": true,
+        "breaking_schema_drift": true,
+        "async_db_corruption": true
+      },
+      "best_for": "Python & full-stack teams wanting sub-second in-process API Zero-Trust (BOLA, Fuzz, Race, Schema Drift, SQL/Webhook polling, Upstream Chaos, SARIF 2.1.0) + UI E2E in 4 core deps."
+    },
+    {
+      "id": "reinwright_http",
+      "name": "Reinwright v1.5.0 (Live HTTP)",
+      "short": "Reinwright HTTP",
+      "highlight": true,
+      "runtime": "Python 3.12 · 4 core pkgs",
+      "footprint_num": 4,
+      "footprint_label": "4 core pkgs (0 JVM / 0 Node)",
+      "loc_test": 186,
+      "loc_config": 0,
+      "wall_ms": 874.09,
+      "inner_ms": 131.35,
+      "bugs_caught": 5,
+      "silent_fp_pct": 0,
+      "sarif": "6 findings / 4 rules (0 leaked tokens)",
+      "defects": {
+        "bola_idor": true,
+        "fuzz_5xx_traceback": true,
+        "idempotency_race": true,
+        "breaking_schema_drift": true,
+        "async_db_corruption": true
+      },
+      "best_for": "Language-agnostic live HTTP/GraphQL Zero-Trust testing against any backend (Go, Rust, Java, Node, Python) with identical 5/5 detection and SARIF output."
+    },
+    {
+      "id": "schemathesis",
+      "name": "Schemathesis 4.36.1 (OpenAPI Fuzzer)",
+      "short": "Schemathesis 4.36",
+      "highlight": false,
+      "runtime": "Python 3.12 · 28 pkgs (Hypothesis)",
+      "footprint_num": 28,
+      "footprint_label": "28 Python pkgs (+ Rust jsonschema)",
+      "loc_test": 1,
+      "loc_config": 0,
+      "wall_ms": 2251.18,
+      "inner_ms": 1370.0,
+      "bugs_caught": 2,
+      "silent_fp_pct": 60,
+      "sarif": "CLI output (no native SARIF)",
+      "defects": {
+        "bola_idor": false,
+        "fuzz_5xx_traceback": true,
+        "idempotency_race": false,
+        "breaking_schema_drift": true,
+        "async_db_corruption": false
+      },
+      "best_for": "Deep specialist property-based OpenAPI / GraphQL / gRPC fuzzing with Hypothesis shrinking and stateful link generation."
+    },
+    {
+      "id": "karate",
+      "name": "Karate DSL 1.5.1 (Java 21 + .feature)",
+      "short": "Karate DSL 1.5",
+      "highlight": false,
+      "runtime": "Java 21 + Maven · 89 JARs",
+      "footprint_num": 89,
+      "footprint_label": "JVM 21 + 89 JARs",
+      "loc_test": 68,
+      "loc_config": 42,
+      "wall_ms": 5331.68,
+      "inner_ms": 2678.0,
+      "bugs_caught": 1,
+      "silent_fp_pct": 80,
+      "sarif": "HTML / Cucumber JSON (no SARIF)",
+      "defects": {
+        "bola_idor": false,
+        "fuzz_5xx_traceback": false,
+        "idempotency_race": false,
+        "breaking_schema_drift": true,
+        "async_db_corruption": false
+      },
+      "best_for": "BDD/QA teams preferring Gherkin `.feature` readability, inline `match response ==` JSON schema validation, built-in mocks, and Gatling load integration."
+    },
+    {
+      "id": "restassured",
+      "name": "REST Assured 5.5.0 (Java 21 + JUnit 5)",
+      "short": "REST Assured 5.5",
+      "highlight": false,
+      "runtime": "Java 21 + Maven · 23 JARs",
+      "footprint_num": 23,
+      "footprint_label": "JVM 21 + 23 JARs",
+      "loc_test": 88,
+      "loc_config": 46,
+      "wall_ms": 4180.18,
+      "inner_ms": 2011.0,
+      "bugs_caught": 0,
+      "silent_fp_pct": 100,
+      "sarif": "JUnit XML (no native SARIF)",
+      "defects": {
+        "bola_idor": false,
+        "fuzz_5xx_traceback": false,
+        "idempotency_race": false,
+        "breaking_schema_drift": false,
+        "async_db_corruption": false
+      },
+      "best_for": "Pure Java / Spring Boot teams needing fluent `given/when/then` syntax, Spring `MockMvc`, and XML/SOAP/XPath support."
+    },
+    {
+      "id": "playwright_api",
+      "name": "Playwright APIRequestContext",
+      "short": "Playwright API",
+      "highlight": false,
+      "runtime": "Python + Node.js Driver",
+      "footprint_num": 12,
+      "footprint_label": "Node.js Driver (~52 MB + libatomic)",
+      "loc_test": 61,
+      "loc_config": 0,
+      "wall_ms": 816.26,
+      "inner_ms": 420.0,
+      "bugs_caught": 0,
+      "silent_fp_pct": 100,
+      "sarif": "No native SARIF / redaction",
+      "defects": {
+        "bola_idor": false,
+        "fuzz_5xx_traceback": false,
+        "idempotency_race": false,
+        "breaking_schema_drift": false,
+        "async_db_corruption": false
+      },
+      "best_for": "Lightweight data seeding inside existing Playwright UI test suites (still starts Node.js driver subprocess & needs OS libs like libatomic.so.1)."
+    },
+    {
+      "id": "pytest_httpx",
+      "name": "pytest + httpx (Baseline)",
+      "short": "pytest + httpx",
+      "highlight": false,
+      "runtime": "Python 3.12 · 2 pkgs",
+      "footprint_num": 2,
+      "footprint_label": "2 Python pkgs (pytest, httpx)",
+      "loc_test": 57,
+      "loc_config": 0,
+      "wall_ms": 470.66,
+      "inner_ms": 45.0,
+      "bugs_caught": 0,
+      "silent_fp_pct": 100,
+      "sarif": "None (custom code required)",
+      "defects": {
+        "bola_idor": false,
+        "fuzz_5xx_traceback": false,
+        "idempotency_race": false,
+        "breaking_schema_drift": false,
+        "async_db_corruption": false
+      },
+      "best_for": "Ultra-minimal Python unit tests when you don't need built-in BOLA security matrices, OpenAPI fuzzing, race probes, schema diff gates, or SARIF/HTML5 reports."
+    }
+  ],
+  "e2e_contenders": [
+    {
+      "name": "Reinwright v1.5.0 (Zero-Trust)",
+      "highlight": true,
+      "gt_accuracy": 100.0,
+      "silent_fp": 0.0,
+      "s3_heal": 100.0,
+      "s1_cold_usd": 0.0367,
+      "s1_replay_usd": 0.0,
+      "s1_replay_s": 1.54,
+      "core_pkgs": 4
+    },
+    {
+      "name": "Playwright (Standard)",
+      "highlight": false,
+      "gt_accuracy": 57.1,
+      "silent_fp": 66.7,
+      "s3_heal": 0.0,
+      "s1_cold_usd": 0.0,
+      "s1_replay_usd": 0.0,
+      "s1_replay_s": 2.74,
+      "core_pkgs": 1
+    },
+    {
+      "name": "Pure-AI (LLM-as-Judge)",
+      "highlight": false,
+      "gt_accuracy": 57.1,
+      "silent_fp": 33.3,
+      "s3_heal": 100.0,
+      "s1_cold_usd": 0.0349,
+      "s1_replay_usd": 0.0349,
+      "s1_replay_s": 33.44,
+      "core_pkgs": 8
+    },
+    {
+      "name": "browser-use 1.0.12",
+      "highlight": false,
+      "gt_accuracy": 0.0,
+      "silent_fp": 100.0,
+      "s3_heal": 0.0,
+      "s1_cold_usd": 0.1789,
+      "s1_replay_usd": 0.1789,
+      "s1_replay_s": 97.98,
+      "core_pkgs": 63
+    }
+  ]
+}

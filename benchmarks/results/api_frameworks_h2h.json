@@ -1,0 +1,491 @@
+{
+  "schema_version": "1.0",
+  "benchmark": "API Frameworks Head-to-Head Showdown (S10)",
+  "generated_at_utc": "2026-12-15T18:28:33.093098+00:00",
+  "environment": {
+    "platform": "linux",
+    "python": "3.12.3",
+    "java": "OpenJDK 21 LTS (Eclipse Temurin)",
+    "maven": "3.9.9 (offline -o mode, pre-warmed cache)",
+    "repetitions": 3,
+    "llm_cost_usd": 0.0,
+    "browser_launches": 0,
+    "chromium_disabled": true
+  },
+  "injected_defects": [
+    "1. bola_idor: GET /orders/ord-100 returns 200 to user_b instead of 403",
+    "2. fuzz_5xx_traceback: POST /orders crashes HTTP 500 + Python Traceback on negative/null amount_cents",
+    "3. idempotency_race: POST /payments unlocked race creates 5 duplicate IDs under 5-way concurrent burst",
+    "4. breaking_schema_drift: GET /orders/ord-100 silently drops required `currency` field",
+    "5. async_db_corruption: POST /orders returns 201 'paid' while async SQLite writes 'failed_settlement'"
+  ],
+  "contenders": {
+    "reinwright_v150_asgi": {
+      "name": "Reinwright v1.5.0 (In-Process ASGI)",
+      "language": "Python 3.12",
+      "loc_test": 186,
+      "loc_config": 0,
+      "core_deps": 4,
+      "clean_mean_wall_ms": 840.34,
+      "clean_mean_inner_ms": 112.53,
+      "buggy_mean_wall_ms": 2758.19,
+      "bugs_caught": "5/5",
+      "bugs_detail": {
+        "bola_idor": true,
+        "fuzz_5xx_traceback": true,
+        "idempotency_race": true,
+        "breaking_schema_drift": true,
+        "async_db_corruption": true
+      },
+      "silent_fp_rate": 0.0,
+      "sarif_rules": [
+        "contract/schema_drift",
+        "security/bola-idor-access-violation",
+        "security/openapi-fuzz-5xx",
+        "security/openapi-fuzz-stack-trace"
+      ],
+      "sarif_results": 6,
+      "tokens_leaked": false,
+      "runs": [
+        {
+          "run_idx": 1,
+          "clean_wall_ms": 897.96,
+          "clean_inner_ms": 112.66,
+          "buggy_wall_ms": 2762.91,
+          "bugs_caught": 5,
+          "bugs_detail": {
+            "bola_idor": true,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": true,
+            "breaking_schema_drift": true,
+            "async_db_corruption": true
+          },
+          "sarif_rules": [
+            "contract/schema_drift",
+            "security/bola-idor-access-violation",
+            "security/openapi-fuzz-5xx",
+            "security/openapi-fuzz-stack-trace"
+          ],
+          "sarif_results": 6,
+          "tokens_leaked": false
+        },
+        {
+          "run_idx": 2,
+          "clean_wall_ms": 832.47,
+          "clean_inner_ms": 112.81,
+          "buggy_wall_ms": 2729.62,
+          "bugs_caught": 5,
+          "bugs_detail": {
+            "bola_idor": true,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": true,
+            "breaking_schema_drift": true,
+            "async_db_corruption": true
+          },
+          "sarif_rules": [
+            "contract/schema_drift",
+            "security/bola-idor-access-violation",
+            "security/openapi-fuzz-5xx",
+            "security/openapi-fuzz-stack-trace"
+          ],
+          "sarif_results": 6,
+          "tokens_leaked": false
+        },
+        {
+          "run_idx": 3,
+          "clean_wall_ms": 790.58,
+          "clean_inner_ms": 112.13,
+          "buggy_wall_ms": 2782.05,
+          "bugs_caught": 5,
+          "bugs_detail": {
+            "bola_idor": true,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": true,
+            "breaking_schema_drift": true,
+            "async_db_corruption": true
+          },
+          "sarif_rules": [
+            "contract/schema_drift",
+            "security/bola-idor-access-violation",
+            "security/openapi-fuzz-5xx",
+            "security/openapi-fuzz-stack-trace"
+          ],
+          "sarif_results": 6,
+          "tokens_leaked": false
+        }
+      ]
+    },
+    "reinwright_v150_http": {
+      "name": "Reinwright v1.5.0 (Live HTTP)",
+      "language": "Python 3.12",
+      "loc_test": 186,
+      "loc_config": 0,
+      "core_deps": 4,
+      "clean_mean_wall_ms": 874.09,
+      "clean_mean_inner_ms": 131.35,
+      "buggy_mean_wall_ms": 2807.35,
+      "bugs_caught": "5/5",
+      "bugs_detail": {
+        "bola_idor": true,
+        "fuzz_5xx_traceback": true,
+        "idempotency_race": true,
+        "breaking_schema_drift": true,
+        "async_db_corruption": true
+      },
+      "silent_fp_rate": 0.0,
+      "sarif_rules": [
+        "contract/schema_drift",
+        "security/bola-idor-access-violation",
+        "security/openapi-fuzz-5xx",
+        "security/openapi-fuzz-stack-trace"
+      ],
+      "sarif_results": 6,
+      "tokens_leaked": false,
+      "runs": [
+        {
+          "run_idx": 1,
+          "clean_wall_ms": 930.34,
+          "clean_inner_ms": 135.01,
+          "buggy_wall_ms": 2786.29,
+          "bugs_caught": 5,
+          "bugs_detail": {
+            "bola_idor": true,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": true,
+            "breaking_schema_drift": true,
+            "async_db_corruption": true
+          },
+          "sarif_rules": [
+            "contract/schema_drift",
+            "security/bola-idor-access-violation",
+            "security/openapi-fuzz-5xx",
+            "security/openapi-fuzz-stack-trace"
+          ],
+          "sarif_results": 6,
+          "tokens_leaked": false
+        },
+        {
+          "run_idx": 2,
+          "clean_wall_ms": 842.69,
+          "clean_inner_ms": 127.44,
+          "buggy_wall_ms": 2811.84,
+          "bugs_caught": 5,
+          "bugs_detail": {
+            "bola_idor": true,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": true,
+            "breaking_schema_drift": true,
+            "async_db_corruption": true
+          },
+          "sarif_rules": [
+            "contract/schema_drift",
+            "security/bola-idor-access-violation",
+            "security/openapi-fuzz-5xx",
+            "security/openapi-fuzz-stack-trace"
+          ],
+          "sarif_results": 6,
+          "tokens_leaked": false
+        },
+        {
+          "run_idx": 3,
+          "clean_wall_ms": 849.24,
+          "clean_inner_ms": 131.6,
+          "buggy_wall_ms": 2823.92,
+          "bugs_caught": 5,
+          "bugs_detail": {
+            "bola_idor": true,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": true,
+            "breaking_schema_drift": true,
+            "async_db_corruption": true
+          },
+          "sarif_rules": [
+            "contract/schema_drift",
+            "security/bola-idor-access-violation",
+            "security/openapi-fuzz-5xx",
+            "security/openapi-fuzz-stack-trace"
+          ],
+          "sarif_results": 6,
+          "tokens_leaked": false
+        }
+      ]
+    },
+    "pytest_httpx": {
+      "name": "pytest + httpx",
+      "language": "Python 3.12",
+      "loc_test": 57,
+      "loc_config": 0,
+      "core_deps": 2,
+      "clean_mean_wall_ms": 470.66,
+      "clean_mean_inner_ms": 470.66,
+      "buggy_mean_wall_ms": 483.34,
+      "bugs_caught": "0/5",
+      "bugs_detail": {
+        "bola_idor": false,
+        "fuzz_5xx_traceback": false,
+        "idempotency_race": false,
+        "breaking_schema_drift": false,
+        "async_db_corruption": false
+      },
+      "silent_fp_rate": 1.0,
+      "runs": [
+        {
+          "run_idx": 1,
+          "clean_wall_ms": 502.0,
+          "clean_inner_ms": 502.0,
+          "buggy_wall_ms": 477.61,
+          "buggy_exit_code": 0,
+          "bugs_caught": 0
+        },
+        {
+          "run_idx": 2,
+          "clean_wall_ms": 440.57,
+          "clean_inner_ms": 440.57,
+          "buggy_wall_ms": 473.48,
+          "buggy_exit_code": 0,
+          "bugs_caught": 0
+        },
+        {
+          "run_idx": 3,
+          "clean_wall_ms": 469.41,
+          "clean_inner_ms": 469.41,
+          "buggy_wall_ms": 498.92,
+          "buggy_exit_code": 0,
+          "bugs_caught": 0
+        }
+      ]
+    },
+    "playwright_api": {
+      "name": "Playwright APIRequestContext",
+      "language": "Python 3.12 + Node Driver",
+      "loc_test": 61,
+      "loc_config": 0,
+      "core_deps": 2,
+      "clean_mean_wall_ms": 816.26,
+      "clean_mean_inner_ms": 816.26,
+      "buggy_mean_wall_ms": 792.97,
+      "bugs_caught": "0/5",
+      "bugs_detail": {
+        "bola_idor": false,
+        "fuzz_5xx_traceback": false,
+        "idempotency_race": false,
+        "breaking_schema_drift": false,
+        "async_db_corruption": false
+      },
+      "silent_fp_rate": 1.0,
+      "runs": [
+        {
+          "run_idx": 1,
+          "clean_wall_ms": 940.6,
+          "clean_inner_ms": 940.6,
+          "buggy_wall_ms": 793.79,
+          "buggy_exit_code": 0,
+          "bugs_caught": 0
+        },
+        {
+          "run_idx": 2,
+          "clean_wall_ms": 772.72,
+          "clean_inner_ms": 772.72,
+          "buggy_wall_ms": 817.39,
+          "buggy_exit_code": 0,
+          "bugs_caught": 0
+        },
+        {
+          "run_idx": 3,
+          "clean_wall_ms": 735.45,
+          "clean_inner_ms": 735.45,
+          "buggy_wall_ms": 767.72,
+          "buggy_exit_code": 0,
+          "bugs_caught": 0
+        }
+      ]
+    },
+    "rest_assured_5_5": {
+      "name": "REST Assured 5.5.0 (Java 21 + JUnit 5)",
+      "language": "Java 21 (Maven)",
+      "loc_test": 88,
+      "loc_config": 46,
+      "resolved_jars": 23,
+      "clean_mean_wall_ms": 4180.18,
+      "clean_mean_inner_ms": 2011.0,
+      "buggy_mean_wall_ms": 4184.57,
+      "bugs_caught": "0/5",
+      "bugs_detail": {
+        "bola_idor": false,
+        "fuzz_5xx_traceback": false,
+        "idempotency_race": false,
+        "breaking_schema_drift": false,
+        "async_db_corruption": false
+      },
+      "silent_fp_rate": 1.0,
+      "runs": [
+        {
+          "run_idx": 1,
+          "clean_wall_ms": 4490.6,
+          "clean_inner_ms": 1991.0,
+          "buggy_wall_ms": 4728.17,
+          "buggy_exit_code": 0,
+          "bugs_caught": 0
+        },
+        {
+          "run_idx": 2,
+          "clean_wall_ms": 4356.47,
+          "clean_inner_ms": 1727.0,
+          "buggy_wall_ms": 4014.74,
+          "buggy_exit_code": 0,
+          "bugs_caught": 0
+        },
+        {
+          "run_idx": 3,
+          "clean_wall_ms": 3693.46,
+          "clean_inner_ms": 2315.0,
+          "buggy_wall_ms": 3810.81,
+          "buggy_exit_code": 0,
+          "bugs_caught": 0
+        }
+      ]
+    },
+    "karate_dsl_1_5": {
+      "name": "Karate DSL 1.5.1 (Java 21 + .feature)",
+      "language": "Gherkin / Java 21",
+      "loc_test": 68,
+      "loc_feature": 58,
+      "loc_runner": 10,
+      "loc_config": 42,
+      "resolved_jars": 89,
+      "clean_mean_wall_ms": 5331.68,
+      "clean_mean_inner_ms": 2678.0,
+      "buggy_mean_wall_ms": 5231.1,
+      "bugs_caught": "1/5",
+      "bugs_detail": {
+        "bola_idor": false,
+        "fuzz_5xx_traceback": false,
+        "idempotency_race": false,
+        "breaking_schema_drift": true,
+        "async_db_corruption": false
+      },
+      "silent_fp_rate": 0.8,
+      "runs": [
+        {
+          "run_idx": 1,
+          "clean_wall_ms": 5438.43,
+          "clean_inner_ms": 2909.0,
+          "buggy_wall_ms": 5531.34,
+          "buggy_exit_code": 1,
+          "bugs_caught": 1,
+          "bugs_detail": {
+            "bola_idor": false,
+            "fuzz_5xx_traceback": false,
+            "idempotency_race": false,
+            "breaking_schema_drift": true,
+            "async_db_corruption": false
+          }
+        },
+        {
+          "run_idx": 2,
+          "clean_wall_ms": 5224.64,
+          "clean_inner_ms": 2511.0,
+          "buggy_wall_ms": 5035.65,
+          "buggy_exit_code": 1,
+          "bugs_caught": 1,
+          "bugs_detail": {
+            "bola_idor": false,
+            "fuzz_5xx_traceback": false,
+            "idempotency_race": false,
+            "breaking_schema_drift": true,
+            "async_db_corruption": false
+          }
+        },
+        {
+          "run_idx": 3,
+          "clean_wall_ms": 5331.97,
+          "clean_inner_ms": 2614.0,
+          "buggy_wall_ms": 5126.32,
+          "buggy_exit_code": 1,
+          "bugs_caught": 1,
+          "bugs_detail": {
+            "bola_idor": false,
+            "fuzz_5xx_traceback": false,
+            "idempotency_race": false,
+            "breaking_schema_drift": true,
+            "async_db_corruption": false
+          }
+        }
+      ]
+    },
+    "schemathesis": {
+      "name": "Schemathesis 4.36.1 (OpenAPI Fuzzer CLI)",
+      "language": "Python 3.12 (Hypothesis)",
+      "loc_test": 1,
+      "loc_config": 0,
+      "resolved_packages": 28,
+      "clean_mean_wall_ms": 2251.18,
+      "clean_mean_inner_ms": 266.67,
+      "buggy_mean_wall_ms": 2563.7,
+      "clean_exit_codes": [
+        0,
+        0,
+        0
+      ],
+      "bugs_caught": "2/5",
+      "bugs_detail": {
+        "bola_idor": false,
+        "fuzz_5xx_traceback": true,
+        "idempotency_race": false,
+        "breaking_schema_drift": true,
+        "async_db_corruption": false
+      },
+      "silent_fp_rate": 0.6,
+      "runs": [
+        {
+          "run_idx": 1,
+          "clean_exit_code": 0,
+          "clean_wall_ms": 2488.46,
+          "clean_inner_ms": 360.0,
+          "buggy_exit_code": 1,
+          "buggy_wall_ms": 2700.34,
+          "bugs_caught": 2,
+          "bugs_detail": {
+            "bola_idor": false,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": false,
+            "breaking_schema_drift": true,
+            "async_db_corruption": false
+          }
+        },
+        {
+          "run_idx": 2,
+          "clean_exit_code": 0,
+          "clean_wall_ms": 2282.13,
+          "clean_inner_ms": 230.0,
+          "buggy_exit_code": 1,
+          "buggy_wall_ms": 2459.79,
+          "bugs_caught": 2,
+          "bugs_detail": {
+            "bola_idor": false,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": false,
+            "breaking_schema_drift": true,
+            "async_db_corruption": false
+          }
+        },
+        {
+          "run_idx": 3,
+          "clean_exit_code": 0,
+          "clean_wall_ms": 1982.96,
+          "clean_inner_ms": 210.0,
+          "buggy_exit_code": 1,
+          "buggy_wall_ms": 2530.97,
+          "bugs_caught": 2,
+          "bugs_detail": {
+            "bola_idor": false,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": false,
+            "breaking_schema_drift": true,
+            "async_db_corruption": false
+          }
+        }
+      ]
+    }
+  }
+}

@@ -55,6 +55,8 @@ benchmarks/results/playwright_artifacts/
 benchmarks/**/.reinwright-cache/
 benchmarks/**/.heal-caches/
 benchmarks/**/.pytest_cache/
+benchmarks/api_frameworks/**/target/
+.schemathesis/
 
 # Playwright artifacts & traces
 test-results/

@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Reinwright v1.5.0 — Zero-Trust AI &amp; API Testing Platform for Python</title>
+  <meta name="description" content="Zero-Trust AI & API Testing Platform for Python: AI Drives & Probes, Human Judges. Live benchmarks vs REST Assured, Karate DSL, Playwright, Schemathesis, and browser-use." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <span class="brand-mark">R</span>
+        <span>Reinwright</span>
+        <span class="version-pill">v1.5.0</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#api-benchmark">API Benchmarks</a>
+        <a href="#e2e-benchmark">E2E &amp; AI Benchmarks</a>
+        <a href="#code">Quickstart</a>
+        <a href="#pillars">6 Pillars</a>
+        <a href="https://github.com/barurb1996/reinwright" target="_blank" rel="noreferrer">GitHub ↗</a>
+        <a href="https://pypi.org/project/reinwright/" target="_blank" rel="noreferrer">PyPI ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" style="border-top:none">
+      <div class="container">
+        <div class="eyebrow">Zero-Trust Testing · 4 Core Dependencies · $0.00 Backend &amp; CI Replay</div>
+        <h1><span class="gradient-text">AI Drives &amp; Probes.</span><br />Human Code Judges.</h1>
+        <p class="hero-sub">
+          Reinwright v1.5.0 unifies browserless Zero-Trust API testing (in-process ASGI/WSGI, OWASP BOLA/IDOR matrices, deterministic OpenAPI fuzzing, concurrency race probes, schema snapshots, upstream chaos &amp; SQL/Webhook polling) with self-healing UI E2E and native SARIF 2.1.0 reporting.
+        </p>
+
+        <div>
+          <div class="install-box">
+            <code>uv add --dev reinwright</code>
+            <button type="button" id="copy-install" class="btn btn-copy">Copy</button>
+          </div>
+        </div>
+
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#api-benchmark">Explore Live API Benchmarks</a>
+          <a class="btn" href="#code">See 15-Line Zero-Trust Example</a>
+          <a class="btn" href="https://github.com/barurb1996/reinwright" target="_blank" rel="noreferrer">View on GitHub</a>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-value green">5 / 5 (0% FP)</div>
+            <div class="kpi-label">Backend Defects Caught (S10)</div>
+            <div class="kpi-note">vs 2/5 Schemathesis · 1/5 Karate · 0/5 REST Assured, Playwright &amp; httpx</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value blue">112.5 ms</div>
+            <div class="kpi-label">In-Process ASGI Zero-Trust Run</div>
+            <div class="kpi-note">4.8x faster wall-clock than REST Assured &amp; 6.1x faster than Karate DSL</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value green">100% (19/19)</div>
+            <div class="kpi-label">E2E Ground Truth Accuracy</div>
+            <div class="kpi-note">0% Silent FP · 100% S3 Self-Healing · $0.00 Turbo Replay in 1.54s</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value purple">4 Core Pkgs</div>
+            <div class="kpi-label">Zero-Bloat Architecture</div>
+            <div class="kpi-note">playwright, pydantic, httpx, pillow · 0 JVM, 0 Node driver in API tests</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="api-benchmark">
+      <div class="container">
+        <div class="section-head">
+          <h2>API Frameworks Showdown (S10 — Measured Live, $0.00)</h2>
+          <p>
+            Seven real API testing stacks executed live (<code>N=3</code>) on identical Linux/WSL2 hardware against the exact same Orders &amp; Payments backend in <code>clean</code> (100% pass across all 7) and <code>buggy</code> modes with 5 realistic production defects injected simultaneously.
+          </p>
+        </div>
+
+        <div class="defect-grid" id="defect-cards"></div>
+
+        <div class="tabs" role="tablist" aria-label="API benchmark metrics">
+          <button type="button" class="tab-btn active" data-api-metric="bugs">Defects Caught (X/5)</button>
+          <button type="button" class="tab-btn" data-api-metric="wall">Wall-Clock Time (ms)</button>
+          <button type="button" class="tab-btn" data-api-metric="inner">Inner Test Time (ms)</button>
+          <button type="button" class="tab-btn" data-api-metric="footprint">Dependency Footprint</button>
+        </div>
+
+        <div class="panel">
+          <div id="api-chart"></div>
+          <div class="env-note" id="env-caption"></div>
+        </div>
+
+        <div class="panel">
+          <div class="table-wrap">
+            <table>
+              <thead id="api-table-head"></thead>
+              <tbody id="api-table-body"></tbody>
+            </table>
+          </div>
+          <p class="env-note">
+            Source data: <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/results/api_frameworks_h2h.json" target="_blank" rel="noreferrer">benchmarks/results/api_frameworks_h2h.json</a> ·
+            Full engineering report: <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/API_FRAMEWORKS_BENCHMARK.md" target="_blank" rel="noreferrer">benchmarks/API_FRAMEWORKS_BENCHMARK.md</a>
+          </p>
+        </div>
+
+        <div class="section-head" style="margin-top:36px">
+          <h2>Honest Guidance: When to Pick Each Framework</h2>
+          <p>Every tool has a sweet spot — here is an objective breakdown based on our live runs.</p>
+        </div>
+        <div class="cards-grid" id="pick-cards"></div>
+      </div>
+    </section>
+
+    <section id="e2e-benchmark">
+      <div class="container">
+        <div class="section-head">
+          <h2>E2E &amp; AI Benchmark Highlights (S1–S8 &amp; vs browser-use)</h2>
+          <p>
+            Measured live against public web apps (SauceDemo, The-Internet, JSONPlaceholder) with locked <code>claude-haiku-4-5-20251001</code>. Reinwright separates untrusted AI actuation from deterministic verification — eliminating silent false positives while replaying CI flows at <code>$0.00</code>.
+          </p>
+        </div>
+
+        <div class="tabs" role="tablist" aria-label="E2E benchmark metrics">
+          <button type="button" class="tab-btn active" data-e2e-metric="gt">Ground Truth Accuracy (%)</button>
+          <button type="button" class="tab-btn" data-e2e-metric="fp">Silent False Positive Rate (%)</button>
+          <button type="button" class="tab-btn" data-e2e-metric="replay">CI Replay Time &amp; Cost</button>
+          <button type="button" class="tab-btn" data-e2e-metric="pkgs">Core Dependency Footprint</button>
+        </div>
+
+        <div class="panel">
+          <div id="e2e-chart"></div>
+          <p class="env-note">
+            Drop-In Playwright Zero-Trust (<code>harness.attach(page)</code>, S8 live paired runs): <strong>+1.5 ms (+0.33%) overhead</strong> · 100% detection of silent HTTP 500 &amp; uncaught JS <code>pageerror</code> at <strong>$0.00</strong>.
+            Full report: <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/BENCHMARK_REPORT.md" target="_blank" rel="noreferrer">benchmarks/BENCHMARK_REPORT.md</a>.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section id="code">
+      <div class="container">
+        <div class="section-head">
+          <h2>Quickstart &amp; Copyable Patterns</h2>
+          <p>Use Reinwright browserless for backend &amp; API Zero-Trust, drop it into existing Playwright suites in 1 line, or run full self-healing E2E with OpenAI, Anthropic, Gemini, or local Ollama.</p>
+        </div>
+
+        <div class="tabs" role="tablist" aria-label="Code examples">
+          <button type="button" class="tab-btn active" data-code-tab="backend">Zero-Trust API ($0.00)</button>
+          <button type="button" class="tab-btn" data-code-tab="dropin">Drop-In Playwright</button>
+          <button type="button" class="tab-btn" data-code-tab="e2e">Self-Healing E2E</button>
+          <button type="button" class="tab-btn" data-code-tab="ollama">Local Ollama Pro</button>
+          <button type="button" class="tab-btn" data-code-tab="cli">CI &amp; CLI Gates</button>
+        </div>
+
+        <div class="code-wrap">
+          <button type="button" id="copy-code" class="btn btn-copy code-copy-btn">Copy</button>
+          <pre><code id="code-display"></code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="pillars">
+      <div class="container">
+        <div class="section-head">
+          <h2>The 6 Acyclic Pillars of Reinwright v1.5.0</h2>
+          <p>Enforced by an AST Architecture Guard on every commit: zero circular imports across pillars, zero oracle methods inside AI/API actuators, and strictly 4 core dependencies.</p>
+        </div>
+
+        <div class="cards-grid">
+          <div class="card">
+            <h3>1. UI Pro, Local LLM &amp; Chaos</h3>
+            <p>Set-of-Mark + Shadow DOM &amp; iframe piercing, off-screen CTA grounding, multi-action batching across OpenAI/Anthropic/Gemini/<strong>Ollama Pro</strong> (JSON Schema <code>format</code>, <code>num_ctx=8192</code>, Auto-JPEG), Turbo Replay (<code>$0.00</code>), Visual Diff, and browser Network Chaos.</p>
+          </div>
+          <div class="card featured">
+            <h3>2. Zero-Trust API, ASGI/WSGI &amp; OWASP</h3>
+            <p>Browserless <code>(api, harness)</code> fixtures, in-process <code>from_asgi()</code> / <code>from_wsgi()</code>, <strong>OWASP API #1 BOLA/IDOR Auth Matrix</strong> (SARIF CRITICAL), <strong>Synchronized Barrier Idempotency Race Probe</strong>, automatic token redaction, GraphQL assertions &amp; bounded AI API explorer.</p>
+          </div>
+          <div class="card featured">
+            <h3>3. Contract Testing, Fuzzing &amp; Snapshots</h3>
+            <p>Dependency-free OpenAPI 3.0/3.1 validator, <strong>$0.00 Deterministic OpenAPI Fuzzer</strong> (5xx, stack traces, secret leaks), <strong>Traffic Schema Snapshot Gate</strong> (<code>--reinwright-update-contracts</code>, <code>reinwright api-diff --fail-on-breaking</code>), CDC contracts, and WebSocket/SSE validation.</p>
+          </div>
+          <div class="card">
+            <h3>4. Performance &amp; Load SLA</h3>
+            <p>Core Web Vitals (<code>LCP</code>, <code>CLS</code>, <code>INP</code>, <code>FCP</code>, <code>TTFB</code>), native threaded HTTP <code>LoadRunner</code> (<code>constant_vus</code>, <code>ramp_up</code>, <code>spike</code>, <code>p50/p95/p99</code>), <code>SLAGate</code>, baseline diffs (<code>perf-compare</code>), and AI-to-Load journey bridging.</p>
+          </div>
+          <div class="card">
+            <h3>5. Accessibility &amp; Security Audits</h3>
+            <p>Deterministic WCAG 2.1 A/AA checks, HTTP Security Headers (HSTS, CSP, X-Frame-Options), cookie flags (<code>Secure</code>, <code>HttpOnly</code>, <code>SameSite</code>), mixed-content checks, and redacted Secret &amp; Stack-Trace leak scanning.</p>
+          </div>
+          <div class="card featured">
+            <h3>6. Reporting v2, Polling Oracles, Chaos &amp; MCP</h3>
+            <p>Single-file HTML5 v2 report (inline SVG charts, Playwright Trace links), JUnit XML, <strong>SARIF 2.1.0</strong>, eventual-consistency <strong>SQLite &amp; Webhook Polling Oracles</strong>, stdlib <strong>UpstreamMockServer</strong>, offline SVG Trends (<code>reinwright trends</code>), and Zero-Dependency MCP server (<code>reinwright mcp</code>).</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>
+        <strong>Reinwright v1.5.0</strong> · MIT License · "AI Drives &amp; Probes, Human Judges."
+      </div>
+      <div>
+        <a href="https://github.com/barurb1996/reinwright" target="_blank" rel="noreferrer">GitHub</a> ·
+        <a href="https://pypi.org/project/reinwright/" target="_blank" rel="noreferrer">PyPI</a> ·
+        <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/API_FRAMEWORKS_BENCHMARK.md" target="_blank" rel="noreferrer">API Benchmark Report</a> ·
+        <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/BENCHMARK_REPORT.md" target="_blank" rel="noreferrer">E2E Benchmark Report</a> ·
+        <a href="https://github.com/barurb1996/reinwright/blob/main/CHANGELOG.md" target="_blank" rel="noreferrer">Changelog</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -4,6 +4,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![Version 1.5.0](https://img.shields.io/badge/version-1.5.0-0A9EDC)](https://github.com/barurb1996/reinwright)
+[![Docs & Benchmarks](https://img.shields.io/badge/docs%20%26%20benchmarks-GitHub%20Pages-10B981)](https://barurb1996.github.io/reinwright/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml)
 [![Pytest Plugin](https://img.shields.io/badge/pytest-plugin-0A9EDC?logo=pytest&logoColor=white)](https://docs.pytest.org/)
@@ -76,6 +77,47 @@ Live benchmark against public web apps (`saucedemo.com`, `the-internet.herokuapp
 | **LOC / Mean Duration** | `87 LOC` · `2,926 ms` wall | `186 LOC` · **`580.5 ms` in-test** (`4,493 ms` wall incl. reports) |
 | **Browser Launches / LLM Cost** | `0` / `$0.00000` | **`0`** / **`$0.00000`** |
 | **Real Backend Bugs Caught (BOLA/IDOR, Fuzz 500 + Traceback, 5-Way Idempotency Race, Breaking Schema Drift)** | **`0/4` (`100%` Silent FP!)** | **`4/4` (`0%` Silent FP!)** + **`6` SARIF 2.1.0 findings** (`0` leaked tokens) |
+
+#### Multi-Framework Live API Benchmark (`S10`: vs REST Assured, Karate DSL, Playwright API & Schemathesis, `N=3`, `$0.00`)
+
+Measured live on identical Linux/WSL2 hardware against the exact same Orders & Payments HTTP/ASGI backend with 5 simultaneous production defects (`bola_idor`, `fuzz_5xx_traceback`, `idempotency_race`, `breaking_schema_drift`, `async_db_corruption`). Explore the interactive charts on **[GitHub Pages](https://barurb1996.github.io/reinwright/#api-benchmark)** or read the full report in [`benchmarks/API_FRAMEWORKS_BENCHMARK.md`](benchmarks/API_FRAMEWORKS_BENCHMARK.md) ([raw JSON](benchmarks/results/api_frameworks_h2h.json)).
+
+| Contender (`N=3`, `0` Browsers, `$0.00`) | Runtime / Deps | Clean Duration (wall / inner) | Defects Caught (`buggy`) | Silent FP |
+| :--- | :--- | :---: | :---: | :---: |
+| **Reinwright `v1.5.0` (In-Process ASGI)** | Python 3.12 · **4 core pkgs** | **`840 ms`** / **`112.5 ms` in-test** | **`5/5` (`100%`)** + `6` SARIF 2.1.0 | **`0%`** |
+| **Reinwright `v1.5.0` (Live HTTP)** | Python 3.12 · **4 core pkgs** | **`874 ms`** / **`131.4 ms` in-test** | **`5/5` (`100%`)** + `6` SARIF 2.1.0 | **`0%`** |
+| **Schemathesis `4.36.1`** | Python 3.12 · `28` pkgs (Hypothesis) | `2,251 ms` (`248` cases) | **`2/5` (`40%`)** *(Fuzz 500 + Schema)* | `60%` |
+| **Karate DSL `1.5.1`** | Java 21 + Maven · **`89` JARs** | `5,332 ms` / `2,678 ms` JUnit | **`1/5` (`20%`)** *(Schema `match`)* | `80%` |
+| **REST Assured `5.5.0`** | Java 21 + Maven · **`23` JARs** | `4,180 ms` / `2,011 ms` JUnit | **`0/5` (`0%`)** | `100%` |
+| **Playwright `APIRequestContext`** | Python + **Node.js Driver** | `816 ms` | **`0/5` (`0%`)** | `100%` |
+| **`pytest + httpx`** | Python 3.12 · `2` pkgs | **`471 ms`** | **`0/5` (`0%`)** | `100%` |
+
+> **Speed & Footprint Highlights:** Reinwright executes all 5 Zero-Trust API gates (4-role BOLA matrix, seeded OpenAPI fuzzer, 5-way synchronized concurrency barrier, schema snapshot diff, SQLite polling, and SARIF 2.1.0 export) **`4.8x` faster wall-clock than REST Assured** (`874 ms` vs `4,180 ms`) and **`6.1x` faster than Karate DSL** (`5,332 ms`) with **`0` JVM / `0` Node driver startup**.
+>
+> **Honest Tool Guidance:** Pick **REST Assured** for pure Java/Spring `MockMvc` + XML/SOAP shops; **Karate DSL** for Gherkin `.feature` QA teams; **Schemathesis** for deep Hypothesis property-based OpenAPI/GraphQL/gRPC fuzzing; **Playwright API** for light data seeding inside Playwright UI suites; and **Reinwright `v1.5.0`** for a unified, sub-second Zero-Trust API + UI platform in 4 core packages.
+
+```python
+# All 5 Zero-Trust Backend & API gates in one browserless test ($0.00, 0 Chromium)
+from reinwright import AssertionHarness, AuthMatrixCase, ReinwrightAPIClient
+from reinwright.api.client import bearer_auth
+
+def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
+    with harness.mock_upstream(profile="flaky_503", seed=7, failure_rate=0.5) as up:
+        up.route("POST", "/charges", status=200, json_body={"id": "chg_1"})
+        with ReinwrightAPIClient.from_asgi(
+            build_asgi_app(db_path=tmp_path / "app.db", upstream_url=up.url),
+            on_record=harness.record_network,
+            on_assertion=harness.record_assertion_result,
+        ) as api:
+            harness.expect_auth_matrix(api, roles={"anonymous": {}, "user_a": bearer_auth("tok-a"), "user_b": bearer_auth("tok-b")},
+                                       cases=[AuthMatrixCase(method="GET", path="/orders/ord-100",
+                                                             expected_statuses={"anonymous": {401}, "user_a": {200}, "user_b": {403, 404}})])
+            harness.fuzz_openapi(api, "openapi.json", seed=42, headers=bearer_auth("tok-a"))
+            harness.expect_idempotent(api, "POST", "/payments", concurrency=5, json_body={"amount_cents": 4900}, idempotency_key="idem-1")
+            resp = api.post("/orders", json={"item": "pro", "amount_cents": 4900, "currency": "USD"}, headers=bearer_auth("tok-a")).expect_status(201)
+            harness.expect_sql_row(tmp_path / "app.db", "SELECT status FROM orders WHERE id = ?", (resp.body["id"],), expected={"status": "paid"}, timeout_s=2.0)
+            harness.expect_schema_snapshot("contracts/orders_snapshot.json")
+```
 
 ---
 
