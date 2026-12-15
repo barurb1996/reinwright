@@ -122,6 +122,7 @@ _DOCTOR_ENV_VARS: tuple[str, ...] = (
     "REINWRIGHT_MODEL",
     "REINWRIGHT_API_BASE_URL",
     "REINWRIGHT_CACHE",
+    "REINWRIGHT_CACHE_DIR",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
@@ -216,7 +217,11 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
                 sarif_written = generate_sarif_report(evidences, args.sarif)
                 print(f"SARIF Report: {sarif_written}")
-            exit_code = 0 if all(ev.status == TestStatus.PASSED for ev in evidences) else 1
+            exit_code = (
+                0
+                if all(ev.status in (TestStatus.PASSED, TestStatus.SKIPPED) for ev in evidences)
+                else 1
+            )
         print(f"HTML Report: {target.resolve()}")
         if should_open:
             webbrowser.open(target.resolve().as_uri())
@@ -259,7 +264,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
     if should_open:
         webbrowser.open(written.resolve().as_uri())
 
-    all_passed = all(ev.status == TestStatus.PASSED for ev in evidences)
+    all_passed = all(ev.status in (TestStatus.PASSED, TestStatus.SKIPPED) for ev in evidences)
     return 0 if all_passed else 1
 
 

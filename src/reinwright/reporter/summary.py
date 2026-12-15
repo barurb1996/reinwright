@@ -215,6 +215,7 @@ def format_terminal_summary(
     passed = sum(1 for ev in items if ev.status == TestStatus.PASSED)
     failed = sum(1 for ev in items if ev.status == TestStatus.FAILED)
     errors = sum(1 for ev in items if ev.status == TestStatus.ERROR)
+    skipped = sum(1 for ev in items if ev.status == TestStatus.SKIPPED)
     zt_violations = sum(1 for ev in items if _is_zero_trust_violation(ev))
     total_steps = sum(len(ev.steps) for ev in items)
     total_network = sum(len(ev.network) for ev in items)
@@ -249,13 +250,14 @@ def format_terminal_summary(
             )
         )
 
+    skipped_part = f" | {skipped} skipped" if skipped > 0 else ""
     lines: list[str] = [
         "=" * 72,
         "Reinwright Zero-Trust Evidence Summary (AI Drives, Human Judges)",
         "=" * 72,
         (
             f"Tests: {total} total | {passed} passed | {failed} failed | {errors} error"
-            f" | Zero-Trust violations: {zt_violations}"
+            f"{skipped_part} | Zero-Trust violations: {zt_violations}"
         ),
         (
             f"Activity: {total_steps} AI steps | {total_network} network calls"
@@ -292,6 +294,8 @@ def format_terminal_summary(
             badge = "PASS"
         elif zt_failed:
             badge = "ZERO-TRUST FAIL"
+        elif ev.status == TestStatus.SKIPPED:
+            badge = "SKIP"
         elif ev.status == TestStatus.ERROR:
             badge = "ERROR"
         else:

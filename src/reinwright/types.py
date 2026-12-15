@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -61,6 +61,7 @@ class TestStatus(StrEnum):
     PASSED = "passed"
     FAILED = "failed"
     ERROR = "error"
+    SKIPPED = "skipped"
 
 
 class CacheMode(StrEnum):
@@ -125,6 +126,7 @@ class ProviderConfig(BaseModel):
     timeout_s: float = Field(default=60.0, gt=0)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1024, gt=0)
+    pricing_per_1m: tuple[float, float] | None = None
 
 
 class AgentConfig(BaseModel):
@@ -143,6 +145,15 @@ class AgentConfig(BaseModel):
     pierce_shadow_dom: bool = True
     pierce_iframes: bool = True
     allowed_upload_dirs: list[str] = Field(default_factory=list)
+    max_parse_retries: int = Field(default=1, ge=0)
+    cache_extractions: bool = True
+    screenshot_format: Literal["jpeg", "webp", "png"] = "jpeg"
+    screenshot_quality: int = Field(default=72, ge=1, le=100)
+    screenshot_max_width: int | None = Field(default=960, ge=64)
+    screenshot_mode: Literal["all", "on-failure", "external", "off"] = "all"
+    store_raw_step_screenshot: bool = False
+    enable_batching: bool = False
+    max_batch_size: int = Field(default=4, ge=1, le=10)
 
 
 class BoundingBox(BaseModel):
@@ -185,6 +196,8 @@ class ElementMark(BaseModel):
     visible: bool = True
     frame_path: list[str] = Field(default_factory=list)
     in_shadow_dom: bool = False
+    options: list[dict[str, str | bool]] = Field(default_factory=list)
+    context: str = ""
 
 
 class PageSnapshot(BaseModel):
@@ -667,6 +680,8 @@ class InvariantConfig(BaseModel):
     no_secret_leaks: bool = False
     https_only: bool = False
     secure_cookies: bool = False
+    ignore_aborted_requests: bool = True
+    ignore_failure_patterns: list[str] = Field(default_factory=list)
 
 
 class InvariantViolation(BaseModel):

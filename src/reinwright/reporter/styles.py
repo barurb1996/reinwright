@@ -164,6 +164,7 @@ code {
 }
 .kpi-pass .kpi-value { color: var(--pass-fg); }
 .kpi-fail .kpi-value { color: var(--fail-fg); }
+.kpi-skip .kpi-value { color: var(--warn-fg); }
 .kpi-zt .kpi-value { color: #dc2626; }
 .toolbar {
   display: flex;
@@ -215,6 +216,9 @@ code {
 }
 .test-card.status-passed {
   border-left: 4px solid #16a34a;
+}
+.test-card.status-skipped {
+  border-left: 4px solid #d97706;
 }
 .test-card-summary {
   list-style: none;
@@ -282,6 +286,14 @@ code {
 .error-banner ul {
   margin: 0;
   padding-left: 18px;
+}
+.skip-banner {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border: 1px solid var(--warn-border);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin-bottom: 18px;
 }
 .evidence-section {
   margin-bottom: 24px;

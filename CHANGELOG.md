@@ -5,6 +5,20 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-15
+
+### Fixed
+- **Anthropic Structured Outputs & JSON Parsing (`RW-01`)**: Switched `AnthropicProvider` to native `tools`/`tool_choice` (`reinwright_action`, `reinwright_actions`, `reinwright_extract` with non-object schema wrapping and flattened `AgentAction`), added unanchored fenced-block + balanced JSON extraction (`retryable=True`), cleared stale usage on failed HTTP calls, emitted token usage in `finally`, and added `max_parse_retries=1` in `AIDriver.achieve()`/`read()`.
+- **Playwright Navigation Stability (`RW-02`)**: Changed `PlaywrightDriver.goto()` default `wait_until` to `"load"` with an explicit `wait_until` parameter and optional `wait_until=None` passthrough in `AIDriver.goto()` while maintaining 1-arg `BrowserDriver` compatibility.
+- **Zero-LLM `ai.read()` Replay Cache (`RW-03`)**: Added `CacheMode.RECORD`/`REPLAY`/`HEAL` support to `AIDriver.read()` via live-DOM `ExtractionRecipe` entries under `"extractions"` in `ReplayCacheStore` — `replay` mode now reads and validates live DOM content with 0 LLM calls (`$0.00000`), backed by thread-safe canonical locking (`RLock` + `PermissionError` retry) and stricter `bool`/`int` parsing boundaries.
+- **Pytest `SKIPPED` Reporting (`RW-04`)**: Added `TestStatus.SKIPPED = "skipped"` across `types.py`, `plugin.py`, `cli.py`, `junit.py` (`<skipped/>`), `summary.py` (`[SKIP]`), and the HTML5 Evidence Report (`data-filter="skipped"`).
+- **Claude 4.5 / 4.x Cost Telemetry (`RW-05`)**: Added Claude 4.5 / 4.x model pricing entries (`claude-haiku-4-5`, `claude-sonnet-4-5`, `claude-opus-4-5`, etc.) to `MODEL_PRICING_PER_1M`, provider prefix stripping, deduplicated unknown-model warnings, and custom `ProviderConfig.pricing_per_1m` overrides.
+- **`<select>` Grounding & Action Loop Prevention (`RW-06`)**: Extracted `<option>` items into `ElementMark.options`, instructed the action prompt not to click `<select>` elements directly, and added `LOOP WARNING` detection in `AIDriver.achieve()`.
+- **HTML & Evidence Size Optimization (`RW-07`)**: Enabled JPEG screenshot compression (`quality=72`, `max_width=960`), deduplicated raw step PNG payloads (`store_raw_step_screenshot=False`), added dynamic PNG/JPEG/WebP MIME & dimension detection, aligned SVG `viewBox` to viewport metadata, and added `--reinwright-screenshots={all,on-failure,external,off}` (~85-89% smaller reports).
+- **Grounding Context, Prompt Clarity & Fail-Fast URL Assertions (`RW-08`)**: Added card/container context (`ElementMark.context`) and `[LINK]`/`[CTA]` distinctions, clarified action schema descriptions and history, added opt-in multi-action batching (`enable_batching=False`, `decide_actions`), and added `expect_url(..., fail_fast=False)` + `require_url(...)`.
+- **Configurable Replay Cache Directory (`RW-09`)**: Added `--reinwright-cache-dir`, `REINWRIGHT_CACHE_DIR` env var, `reinwright_cache_dir` ini option, and `reinwright doctor` diagnostics support.
+- **Transient Navigation Abort Noise (`RW-10`)**: Added `ignore_aborted_requests=True` and `ignore_failure_patterns` to `InvariantConfig`, `AssertionHarness.invariants()`, `ZeroTrustEvaluator` (ignoring browser `net::ERR_ABORTED` without masking mocked failures), and aligned failed-request counting in `reporter/sections.py`.
+
 ## [1.0.0] - 2026-12-14
 
 ### Added

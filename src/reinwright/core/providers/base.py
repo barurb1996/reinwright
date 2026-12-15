@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import httpx
@@ -31,6 +32,13 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "claude-3-5-haiku-latest": (0.80, 4.00),
     "claude-3-5-haiku": (0.80, 4.00),
     "claude-opus-4": (15.00, 75.00),
+    "claude-haiku-4-5": (1.00, 5.00),
+    "claude-haiku-4-5-20251001": (1.00, 5.00),
+    "claude-sonnet-4-5": (3.00, 15.00),
+    "claude-opus-4-5": (5.00, 25.00),
+    "claude-opus-4-1": (15.00, 75.00),
+    "claude-sonnet-4-6": (3.00, 15.00),
+    "claude-opus-4-6": (5.00, 25.00),
     # Google Gemini
     "gemini-2.5-flash": (0.15, 0.60),
     "gemini-2.5-pro": (1.25, 10.00),
@@ -39,12 +47,23 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-1.5-pro": (1.25, 5.00),
 }
 
+_PROVIDER_LOGGER = logging.getLogger("reinwright.core.providers")
+_WARNED_UNKNOWN_MODELS: set[str] = set()
+_PROVIDER_PREFIXES = ("anthropic/", "openai/", "google/", "gemini/")
+
 
 def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
     """Estimate USD cost for a single LLM call using `MODEL_PRICING_PER_1M`."""
     normalized = model.strip().lower()
-    if not normalized or normalized == "mock":
+    if not normalized or normalized == "mock" or normalized.startswith("ollama/"):
         return 0.0
+    for prefix in _PROVIDER_PREFIXES:
+        if normalized.startswith(prefix):
+            normalized = normalized[len(prefix) :]
+            break
+    if not normalized or normalized == "mock" or normalized.startswith("ollama/"):
+        return 0.0
+
     rates = MODEL_PRICING_PER_1M.get(normalized)
     if rates is None:
         # Longest prefix match for dated/versioned model IDs (e.g. gpt-4o-mini-2024-07-18)
@@ -55,6 +74,13 @@ def estimate_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) ->
         if best_key:
             rates = MODEL_PRICING_PER_1M[best_key]
     if rates is None:
+        if normalized not in _WARNED_UNKNOWN_MODELS:
+            _WARNED_UNKNOWN_MODELS.add(normalized)
+            _PROVIDER_LOGGER.warning(
+                "Unknown LLM model %r has no entry in MODEL_PRICING_PER_1M; "
+                "cost_usd will be estimated as $0.00 unless ProviderConfig.pricing_per_1m is set.",
+                model,
+            )
         return 0.0
     in_rate, out_rate = rates
     return (max(0, prompt_tokens) * in_rate + max(0, completion_tokens) * out_rate) / 1_000_000.0
@@ -79,7 +105,7 @@ Return ONLY a single valid JSON object matching this exact schema (no markdown p
   "key": <string or null, e.g. "Enter", "Tab", "Escape" for press>,
   "url": <string or null, required for navigate>,
   "direction": <"down" | "up" | "left" | "right" or null, for scroll>,
-  "amount": <int pixels or null, for scroll>,
+  "amount": <int CSS pixels (typically 400 to 600, e.g. 500) or null, for scroll>,
   "duration_ms": <int ms or null, for wait>,
   "target_mark_id": <int or null, destination element mark for drag_and_drop>,
   "target_x": <float or null, destination coordinate for drag_and_drop>,
@@ -92,11 +118,62 @@ Return ONLY a single valid JSON object matching this exact schema (no markdown p
 }
 
 Rules:
+- First check CURRENT PAGE URL and visible text; if the requested UI driving goal is already achieved, immediately return `action: "done"`.
 - Prefer `mark_id` from the grounded element list over raw `(x, y)` coordinates.
+- For `<select>` dropdowns, NEVER use `"click"` to open them; always use `action: "select"` with `mark_id` and `text` set to one of the listed option labels or values.
+- Prefer `<button>` or `<input type="submit">` CTAs over product title/image `<a>` links when adding/removing items or submitting forms, using `(in: "...")` context to pick the right item.
+- NEVER click an `<a>` [LINK] ("View details...") when looking for an "Add to cart" / "Put in basket" `<button>` [CTA], and NEVER click "Remove" / "Drop item" when looking for the Cart.
+- If the exact target `<button>` [CTA] (such as "Put in basket" for a second item, or "Finish" / "Complete order") or Cart link is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) to bring it into view rather than clicking a different element.
+- Verify from the visible text/cart badge and recent history that ALL required items were actually added before opening the cart or finishing.
 - Use `fill` to replace text in an input field; use `type` to append keystrokes.
 - Return `action: "done"` as soon as the requested UI driving goal has been completed.
 - Return `action: "fail"` only if the goal is genuinely impossible on the current page.
 - Never include keys outside the schema above.
+"""
+
+BATCH_ACTION_SYSTEM_PROMPT = """You are Reinwright's browser actuator ("AI Drives, Human Judges").
+Your job is ONLY to drive the browser UI toward the user's goal.
+You NEVER judge whether a test passed or failed; deterministic human code performs verification.
+
+You may return a short sequence of 1 to max_actions deterministic actions that can execute consecutively on the CURRENT page (such as filling multiple form fields and clicking Submit).
+Do NOT batch actions past a navigation or modal/page change; stop the batch at the action that triggers navigation or page transition.
+
+Return ONLY a valid JSON object matching this exact schema (no markdown prose):
+{
+  "actions": [
+    {
+      "action": "click" | "fill" | "type" | "select" | "press" | "scroll" | "navigate" | "wait" | "hover" | "double_click" | "right_click" | "drag_and_drop" | "upload_file" | "handle_dialog" | "switch_tab" | "done" | "fail",
+      "mark_id": <int or null>,
+      "x": <float or null>,
+      "y": <float or null>,
+      "text": <string or null>,
+      "key": <string or null>,
+      "url": <string or null>,
+      "direction": <"down" | "up" | "left" | "right" or null>,
+      "amount": <int CSS pixels (typically 400 to 600, e.g. 500) or null, for scroll>,
+      "duration_ms": <int or null>,
+      "target_mark_id": <int or null>,
+      "target_x": <float or null>,
+      "target_y": <float or null>,
+      "file_paths": <list of strings or null>,
+      "dialog_action": <"accept" | "dismiss" or null>,
+      "dialog_prompt_text": <string or null>,
+      "tab_index": <int or null>,
+      "reason": "<brief 1-sentence explanation>"
+    }
+  ]
+}
+
+Rules:
+- First check CURRENT PAGE URL and visible text; if the requested UI driving goal is already achieved, return a single `action: "done"`.
+- Prefer `mark_id` from the grounded element list over raw `(x, y)` coordinates.
+- For `<select>` dropdowns, NEVER use `"click"` to open them; always use `action: "select"` with `mark_id` and `text` set to one of the listed option labels or values.
+- Prefer `<button>` or `<input type="submit">` CTAs over product title/image `<a>` links when adding/removing items or submitting forms, using `(in: "...")` context to pick the right item.
+- NEVER click an `<a>` [LINK] ("View details...") when looking for an "Add to cart" / "Put in basket" `<button>` [CTA], and NEVER click "Remove" / "Drop item" when looking for the Cart.
+- If the exact target `<button>` [CTA] (such as "Put in basket" for a second item, or "Finish" / "Complete order") or Cart link is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) to bring it into view rather than clicking a different element.
+- Verify from the visible text/cart badge and recent history that ALL required items were actually added before opening the cart or finishing.
+- Use `fill` to replace text in an input field; use `type` to append keystrokes.
+- Only include actions whose target `mark_id` already exists on the current page.
 """
 
 EXTRACT_SYSTEM_PROMPT = """You are Reinwright's typed page data sensor.
@@ -110,7 +187,19 @@ Rules:
 - Never invent or hallucinate values that are not supported by the page content.
 """
 
-_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_SEARCH_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+
+
+def detect_image_media_type(b64_data: str) -> str:
+    """Detect image MIME media type from base64 magic prefix (defaulting to PNG)."""
+    prefix = b64_data.lstrip()[:12]
+    if prefix.startswith("/9j/"):
+        return "image/jpeg"
+    if prefix.startswith("UklGR"):
+        return "image/webp"
+    if prefix.startswith("iVBOR"):
+        return "image/png"
+    return "image/png"
 
 
 def redact_secret(text: str, secret: str | None) -> str:
@@ -120,31 +209,80 @@ def redact_secret(text: str, secret: str | None) -> str:
     return text.replace(secret, "[REDACTED]")
 
 
+def _iter_balanced_json_candidates(text: str) -> Iterator[str]:
+    """Yield balanced `{...}` or `[...]` substrings while respecting JSON strings."""
+    n = len(text)
+    idx = 0
+    while idx < n:
+        ch = text[idx]
+        if ch not in "{[":
+            idx += 1
+            continue
+
+        stack: list[str] = ["}" if ch == "{" else "]"]
+        in_string = False
+        escaped = False
+        matched_end: int | None = None
+
+        for pos in range(idx + 1, n):
+            cur = text[pos]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif cur == "\\":
+                    escaped = True
+                elif cur == '"':
+                    in_string = False
+                continue
+
+            if cur == '"':
+                in_string = True
+            elif cur == "{":
+                stack.append("}")
+            elif cur == "[":
+                stack.append("]")
+            elif cur in "}]":
+                if not stack or cur != stack[-1]:
+                    break
+                stack.pop()
+                if not stack:
+                    matched_end = pos
+                    break
+
+        if matched_end is not None:
+            yield text[idx : matched_end + 1]
+        idx += 1
+
+
 def parse_json_payload(raw_text: str, *, provider: str, secret: str | None = None) -> Any:
     """Parse JSON from an LLM text response, stripping optional markdown code fences."""
     cleaned = raw_text.strip()
-    match = _CODE_FENCE_RE.match(cleaned)
-    if match:
-        cleaned = match.group(1).strip()
-
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:
-        # Fallback: attempt to extract the outermost JSON object or array.
-        for open_ch, close_ch in (("{", "}"), ("[", "]")):
-            start = cleaned.find(open_ch)
-            end = cleaned.rfind(close_ch)
-            if start != -1 and end > start:
-                try:
-                    return json.loads(cleaned[start : end + 1])
-                except json.JSONDecodeError:
-                    continue
+        pass
 
-        snippet = redact_secret(cleaned[:300], secret)
-        raise ProviderError(
-            f"Provider {provider!r} returned non-JSON output: {snippet!r}",
-            provider=provider,
-        ) from None
+    for match in _CODE_FENCE_SEARCH_RE.finditer(cleaned):
+        fenced = match.group(1).strip()
+        if not fenced:
+            continue
+        try:
+            return json.loads(fenced)
+        except json.JSONDecodeError:
+            continue
+
+    for candidate in _iter_balanced_json_candidates(cleaned):
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+
+    snippet = redact_secret(cleaned[:300], secret)
+    raise ProviderError(
+        f"Provider {provider!r} returned non-JSON output: {snippet!r}",
+        provider=provider,
+        retryable=True,
+    )
 
 
 def parse_agent_action(
@@ -156,10 +294,18 @@ def parse_agent_action(
         if isinstance(raw_payload, str)
         else raw_payload
     )
+    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+        inner = data[0]
+        if "action" not in inner and isinstance(inner.get("arguments"), dict):
+            data = inner["arguments"]
+    elif isinstance(data, dict) and "action" not in data and isinstance(data.get("arguments"), dict):
+        data = data["arguments"]
+
     if not isinstance(data, dict):
         raise ProviderError(
             f"Provider {provider!r} returned action payload that is not a JSON object",
             provider=provider,
+            retryable=True,
         )
     # Strip unknown null-only noise only? No — AgentAction has extra="forbid", validate strictly.
     try:
@@ -169,7 +315,75 @@ def parse_agent_action(
         raise ProviderError(
             f"Provider {provider!r} returned invalid AgentAction JSON: {msg}",
             provider=provider,
+            retryable=True,
         ) from exc
+
+
+def parse_agent_actions(
+    raw_payload: Any,
+    *,
+    provider: str,
+    secret: str | None = None,
+    max_actions: int = 4,
+) -> list[AgentAction]:
+    """Validate a batched action response (`{\"actions\": [...]}` or `[...]`) into `AgentAction`s."""
+    data = (
+        parse_json_payload(raw_payload, provider=provider, secret=secret)
+        if isinstance(raw_payload, str)
+        else raw_payload
+    )
+    items: Any
+    if isinstance(data, dict):
+        if "actions" in data:
+            items = data["actions"]
+        elif "action" in data or isinstance(data.get("arguments"), dict):
+            items = [data]
+        else:
+            raise ProviderError(
+                f"Provider {provider!r} returned batch payload without 'actions' list",
+                provider=provider,
+                retryable=True,
+            )
+    elif isinstance(data, list):
+        items = data
+    else:
+        raise ProviderError(
+            f"Provider {provider!r} returned invalid batch actions payload",
+            provider=provider,
+            retryable=True,
+        )
+
+    if not isinstance(items, list) or not items:
+        raise ProviderError(
+            f"Provider {provider!r} returned empty actions list",
+            provider=provider,
+            retryable=True,
+        )
+
+    limit = max(1, int(max_actions))
+    return [parse_agent_action(item, provider=provider, secret=secret) for item in items[:limit]]
+
+
+def build_batch_action_user_prompt(
+    *,
+    goal: str,
+    snapshot: PageSnapshot,
+    history: Sequence[StepRecord],
+    context: str | None = None,
+    max_actions: int = 4,
+) -> str:
+    """Construct the user message for `decide_actions` batching."""
+    base_prompt = build_action_user_prompt(
+        goal=goal,
+        snapshot=snapshot,
+        history=history,
+        context=context,
+    )
+    return (
+        f"{base_prompt}\n\n"
+        f"BATCHING LIMIT:\nReturn between 1 and {max(1, int(max_actions))} consecutive actions "
+        f'for the current page inside {{"actions": [...]}}.'
+    )
 
 
 def build_action_user_prompt(
@@ -196,14 +410,24 @@ def build_action_user_prompt(
         hist_lines: list[str] = []
         for step in history[-10:]:
             status = "OK" if step.outcome.success else f"ERROR({step.outcome.error})"
-            target = (
-                f"mark={step.action.mark_id}"
-                if step.action.mark_id is not None
-                else step.outcome.target_description
+            desc = step.outcome.target_description
+            if step.action.mark_id is not None:
+                if desc and desc.startswith(f"[{step.action.mark_id}]"):
+                    target = desc
+                elif desc:
+                    target = f"mark={step.action.mark_id} ({desc})"
+                else:
+                    target = f"mark={step.action.mark_id}"
+            else:
+                target = desc
+            nav_note = (
+                f" (navigated to {step.url_after})"
+                if step.url_after and step.url_after != step.url_before
+                else ""
             )
             hist_lines.append(
                 f"  Step {step.step_index}: {step.action.action.value} {target} "
-                f"-> {status} | reason: {step.action.reason}"
+                f"-> {status}{nav_note} | reason: {step.action.reason}"
             )
         sections.append("RECENT HISTORY:\n" + "\n".join(hist_lines))
 
@@ -306,7 +530,13 @@ class BaseHTTPProvider:
         pt = max(0, int(prompt_tokens))
         ct = max(0, int(completion_tokens))
         tt = max(0, int(total_tokens)) if total_tokens is not None else (pt + ct)
-        cost = float(cost_usd) if cost_usd is not None else estimate_cost_usd(self._model, pt, ct)
+        if cost_usd is not None:
+            cost = float(cost_usd)
+        elif self.config.pricing_per_1m is not None:
+            in_rate, out_rate = self.config.pricing_per_1m
+            cost = (pt * float(in_rate) + ct * float(out_rate)) / 1_000_000.0
+        else:
+            cost = estimate_cost_usd(self._model, pt, ct)
         usage = TokenUsage(
             prompt_tokens=pt,
             completion_tokens=ct,
@@ -336,6 +566,7 @@ class BaseHTTPProvider:
         payload: dict[str, Any],
     ) -> dict[str, Any]:
         """POST JSON to an LLM REST endpoint and return the decoded response object."""
+        self._clear_last_usage()
         try:
             response = self._client.post(url, headers=headers, json=payload)
         except httpx.HTTPError as exc:

@@ -40,6 +40,7 @@ def render_junit_xml(
     total_tests = len(items)
     failures_count = 0
     errors_count = 0
+    skipped_count = 0
     total_time_s = sum(max(0.0, ev.duration_ms) / 1000.0 for ev in items)
 
     testcases: list[ET.Element] = []
@@ -91,6 +92,15 @@ def render_junit_xml(
                 },
             )
             fail_el.text = _clean_xml_text("\n".join(failure_details) or msg)
+        elif ev.status == TestStatus.SKIPPED:
+            skipped_count += 1
+            skip_reason = ev.metadata.get("skip_reason")
+            skip_attrib = (
+                {"message": _clean_xml_text(str(skip_reason))}
+                if skip_reason
+                else {}
+            )
+            ET.SubElement(tc, "skipped", attrib=skip_attrib)
 
         sys_out = ET.SubElement(tc, "system-out")
         sys_out.text = _clean_xml_text(
@@ -107,7 +117,7 @@ def render_junit_xml(
             "tests": str(total_tests),
             "failures": str(failures_count),
             "errors": str(errors_count),
-            "skipped": "0",
+            "skipped": str(skipped_count),
             "time": f"{total_time_s:.3f}",
         },
     )

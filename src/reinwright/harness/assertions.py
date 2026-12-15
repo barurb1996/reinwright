@@ -12,7 +12,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -224,6 +224,8 @@ class AssertionHarness:
         secure_cookies: bool | None = None,
         ignore_http_urls: Sequence[str] | None = None,
         ignore_console_patterns: Sequence[str] | None = None,
+        ignore_aborted_requests: bool | None = None,
+        ignore_failure_patterns: Sequence[str] | None = None,
     ) -> AssertionHarness:
         """Configure background runtime invariants enforced during verification."""
         updates: dict[str, Any] = {}
@@ -281,6 +283,10 @@ class AssertionHarness:
             updates["https_only"] = https_only
         if secure_cookies is not None:
             updates["secure_cookies"] = secure_cookies
+        if ignore_aborted_requests is not None:
+            updates["ignore_aborted_requests"] = ignore_aborted_requests
+        if ignore_failure_patterns is not None:
+            updates["ignore_failure_patterns"] = list(ignore_failure_patterns)
 
         if updates:
             self._invariants = self._invariants.model_copy(update=updates)
@@ -554,6 +560,7 @@ class AssertionHarness:
         *,
         regex: bool = False,
         name: str | None = None,
+        fail_fast: bool = False,
     ) -> AssertionResult:
         """Assert that the current browser URL contains or matches *pattern*."""
         actual_url = self.current_url
@@ -564,7 +571,7 @@ class AssertionHarness:
             if passed
             else f"Expected URL to match {pattern!r} (regex={regex}), got {actual_url!r}."
         )
-        return self.record_assertion(
+        result = self.record_assertion(
             label,
             passed=passed,
             message=message,
@@ -572,6 +579,23 @@ class AssertionHarness:
             actual=actual_url,
             category="state",
         )
+        if fail_fast and not result.passed:
+            report = self.evaluate()
+            raise ZeroTrustViolationError(
+                _format_failure_report(self.test_name, report),
+                report=report,
+            )
+        return result
+
+    def require_url(
+        self,
+        pattern: str,
+        *,
+        regex: bool = False,
+        name: str | None = None,
+    ) -> AssertionResult:
+        """Assert current URL matches *pattern* and raise immediately on failure."""
+        return self.expect_url(pattern, regex=regex, name=name, fail_fast=True)
 
     def expect_title(
         self,
@@ -1218,6 +1242,18 @@ class AssertionHarness:
         if resolved_error is None and not report.passed:
             resolved_error = "; ".join(report.all_failures)
 
+        resolved_metadata = dict(metadata) if metadata else {}
+        if self._driver is not None and (
+            "viewport_width" not in resolved_metadata or "viewport_height" not in resolved_metadata
+        ):
+            page = getattr(self._driver, "page", None) or getattr(self._driver, "_page", None)
+            vp = getattr(page, "viewport_size", None) if page is not None else None
+            if not (isinstance(vp, Mapping) and vp.get("width") and vp.get("height")):
+                vp = getattr(self._driver, "viewport_size", None)
+            if isinstance(vp, Mapping) and vp.get("width") and vp.get("height"):
+                resolved_metadata.setdefault("viewport_width", int(vp["width"]))
+                resolved_metadata.setdefault("viewport_height", int(vp["height"]))
+
         return TestEvidence(
             test_name=self.test_name,
             status=resolved_status,
@@ -1234,7 +1270,7 @@ class AssertionHarness:
             network_expectations=list(self._network_expectations),
             verification=report,
             error_message=resolved_error,
-            metadata=dict(metadata) if metadata else {},
+            metadata=resolved_metadata,
             token_usage=self._aggregated_token_usage(),
             ws_messages=list(self._ws_messages),
             web_vitals=list(self._web_vitals),

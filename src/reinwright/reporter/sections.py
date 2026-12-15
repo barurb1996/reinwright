@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import base64
+import fnmatch
 import html
+import io
 import json
 import re
 import struct
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from reinwright.reporter.svg_charts import (
@@ -37,6 +40,7 @@ _SENSITIVE_FIELD_RE = re.compile(
     r"\b(password|passwd|pwd|secret|token|api[_-]?key|apikey|cvv|cvc|ssn|pin|passcode)\b",
     re.IGNORECASE,
 )
+_REGEX_ONLY_TOKENS = (".*", ".+", "\\", "^", "$", "(", ")", "{", "}", "|", "+")
 
 
 def esc(value: Any) -> str:
@@ -55,6 +59,28 @@ def _sanitize_b64(data: str | None) -> str | None:
         return None
     cleaned = _BASE64_CLEAN_RE.sub("", data)
     return cleaned or None
+
+
+def _detect_image_mime(b64_data: str | None) -> str:
+    """Detect image MIME type from a base64-encoded image prefix."""
+    if not b64_data:
+        return "image/png"
+    stripped = b64_data.lstrip()
+    if stripped.startswith("/9j/"):
+        return "image/jpeg"
+    if stripped.startswith("UklGR"):
+        return "image/webp"
+    if stripped.startswith("iVBOR"):
+        return "image/png"
+    return "image/png"
+
+
+def _mime_extension(mime: str) -> str:
+    if mime == "image/jpeg":
+        return "jpg"
+    if mime == "image/webp":
+        return "webp"
+    return "png"
 
 
 def _png_dimensions(
@@ -77,6 +103,168 @@ def _png_dimensions(
     except Exception:
         pass
     return default
+
+
+def _jpeg_dimensions(raw: bytes) -> tuple[int, int] | None:
+    if len(raw) < 4 or raw[:2] != b"\xff\xd8":
+        return None
+    pos = 2
+    n = len(raw)
+    sof_markers = {
+        0xC0,
+        0xC1,
+        0xC2,
+        0xC3,
+        0xC5,
+        0xC6,
+        0xC7,
+        0xC9,
+        0xCA,
+        0xCB,
+        0xCD,
+        0xCE,
+        0xCF,
+    }
+    while pos + 1 < n:
+        if raw[pos] != 0xFF:
+            pos += 1
+            continue
+        while pos < n and raw[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = raw[pos]
+        pos += 1
+        if marker in (0x00, 0x01) or (0xD0 <= marker <= 0xD9):
+            if marker == 0xD9:
+                break
+            continue
+        if pos + 2 > n:
+            break
+        seg_len = struct.unpack(">H", raw[pos : pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > n:
+            break
+        if marker in sof_markers and seg_len >= 7:
+            height, width = struct.unpack(">HH", raw[pos + 3 : pos + 7])
+            if width > 0 and height > 0:
+                return int(width), int(height)
+            return None
+        pos += seg_len
+    return None
+
+
+def _webp_dimensions(raw: bytes) -> tuple[int, int] | None:
+    if len(raw) < 30 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+        return None
+    chunk = raw[12:16]
+    if chunk == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
+        w = struct.unpack("<H", raw[26:28])[0] & 0x3FFF
+        h = struct.unpack("<H", raw[28:30])[0] & 0x3FFF
+        if w > 0 and h > 0:
+            return int(w), int(h)
+    elif chunk == b"VP8L" and raw[20] == 0x2F:
+        bits = struct.unpack("<I", raw[21:25])[0]
+        w = (bits & 0x3FFF) + 1
+        h = ((bits >> 14) & 0x3FFF) + 1
+        if w > 0 and h > 0:
+            return int(w), int(h)
+    elif chunk == b"VP8X":
+        w = int.from_bytes(raw[24:27], "little") + 1
+        h = int.from_bytes(raw[27:30], "little") + 1
+        if w > 0 and h > 0:
+            return int(w), int(h)
+    return None
+
+
+def _image_dimensions(
+    b64_data: str | None,
+    default: tuple[int, int] = (1280, 720),
+) -> tuple[int, int]:
+    """Extract (width, height) from base64-encoded PNG, JPEG, or WebP image."""
+    if not b64_data:
+        return default
+    mime = _detect_image_mime(b64_data)
+    if mime == "image/png":
+        dims = _png_dimensions(b64_data, default=(0, 0))
+        if dims != (0, 0):
+            return dims
+    try:
+        raw = base64.b64decode(b64_data, validate=False)
+        if mime == "image/jpeg":
+            jpeg_dims = _jpeg_dimensions(raw)
+            if jpeg_dims is not None:
+                return jpeg_dims
+        elif mime == "image/webp":
+            webp_dims = _webp_dimensions(raw)
+            if webp_dims is not None:
+                return webp_dims
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as img:
+            w, h = img.size
+            if w > 0 and h > 0:
+                return int(w), int(h)
+    except Exception:
+        pass
+    return default
+
+
+def _resolve_image_src(
+    b64_data: str,
+    filename_stem: str,
+    assets_dir: Path | None,
+) -> str:
+    """Return either a relative `assets/<file>` path or an inline `data:` URI."""
+    mime = _detect_image_mime(b64_data)
+    if assets_dir is not None:
+        ext = _mime_extension(mime)
+        filename = f"{filename_stem}.{ext}"
+        try:
+            raw = base64.b64decode(b64_data, validate=False)
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            (assets_dir / filename).write_bytes(raw)
+            return f"{assets_dir.name}/{filename}"
+        except Exception:
+            pass
+    return f"data:{mime};base64,{b64_data}"
+
+
+def _matches_pattern(text: str, pattern: str) -> bool:
+    if not pattern:
+        return True
+    if pattern in text:
+        return True
+
+    has_glob = "*" in pattern or "?" in pattern
+    has_regex_only = any(tok in pattern for tok in _REGEX_ONLY_TOKENS)
+    if (
+        has_glob
+        and not has_regex_only
+        and (fnmatch.fnmatchcase(text, pattern) or fnmatch.fnmatchcase(text, f"*{pattern}*"))
+    ):
+        return True
+
+    try:
+        if re.search(pattern, text) is not None:
+            return True
+    except re.error:
+        return fnmatch.fnmatchcase(text, pattern)
+
+    return False
+
+
+def _is_ignored_failed_request(rec: NetworkRecord, cfg: InvariantConfig) -> bool:
+    if (
+        cfg.ignore_aborted_requests
+        and rec.source != "mock"
+        and "err_aborted" in (rec.failure_text or "").lower()
+    ):
+        return True
+    if cfg.ignore_failure_patterns:
+        failure_text = rec.failure_text or ""
+        if any(_matches_pattern(failure_text, pat) for pat in cfg.ignore_failure_patterns):
+            return True
+    return False
 
 
 def _format_duration(duration_ms: float) -> str:
@@ -329,7 +517,9 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
         "0 HTTP 4xx responses",
         f"{status_4xx} HTTP 4xx",
     )
-    failed_reqs = sum(1 for n in ev.network if n.failed)
+    failed_reqs = sum(
+        1 for n in ev.network if n.failed and not _is_ignored_failed_request(n, cfg)
+    )
     _add_rule(
         "max_failed_requests",
         cfg.max_failed_requests is not None,
@@ -616,7 +806,13 @@ def _render_svg_overlay(
     )
 
 
-def _render_step_card(step: StepRecord, metadata: dict[str, Any], test_idx: int) -> str:
+def _render_step_card(
+    step: StepRecord,
+    metadata: dict[str, Any],
+    test_idx: int,
+    *,
+    assets_dir: Path | None = None,
+) -> str:
     action_type = (
         step.action.action.value
         if isinstance(step.action.action, ActionType)
@@ -743,22 +939,37 @@ def _render_step_card(step: StepRecord, metadata: dict[str, Any], test_idx: int)
         default_vw = int(metadata.get("viewport_width", 1280) or 1280)
         default_vh = int(metadata.get("viewport_height", 720) or 720)
         primary_label, primary_b64 = views[0]
-        img_w, img_h = _png_dimensions(primary_b64, default=(default_vw, default_vh))
+        img_w, img_h = _image_dimensions(primary_b64, default=(default_vw, default_vh))
+        raw_vw = metadata.get("viewport_width")
+        raw_vh = metadata.get("viewport_height")
+        if raw_vw is not None and raw_vh is not None:
+            vw_int = int(raw_vw)
+            vh_int = int(raw_vh)
+            svg_w, svg_h = (vw_int, vh_int) if (vw_int > 0 and vh_int > 0) else (img_w, img_h)
+        else:
+            svg_w, svg_h = img_w, img_h
+
         overlay_label = (
             f"{action_upper} ({target_x:.0f},{target_y:.0f})"
             if target_x is not None and target_y is not None
             else action_upper
         )
-        svg_overlay = _render_svg_overlay(target_x, target_y, img_w, img_h, overlay_label)
+        svg_overlay = _render_svg_overlay(target_x, target_y, svg_w, svg_h, overlay_label)
+
+        view_srcs: list[tuple[str, str]] = []
+        for v_idx, (v_label, v_b64) in enumerate(views):
+            stem = f"test_{test_idx}_step_{step.step_index}_{v_idx}_{v_label.lower()}"
+            view_srcs.append((v_label, _resolve_image_src(v_b64, stem, assets_dir)))
+        primary_src = view_srcs[0][1]
 
         switcher_html = ""
-        if len(views) > 1:
+        if len(view_srcs) > 1:
             buttons: list[str] = []
-            for idx, (v_label, v_b64) in enumerate(views):
+            for idx, (v_label, v_src) in enumerate(view_srcs):
                 active_cls = " active" if idx == 0 else ""
                 buttons.append(
                     f'<button type="button" class="shot-tab{active_cls}" '
-                    f'data-src="data:image/png;base64,{v_b64}">{esc(v_label)}</button>'
+                    f'data-src="{esc(v_src)}">{esc(v_label)}</button>'
                 )
             switcher_html = f'<div class="shot-tabs">{"".join(buttons)}</div>'
 
@@ -771,7 +982,7 @@ def _render_step_card(step: StepRecord, metadata: dict[str, Any], test_idx: int)
             f'<div class="step-shot-wrap" id="{step_dom_id}">'
             f"{switcher_html}"
             f'<div class="shot-stage" data-zoom-caption="{esc(caption)}" title="Click to zoom">'
-            f'<img class="step-shot" src="data:image/png;base64,{primary_b64}" '
+            f'<img class="step-shot" src="{esc(primary_src)}" '
             f'alt="Screenshot for step {step.step_index} ({esc(primary_label)})" loading="lazy" />'
             f"{svg_overlay}"
             f'<span class="zoom-hint">Click to zoom</span>'
@@ -810,11 +1021,19 @@ def _render_step_card(step: StepRecord, metadata: dict[str, Any], test_idx: int)
     )
 
 
-def _render_timeline_section(ev: TestEvidence, test_idx: int) -> str:
+def _render_timeline_section(
+    ev: TestEvidence,
+    test_idx: int,
+    *,
+    assets_dir: Path | None = None,
+) -> str:
     if not ev.steps:
         body = '<p class="empty-state">No AI driving steps recorded.</p>'
     else:
-        cards = [_render_step_card(step, ev.metadata, test_idx) for step in ev.steps]
+        cards = [
+            _render_step_card(step, ev.metadata, test_idx, assets_dir=assets_dir)
+            for step in ev.steps
+        ]
         body = f'<div class="timeline">{"".join(cards)}</div>'
 
     return (
@@ -1249,7 +1468,12 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
     return '<section class="evidence-section">' + "".join(parts) + "</section>"
 
 
-def _render_visual_diff_section(ev: TestEvidence) -> str:
+def _render_visual_diff_section(
+    ev: TestEvidence,
+    *,
+    test_idx: int = 1,
+    assets_dir: Path | None = None,
+) -> str:
     diffs = _collect_visual_diffs(ev)
     if not diffs:
         return (
@@ -1260,7 +1484,7 @@ def _render_visual_diff_section(ev: TestEvidence) -> str:
         )
 
     cards: list[str] = []
-    for diff in diffs:
+    for diff_idx, diff in enumerate(diffs, start=1):
         if diff.baseline_updated:
             badge = '<span class="badge cache-badge">BASELINE UPDATED</span>'
         elif diff.passed:
@@ -1271,9 +1495,10 @@ def _render_visual_diff_section(ev: TestEvidence) -> str:
         img_b64 = _sanitize_b64(diff.diff_image_b64)
         img_html = ""
         if img_b64:
+            img_src = _resolve_image_src(img_b64, f"test_{test_idx}_diff_{diff_idx}", assets_dir)
             img_html = (
                 f'<div class="shot-stage" data-zoom-caption="{esc(diff.name)}" title="Click to zoom">'
-                f'<img class="step-shot" src="data:image/png;base64,{img_b64}" '
+                f'<img class="step-shot" src="{esc(img_src)}" '
                 f'alt="Visual diff for {esc(diff.name)}" loading="lazy" />'
                 '<span class="zoom-hint">Click to zoom</span>'
                 "</div>"
@@ -1377,7 +1602,13 @@ def _render_llm_cost_section(ev: TestEvidence) -> str:
     )
 
 
-def _render_test_card(ev: TestEvidence, test_idx: int, total_tests: int) -> str:
+def _render_test_card(
+    ev: TestEvidence,
+    test_idx: int,
+    total_tests: int,
+    *,
+    assets_dir: Path | None = None,
+) -> str:
     zt_violation = _is_zero_trust_violation(ev)
     if ev.status == TestStatus.PASSED and not zt_violation:
         badge_text = "PASSED"
@@ -1387,6 +1618,10 @@ def _render_test_card(ev: TestEvidence, test_idx: int, total_tests: int) -> str:
         badge_text = "ZERO-TRUST VIOLATION"
         badge_cls = "badge-zt"
         filter_status = "failed"
+    elif ev.status == TestStatus.SKIPPED:
+        badge_text = "SKIPPED"
+        badge_cls = "badge-warn"
+        filter_status = "skipped"
     elif ev.status == TestStatus.ERROR:
         badge_text = "ERROR"
         badge_cls = "badge-fail"
@@ -1417,6 +1652,12 @@ def _render_test_card(ev: TestEvidence, test_idx: int, total_tests: int) -> str:
             f"<ul>{items}</ul>"
             "</div>"
         )
+    elif ev.status == TestStatus.SKIPPED and ev.metadata.get("skip_reason"):
+        error_banner = (
+            '<div class="skip-banner">'
+            f'<strong>Skipped:</strong> {esc(ev.metadata["skip_reason"])}'
+            "</div>"
+        )
 
     # Goals block
     goals_html = ""
@@ -1437,13 +1678,13 @@ def _render_test_card(ev: TestEvidence, test_idx: int, total_tests: int) -> str:
 
     oracle_html = _render_oracle_section(ev)
     runtime_err_html = _render_runtime_errors_section(ev)
-    timeline_html = _render_timeline_section(ev, test_idx)
+    timeline_html = _render_timeline_section(ev, test_idx, assets_dir=assets_dir)
     extractions_html = _render_extractions_section(ev)
     network_html = _render_network_section(ev)
     contracts_html = _render_contracts_section(ev)
     perf_html = _render_performance_section(ev)
     a11y_sec_html = _render_a11y_security_section(ev)
-    visual_html = _render_visual_diff_section(ev)
+    visual_html = _render_visual_diff_section(ev, test_idx=test_idx, assets_dir=assets_dir)
     llm_cost_html = _render_llm_cost_section(ev)
 
     contracts_count = len(_collect_contracts(ev)) + len(ev.cdc_contracts)

@@ -70,7 +70,7 @@ def _contract_level(severity: str) -> str:
 def render_sarif_report(
     evidences: Sequence[TestEvidence] | TestEvidence,
     *,
-    tool_version: str = "1.0.0",
+    tool_version: str = "1.0.1",
 ) -> dict[str, Any]:
     """Render A11y, Security, and Contract findings as a SARIF 2.1.0 dict.
 
@@ -244,7 +244,7 @@ def generate_sarif_report(
     evidences: Sequence[TestEvidence] | TestEvidence,
     output_path: str | Path,
     *,
-    tool_version: str = "1.0.0",
+    tool_version: str = "1.0.1",
 ) -> Path:
     """Render and write a SARIF 2.1.0 JSON report to `output_path`."""
     out = Path(output_path)
@@ -257,7 +257,7 @@ def generate_sarif_report(
 class SARIFSink(EvidenceSink):
     """`EvidenceSink` implementation writing SARIF 2.1.0 reports."""
 
-    def __init__(self, *, tool_version: str = "1.0.0") -> None:
+    def __init__(self, *, tool_version: str = "1.0.1") -> None:
         self.tool_version = tool_version
 
     def write(

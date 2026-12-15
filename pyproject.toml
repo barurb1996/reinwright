@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "reinwright"
-version = "1.0.0"
+version = "1.0.1"
 description = "Zero-Trust AI Testing Platform for Python: AI Drives & Probes, Human Judges."
 readme = "README.md"
 license = { text = "MIT" }

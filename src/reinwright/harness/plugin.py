@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import contextlib
 import os
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
@@ -112,10 +112,26 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Replay cache mode for ai.achieve(): off, record, replay, heal (env: REINWRIGHT_CACHE).",
     )
     group.addoption(
+        "--reinwright-cache-dir",
+        action="store",
+        default=None,
+        help="Directory for AI replay cache files (env: REINWRIGHT_CACHE_DIR, default: .reinwright-cache).",
+    )
+    group.addoption(
         "--reinwright-update-baselines",
         action="store_true",
         default=False,
         help="Update visual regression baseline screenshots instead of failing on diff/missing.",
+    )
+    group.addoption(
+        "--reinwright-screenshots",
+        action="store",
+        default=None,
+        choices=["all", "on-failure", "external", "off"],
+        help=(
+            "Screenshot retention mode: all, on-failure, external, off "
+            "(env: REINWRIGHT_SCREENSHOTS, default: all)."
+        ),
     )
     group.addoption(
         "--reinwright-no-screenshots",
@@ -181,6 +197,16 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addini(
         "reinwright_cache",
         "Default replay cache mode (off, record, replay, heal).",
+        default="",
+    )
+    parser.addini(
+        "reinwright_cache_dir",
+        "Default directory for AI replay cache files.",
+        default="",
+    )
+    parser.addini(
+        "reinwright_screenshots",
+        "Default screenshot retention mode (all, on-failure, external, off).",
         default="",
     )
     parser.addini(
@@ -289,6 +315,36 @@ def _resolve_cache_mode(config: pytest.Config) -> CacheMode:
     return CacheMode(str(raw).strip().lower())
 
 
+def _resolve_cache_dir(config: pytest.Config) -> str:
+    raw = (
+        config.getoption("--reinwright-cache-dir")
+        or os.environ.get("REINWRIGHT_CACHE_DIR")
+        or _get_ini_str(config, "reinwright_cache_dir")
+        or ".reinwright-cache"
+    )
+    return str(raw).strip() or ".reinwright-cache"
+
+
+def _resolve_screenshot_mode(
+    config: pytest.Config,
+) -> Literal["all", "on-failure", "external", "off"]:
+    if config.getoption("--reinwright-no-screenshots"):
+        return "off"
+    raw = (
+        config.getoption("--reinwright-screenshots")
+        or os.environ.get("REINWRIGHT_SCREENSHOTS")
+        or _get_ini_str(config, "reinwright_screenshots")
+        or "all"
+    )
+    normalized = str(raw).strip().lower()
+    if normalized not in ("all", "on-failure", "external", "off"):
+        raise ValueError(
+            f"Invalid Reinwright screenshot mode {raw!r}; "
+            "expected one of: all, on-failure, external, off."
+        )
+    return normalized  # type: ignore[return-value]
+
+
 def _resolve_report_dir(config: pytest.Config) -> Path:
     raw = (
         config.getoption("--reinwright-report-dir")
@@ -353,6 +409,39 @@ def _extract_failure_message(rep: pytest.TestReport) -> str:
     return "Test failed."
 
 
+def _extract_skip_reason(rep: pytest.TestReport | None) -> str | None:
+    if rep is None:
+        return None
+    longrepr = getattr(rep, "longrepr", None)
+    if isinstance(longrepr, tuple) and len(longrepr) >= 3:
+        reason = str(longrepr[2]).strip()
+        if reason.startswith("Skipped:"):
+            reason = reason[len("Skipped:") :].strip()
+        return reason or None
+    if isinstance(longrepr, str) and longrepr.strip():
+        return longrepr.strip()
+    text = getattr(rep, "longreprtext", "")
+    if isinstance(text, str) and text.strip():
+        return text.strip().splitlines()[-1].strip()
+    return None
+
+
+def _strip_step_screenshots(evidence: TestEvidence) -> TestEvidence:
+    if not evidence.steps:
+        return evidence
+    stripped_steps = [
+        step.model_copy(
+            update={
+                "screenshot_b64": None,
+                "annotated_screenshot_b64": None,
+                "outcome": step.outcome.model_copy(update={"screenshot_b64": None}),
+            }
+        )
+        for step in evidence.steps
+    ]
+    return evidence.model_copy(update={"steps": stripped_steps})
+
+
 @pytest.fixture
 def reinwright_provider_config(request: pytest.FixtureRequest) -> ProviderConfig:
     """Resolve :class:`ProviderConfig` from CLI flags, env vars, and pytest ini."""
@@ -369,11 +458,17 @@ def reinwright_provider_config(request: pytest.FixtureRequest) -> ProviderConfig
 def reinwright_agent_config(request: pytest.FixtureRequest) -> AgentConfig:
     """Resolve :class:`AgentConfig` guardrails from CLI flags and pytest ini."""
     cfg = request.config
+    screenshot_mode = _resolve_screenshot_mode(cfg)
+    include_screenshots = screenshot_mode != "off" and not bool(
+        cfg.getoption("--reinwright-no-screenshots")
+    )
     return AgentConfig(
         max_steps=_resolve_max_steps(cfg),
         timeout_s=_resolve_timeout(cfg),
         cache_mode=_resolve_cache_mode(cfg),
-        include_screenshots=not bool(cfg.getoption("--reinwright-no-screenshots")),
+        cache_dir=_resolve_cache_dir(cfg),
+        include_screenshots=include_screenshots,
+        screenshot_mode=screenshot_mode,
     )
 
 
@@ -498,12 +593,14 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
 
     status: TestStatus | None = None
     error_message: str | None = None
+    skip_reason: str | None = None
     if setup_failed:
         status = TestStatus.ERROR
         if rep_setup is not None:
             error_message = _extract_failure_message(rep_setup)
     elif setup_skipped or call_skipped:
         status = TestStatus.SKIPPED
+        skip_reason = _extract_skip_reason(rep_setup if setup_skipped else rep_call)
     elif call_failed:
         status = TestStatus.FAILED
         if call_error is not None:
@@ -514,15 +611,36 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
         status = TestStatus.FAILED
         error_message = str(teardown_error)
 
+    metadata: dict[str, Any] = {
+        "nodeid": request.node.nodeid,
+        "provider": _resolve_provider_name(request.config).value,
+        "browser": _resolve_browser(request.config),
+    }
+    if skip_reason:
+        metadata["skip_reason"] = skip_reason
+    if active_harness._driver is not None:
+        active_driver = active_harness._driver
+        page = getattr(active_driver, "page", None) or getattr(active_driver, "_page", None)
+        vp = getattr(page, "viewport_size", None) if page is not None else None
+        if isinstance(vp, Mapping) and vp.get("width") and vp.get("height"):
+            metadata["viewport_width"] = int(vp["width"])
+            metadata["viewport_height"] = int(vp["height"])
+        elif active_harness.steps:
+            metadata["viewport_width"] = 1280
+            metadata["viewport_height"] = 720
+
     evidence = active_harness.build_evidence(
         status=status,
         error_message=error_message,
-        metadata={
-            "nodeid": request.node.nodeid,
-            "provider": _resolve_provider_name(request.config).value,
-            "browser": _resolve_browser(request.config),
-        },
+        metadata=metadata,
     )
+    screenshot_mode = _resolve_screenshot_mode(request.config)
+    if (
+        screenshot_mode == "on-failure"
+        and evidence.status == TestStatus.PASSED
+        and (evidence.verification is None or evidence.verification.passed)
+    ):
+        evidence = _strip_step_screenshots(evidence)
     evidences: list[TestEvidence] = getattr(request.config, _EVIDENCES_KEY, [])
     evidences.append(evidence)
     setattr(request.config, _EVIDENCES_KEY, evidences)
@@ -637,7 +755,15 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     from reinwright.reporter.summary import save_evidence
 
     evidence_path = save_evidence(merged_evidences, report_dir / "evidence.json")
-    html_path = generate_html_report(merged_evidences, report_dir / "report.html")
+    screenshot_mode = _resolve_screenshot_mode(session.config)
+    if screenshot_mode == "external":
+        html_path = generate_html_report(
+            merged_evidences,
+            report_dir / "report.html",
+            external_assets=True,
+        )
+    else:
+        html_path = generate_html_report(merged_evidences, report_dir / "report.html")
 
     junit_path: Path | None = None
     junit_target = _resolve_junit_path(session.config)
@@ -695,8 +821,12 @@ def pytest_terminal_summary(
         summary_text = format_terminal_summary(evidences)
     except Exception:  # noqa: BLE001
         passed = sum(1 for item in evidences if item.status == TestStatus.PASSED)
-        failed = len(evidences) - passed
-        summary_text = f"Tests recorded: {len(evidences)} ({passed} passed, {failed} failed)"
+        skipped = sum(1 for item in evidences if item.status == TestStatus.SKIPPED)
+        failed = len(evidences) - passed - skipped
+        summary_text = (
+            f"Tests recorded: {len(evidences)} "
+            f"({passed} passed, {failed} failed, {skipped} skipped)"
+        )
 
     for line in summary_text.splitlines():
         terminalreporter.write_line(line)

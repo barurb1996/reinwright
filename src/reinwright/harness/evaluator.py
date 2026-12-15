@@ -138,6 +138,20 @@ def _is_ignored(text: str, ignore_patterns: Sequence[str]) -> bool:
     return any(matches_pattern(text, pat) for pat in ignore_patterns)
 
 
+def _is_ignored_failed_request(rec: NetworkRecord, invariants: InvariantConfig) -> bool:
+    failure_text = rec.failure_text or ""
+    if (
+        invariants.ignore_aborted_requests
+        and rec.source != "mock"
+        and "err_aborted" in failure_text.lower()
+    ):
+        return True
+    return bool(
+        invariants.ignore_failure_patterns
+        and _is_ignored(failure_text, invariants.ignore_failure_patterns)
+    )
+
+
 def _is_graphql_record(rec: NetworkRecord) -> bool:
     if rec.graphql_operation is not None:
         return True
@@ -398,7 +412,11 @@ class ZeroTrustEvaluator:
 
         # 5. Failed network requests (transport/DNS/aborted)
         if invariants.max_failed_requests is not None:
-            failed_requests = [rec for rec in checked_network if rec.failed]
+            failed_requests = [
+                rec
+                for rec in checked_network
+                if rec.failed and not _is_ignored_failed_request(rec, invariants)
+            ]
             if len(failed_requests) > invariants.max_failed_requests:
                 summary = ", ".join(
                     f"{rec.method} {_maybe_redact(rec.url, redact=redact_secrets)} "

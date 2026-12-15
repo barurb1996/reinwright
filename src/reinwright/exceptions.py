@@ -103,10 +103,12 @@ class ProviderError(ReinwrightError):
         *,
         provider: str | None = None,
         status_code: int | None = None,
+        retryable: bool = False,
     ) -> None:
         super().__init__(message)
         self.provider = provider
         self.status_code = status_code
+        self.retryable = retryable
 
 
 class ContractViolationError(ZeroTrustViolationError):

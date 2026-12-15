@@ -29,6 +29,7 @@ REPORT_JS: str = """
         activeFilter === "all" ||
         (activeFilter === "passed" && status === "passed") ||
         (activeFilter === "failed" && status === "failed") ||
+        (activeFilter === "skipped" && status === "skipped") ||
         (activeFilter === "zt" && isZt);
       var queryOk = !q || name.indexOf(q) !== -1;
       card.style.display = statusOk && queryOk ? "" : "none";

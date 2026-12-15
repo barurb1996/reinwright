@@ -30,6 +30,9 @@ from reinwright.reporter.sections import (
     _content_type_from_headers as _content_type_from_headers,
 )
 from reinwright.reporter.sections import (
+    _detect_image_mime as _detect_image_mime,
+)
+from reinwright.reporter.sections import (
     _esc as _esc,
 )
 from reinwright.reporter.sections import (
@@ -37,6 +40,9 @@ from reinwright.reporter.sections import (
 )
 from reinwright.reporter.sections import (
     _format_json_pretty as _format_json_pretty,
+)
+from reinwright.reporter.sections import (
+    _image_dimensions as _image_dimensions,
 )
 from reinwright.reporter.sections import (
     _is_sensitive_input as _is_sensitive_input,
@@ -82,16 +88,24 @@ def render_html_report(
     evidences: Sequence[TestEvidence] | TestEvidence,
     *,
     title: str = "Reinwright Evidence Report",
+    assets_dir: str | Path | None = None,
 ) -> str:
-    """Render a 100% self-contained single-file HTML5 Evidence Report."""
+    """Render a 100% self-contained single-file HTML5 Evidence Report (or asset-backed report)."""
     items = _normalize_evidences(evidences)
+    assets_path = Path(assets_dir) if assets_dir is not None else None
+    if assets_path is not None:
+        assets_path.mkdir(parents=True, exist_ok=True)
     total = len(items)
     passed = sum(
         1 for ev in items if ev.status == TestStatus.PASSED and not _is_zero_trust_violation(ev)
     )
+    skipped = sum(
+        1 for ev in items if ev.status == TestStatus.SKIPPED and not _is_zero_trust_violation(ev)
+    )
     zt_violations = sum(1 for ev in items if _is_zero_trust_violation(ev))
-    failed_or_error = total - passed
-    pass_rate = (passed / total * 100.0) if total else 0.0
+    failed_or_error = total - passed - skipped
+    executed = total - skipped
+    pass_rate = (passed / executed * 100.0) if executed > 0 else 0.0
     total_steps = sum(len(ev.steps) for ev in items)
     total_network = sum(len(ev.network) for ev in items)
     total_duration_ms = sum(ev.duration_ms for ev in items)
@@ -107,9 +121,22 @@ def render_html_report(
     generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     cards_html = (
-        "".join(_render_test_card(ev, idx, total) for idx, ev in enumerate(items, start=1))
+        "".join(
+            _render_test_card(ev, idx, total, assets_dir=assets_path)
+            for idx, ev in enumerate(items, start=1)
+        )
         if items
         else '<div class="kpi-card"><p class="empty-state">No test evidence records provided.</p></div>'
+    )
+    skipped_kpi_html = (
+        f'      <div class="kpi-card kpi-skip"><div class="kpi-label">Skipped</div><div class="kpi-value">{skipped}</div></div>\n'
+        if skipped > 0
+        else ""
+    )
+    skipped_filter_html = (
+        f'        <button type="button" class="filter-btn" data-filter="skipped">Skipped ({skipped})</button>\n'
+        if skipped > 0
+        else ""
     )
 
     return (
@@ -144,6 +171,7 @@ def render_html_report(
         f'      <div class="kpi-card"><div class="kpi-label">Total Tests</div><div class="kpi-value">{total}</div></div>\n'
         f'      <div class="kpi-card kpi-pass"><div class="kpi-label">Passed</div><div class="kpi-value">{passed}</div></div>\n'
         f'      <div class="kpi-card kpi-fail"><div class="kpi-label">Failed / Error</div><div class="kpi-value">{failed_or_error}</div></div>\n'
+        f"{skipped_kpi_html}"
         f'      <div class="kpi-card kpi-zt"><div class="kpi-label">Zero-Trust Violations</div><div class="kpi-value">{zt_violations}</div></div>\n'
         f'      <div class="kpi-card"><div class="kpi-label">Pass Rate</div><div class="kpi-value">{pass_rate:.0f}%</div></div>\n'
         f'      <div class="kpi-card"><div class="kpi-label">AI Steps / Net Reqs</div><div class="kpi-value">{total_steps} / {total_network}</div></div>\n'
@@ -153,6 +181,7 @@ def render_html_report(
         f'        <button type="button" class="filter-btn active" data-filter="all">All ({total})</button>\n'
         f'        <button type="button" class="filter-btn" data-filter="passed">Passed ({passed})</button>\n'
         f'        <button type="button" class="filter-btn" data-filter="failed">Failed ({failed_or_error})</button>\n'
+        f"{skipped_filter_html}"
         f'        <button type="button" class="filter-btn" data-filter="zt">Zero-Trust Violations ({zt_violations})</button>\n'
         "      </div>\n"
         '      <input type="search" id="test-search" class="search-input" placeholder="Filter by test name..." aria-label="Filter by test name" />\n'
@@ -180,11 +209,15 @@ def generate_html_report(
     output_path: str | Path,
     *,
     title: str = "Reinwright Evidence Report",
+    external_assets: bool = False,
 ) -> Path:
     """Render and write a standalone HTML5 Evidence Report to `output_path`."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    html_doc = render_html_report(evidences, title=title)
+    assets_dir = out.parent / "assets" if external_assets else None
+    if assets_dir is not None:
+        assets_dir.mkdir(parents=True, exist_ok=True)
+    html_doc = render_html_report(evidences, title=title, assets_dir=assets_dir)
     out.write_text(html_doc, encoding="utf-8")
     return out.resolve()
 
@@ -192,15 +225,26 @@ def generate_html_report(
 class HTMLReportSink(EvidenceSink):
     """`EvidenceSink` implementation that writes a self-contained HTML Evidence Report."""
 
-    def __init__(self, *, title: str = "Reinwright Evidence Report") -> None:
+    def __init__(
+        self,
+        *,
+        title: str = "Reinwright Evidence Report",
+        external_assets: bool = False,
+    ) -> None:
         self.title = title
+        self.external_assets = external_assets
 
     def write(
         self,
         evidences: Sequence[TestEvidence] | TestEvidence,
         output_path: str | Path,
     ) -> Path:
-        return generate_html_report(evidences, output_path, title=self.title)
+        return generate_html_report(
+            evidences,
+            output_path,
+            title=self.title,
+            external_assets=self.external_assets,
+        )
 
 
 __all__ = [

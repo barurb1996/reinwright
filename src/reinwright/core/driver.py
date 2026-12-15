@@ -14,7 +14,7 @@ import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from reinwright.core.grounding import draw_action_marker, extract_page_snapshot
@@ -248,6 +248,7 @@ class PlaywrightDriver:
         annotate_som: bool = True,
         max_elements: int = 120,
         include_screenshots: bool = True,
+        capture_action_screenshots: bool = True,
         action_timeout_ms: int = 10_000,
         pierce_shadow_dom: bool = True,
         pierce_iframes: bool = True,
@@ -260,6 +261,7 @@ class PlaywrightDriver:
         self._annotate_som = annotate_som
         self._max_elements = max_elements
         self._include_screenshots = include_screenshots
+        self._capture_action_screenshots = capture_action_screenshots
         self._action_timeout_ms = action_timeout_ms
         self._pierce_shadow_dom = pierce_shadow_dom
         self._pierce_iframes = pierce_iframes
@@ -294,6 +296,7 @@ class PlaywrightDriver:
         annotate_som: bool = True,
         max_elements: int = 120,
         include_screenshots: bool = True,
+        capture_action_screenshots: bool = True,
         pierce_shadow_dom: bool = True,
         pierce_iframes: bool = True,
     ) -> PlaywrightDriver:
@@ -316,6 +319,7 @@ class PlaywrightDriver:
             annotate_som=annotate_som,
             max_elements=max_elements,
             include_screenshots=include_screenshots,
+            capture_action_screenshots=capture_action_screenshots,
             action_timeout_ms=timeout_ms,
             pierce_shadow_dom=pierce_shadow_dom,
             pierce_iframes=pierce_iframes,
@@ -329,9 +333,14 @@ class PlaywrightDriver:
         """Underlying Playwright Page object."""
         return self._page
 
-    def goto(self, url: str) -> None:
+    def goto(
+        self,
+        url: str,
+        *,
+        wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] = "load",
+    ) -> None:
         """Navigate the active page to `url`."""
-        self._page.goto(url, wait_until="domcontentloaded", timeout=self._action_timeout_ms)
+        self._page.goto(url, wait_until=wait_until, timeout=self._action_timeout_ms)
 
     def snapshot(self) -> PageSnapshot:
         """Capture current URL, title, Set-of-Mark elements, text, and screenshots."""
@@ -378,7 +387,7 @@ class PlaywrightDriver:
         target_y: float | None,
     ) -> str | None:
         """Capture post-action screenshot and annotate with action marker if coordinates exist."""
-        if not self._include_screenshots:
+        if not self._include_screenshots or not self._capture_action_screenshots:
             return None
         try:
             raw_png = self._page.screenshot(type="png")

@@ -200,12 +200,12 @@ def test_zero_trust_no_oracle_methods_in_core_or_api() -> None:
 
 
 def test_zero_bloat_pyproject_dependencies_and_version() -> None:
-    """`pyproject.toml` must stay v1.0.0 with strictly 4 core dependencies."""
+    """`pyproject.toml` and `reinwright.__version__` must stay in sync with strictly 4 core dependencies."""
     data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
     project = data["project"]
 
-    assert project["version"] == "1.0.0"
-    assert reinwright.__version__ == "1.0.0"
+    assert project["version"] == "1.0.1"
+    assert reinwright.__version__ == project["version"]
 
     raw_deps: list[str] = project["dependencies"]
     normalized_deps = {_normalize_pkg_name(dep) for dep in raw_deps}

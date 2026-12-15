@@ -10,11 +10,15 @@ import httpx
 
 from reinwright.core.providers.base import (
     ACTION_SYSTEM_PROMPT,
+    BATCH_ACTION_SYSTEM_PROMPT,
     EXTRACT_SYSTEM_PROMPT,
     BaseHTTPProvider,
     build_action_user_prompt,
+    build_batch_action_user_prompt,
     build_extract_user_prompt,
+    detect_image_media_type,
     parse_agent_action,
+    parse_agent_actions,
     parse_json_payload,
     select_action_screenshot_b64,
     select_extract_screenshot_b64,
@@ -65,7 +69,7 @@ class GeminiProvider(BaseHTTPProvider):
             parts.append(
                 {
                     "inlineData": {
-                        "mimeType": "image/png",
+                        "mimeType": detect_image_media_type(screenshot_b64),
                         "data": screenshot_b64,
                     }
                 }
@@ -148,6 +152,34 @@ class GeminiProvider(BaseHTTPProvider):
             screenshot_b64=select_action_screenshot_b64(snapshot),
         )
         return parse_agent_action(raw_text, provider=self.provider_name, secret=self._api_key)
+
+    def decide_actions(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+        max_actions: int = 4,
+    ) -> list[AgentAction]:
+        user_prompt = build_batch_action_user_prompt(
+            goal=goal,
+            snapshot=snapshot,
+            history=history,
+            context=context,
+            max_actions=max_actions,
+        )
+        raw_text = self._generate_json(
+            system_prompt=BATCH_ACTION_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            screenshot_b64=select_action_screenshot_b64(snapshot),
+        )
+        return parse_agent_actions(
+            raw_text,
+            provider=self.provider_name,
+            secret=self._api_key,
+            max_actions=max_actions,
+        )
 
     def extract(
         self,

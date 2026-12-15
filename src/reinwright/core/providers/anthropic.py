@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 from collections.abc import Sequence
 from typing import Any
@@ -10,21 +11,89 @@ import httpx
 
 from reinwright.core.providers.base import (
     ACTION_SYSTEM_PROMPT,
+    BATCH_ACTION_SYSTEM_PROMPT,
     EXTRACT_SYSTEM_PROMPT,
     BaseHTTPProvider,
     build_action_user_prompt,
+    build_batch_action_user_prompt,
     build_extract_user_prompt,
+    detect_image_media_type,
     parse_agent_action,
+    parse_agent_actions,
     parse_json_payload,
     select_action_screenshot_b64,
     select_extract_screenshot_b64,
 )
 from reinwright.exceptions import ProviderError
-from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepRecord
+from reinwright.types import ActionType, AgentAction, PageSnapshot, ProviderConfig, StepRecord
 
 DEFAULT_ANTHROPIC_MODEL = "claude-3-5-sonnet-latest"
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 ANTHROPIC_API_VERSION = "2023-06-01"
+
+
+def _build_action_tool_schema() -> dict[str, Any]:
+    """Build an Anthropic-compatible tool input schema for `AgentAction` without `$defs`."""
+    schema = copy.deepcopy(AgentAction.model_json_schema())
+    schema.pop("$defs", None)
+    properties = dict(schema.get("properties", {}))
+    properties["action"] = {
+        "type": "string",
+        "enum": [action.value for action in ActionType],
+        "description": "Primitive browser action to execute.",
+    }
+    field_descriptions = {
+        "mark_id": "Set-of-Mark integer ID from the grounded element list.",
+        "text": "Text to fill/type, or option label/value for select.",
+        "direction": "Scroll direction: 'down', 'up', 'left', or 'right'.",
+        "amount": "Scroll distance in CSS pixels (typically 400 to 600, e.g. 500; NOT line/wheel-tick count).",
+        "reason": "Brief 1-sentence explanation of why this action was chosen.",
+    }
+    for field_name, desc in field_descriptions.items():
+        if isinstance(properties.get(field_name), dict):
+            prop = dict(properties[field_name])
+            prop["description"] = desc
+            properties[field_name] = prop
+    schema["properties"] = properties
+    schema["type"] = "object"
+    schema["additionalProperties"] = False
+    return schema
+
+
+_ACTION_TOOL_SCHEMA = _build_action_tool_schema()
+_BATCH_ACTION_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "actions": {
+            "type": "array",
+            "items": _ACTION_TOOL_SCHEMA,
+            "minItems": 1,
+        }
+    },
+    "required": ["actions"],
+    "additionalProperties": False,
+}
+
+
+def _normalize_tool_schema(json_schema: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Ensure `input_schema` has root `type: 'object'`, wrapping non-object schemas."""
+    if json_schema.get("type") == "object":
+        return copy.deepcopy(json_schema), False
+
+    inner = copy.deepcopy(json_schema)
+    defs = inner.pop("$defs", None)
+    legacy_defs = inner.pop("definitions", None)
+    wrapper: dict[str, Any] = {
+        "type": "object",
+        "properties": {"value": inner},
+        "required": ["value"],
+        "additionalProperties": False,
+    }
+    if defs is not None:
+        wrapper["$defs"] = defs
+    if legacy_defs is not None:
+        wrapper["definitions"] = legacy_defs
+    return wrapper, True
 
 
 class AnthropicProvider(BaseHTTPProvider):
@@ -60,6 +129,8 @@ class AnthropicProvider(BaseHTTPProvider):
         system_prompt: str,
         user_prompt: str,
         screenshot_b64: str | None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: dict[str, Any] | None = None,
     ) -> Any:
         content_blocks: list[dict[str, Any]] = []
         if screenshot_b64:
@@ -68,7 +139,7 @@ class AnthropicProvider(BaseHTTPProvider):
                     "type": "image",
                     "source": {
                         "type": "base64",
-                        "media_type": "image/png",
+                        "media_type": detect_image_media_type(screenshot_b64),
                         "data": screenshot_b64,
                     },
                 }
@@ -82,6 +153,10 @@ class AnthropicProvider(BaseHTTPProvider):
             "system": system_prompt,
             "messages": [{"role": "user", "content": content_blocks}],
         }
+        if tools is not None:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
         headers = {
             "x-api-key": self._api_key,
             "anthropic-version": ANTHROPIC_API_VERSION,
@@ -145,8 +220,52 @@ class AnthropicProvider(BaseHTTPProvider):
             system_prompt=ACTION_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             screenshot_b64=select_action_screenshot_b64(snapshot),
+            tools=[
+                {
+                    "name": "reinwright_action",
+                    "description": "Propose the next single browser UI action toward the goal.",
+                    "input_schema": _ACTION_TOOL_SCHEMA,
+                }
+            ],
+            tool_choice={"type": "tool", "name": "reinwright_action"},
         )
         return parse_agent_action(raw, provider=self.provider_name, secret=self._api_key)
+
+    def decide_actions(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+        max_actions: int = 4,
+    ) -> list[AgentAction]:
+        user_prompt = build_batch_action_user_prompt(
+            goal=goal,
+            snapshot=snapshot,
+            history=history,
+            context=context,
+            max_actions=max_actions,
+        )
+        raw = self._messages_request(
+            system_prompt=BATCH_ACTION_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            screenshot_b64=select_action_screenshot_b64(snapshot),
+            tools=[
+                {
+                    "name": "reinwright_actions",
+                    "description": "Propose a sequence of same-page browser UI actions.",
+                    "input_schema": _BATCH_ACTION_TOOL_SCHEMA,
+                }
+            ],
+            tool_choice={"type": "tool", "name": "reinwright_actions"},
+        )
+        return parse_agent_actions(
+            raw,
+            provider=self.provider_name,
+            secret=self._api_key,
+            max_actions=max_actions,
+        )
 
     def extract(
         self,
@@ -161,6 +280,7 @@ class AnthropicProvider(BaseHTTPProvider):
             json_schema=json_schema,
             snapshot=snapshot,
         )
+        tool_schema, wrapped = _normalize_tool_schema(json_schema)
         raw = self._messages_request(
             system_prompt=EXTRACT_SYSTEM_PROMPT,
             user_prompt=user_prompt,
@@ -168,7 +288,20 @@ class AnthropicProvider(BaseHTTPProvider):
                 snapshot,
                 include_screenshot=include_screenshot,
             ),
+            tools=[
+                {
+                    "name": "reinwright_extract",
+                    "description": "Return structured data extracted from the current page.",
+                    "input_schema": tool_schema,
+                }
+            ],
+            tool_choice={"type": "tool", "name": "reinwright_extract"},
         )
-        if isinstance(raw, str):
-            return parse_json_payload(raw, provider=self.provider_name, secret=self._api_key)
-        return raw
+        parsed = (
+            parse_json_payload(raw, provider=self.provider_name, secret=self._api_key)
+            if isinstance(raw, str)
+            else raw
+        )
+        if wrapped and isinstance(parsed, dict) and "value" in parsed:
+            return parsed["value"]
+        return parsed

@@ -6,6 +6,7 @@ so the live page DOM is never mutated and click targets remain unobstructed.
 
 from __future__ import annotations
 
+import base64
 import io
 from collections.abc import Sequence
 from typing import Any
@@ -129,6 +130,58 @@ _DOM_EXTRACT_JS = """(arg) => {
     return '';
   };
 
+  const getContainerContext = (el, ownText) => {
+    const ownNorm = (ownText || '').replace(/\\s+/g, ' ').trim();
+    let cur = el.parentElement;
+    let depth = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && depth < 6) {
+      const ctag = cur.tagName.toLowerCase();
+      const role = (cur.getAttribute('role') || '').toLowerCase();
+      const cls = typeof cur.className === 'string' ? cur.className.toLowerCase() : '';
+      const dt = (
+        cur.getAttribute('data-testid') ||
+        cur.getAttribute('data-test') ||
+        cur.getAttribute('data-ui-v2') ||
+        ''
+      ).toLowerCase();
+      const isContainer = (
+        ctag === 'article' ||
+        ctag === 'li' ||
+        ctag === 'tr' ||
+        role === 'listitem' ||
+        role === 'row' ||
+        role === 'article' ||
+        /card|item|row|product|tile|entry/.test(cls) ||
+        /card|item|row|product|tile|entry/.test(dt)
+      );
+      if (isContainer) {
+        const titleSelectors = [
+          'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+          '[class*="title"]', '[class*="name"]', '[class*="heading"]',
+          '[data-testid*="title"]', '[data-testid*="name"]',
+          '[data-test*="name"]', '[data-ui-v2*="name"]'
+        ].join(', ');
+        const titleEl = cur.querySelector(titleSelectors);
+        if (titleEl && titleEl !== el && !el.contains(titleEl)) {
+          const ctx = (titleEl.innerText || titleEl.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (ctx && ctx !== ownNorm) {
+            return ctx.slice(0, 60);
+          }
+        }
+        const fallbackEl = cur.querySelector('a[href], strong, b, td:first-child, th');
+        if (fallbackEl && fallbackEl !== el && !el.contains(fallbackEl)) {
+          const ctx = (fallbackEl.innerText || fallbackEl.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (ctx && ctx !== ownNorm) {
+            return ctx.slice(0, 60);
+          }
+        }
+      }
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return '';
+  };
+
   const seen = new Set();
   const candidates = [];
   const collectFromRoot = (root, inShadow) => {
@@ -172,6 +225,13 @@ _DOM_EXTRACT_JS = """(arg) => {
     if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) {
       continue;
     }
+    const visLeft = Math.max(0, rect.left);
+    const visTop = Math.max(0, rect.top);
+    const visRight = Math.min(vw, rect.right);
+    const visBottom = Math.min(vh, rect.bottom);
+    const visW = visRight - visLeft;
+    const visH = visBottom - visTop;
+    if (visW < 2 || visH < 2) continue;
 
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute('role') || '';
@@ -186,11 +246,23 @@ _DOM_EXTRACT_JS = """(arg) => {
     const nameAttr = (el.getAttribute('name') || '').trim();
 
     let value = '';
+    let options = [];
     if (tag === 'input' || tag === 'textarea') {
       value = inputType.toLowerCase() === 'password' ? '' : String(el.value || '').slice(0, 120);
     } else if (tag === 'select') {
       const selected = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
       value = selected ? String(selected.text || selected.value || '').slice(0, 120) : '';
+      if (el.options) {
+        const optLimit = Math.min(el.options.length, 50);
+        for (let oi = 0; oi < optLimit; oi += 1) {
+          const opt = el.options[oi];
+          options.push({
+            value: String(opt.value || '').slice(0, 120),
+            text: String(opt.text || '').replace(/\\s+/g, ' ').trim().slice(0, 120),
+            selected: Boolean(opt.selected),
+          });
+        }
+      }
     }
 
     const accessibleName = (
@@ -204,6 +276,7 @@ _DOM_EXTRACT_JS = """(arg) => {
     ).slice(0, 120);
 
     const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+    const context = getContainerContext(el, rawText || accessibleName);
 
     elements.push({
       tag,
@@ -215,12 +288,14 @@ _DOM_EXTRACT_JS = """(arg) => {
       input_type: inputType,
       href,
       value,
+      options,
+      context,
       selector: buildSelector(el),
       bbox: {
-        x: Math.max(0, rect.left),
-        y: Math.max(0, rect.top),
-        width: rect.width,
-        height: rect.height,
+        x: visLeft,
+        y: visTop,
+        width: visW,
+        height: visH,
       },
       disabled,
       visible: true,
@@ -397,6 +472,46 @@ def draw_action_marker(
     return out.getvalue()
 
 
+def encode_compressed_screenshot(
+    raw_png: bytes,
+    *,
+    fmt: str = "jpeg",
+    quality: int = 72,
+    max_width: int | None = 960,
+) -> str:
+    """Resize (optionally) and compress raw screenshot bytes to a base64 ASCII string."""
+    normalized_fmt = fmt.strip().lower()
+    if normalized_fmt == "jpg":
+        normalized_fmt = "jpeg"
+
+    with Image.open(io.BytesIO(raw_png)) as img:
+        working: Image.Image = img
+        if max_width is not None and max_width > 0 and working.width > max_width:
+            ratio = max_width / float(working.width)
+            new_height = max(1, int(round(working.height * ratio)))
+            working = working.resize((max_width, new_height), Image.Resampling.LANCZOS)
+
+        out = io.BytesIO()
+        if normalized_fmt == "jpeg":
+            if working.mode in ("RGBA", "LA", "P"):
+                rgba = working.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgb = bg
+            elif working.mode != "RGB":
+                rgb = working.convert("RGB")
+            else:
+                rgb = working
+            rgb.save(out, format="JPEG", quality=quality, optimize=True)
+        elif normalized_fmt == "webp":
+            working.save(out, format="WEBP", quality=quality)
+        elif normalized_fmt == "png":
+            working.save(out, format="PNG", optimize=True)
+        else:
+            raise ValueError(f"Unsupported screenshot format: {fmt!r}")
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+
 def format_marks_for_prompt(marks: Sequence[ElementMark]) -> str:
     """Format grounded `ElementMark` objects into a compact prompt table for LLMs."""
     if not marks:
@@ -405,17 +520,43 @@ def format_marks_for_prompt(marks: Sequence[ElementMark]) -> str:
     lines: list[str] = []
     for mark in marks:
         parts: list[str] = [f"[{mark.mark_id}] <{mark.tag}>"]
-        if mark.role and mark.role != mark.tag:
+        if mark.tag == "a" and mark.href:
+            parts.append("[LINK]")
+        elif mark.tag == "button" or (
+            mark.tag == "input" and mark.input_type.lower() in ("submit", "button")
+        ):
+            parts.append("[CTA]")
+        if (
+            mark.role
+            and mark.role != mark.tag
+            and not (mark.tag == "a" and mark.href and mark.role == "button")
+        ):
             parts.append(f"role={mark.role}")
         if mark.input_type:
             parts.append(f"type={mark.input_type}")
         label = mark.name or mark.text
         if label:
             parts.append(f'label="{label}"')
+        if mark.context and mark.context.lower() not in label.lower():
+            parts.append(f'(in: "{mark.context}")')
         if mark.placeholder and mark.placeholder != label:
             parts.append(f'placeholder="{mark.placeholder}"')
         if mark.value:
             parts.append(f'value="{mark.value}"')
+        if mark.options:
+            opt_items: list[str] = []
+            for opt in mark.options[:50]:
+                opt_text = str(opt.get("text") or "").strip()
+                opt_val = str(opt.get("value") or "").strip()
+                is_sel = bool(opt.get("selected"))
+                if opt_text and opt_val and opt_val != opt_text:
+                    disp = f'"{opt_text}" (value="{opt_val}")'
+                else:
+                    disp = f'"{opt_text or opt_val}"'
+                if is_sel:
+                    disp += " (selected)"
+                opt_items.append(disp)
+            parts.append(f"options=[{', '.join(opt_items)}]")
         if mark.href:
             parts.append(f'href="{mark.href[:80]}"')
         if mark.disabled:
@@ -427,6 +568,24 @@ def format_marks_for_prompt(marks: Sequence[ElementMark]) -> str:
         parts.append(f"@({mark.bbox.center_x:.0f},{mark.bbox.center_y:.0f})")
         lines.append(" ".join(parts))
     return "\n".join(lines)
+
+
+def _normalize_mark_options(raw_options: Any) -> list[dict[str, str | bool]]:
+    """Sanitize raw JS `<select>` option entries into `ElementMark.options` dicts."""
+    if not isinstance(raw_options, Sequence) or isinstance(raw_options, (str, bytes)):
+        return []
+    out: list[dict[str, str | bool]] = []
+    for opt in raw_options[:50]:
+        if not isinstance(opt, dict):
+            continue
+        out.append(
+            {
+                "value": str(opt.get("value") or ""),
+                "text": str(opt.get("text") or ""),
+                "selected": bool(opt.get("selected", False)),
+            }
+        )
+    return out
 
 
 def _append_dom_elements(
@@ -471,6 +630,8 @@ def _append_dom_elements(
                     visible=bool(item.get("visible", True)),
                     frame_path=path_list,
                     in_shadow_dom=bool(item.get("in_shadow_dom", False)),
+                    options=_normalize_mark_options(item.get("options")),
+                    context=str(item.get("context") or "")[:60],
                 )
             )
         except Exception:
