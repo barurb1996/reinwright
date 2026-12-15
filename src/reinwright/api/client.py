@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from reinwright.api.assertions import APIResponse
+from reinwright.api.transports import SyncASGITransport, build_wsgi_transport
 from reinwright.types import AssertionResult, NetworkRecord
 
 SECRET_HEADER_NAMES: frozenset[str] = frozenset(
@@ -172,6 +173,66 @@ class ReinwrightAPIClient:
         if transport is not None:
             client_kwargs["transport"] = transport
         self._client = httpx.Client(**client_kwargs)
+
+    @classmethod
+    def from_asgi(
+        cls,
+        app: Any,
+        *,
+        base_url: str = "http://testserver",
+        raise_app_exceptions: bool = True,
+        root_path: str = "",
+        headers: dict[str, str] | None = None,
+        auth_headers: dict[str, str] | None = None,
+        timeout_s: float = 30.0,
+        on_record: Callable[[NetworkRecord], None] | None = None,
+        on_assertion: Callable[[AssertionResult], None] | None = None,
+    ) -> ReinwrightAPIClient:
+        """Create an in-process client bound directly to an ASGI 3.0 application."""
+        transport = SyncASGITransport(
+            app=app,
+            raise_app_exceptions=raise_app_exceptions,
+            root_path=root_path,
+        )
+        return cls(
+            base_url=base_url,
+            headers=headers,
+            auth_headers=auth_headers,
+            timeout_s=timeout_s,
+            transport=transport,
+            on_record=on_record,
+            on_assertion=on_assertion,
+        )
+
+    @classmethod
+    def from_wsgi(
+        cls,
+        app: Any,
+        *,
+        base_url: str = "http://testserver",
+        raise_app_exceptions: bool = True,
+        script_name: str = "",
+        headers: dict[str, str] | None = None,
+        auth_headers: dict[str, str] | None = None,
+        timeout_s: float = 30.0,
+        on_record: Callable[[NetworkRecord], None] | None = None,
+        on_assertion: Callable[[AssertionResult], None] | None = None,
+    ) -> ReinwrightAPIClient:
+        """Create an in-process client bound directly to a WSGI application."""
+        transport = build_wsgi_transport(
+            app=app,
+            raise_app_exceptions=raise_app_exceptions,
+            script_name=script_name,
+        )
+        return cls(
+            base_url=base_url,
+            headers=headers,
+            auth_headers=auth_headers,
+            timeout_s=timeout_s,
+            transport=transport,
+            on_record=on_record,
+            on_assertion=on_assertion,
+        )
 
     def __enter__(self) -> ReinwrightAPIClient:
         return self

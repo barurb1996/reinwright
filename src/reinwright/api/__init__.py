@@ -11,13 +11,24 @@ from reinwright.api.client import (
     redact_headers,
 )
 from reinwright.api.explorer import AIAPIExplorer
+from reinwright.api.security_probes import (
+    extract_id_by_path,
+    run_auth_matrix,
+    run_idempotency_probe,
+)
+from reinwright.api.transports import SyncASGITransport, build_wsgi_transport
 
 __all__ = [
     "AIAPIExplorer",
     "APIResponse",
     "ReinwrightAPIClient",
+    "SyncASGITransport",
     "api_key_auth",
     "basic_auth",
     "bearer_auth",
+    "build_wsgi_transport",
+    "extract_id_by_path",
     "redact_headers",
+    "run_auth_matrix",
+    "run_idempotency_probe",
 ]

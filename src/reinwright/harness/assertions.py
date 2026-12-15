@@ -16,11 +16,14 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from reinwright.api.security_probes import run_auth_matrix, run_idempotency_probe
 from reinwright.audits.a11y import run_a11y_audit
 from reinwright.audits.security import run_security_audit
 from reinwright.contracts.cdc import ContractRecorder
+from reinwright.contracts.fuzzer import run_openapi_fuzz
 from reinwright.contracts.openapi import OpenAPIValidator
 from reinwright.contracts.realtime import RealtimeContractMatcher, RealtimeContractRule
+from reinwright.contracts.snapshot import compare_traffic_against_snapshot
 from reinwright.core.chaos import ChaosProfile, NetworkChaosController
 from reinwright.core.chaos import simulate_network as _simulate_network
 from reinwright.core.visual import compare_screenshots
@@ -43,6 +46,7 @@ from reinwright.harness.evaluator import (
 from reinwright.harness.oracles import SQLOracle, WebhookCall, WebhookCaptureServer
 from reinwright.harness.oracles import expect_webhook as _expect_webhook
 from reinwright.harness.playwright_bridge import attach_playwright_page
+from reinwright.harness.upstream_mock import UpstreamChaosProfile, UpstreamMockServer
 from reinwright.perf.journey_bridge import records_to_load_targets
 from reinwright.perf.load_runner import LoadRunner
 from reinwright.perf.web_vitals import collect_web_vitals as _collect_web_vitals
@@ -51,10 +55,14 @@ from reinwright.types import (
     A11yImpact,
     A11yReport,
     AssertionResult,
+    AuthMatrixCase,
+    AuthMatrixReport,
     CDCContract,
     ContractViolation,
     ExtractionRecord,
+    FuzzReport,
     GoalResult,
+    IdempotencyReport,
     InvariantConfig,
     LoadTarget,
     LoadTestConfig,
@@ -63,6 +71,7 @@ from reinwright.types import (
     MockRouteConfig,
     NetworkExpectation,
     NetworkRecord,
+    SchemaDriftItem,
     SecurityReport,
     SLABudget,
     StepRecord,
@@ -140,6 +149,7 @@ class AssertionHarness:
         test_name: str = "unnamed_test",
         invariants: InvariantConfig | None = None,
         update_visual_baselines: bool = False,
+        update_contract_baselines: bool = False,
     ) -> None:
         self._driver: BrowserDriver | None = None
         self._attached_driver_ids: set[int] = set()
@@ -149,6 +159,7 @@ class AssertionHarness:
         self._invariants = (invariants or InvariantConfig()).model_copy(deep=True)
         self._invariants_customized = invariants is not None
         self._update_visual_baselines = update_visual_baselines
+        self._update_contract_baselines = update_contract_baselines
         self._ignore_http_urls: list[str] = []
         self._ignore_console_patterns: list[str] = []
 
@@ -175,6 +186,9 @@ class AssertionHarness:
         self._load_results: list[LoadTestResult] = []
         self._a11y_reports: list[A11yReport] = []
         self._security_reports: list[SecurityReport] = []
+        self._auth_matrix_reports: list[AuthMatrixReport] = []
+        self._fuzz_reports: list[FuzzReport] = []
+        self._idempotency_reports: list[IdempotencyReport] = []
 
         self._evaluator = ZeroTrustEvaluator()
         self._last_report: VerificationReport | None = None
@@ -593,6 +607,21 @@ class AssertionHarness:
         return list(self._security_reports)
 
     @property
+    def auth_matrix_reports(self) -> list[AuthMatrixReport]:
+        """Return all recorded OWASP API #1 BOLA/IDOR auth matrix reports."""
+        return list(self._auth_matrix_reports)
+
+    @property
+    def fuzz_reports(self) -> list[FuzzReport]:
+        """Return all recorded deterministic OpenAPI fuzzing reports."""
+        return list(self._fuzz_reports)
+
+    @property
+    def idempotency_reports(self) -> list[IdempotencyReport]:
+        """Return all recorded concurrent idempotency probe reports."""
+        return list(self._idempotency_reports)
+
+    @property
     def cdc_contracts(self) -> list[CDCContract]:
         """Return all recorded Consumer-Driven Contracts."""
         return list(self._cdc_contracts)
@@ -811,6 +840,8 @@ class AssertionHarness:
         max_rows: int | None = None,
         predicate: Callable[[list[dict[str, Any]]], bool] | None = None,
         name: str | None = None,
+        timeout_s: float = 0.0,
+        poll_interval_ms: int = 50,
     ) -> AssertionResult:
         """Execute a deterministic parameterized SQL backend oracle and record its verdict."""
         result = SQLOracle.expect_row(
@@ -822,8 +853,273 @@ class AssertionHarness:
             max_rows=max_rows,
             predicate=predicate,
             name=name,
+            timeout_s=timeout_s,
+            poll_interval_ms=poll_interval_ms,
         )
         return self.record_assertion_result(result)
+
+    def mock_upstream(
+        self,
+        *,
+        profile: UpstreamChaosProfile = "ok",
+        seed: int = 42,
+        failure_rate: float | None = None,
+        delay_ms: int = 250,
+        min_ms: int = 50,
+        max_ms: int = 200,
+        retry_after_s: int = 1,
+        status_code: int = 503,
+        host: str = "127.0.0.1",
+        port: int = 0,
+    ) -> UpstreamMockServer:
+        """Create a local stdlib :class:`UpstreamMockServer` with deterministic chaos profiles."""
+        return UpstreamMockServer(
+            profile=profile,
+            seed=seed,
+            failure_rate=failure_rate,
+            delay_ms=delay_ms,
+            min_ms=min_ms,
+            max_ms=max_ms,
+            retry_after_s=retry_after_s,
+            status_code=status_code,
+            host=host,
+            port=port,
+        )
+
+    def expect_auth_matrix(
+        self,
+        client: Any,
+        *,
+        roles: Mapping[str, Mapping[str, str]],
+        cases: Sequence[AuthMatrixCase],
+        name: str | None = None,
+    ) -> AuthMatrixReport:
+        """Run an OWASP API #1 BOLA/IDOR authorization matrix probe and record SARIF findings."""
+        report = run_auth_matrix(client, roles=roles, cases=cases)
+        self._auth_matrix_reports.append(report)
+
+        label = name or f"auth_matrix ({len(cases)} case(s), {len(roles)} role(s))"
+        if report.passed:
+            msg = f"Auth matrix passed ({report.passed_checks}/{report.total_checks} checks)."
+        else:
+            preview = "; ".join(v.message for v in report.violations[:3])
+            msg = (
+                f"Auth matrix detected {report.failed_checks}/{report.total_checks} "
+                f"BOLA/IDOR violation(s): {preview}"
+            )
+        self.record_assertion(
+            label,
+            passed=report.passed,
+            message=msg,
+            expected={"failed_checks": 0},
+            actual={
+                "total_checks": report.total_checks,
+                "failed_checks": report.failed_checks,
+            },
+            category="security",
+        )
+        if report.security_findings:
+            self._security_reports.append(
+                SecurityReport(
+                    url=getattr(client, "base_url", "") or "api",
+                    findings=list(report.security_findings),
+                    passed=False,
+                )
+            )
+        return report
+
+    def expect_idempotent(
+        self,
+        client: Any,
+        method: str,
+        path: str,
+        *,
+        concurrency: int = 5,
+        json_body: Any = None,
+        headers: Mapping[str, str] | None = None,
+        idempotency_key: str | None = None,
+        id_json_path: str | None = "id",
+        state_check: Callable[[], bool] | None = None,
+        allowed_statuses: set[int] | None = None,
+        name: str | None = None,
+    ) -> IdempotencyReport:
+        """Probe concurrent idempotency/race behavior and record the deterministic verdict."""
+        report = run_idempotency_probe(
+            client,
+            method,
+            path,
+            concurrency=concurrency,
+            json_body=json_body,
+            headers=headers,
+            idempotency_key=idempotency_key,
+            id_json_path=id_json_path,
+            state_check=state_check,
+            allowed_statuses=allowed_statuses,
+        )
+        self._idempotency_reports.append(report)
+        label = name or f"idempotency:{method.upper()} {path}"
+        self.record_assertion(
+            label,
+            passed=report.passed,
+            message=report.message,
+            expected={"concurrency": concurrency, "duplicate_ids_detected": False},
+            actual={
+                "statuses": report.statuses,
+                "unique_ids": report.unique_ids,
+                "duplicate_ids_detected": report.duplicate_ids_detected,
+                "state_check_passed": report.state_check_passed,
+            },
+            category="api",
+        )
+        return report
+
+    def fuzz_openapi(
+        self,
+        client: Any,
+        spec: dict[str, Any] | str | Path,
+        *,
+        seed: int = 42,
+        max_cases_per_endpoint: int = 12,
+        include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
+        fail_on_5xx: bool = True,
+        fail_on_secret_leak: bool = True,
+        headers: Mapping[str, str] | None = None,
+        name: str | None = None,
+    ) -> FuzzReport:
+        """Run deterministic ($0.00) OpenAPI fuzzing via *client* and record SARIF findings."""
+        extra_headers = dict(headers) if headers else {}
+
+        def _request_fn(
+            method: str,
+            path: str,
+            req_headers: dict[str, str],
+            json_body: Any,
+        ) -> NetworkRecord:
+            merged_headers = {**extra_headers, **req_headers}
+            try:
+                resp = client.request(
+                    method,
+                    path,
+                    headers=merged_headers or None,
+                    json=json_body,
+                )
+                return resp.record
+            except Exception as exc:  # noqa: BLE001
+                return NetworkRecord(
+                    method=method.upper(),
+                    url=f"{getattr(client, 'base_url', '')}{path}",
+                    status=None,
+                    failed=True,
+                    failure_text=f"{type(exc).__name__}: {exc}",
+                    source="api",
+                )
+
+        report = run_openapi_fuzz(
+            _request_fn,
+            spec,
+            seed=seed,
+            max_cases_per_endpoint=max_cases_per_endpoint,
+            include_methods=include_methods,
+            fail_on_5xx=fail_on_5xx,
+            fail_on_secret_leak=fail_on_secret_leak,
+        )
+        self._fuzz_reports.append(report)
+
+        label = name or f"openapi_fuzz (seed={seed}, {report.total_cases} case(s))"
+        if report.passed:
+            msg = (
+                f"OpenAPI fuzzing passed ({report.total_cases} cases across "
+                f"{len(report.endpoints_tested)} endpoint(s), 0 failures)."
+            )
+        else:
+            msg = (
+                f"OpenAPI fuzzing failed ({len(report.findings)} finding(s): "
+                f"5xx={report.server_errors}, stack_traces={report.stack_trace_leaks}, "
+                f"secret_leaks={report.secret_leaks})."
+            )
+        self.record_assertion(
+            label,
+            passed=report.passed,
+            message=msg,
+            expected={"server_errors": 0, "stack_trace_leaks": 0, "secret_leaks": 0},
+            actual={
+                "total_cases": report.total_cases,
+                "server_errors": report.server_errors,
+                "stack_trace_leaks": report.stack_trace_leaks,
+                "secret_leaks": report.secret_leaks,
+            },
+            category="security",
+        )
+        if report.security_findings:
+            self._security_reports.append(
+                SecurityReport(
+                    url=getattr(client, "base_url", "") or "api",
+                    findings=list(report.security_findings),
+                    passed=report.passed,
+                )
+            )
+        return report
+
+    def expect_schema_snapshot(
+        self,
+        baseline_path: str | Path,
+        *,
+        records: Sequence[NetworkRecord] | None = None,
+        update_baseline: bool | None = None,
+        fail_on_breaking: bool = True,
+        name: str | None = None,
+    ) -> list[SchemaDriftItem]:
+        """Compare observed API traffic against a committed schema snapshot baseline."""
+        resolved_update = (
+            self._update_contract_baselines if update_baseline is None else update_baseline
+        )
+        source_records = list(records) if records is not None else list(self._network_records)
+        drift = compare_traffic_against_snapshot(
+            source_records,
+            baseline_path,
+            update_baseline=resolved_update,
+        )
+        breaking = [item for item in drift if item.breaking]
+        passed = not (fail_on_breaking and breaking)
+
+        if fail_on_breaking and breaking:
+            for item in breaking:
+                self._contract_violations.append(
+                    ContractViolation(
+                        kind="schema_drift",
+                        endpoint=item.endpoint,
+                        method=item.method,
+                        path=item.field_path,
+                        message=item.message,
+                        expected=item.previous,
+                        actual=item.current,
+                        severity="error",
+                    )
+                )
+
+        label = name or f"schema_snapshot:{Path(baseline_path).name}"
+        if resolved_update:
+            msg = f"Updated API schema snapshot baseline at {baseline_path}."
+        elif passed:
+            msg = (
+                f"Traffic matched schema snapshot {baseline_path} "
+                f"({len(drift)} non-breaking change(s))."
+            )
+        else:
+            preview = "; ".join(item.message for item in breaking[:3])
+            msg = f"Detected {len(breaking)} breaking schema drift change(s): {preview}"
+        self.record_assertion(
+            label,
+            passed=passed,
+            message=msg,
+            expected={"breaking_changes": 0},
+            actual={
+                "total_changes": len(drift),
+                "breaking_changes": len(breaking),
+            },
+            category="contract",
+        )
+        return drift
 
     def capture_webhooks(
         self,
@@ -1278,6 +1574,13 @@ class AssertionHarness:
             cookies=cookies,
             current_url=current_url,
             local_storage=local_storage,
+        )
+        report = report.model_copy(
+            update={
+                "auth_matrix_reports": list(self._auth_matrix_reports),
+                "fuzz_reports": list(self._fuzz_reports),
+                "idempotency_reports": list(self._idempotency_reports),
+            }
         )
         self._last_report = report
         return report

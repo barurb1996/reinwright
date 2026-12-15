@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -117,6 +118,49 @@ def _row_matches_expected(row: Mapping[str, Any], expected: Mapping[str, Any]) -
     return all(col in row and row[col] == val for col, val in expected.items())
 
 
+def _validate_polling_options(timeout_s: float, poll_interval_ms: int) -> None:
+    """Validate eventual-consistency polling parameters."""
+    if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s < 0.0:
+        raise ValueError("timeout_s must be a finite number >= 0.0.")
+    if isinstance(poll_interval_ms, bool) or poll_interval_ms < 1:
+        raise ValueError("poll_interval_ms must be >= 1.")
+
+
+def _with_polling_metadata(
+    result: AssertionResult,
+    *,
+    attempts: int,
+    elapsed_s: float,
+) -> AssertionResult:
+    """Return a copy of *result* enriched with polling attempt count and elapsed time."""
+    if result.passed:
+        message = f"{result.message} (matched after {attempts} attempt(s) in {elapsed_s:.2f}s)"
+    else:
+        message = (
+            f"{result.message} (timed out after {elapsed_s:.2f}s across {attempts} attempt(s))"
+        )
+
+    if isinstance(result.actual, dict):
+        actual: dict[str, Any] = {
+            **result.actual,
+            "attempts": attempts,
+            "elapsed_s": round(elapsed_s, 3),
+        }
+    elif result.actual is None:
+        actual = {
+            "attempts": attempts,
+            "elapsed_s": round(elapsed_s, 3),
+        }
+    else:
+        actual = {
+            "value": result.actual,
+            "attempts": attempts,
+            "elapsed_s": round(elapsed_s, 3),
+        }
+
+    return result.model_copy(update={"message": message, "actual": actual})
+
+
 class SQLOracle:
     """Deterministic SQL backend state oracle (SQLite + DB-API 2.0)."""
 
@@ -180,34 +224,20 @@ class SQLOracle:
                 conn.close()
 
     @classmethod
-    def expect_row(
+    def _evaluate_expect_row(
         cls,
         connection_or_path: Any,
         query: str,
-        params: Sequence[Any] | Mapping[str, Any] = (),
+        params: Sequence[Any] | Mapping[str, Any],
         *,
-        expected: Mapping[str, Any] | None = None,
-        min_rows: int = 1,
-        max_rows: int | None = None,
-        predicate: Callable[[list[dict[str, Any]]], bool] | None = None,
-        name: str | None = None,
+        label: str,
+        expected_summary: dict[str, Any],
+        expected: Mapping[str, Any] | None,
+        min_rows: int,
+        max_rows: int | None,
+        predicate: Callable[[list[dict[str, Any]]], bool] | None,
     ) -> AssertionResult:
-        """Execute *query* and deterministically assert row content, counts, and predicates."""
-        compact_query = " ".join(query.split()) if isinstance(query, str) else str(query)
-        preview_query = compact_query if len(compact_query) <= 80 else f"{compact_query[:77]}..."
-        label = name or f"sql:{preview_query}"
-
-        expected_summary: dict[str, Any] = {"min_rows": min_rows}
-        if max_rows is not None:
-            expected_summary["max_rows"] = max_rows
-        if expected is not None:
-            expected_summary["expected"] = dict(expected)
-
-        if min_rows < 0:
-            raise ValueError("min_rows must be >= 0.")
-        if max_rows is not None and max_rows < 0:
-            raise ValueError("max_rows must be >= 0.")
-
+        """Perform a single immediate SQL expectation check."""
         try:
             rows = cls.query_rows(connection_or_path, query, params)
         except Exception as exc:  # noqa: BLE001
@@ -291,6 +321,85 @@ class SQLOracle:
             actual=actual_summary,
         )
 
+    @classmethod
+    def expect_row(
+        cls,
+        connection_or_path: Any,
+        query: str,
+        params: Sequence[Any] | Mapping[str, Any] = (),
+        *,
+        expected: Mapping[str, Any] | None = None,
+        min_rows: int = 1,
+        max_rows: int | None = None,
+        predicate: Callable[[list[dict[str, Any]]], bool] | None = None,
+        name: str | None = None,
+        timeout_s: float = 0.0,
+        poll_interval_ms: int = 50,
+    ) -> AssertionResult:
+        """Execute *query* and deterministically assert row content, counts, and predicates.
+
+        When *timeout_s* is greater than ``0.0``, polls at *poll_interval_ms* intervals
+        until the expectation passes or the deadline expires, retrying transient SQL
+        errors (such as missing database files, missing tables, or lock contention).
+        """
+        if min_rows < 0:
+            raise ValueError("min_rows must be >= 0.")
+        if max_rows is not None and max_rows < 0:
+            raise ValueError("max_rows must be >= 0.")
+        _validate_polling_options(timeout_s, poll_interval_ms)
+
+        compact_query = " ".join(query.split()) if isinstance(query, str) else str(query)
+        preview_query = compact_query if len(compact_query) <= 80 else f"{compact_query[:77]}..."
+        label = name or f"sql:{preview_query}"
+
+        expected_summary: dict[str, Any] = {"min_rows": min_rows}
+        if max_rows is not None:
+            expected_summary["max_rows"] = max_rows
+        if expected is not None:
+            expected_summary["expected"] = dict(expected)
+
+        if timeout_s == 0.0:
+            return cls._evaluate_expect_row(
+                connection_or_path,
+                query,
+                params,
+                label=label,
+                expected_summary=expected_summary,
+                expected=expected,
+                min_rows=min_rows,
+                max_rows=max_rows,
+                predicate=predicate,
+            )
+
+        start = time.monotonic()
+        deadline = start + timeout_s
+        interval_s = poll_interval_ms / 1000.0
+        attempts = 0
+
+        while True:
+            attempts += 1
+            result = cls._evaluate_expect_row(
+                connection_or_path,
+                query,
+                params,
+                label=label,
+                expected_summary=expected_summary,
+                expected=expected,
+                min_rows=min_rows,
+                max_rows=max_rows,
+                predicate=predicate,
+            )
+            now = time.monotonic()
+            elapsed = max(0.0, now - start)
+            if result.passed:
+                return _with_polling_metadata(result, attempts=attempts, elapsed_s=elapsed)
+
+            remaining = deadline - now
+            if remaining <= 0.0:
+                return _with_polling_metadata(result, attempts=attempts, elapsed_s=elapsed)
+
+            time.sleep(min(interval_s, max(0.0, remaining)))
+
 
 def expect_sql_row(
     connection_or_path: Any,
@@ -302,6 +411,8 @@ def expect_sql_row(
     max_rows: int | None = None,
     predicate: Callable[[list[dict[str, Any]]], bool] | None = None,
     name: str | None = None,
+    timeout_s: float = 0.0,
+    poll_interval_ms: int = 50,
 ) -> AssertionResult:
     """Convenience wrapper delegating to :meth:`SQLOracle.expect_row`."""
     return SQLOracle.expect_row(
@@ -313,6 +424,8 @@ def expect_sql_row(
         max_rows=max_rows,
         predicate=predicate,
         name=name,
+        timeout_s=timeout_s,
+        poll_interval_ms=poll_interval_ms,
     )
 
 
@@ -372,6 +485,7 @@ class WebhookCaptureServer:
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
         self._calls: list[WebhookCall] = []
+        self._calls_version: int = 0
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -402,6 +516,7 @@ class WebhookCaptureServer:
         """Discard all captured webhook calls."""
         with self._lock:
             self._calls.clear()
+            self._calls_version += 1
 
     def url_for(self, path: str) -> str:
         """Build a full URL under this capture server for *path*."""
@@ -413,6 +528,7 @@ class WebhookCaptureServer:
     def _record_call(self, call: WebhookCall) -> None:
         with self._condition:
             self._calls.append(call)
+            self._calls_version += 1
             self._condition.notify_all()
 
     def _encode_response(self) -> tuple[bytes, str]:
@@ -552,21 +668,82 @@ class WebhookCaptureServer:
         min_calls: int = 1,
         max_calls: int | None = None,
         name: str | None = None,
+        timeout_s: float = 0.0,
+        poll_interval_ms: int = 50,
     ) -> AssertionResult:
-        """Assert captured webhook calls match *path_pattern* and constraints."""
-        result = expect_webhook(
-            self.calls,
-            path_pattern,
-            method=method,
-            schema=schema,
-            predicate=predicate,
-            min_calls=min_calls,
-            max_calls=max_calls,
-            name=name,
-        )
+        """Assert captured webhook calls match *path_pattern* and constraints.
+
+        When *timeout_s* is greater than ``0.0``, polls captured calls until the
+        assertion passes or *timeout_s* elapses, waking immediately on incoming
+        webhooks via the internal condition variable. ``on_assertion`` is invoked
+        at most once with the final result.
+        """
+        _validate_polling_options(timeout_s, poll_interval_ms)
+
+        if timeout_s == 0.0:
+            result = expect_webhook(
+                self.calls,
+                path_pattern,
+                method=method,
+                schema=schema,
+                predicate=predicate,
+                min_calls=min_calls,
+                max_calls=max_calls,
+                name=name,
+            )
+            if self._on_assertion is not None:
+                self._on_assertion(result)
+            return result
+
+        start = time.monotonic()
+        deadline = start + timeout_s
+        interval_s = poll_interval_ms / 1000.0
+        attempts = 0
+
+        while True:
+            attempts += 1
+            with self._condition:
+                snapshot = list(self._calls)
+                seen_version = self._calls_version
+
+            result = expect_webhook(
+                snapshot,
+                path_pattern,
+                method=method,
+                schema=schema,
+                predicate=predicate,
+                min_calls=min_calls,
+                max_calls=max_calls,
+                name=name,
+            )
+            now = time.monotonic()
+            elapsed = max(0.0, now - start)
+            if result.passed:
+                final_result = _with_polling_metadata(
+                    result,
+                    attempts=attempts,
+                    elapsed_s=elapsed,
+                )
+                break
+
+            remaining = deadline - now
+            if remaining <= 0.0:
+                final_result = _with_polling_metadata(
+                    result,
+                    attempts=attempts,
+                    elapsed_s=elapsed,
+                )
+                break
+
+            with self._condition:
+                if self._calls_version == seen_version:
+                    wait_remaining = deadline - time.monotonic()
+                    if wait_remaining > 0.0:
+                        self._condition.wait(timeout=min(interval_s, wait_remaining))
+
         if self._on_assertion is not None:
-            self._on_assertion(result)
-        return result
+            self._on_assertion(final_result)
+        return final_result
 
 
 def expect_webhook(

@@ -65,6 +65,9 @@ from reinwright.types import (
     APIExploreConfig,
     APIExploreReport,
     AssertionResult,
+    AuthMatrixCase,
+    AuthMatrixFinding,
+    AuthMatrixReport,
     BoundingBox,
     CacheMode,
     CDCContract,
@@ -72,7 +75,10 @@ from reinwright.types import (
     ContractViolation,
     ElementMark,
     ExtractionRecord,
+    FuzzFinding,
+    FuzzReport,
     GoalResult,
+    IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
     LoadProfile,
@@ -106,9 +112,23 @@ if TYPE_CHECKING:
     from reinwright.api.assertions import APIResponse
     from reinwright.api.client import ReinwrightAPIClient
     from reinwright.api.explorer import AIAPIExplorer
+    from reinwright.api.security_probes import (
+        extract_id_by_path,
+        run_auth_matrix,
+        run_idempotency_probe,
+    )
+    from reinwright.api.transports import SyncASGITransport, build_wsgi_transport
     from reinwright.contracts.cdc import ContractVerifier
     from reinwright.contracts.drift import detect_schema_drift
+    from reinwright.contracts.fuzzer import FuzzCase, generate_fuzz_cases, run_openapi_fuzz
     from reinwright.contracts.openapi import OpenAPIValidator
+    from reinwright.contracts.snapshot import (
+        build_traffic_snapshot,
+        compare_traffic_against_snapshot,
+        diff_traffic_snapshots,
+        load_traffic_schema_snapshot,
+        save_traffic_schema_snapshot,
+    )
     from reinwright.core.agent import AIDriver
     from reinwright.core.chaos import (
         ChaosConfig,
@@ -141,6 +161,11 @@ if TYPE_CHECKING:
         PlaywrightZeroTrustBridge,
         attach_playwright_page,
     )
+    from reinwright.harness.upstream_mock import (
+        UpstreamChaosProfile,
+        UpstreamMockServer,
+        UpstreamRequest,
+    )
     from reinwright.perf.load_runner import LoadRunner
     from reinwright.perf.sla import SLAGate, compare_perf_baselines
     from reinwright.reporter.html_report import (
@@ -168,7 +193,7 @@ if TYPE_CHECKING:
         render_trends_html,
     )
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AIDriver": ("reinwright.core.agent", "AIDriver"),
@@ -188,9 +213,31 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ReinwrightAPIClient": ("reinwright.api.client", "ReinwrightAPIClient"),
     "APIResponse": ("reinwright.api.assertions", "APIResponse"),
     "AIAPIExplorer": ("reinwright.api.explorer", "AIAPIExplorer"),
+    "SyncASGITransport": ("reinwright.api.transports", "SyncASGITransport"),
+    "build_wsgi_transport": ("reinwright.api.transports", "build_wsgi_transport"),
+    "extract_id_by_path": ("reinwright.api.security_probes", "extract_id_by_path"),
+    "run_auth_matrix": ("reinwright.api.security_probes", "run_auth_matrix"),
+    "run_idempotency_probe": ("reinwright.api.security_probes", "run_idempotency_probe"),
     "OpenAPIValidator": ("reinwright.contracts.openapi", "OpenAPIValidator"),
     "ContractVerifier": ("reinwright.contracts.cdc", "ContractVerifier"),
     "detect_schema_drift": ("reinwright.contracts.drift", "detect_schema_drift"),
+    "FuzzCase": ("reinwright.contracts.fuzzer", "FuzzCase"),
+    "generate_fuzz_cases": ("reinwright.contracts.fuzzer", "generate_fuzz_cases"),
+    "run_openapi_fuzz": ("reinwright.contracts.fuzzer", "run_openapi_fuzz"),
+    "build_traffic_snapshot": ("reinwright.contracts.snapshot", "build_traffic_snapshot"),
+    "save_traffic_schema_snapshot": (
+        "reinwright.contracts.snapshot",
+        "save_traffic_schema_snapshot",
+    ),
+    "load_traffic_schema_snapshot": (
+        "reinwright.contracts.snapshot",
+        "load_traffic_schema_snapshot",
+    ),
+    "diff_traffic_snapshots": ("reinwright.contracts.snapshot", "diff_traffic_snapshots"),
+    "compare_traffic_against_snapshot": (
+        "reinwright.contracts.snapshot",
+        "compare_traffic_against_snapshot",
+    ),
     "LoadRunner": ("reinwright.perf.load_runner", "LoadRunner"),
     "SLAGate": ("reinwright.perf.sla", "SLAGate"),
     "compare_perf_baselines": ("reinwright.perf.sla", "compare_perf_baselines"),
@@ -211,6 +258,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "reinwright.harness.playwright_bridge",
         "attach_playwright_page",
     ),
+    "UpstreamChaosProfile": ("reinwright.harness.upstream_mock", "UpstreamChaosProfile"),
+    "UpstreamMockServer": ("reinwright.harness.upstream_mock", "UpstreamMockServer"),
+    "UpstreamRequest": ("reinwright.harness.upstream_mock", "UpstreamRequest"),
     "HTMLReportSink": ("reinwright.reporter.html_report", "HTMLReportSink"),
     "generate_html_report": ("reinwright.reporter.html_report", "generate_html_report"),
     "render_html_report": ("reinwright.reporter.html_report", "render_html_report"),
@@ -269,6 +319,9 @@ __all__ = [
     "APIExploreConfig",
     "APIExploreReport",
     "AssertionResult",
+    "AuthMatrixCase",
+    "AuthMatrixFinding",
+    "AuthMatrixReport",
     "BoundingBox",
     "CacheMode",
     "CDCContract",
@@ -276,7 +329,10 @@ __all__ = [
     "ContractViolation",
     "ElementMark",
     "ExtractionRecord",
+    "FuzzFinding",
+    "FuzzReport",
     "GoalResult",
+    "IdempotencyReport",
     "InvariantConfig",
     "InvariantViolation",
     "LoadProfile",
@@ -322,9 +378,22 @@ __all__ = [
     "ReinwrightAPIClient",
     "APIResponse",
     "AIAPIExplorer",
+    "SyncASGITransport",
+    "build_wsgi_transport",
+    "extract_id_by_path",
+    "run_auth_matrix",
+    "run_idempotency_probe",
     "OpenAPIValidator",
     "ContractVerifier",
     "detect_schema_drift",
+    "FuzzCase",
+    "generate_fuzz_cases",
+    "run_openapi_fuzz",
+    "build_traffic_snapshot",
+    "save_traffic_schema_snapshot",
+    "load_traffic_schema_snapshot",
+    "diff_traffic_snapshots",
+    "compare_traffic_against_snapshot",
     "LoadRunner",
     "SLAGate",
     "compare_perf_baselines",
@@ -339,6 +408,9 @@ __all__ = [
     "expect_webhook",
     "PlaywrightZeroTrustBridge",
     "attach_playwright_page",
+    "UpstreamChaosProfile",
+    "UpstreamMockServer",
+    "UpstreamRequest",
     "HTMLReportSink",
     "generate_html_report",
     "render_html_report",

@@ -1,0 +1,179 @@
+{
+  "schema_version": "1.0",
+  "scenario": "S9",
+  "title": "Full-Stack Backend & API Zero-Trust Showdown (Reinwright v1.5.0 vs pytest+httpx)",
+  "generated_at_utc": "2026-12-15T18:02:19.180023+00:00",
+  "environment": {
+    "reinwright_version": "1.5.0",
+    "python": "3.12.13",
+    "platform": "win32",
+    "repetitions": 3,
+    "llm_cost_usd": 0.0,
+    "browser_launches": 0,
+    "chromium_disabled": true
+  },
+  "injected_bugs": [
+    "bola_idor (GET /orders/ord-100 returns 200 to user_b instead of 403)",
+    "fuzz_5xx_traceback (POST /orders crashes 500 + Python Traceback on negative/null amount)",
+    "idempotency_race (POST /payments creates 5 duplicate IDs under 5-way concurrent barrier)",
+    "breaking_schema_drift (GET /orders/ord-100 drops required currency field)"
+  ],
+  "contenders": {
+    "pytest_httpx": {
+      "file": "benchmarks/playwright_suite/test_s9_backend_httpx.py",
+      "loc": 87,
+      "mean_wall_ms": 2926.41,
+      "bugs_caught": "0/4",
+      "silent_fp_rate": 1.0,
+      "browser_launches": 0,
+      "llm_calls": 0,
+      "cost_usd": 0.0,
+      "runs": [
+        {
+          "run_idx": 1,
+          "pytest_exit_code": 0,
+          "wall_ms": 3814.58,
+          "clean_passed": true,
+          "buggy_silent_fp": true,
+          "bugs_caught": 0,
+          "bugs_total": 4,
+          "browser_launches": 0,
+          "llm_calls": 0,
+          "cost_usd": 0.0
+        },
+        {
+          "run_idx": 2,
+          "pytest_exit_code": 0,
+          "wall_ms": 2608.07,
+          "clean_passed": true,
+          "buggy_silent_fp": true,
+          "bugs_caught": 0,
+          "bugs_total": 4,
+          "browser_launches": 0,
+          "llm_calls": 0,
+          "cost_usd": 0.0
+        },
+        {
+          "run_idx": 3,
+          "pytest_exit_code": 0,
+          "wall_ms": 2356.58,
+          "clean_passed": true,
+          "buggy_silent_fp": true,
+          "bugs_caught": 0,
+          "bugs_total": 4,
+          "browser_launches": 0,
+          "llm_calls": 0,
+          "cost_usd": 0.0
+        }
+      ]
+    },
+    "reinwright_v150": {
+      "file": "benchmarks/reinwright_suite/test_s9_backend_powerhouse.py",
+      "loc": 186,
+      "mean_wall_ms": 4493.01,
+      "mean_evidence_ms": 580.53,
+      "bugs_caught": "4/4",
+      "silent_fp_rate": 0.0,
+      "sarif_rule_ids": [
+        "contract/schema_drift",
+        "security/bola-idor-access-violation",
+        "security/openapi-fuzz-5xx",
+        "security/openapi-fuzz-stack-trace"
+      ],
+      "sarif_result_count": 6,
+      "tokens_leaked_in_sarif": false,
+      "browser_launches": 0,
+      "llm_calls": 0,
+      "cost_usd": 0.0,
+      "runs": [
+        {
+          "run_idx": 1,
+          "pytest_exit_code": 0,
+          "wall_ms": 4766.69,
+          "evidence_duration_ms": 635.0,
+          "clean_passed": true,
+          "buggy_silent_fp": false,
+          "bugs_caught": 4,
+          "bugs_total": 4,
+          "bugs_caught_detail": {
+            "bola_idor": true,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": true,
+            "breaking_schema_drift": true
+          },
+          "sarif_rule_ids": [
+            "contract/schema_drift",
+            "security/bola-idor-access-violation",
+            "security/openapi-fuzz-5xx",
+            "security/openapi-fuzz-stack-trace"
+          ],
+          "sarif_result_count": 6,
+          "fuzz_total_cases": 17,
+          "race_unique_ids": 5,
+          "tokens_leaked_in_sarif": false,
+          "browser_launches": 0,
+          "llm_calls": 0,
+          "cost_usd": 0.0
+        },
+        {
+          "run_idx": 2,
+          "pytest_exit_code": 0,
+          "wall_ms": 4327.67,
+          "evidence_duration_ms": 544.52,
+          "clean_passed": true,
+          "buggy_silent_fp": false,
+          "bugs_caught": 4,
+          "bugs_total": 4,
+          "bugs_caught_detail": {
+            "bola_idor": true,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": true,
+            "breaking_schema_drift": true
+          },
+          "sarif_rule_ids": [
+            "contract/schema_drift",
+            "security/bola-idor-access-violation",
+            "security/openapi-fuzz-5xx",
+            "security/openapi-fuzz-stack-trace"
+          ],
+          "sarif_result_count": 6,
+          "fuzz_total_cases": 17,
+          "race_unique_ids": 5,
+          "tokens_leaked_in_sarif": false,
+          "browser_launches": 0,
+          "llm_calls": 0,
+          "cost_usd": 0.0
+        },
+        {
+          "run_idx": 3,
+          "pytest_exit_code": 0,
+          "wall_ms": 4384.67,
+          "evidence_duration_ms": 562.06,
+          "clean_passed": true,
+          "buggy_silent_fp": false,
+          "bugs_caught": 4,
+          "bugs_total": 4,
+          "bugs_caught_detail": {
+            "bola_idor": true,
+            "fuzz_5xx_traceback": true,
+            "idempotency_race": true,
+            "breaking_schema_drift": true
+          },
+          "sarif_rule_ids": [
+            "contract/schema_drift",
+            "security/bola-idor-access-violation",
+            "security/openapi-fuzz-5xx",
+            "security/openapi-fuzz-stack-trace"
+          ],
+          "sarif_result_count": 6,
+          "fuzz_total_cases": 17,
+          "race_unique_ids": 5,
+          "tokens_leaked_in_sarif": false,
+          "browser_launches": 0,
+          "llm_calls": 0,
+          "cost_usd": 0.0
+        }
+      ]
+    }
+  }
+}

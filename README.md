@@ -3,7 +3,7 @@
 **Zero-Trust AI Testing Platform for Python — *"AI Drives & Probes, Human Judges."***
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![Version 1.4.0](https://img.shields.io/badge/version-1.4.0-0A9EDC)](https://github.com/barurb1996/reinwright)
+[![Version 1.5.0](https://img.shields.io/badge/version-1.5.0-0A9EDC)](https://github.com/barurb1996/reinwright)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml)
 [![Pytest Plugin](https://img.shields.io/badge/pytest-plugin-0A9EDC?logo=pytest&logoColor=white)](https://docs.pytest.org/)
@@ -20,7 +20,7 @@ Automated testing is trapped between two bad options:
 1. **Traditional selector-driven tests (CSS / XPath / brittle locators)** break whenever a class name changes or a component wrapper shifts, forcing teams to maintain test plumbing instead of shipping features.
 2. **"AI-everything" tools (`aiAssert`, `aiVerify`, LLM-as-a-judge)** invite **silent false positives**: an LLM happily reports *"Checkout looks successful!"* while a `500 Internal Server Error` fired in the background, an uncaught `TypeError` crashed analytics, an API response broke its schema, or a secret key leaked into `localStorage`.
 
-**Reinwright v1.4.0 enforces a strict Zero-Trust separation of powers across 6 pillars:**
+**Reinwright v1.5.0 enforces a strict Zero-Trust separation of powers across 6 pillars:**
 
 - **Untrusted AI Actuators & Probes (`ai`, `ai_api`)**:
   - `ai.achieve(goal)` drives the browser via Set-of-Mark visual + DOM grounding (Shadow DOM, iframes, Replay Cache, Self-Healing).
@@ -69,6 +69,26 @@ Live benchmark against public web apps (`saucedemo.com`, `the-internet.herokuapp
 | **S1 Checkout** (`max_steps=20`, `GT: PASS`) | `0/1 FN` (`97.98s`, `22` LLM, `365.8k` in tok, **`$0.1789`/run**, no replay) | **Cold:** `2/2 PASS` (`25.45s`, `8` LLM, `31.7k` in, **`$0.0367`** — **4.9x cheaper**) · **Replay:** `3/3 PASS` (**`1.54s` ev., `0` LLM, `$0.0000`**) |
 | **S6–S8 Boilerplate vs Raw Playwright** (`N=3`, `$0.00`) | n/a (no SQL/Webhook/Chaos/MCP/Trends oracles) | Saves **`+177 LOC`** in S6, **`+236 LOC`** in S7 (plus native MCP/Trends/HTML-Trace), and **`+33 LOC`** for Zero-Trust hooks in S8 |
 
+#### Backend & API Zero-Trust Showdown (`S9`: Reinwright `v1.5.0` vs `pytest + httpx`, `N=3`, `$0.00`, `0` Browsers)
+
+| Metric / Injected Bug (`S9`, `N=3`, Chromium disabled) | **`pytest + httpx`** *(standard API suite)* | **Reinwright `v1.5.0`** *(in-process ASGI Zero-Trust)* |
+| :--- | :---: | :---: |
+| **LOC / Mean Duration** | `87 LOC` · `2,926 ms` wall | `186 LOC` · **`580.5 ms` in-test** (`4,493 ms` wall incl. reports) |
+| **Browser Launches / LLM Cost** | `0` / `$0.00000` | **`0`** / **`$0.00000`** |
+| **Real Backend Bugs Caught (BOLA/IDOR, Fuzz 500 + Traceback, 5-Way Idempotency Race, Breaking Schema Drift)** | **`0/4` (`100%` Silent FP!)** | **`4/4` (`0%` Silent FP!)** + **`6` SARIF 2.1.0 findings** (`0` leaked tokens) |
+
+---
+
+## New in v1.5.0: Backend & API Zero-Trust Powerhouse + First-Class Local LLM
+
+- **In-Process ASGI & WSGI Clients (`ReinwrightAPIClient.from_asgi` / `from_wsgi`):** Test FastAPI, Starlette, Flask, Django, or raw ASGI/WSGI apps in-process with zero new core dependencies, safe nested `pytest-asyncio` execution, automatic secret redaction, optional `reinwright_asgi_app` / `reinwright_wsgi_app` fixtures, and **0 browser startups**.
+- **OWASP API #1 BOLA / IDOR Auth Matrix (`harness.expect_auth_matrix`):** Deterministically probe multi-role endpoint authorization (`anonymous`, `user_a`, `user_b`, `admin`) and emit `CRITICAL` SARIF 2.1.0 findings (`security/bola-idor-access-violation`) without ever persisting raw tokens.
+- **Concurrent Idempotency & Race Probe (`harness.expect_idempotent`):** Synchronize `N` concurrent identical requests with `ThreadPoolExecutor` + `threading.Barrier` to catch unlocked double-charges and duplicate resource IDs.
+- **Deterministic OpenAPI 3.0/3.1 Fuzzer (`harness.fuzz_openapi`, `$0.00`):** Seeded negative & boundary fuzzing (missing required fields, nulls, type mismatches, negative/extreme numbers, 10k strings, invalid enums, SQLi/XSS canaries) catching HTTP `5xx`, stack traces, and secret leaks directly in SARIF 2.1.0.
+- **Traffic Schema Snapshot Gate & `reinwright api-diff`:** Commit inferred API traffic snapshots (`--reinwright-update-contracts`), block breaking field/type/status regressions in CI via `harness.expect_schema_snapshot(...)` and `reinwright api-diff <baseline> <current> --fail-on-breaking`.
+- **Eventual Consistency Polling & Backend Upstream Chaos:** Poll async SQLite/DB writes and webhooks via `timeout_s` + `poll_interval_ms`, and simulate flaky upstreams (`flaky_503`, `timeout`, `jitter`, `malformed_json`, `rate_limit_429`) in pure stdlib via `with harness.mock_upstream(...) as up:`.
+- **First-Class Local LLM (`OllamaProvider` Pro):** Grammar-constrained JSON Schema `"format"` (with HTTP 400 fallback to `"json"`), multi-action `decide_actions()` form batching, Auto-JPEG vision compression, and `ollama_num_ctx=8192` / `ollama_keep_alive`.
+
 ---
 
 ## New in v1.3.0 – v1.4.0: Agent-Native Zero-Trust, State Oracles, Chaos & Trends
@@ -82,16 +102,16 @@ Live benchmark against public web apps (`saucedemo.com`, `the-internet.herokuapp
 
 ---
 
-## The 6 Pillars of Reinwright v1.4.0
+## The 6 Pillars of Reinwright v1.5.0
 
 | Pillar | Package | Key Capabilities |
 | :--- | :--- | :--- |
-| **1. UI Pro, Grounding & Chaos** | `reinwright.core` | Set-of-Mark + Shadow DOM & `<iframe>` piercing, off-screen CTA grounding (`offscreen_summary`), `<select>` option grounding, **Form Action Batching** across OpenAI/Anthropic/Gemini, **Auto-JPEG Vision**, **Turbo Replay** (`0` LLM / `$0.00` including Live-DOM `ai.read()`), **Self-Healing** (`off\|record\|replay\|heal`), **Network Chaos** (`slow_3g`, `offline`, `flaky_503`, `jitter`), **Pillow Visual Diff**, local Ollama (`llama3.2-vision`), and LLM token/cost telemetry. |
-| **2. Zero-Trust API & GraphQL** | `reinwright.api` | Browserless `(api, harness)` fixtures (Playwright never starts), `ReinwrightAPIClient` with `bearer_auth`/`basic_auth`/`api_key_auth` and automatic `Authorization`/`X-API-Key`/`Cookie` redaction, fluent `APIResponse` (`expect_status`, `expect_schema`, `expect_json_path`, `expect_header`, `expect_latency_under`, `expect_no_graphql_errors`), and bounded `AIAPIExplorer`. |
-| **3. Contract Testing** | `reinwright.contracts` | Dependency-free **OpenAPI 3.0 / 3.1** validator (`$ref`, `/orders/{id}`, `allOf`/`oneOf`/`anyOf`, optional YAML via `[contracts]`), **Schema Drift** breaking-change detector (`detect_schema_drift`), **Consumer-Driven Contracts** (`ContractRecorder` with PII/secret anonymization + deterministic `ContractVerifier` + `reinwright verify-contract`), and **WebSocket / SSE** stream validation. |
+| **1. UI Pro, Grounding, Local LLM & Chaos** | `reinwright.core` | Set-of-Mark + Shadow DOM & `<iframe>` piercing, off-screen CTA grounding (`offscreen_summary`), `<select>` option grounding, **Form Action Batching** across OpenAI/Anthropic/Gemini/**Ollama**, **Auto-JPEG Vision**, **Ollama Pro** (JSON Schema `format` + HTTP 400 fallback, `num_ctx=8192`, `keep_alive`), **Turbo Replay** (`0` LLM / `$0.00` including Live-DOM `ai.read()`), **Self-Healing** (`off\|record\|replay\|heal`), **Network Chaos**, **Pillow Visual Diff**, and LLM token/cost telemetry. |
+| **2. Zero-Trust API, In-Process ASGI/WSGI & OWASP Probes** | `reinwright.api` | Browserless `(api, harness)` fixtures (Playwright never starts), in-process **`ReinwrightAPIClient.from_asgi()` / `from_wsgi()`** (`SyncASGITransport`, `reinwright_asgi_app`/`reinwright_wsgi_app`), **`run_auth_matrix()` (OWASP API #1 BOLA/IDOR)**, **`run_idempotency_probe()` (concurrent race detector)**, `bearer_auth`/`basic_auth`/`api_key_auth` redaction, fluent `APIResponse`, and bounded `AIAPIExplorer`. |
+| **3. Contract Testing, Fuzzing & Snapshot Gate** | `reinwright.contracts` | Dependency-free **OpenAPI 3.0 / 3.1** validator, **Deterministic OpenAPI Fuzzer (`$0.00`, 0 LLM)** catching 5xx/stack traces/secret leaks, **Traffic Schema Snapshot Gate** (`--reinwright-update-contracts`, **`reinwright api-diff --fail-on-breaking`**), **Schema Drift**, **Consumer-Driven Contracts** (`reinwright verify-contract`), and **WebSocket / SSE** validation. |
 | **4. Performance & SLA** | `reinwright.perf` | **Core Web Vitals** (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`, DOM nodes, JS heap, transfer KB), native `ThreadPoolExecutor` + `httpx` **LoadRunner** (`constant_vus`, `ramp_up`, `spike`, `fixed_iterations`, `p50/p90/p95/p99`, RPS, error rate), **`SLAGate`** (`SLABudgetError`), baseline comparison (`compare_perf_baselines` + `reinwright perf-compare`), and **AI-to-Load Journey Bridge** (`records_to_load_targets`). |
 | **5. Accessibility & Security** | `reinwright.audits` | Deterministic **WCAG 2.1 A/AA** JS auditor (`img-alt`, `form-label`, `button-name`, `link-name`, `html-has-lang`, `duplicate-id`, `heading-order`, `color-contrast`), Security Headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`), Cookie flags (`Secure`, `HttpOnly`, `SameSite`), Mixed Content (`https_only`), and **Secret / Stack-Trace Leak Scanner** (`no_secret_leaks`, always masked in `redacted_evidence`). |
-| **6. Reporting v2, Oracles, Trends & MCP** | `reinwright.reporter`, `reinwright.harness` | Modular **HTML5 v2 Report** with JPEG compression (`-91.3%` size), 7 tabs, inline SVG charts & **Playwright Trace on Failure** links, **JUnit XML**, **SARIF 2.1.0**, **Backend State Oracles** (`SQLOracle`, `WebhookCaptureServer`), **Historical Trends & Flakiness** (`reinwright trends`), **Zero-Dependency MCP Server** (`reinwright mcp`), **Drop-In Playwright Zero-Trust**, **`pytest-xdist` shard merging**, and full CLI. |
+| **6. Reporting v2, Polling Oracles, Upstream Chaos, Trends & MCP** | `reinwright.reporter`, `reinwright.harness` | Modular **HTML5 v2 Report** (`-91.3%` size) with inline SVG charts & **Playwright Trace on Failure** links, **JUnit XML**, **SARIF 2.1.0**, **Eventual-Consistency Polling Oracles** (`SQLOracle`, `WebhookCaptureServer` with `timeout_s`/`poll_interval_ms`), **Stdlib `UpstreamMockServer`** (`flaky_503`, `timeout`, `jitter`, `malformed_json`, `rate_limit_429`), **Historical Trends** (`reinwright trends`), **Zero-Dependency MCP Server** (`reinwright mcp`), **Drop-In Playwright Zero-Trust**, and **`pytest-xdist` shard merging**. |
 
 ---
 

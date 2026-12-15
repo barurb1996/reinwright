@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 def utc_now() -> datetime:
@@ -133,6 +133,8 @@ class ProviderConfig(BaseModel):
     vision_max_width: int = Field(default=960, ge=64)
     vision_jpeg_quality: int = Field(default=75, ge=1, le=100)
     prompt_caching: bool = True
+    ollama_num_ctx: int | None = Field(default=8192, ge=512)
+    ollama_keep_alive: str | None = None
 
 
 class AgentConfig(BaseModel):
@@ -670,6 +672,122 @@ class SecurityReport(BaseModel):
     secrets_scanned: int = 0
 
 
+class AuthMatrixCase(BaseModel):
+    """Single endpoint and per-role expected HTTP status matrix case (OWASP API #1 BOLA/IDOR)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = ""
+    method: str = "GET"
+    path: str
+    expected_statuses: dict[str, set[int]] = Field(default_factory=dict)
+    json_body: Any = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    params: dict[str, Any] = Field(default_factory=dict)
+    description: str = ""
+
+    @field_validator("expected_statuses", mode="before")
+    @classmethod
+    def _coerce_expected_statuses(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        normalized: dict[str, Any] = {}
+        for role, codes in value.items():
+            if isinstance(codes, int) and not isinstance(codes, bool):
+                normalized[str(role)] = {codes}
+            elif isinstance(codes, (set, frozenset, list, tuple)):
+                normalized[str(role)] = {int(c) for c in codes}
+            else:
+                normalized[str(role)] = codes
+        return normalized
+
+
+class AuthMatrixFinding(BaseModel):
+    """Outcome of probing a single `(AuthMatrixCase, role)` authorization check."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    case_name: str = ""
+    method: str
+    path: str
+    role: str
+    expected_statuses: list[int] = Field(default_factory=list)
+    actual_status: int | None = None
+    passed: bool = True
+    message: str = ""
+    redacted_request_headers: dict[str, str] = Field(default_factory=dict)
+
+
+class AuthMatrixReport(BaseModel):
+    """Aggregated OWASP API #1 BOLA/IDOR authorization matrix probe report."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_checks: int = 0
+    passed_checks: int = 0
+    failed_checks: int = 0
+    passed: bool = True
+    results: list[AuthMatrixFinding] = Field(default_factory=list)
+    violations: list[AuthMatrixFinding] = Field(default_factory=list)
+    security_findings: list[SecurityFinding] = Field(default_factory=list)
+    duration_ms: float = 0.0
+
+
+class FuzzFinding(BaseModel):
+    """Single server error, stack trace, or secret leak discovered by OpenAPI fuzzing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    case_id: str = ""
+    method: str
+    path: str
+    mutation: str = ""
+    field_path: str = ""
+    status: int | None = None
+    kind: str = "server_error"
+    severity: SecuritySeverity = SecuritySeverity.HIGH
+    message: str = ""
+    redacted_payload: Any = None
+    response_excerpt: str = ""
+
+
+class FuzzReport(BaseModel):
+    """Aggregated deterministic OpenAPI fuzzer execution report ($0.00, 0 LLM)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seed: int = 42
+    total_cases: int = 0
+    endpoints_tested: list[str] = Field(default_factory=list)
+    server_errors: int = 0
+    stack_trace_leaks: int = 0
+    secret_leaks: int = 0
+    passed: bool = True
+    findings: list[FuzzFinding] = Field(default_factory=list)
+    security_findings: list[SecurityFinding] = Field(default_factory=list)
+    duration_ms: float = 0.0
+
+
+class IdempotencyReport(BaseModel):
+    """Aggregated concurrent idempotency and race-condition probe report."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    method: str
+    path: str
+    concurrency: int = Field(default=5, ge=1)
+    idempotency_key: str | None = None
+    statuses: list[int | None] = Field(default_factory=list)
+    success_count: int = 0
+    conflict_or_error_count: int = 0
+    unique_ids: list[str] = Field(default_factory=list)
+    duplicate_ids_detected: bool = False
+    state_check_passed: bool | None = None
+    passed: bool = True
+    message: str = ""
+    duration_ms: float = 0.0
+
+
 class InvariantConfig(BaseModel):
     """Deterministic runtime invariants enforced by the Human Assertion Harness."""
 
@@ -739,6 +857,9 @@ class VerificationReport(BaseModel):
     sla_results: list[LoadTestResult] = Field(default_factory=list)
     a11y_reports: list[A11yReport] = Field(default_factory=list)
     security_reports: list[SecurityReport] = Field(default_factory=list)
+    auth_matrix_reports: list[AuthMatrixReport] = Field(default_factory=list)
+    fuzz_reports: list[FuzzReport] = Field(default_factory=list)
+    idempotency_reports: list[IdempotencyReport] = Field(default_factory=list)
 
     @property
     def all_failures(self) -> list[str]:
@@ -801,4 +922,7 @@ class TestEvidence(BaseModel):
     contract_violations: list[ContractViolation] = Field(default_factory=list)
     a11y_reports: list[A11yReport] = Field(default_factory=list)
     security_reports: list[SecurityReport] = Field(default_factory=list)
+    auth_matrix_reports: list[AuthMatrixReport] = Field(default_factory=list)
+    fuzz_reports: list[FuzzReport] = Field(default_factory=list)
+    idempotency_reports: list[IdempotencyReport] = Field(default_factory=list)
     cdc_contracts: list[CDCContract] = Field(default_factory=list)

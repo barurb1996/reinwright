@@ -126,6 +126,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Update visual regression baseline screenshots instead of failing on diff/missing.",
     )
     group.addoption(
+        "--reinwright-update-contracts",
+        action="store_true",
+        default=False,
+        help="Update API traffic schema snapshot baselines instead of failing on breaking drift.",
+    )
+    group.addoption(
         "--reinwright-screenshots",
         action="store",
         default=None,
@@ -635,6 +641,18 @@ def reinwright_api_transport() -> httpx.BaseTransport | None:
 
 
 @pytest.fixture
+def reinwright_asgi_app() -> Any:
+    """Optional ASGI 3.0 callable override for in-process `api` tests (FastAPI/Starlette/ASGI)."""
+    return None
+
+
+@pytest.fixture
+def reinwright_wsgi_app() -> Any:
+    """Optional WSGI callable override for in-process `api` tests (Flask/Django/WSGI)."""
+    return None
+
+
+@pytest.fixture
 def reinwright_driver(
     request: pytest.FixtureRequest,
     reinwright_agent_config: AgentConfig,
@@ -691,11 +709,13 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
     a browser.
     """
     update_baselines = bool(request.config.getoption("--reinwright-update-baselines"))
+    update_contracts = bool(request.config.getoption("--reinwright-update-contracts"))
     trace_mode = _resolve_trace_mode(request.config)
     active_harness = AssertionHarness(
         driver=None,
         test_name=request.node.nodeid,
         update_visual_baselines=update_baselines,
+        update_contract_baselines=update_contracts,
     )
     request.node._reinwright_trace_stopper = None  # type: ignore[attr-defined]
     request.node._reinwright_trace_rel_path = None  # type: ignore[attr-defined]
@@ -1014,17 +1034,41 @@ def api(
     request: pytest.FixtureRequest,
     harness: AssertionHarness,
     reinwright_api_transport: httpx.BaseTransport | None,
+    reinwright_asgi_app: Any,
+    reinwright_wsgi_app: Any,
 ) -> Generator[ReinwrightAPIClient, None, None]:
     """Deterministic HTTP/GraphQL API client wired to `harness` network & assertion trails."""
     from reinwright.api.client import ReinwrightAPIClient
 
     base_url = _resolve_api_base_url(request.config)
-    client = ReinwrightAPIClient(
-        base_url=base_url,
-        transport=reinwright_api_transport,
-        on_record=harness.record_network,
-        on_assertion=harness.record_assertion_result,
-    )
+    if reinwright_api_transport is not None:
+        client = ReinwrightAPIClient(
+            base_url=base_url,
+            transport=reinwright_api_transport,
+            on_record=harness.record_network,
+            on_assertion=harness.record_assertion_result,
+        )
+    elif reinwright_asgi_app is not None:
+        client = ReinwrightAPIClient.from_asgi(
+            reinwright_asgi_app,
+            base_url=base_url or "http://testserver",
+            on_record=harness.record_network,
+            on_assertion=harness.record_assertion_result,
+        )
+    elif reinwright_wsgi_app is not None:
+        client = ReinwrightAPIClient.from_wsgi(
+            reinwright_wsgi_app,
+            base_url=base_url or "http://testserver",
+            on_record=harness.record_network,
+            on_assertion=harness.record_assertion_result,
+        )
+    else:
+        client = ReinwrightAPIClient(
+            base_url=base_url,
+            transport=None,
+            on_record=harness.record_network,
+            on_assertion=harness.record_assertion_result,
+        )
     try:
         yield client
     finally:

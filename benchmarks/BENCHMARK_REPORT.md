@@ -71,6 +71,26 @@ Przeprowadzono bezpośredni, uczciwy benchmark live przeciwko zewnętrznemu narz
 
 ---
 
+## 0D. Backend & API Zero-Trust Showdown (`S9`: Reinwright `v1.5.0` vs `pytest + httpx`, `$0.00`, `N=3`)
+
+W ramach wydania **`v1.5.0`** przeprowadzono deterministyczny, bezprzeglądarkowy benchmark backendowy **`S9`** (`N=3` uruchomienia każdego zestawu, **`0` startów Chromium** potwierdzone przez ustawienie `PLAYWRIGHT_BROWSERS_PATH` na nieistniejący katalog, **`0` wywołań LLM**, **`$0.00000 USD`**; wyniki: [backend_v150_h2h.json](results/backend_v150_h2h.json), aplikacja: [benchmarks/s9_app.py](s9_app.py)).
+
+Wspólna aplikacja ASGI 3.0 (zamówienia + płatności + SQLite + upstream gateway) w wariancie **`buggy`** zawierała **4 subtelne, realne błędy produkcyjne**:
+1. **BOLA / IDOR (OWASP API #1):** `GET /orders/ord-100` zwraca `200` dla `user_b` zamiast `403`.
+2. **Fuzz 500 + Python Traceback:** `POST /orders` z ujemnym lub `null` polem `amount_cents` zwraca `HTTP 500` z pełnym `Traceback (most recent call last)`.
+3. **Wyścig idempotencji (Concurrency Race):** brak blokady asynchronicznej w `POST /payments` powoduje utworzenie **5 duplikatów płatności** (`pay-1..pay-5`) przy 5 równoległych żądaniach z tym samym `Idempotency-Key`.
+4. **Breaking Schema Drift:** `GET /orders/ord-100` usuwa wymagane pole `currency` z JSON odpowiedzi.
+
+| Metryka (`S9`, `N=3`, `$0.00`, `0` przeglądarek) | **`pytest + httpx`** (`test_s9_backend_httpx.py`) | **Reinwright `v1.5.0`** (`test_s9_backend_powerhouse.py`) | Werdykt |
+| :--- | :---: | :---: | :--- |
+| **LOC testu** | `87 LOC` | `186 LOC` *(clean + buggy + chaos + SARIF)* | Pełny pakiet Zero-Trust bez zewnętrznych zależności |
+| **Śr. czas wykonania (wall / in-test ev.)** | `2 926,4 ms` wall (`2,36–3,81s`) | `4 493,0 ms` wall (**`580,5 ms` in-test ev.**) | **`580,5 ms`** w pamięci na 17 case'ów fuzz + 4 role BOLA + 5-way barrier + chaos + polling SQL ✅ |
+| **Starty przeglądarki / Koszt LLM** | `0` / `$0.00000` | **`0`** / **`$0.00000`** | 100% CI-safe bez Chromium ✅ |
+| **Wykryte realne błędy backendowe** | **`0/4` (`100%` Silent FP!)** | **`4/4` (`0%` Silent FP!)** | Reinwright wykrył **4/4** błędy w **3/3** uruchomieniach (`0%` flakiness) ✅ |
+| **Znaleziska `SARIF 2.1.0` / Wyciek tokenów** | Brak SARIF | **`6` znalezisk / `4` reguły** · **`0` wycieków tokenów** | `security/bola-idor-access-violation`, `security/openapi-fuzz-5xx`, `security/openapi-fuzz-stack-trace`, `contract/schema_drift` ✅ |
+
+---
+
 ## 0. Delta v1.0.0 -> v1.2.0 (Niezależny Re-Benchmark Wave 3)
 
 Wszystkie tymczasowe obejścia z v1.0.0 w `benchmarks/reinwright_suite/` zostały usunięte przed ponownym pomiarem na żywo: brak `_AI_CONTEXT`, brak ręcznego `wait_for_load_state("load")` w S2c, brak nadpisanej fixture `reinwright_agent_config` (natywne `--reinwright-cache-dir`, `turbo_replay=True`, `enable_action_batching=True`, `until_url`, `harness.require_url()`, kompresja JPEG zrzutów ekranu).

@@ -5,6 +5,27 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-15
+
+### Added
+- **In-Process ASGI & WSGI Testing (`reinwright.api.transports`, `ReinwrightAPIClient.from_asgi` / `from_wsgi`)**:
+  - Added dependency-free `SyncASGITransport(httpx.BaseTransport)` (dedicated daemon `asyncio` loop bridging `httpx.ASGITransport` safely inside active `pytest-asyncio` loops and concurrent threads) and `build_wsgi_transport()` (`httpx.WSGITransport`).
+  - Added `ReinwrightAPIClient.from_asgi(app, ...)` and `ReinwrightAPIClient.from_wsgi(app, ...)` plus optional `reinwright_asgi_app` and `reinwright_wsgi_app` pytest fixtures with full `on_record`/`on_assertion` wiring, header redaction, and **0 Playwright browser startups**.
+- **OWASP API #1 BOLA / IDOR Auth Matrix & Concurrent Idempotency Probes (`reinwright.api.security_probes`)**:
+  - Added `AuthMatrixCase`, `AuthMatrixFinding`, `AuthMatrixReport`, `run_auth_matrix()`, and `harness.expect_auth_matrix(client, roles=..., cases=...)` — deterministically probing multi-role access matrices (`anonymous`, `user_a`, `user_b`, `admin`), redacting all auth tokens, and emitting `SecurityFinding(rule_id="bola-idor-access-violation", severity=CRITICAL)` directly into SARIF 2.1.0 reports.
+  - Added `IdempotencyReport`, `extract_id_by_path()`, `run_idempotency_probe()`, and `harness.expect_idempotent(...)` — synchronizing `concurrency` identical requests via `ThreadPoolExecutor` + `threading.Barrier` to detect race conditions, duplicate resource IDs, 5xx errors, and violated `state_check` invariants.
+- **Deterministic OpenAPI 3.0/3.1 Fuzzer & Traffic Schema Snapshot Gate (`reinwright.contracts.fuzzer`, `reinwright.contracts.snapshot`)**:
+  - Added `FuzzCase`, `FuzzFinding`, `FuzzReport`, `generate_fuzz_cases()`, `run_openapi_fuzz()`, and `harness.fuzz_openapi(client, spec, seed=42, ...)` — `$0.00` (0 LLM) seeded negative/boundary fuzzing (missing required fields, nulls, wrong types, negative/zero/extreme numbers, empty & 10k strings, invalid enums, SQLi/XSS canaries) detecting HTTP 5xx, unhandled Python/JVM/JS/SQL stack traces, and secret leaks (redacted for SARIF 2.1.0).
+  - Added `build_traffic_snapshot()`, `save_traffic_schema_snapshot()`, `load_traffic_schema_snapshot()`, `diff_traffic_snapshots()`, `compare_traffic_against_snapshot()`, `harness.expect_schema_snapshot(...)`, `--reinwright-update-contracts` pytest flag, and **`reinwright api-diff <baseline> <current> [--fail-on-breaking] [--format text|json]`** CLI subcommand.
+- **First-Class Local LLM Parity in `OllamaProvider` (`reinwright.core.providers.ollama`)**:
+  - Added grammar-constrained JSON Schema structured outputs in `/api/chat` `"format"` (`AgentAction`, batched actions with hoisted `$defs`, and `extract` `json_schema`) with automatic single retry fallback to `"format": "json"` on HTTP 400 from older Ollama servers.
+  - Added `decide_actions(...)` multi-action form batching, wired `compress_vision_jpeg` (`"auto"`), `vision_max_width`, and `vision_jpeg_quality` across all 3 methods, and added `ProviderConfig.ollama_num_ctx` (default `8192`) and `ProviderConfig.ollama_keep_alive`.
+- **Eventual Consistency Polling & Backend Upstream Chaos Server (`reinwright.harness.oracles`, `reinwright.harness.upstream_mock`)**:
+  - Extended `SQLOracle.expect_row()`, `expect_sql_row()`, `harness.expect_sql_row()`, and `WebhookCaptureServer.expect_webhook()` with backwards-compatible `timeout_s: float = 0.0` and `poll_interval_ms: int = 50` deterministic polling with attempt/elapsed telemetry.
+  - Added zero-dependency stdlib `UpstreamMockServer` / `harness.mock_upstream(...)` (`ThreadingHTTPServer`) supporting 6 seeded chaos profiles (`ok`, `flaky_503`, `timeout`, `jitter`, `malformed_json`, `rate_limit_429` with `Retry-After`), fluent `.route(...)`, automatic sensitive-header redaction, and request/fault counters.
+- **Benchmark S9 — Backend & API Zero-Trust Showdown (`$0.00`, `N=3`)**:
+  - Added 1:1 head-to-head benchmark (`benchmarks/results/backend_v150_h2h.json`): standard `pytest + httpx` (`87 LOC`, `2,926 ms` wall) missed **`4/4` real backend bugs (`100%` Silent FP)**, whereas **Reinwright `v1.5.0`** (`186 LOC`, `580.5 ms` in-test evidence / `4,493 ms` wall, **`0` browser launches**, **`$0.00`**) deterministically caught **`4/4` bugs (`0%` Silent FP)** and emitted **`6` SARIF 2.1.0 findings** with zero leaked tokens.
+
 ## [1.4.0] - 2026-12-15
 
 ### Added

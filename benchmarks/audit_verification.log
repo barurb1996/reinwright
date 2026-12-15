@@ -545,3 +545,28 @@ Platform: Windows-11 (Python 3.12.13, Playwright 1.66.0, pytest 9.2.0, reinwrigh
 - S3 (Mutated DOM):           Skipped by $0.35 budget guard (CDP dom_mutation.js injection verified offline at $0.00)
 VERDICT: Reinwright v1.4.0 achieves 0% Silent FP vs 100% Silent FP on S2b/S2c_stealth, 4.9x lower cold S1 cost ($0.0367 vs $0.1789), 3.9x faster cold S1, and $0.00 deterministic CI replay.
 ================================================================================
+
+
+================================================================================
+WAVE 7 BACKEND & API ZERO-TRUST BENCHMARK AUDIT LOG (S9 — Reinwright v1.5.0)
+Timestamp (UTC): 2026-12-15T18:02Z
+Platform: Windows-11 (Python 3.12.13, pytest 9.2.0, reinwright 1.5.0)
+Chromium Disabled: PLAYWRIGHT_BROWSERS_PATH=<nonexistent> (0 browser launches)
+================================================================================
+
+[1] S9 HEAD-TO-HEAD: pytest+httpx vs Reinwright v1.5.0 (N=3 each, $0.00000 LLM)
+- Command: uv run --no-project --with-editable . --with pytest --with pyyaml --with pytest-asyncio python benchmarks/run_s9_backend_benchmark.py
+- Artifacts: benchmarks/results/backend_v150_h2h.json
+- Shared ASGI App: benchmarks/s9_app.py (4 injected bugs in buggy=True mode: BOLA/IDOR, Fuzz 500 + Python Traceback, 5-way Idempotency Race, Breaking Schema Drift)
+- pytest + httpx (benchmarks/playwright_suite/test_s9_backend_httpx.py, -p no:reinwright):
+  * 3/3 PASS on clean AND 3/3 PASS on buggy -> 0/4 bugs caught (100% Silent FP!)
+  * LOC: 87 | Mean wall: 2926.41 ms | Browsers: 0 | LLM: 0 ($0.00000)
+- Reinwright v1.5.0 (benchmarks/reinwright_suite/test_s9_backend_powerhouse.py):
+  * 3/3 PASS on clean AND 3/3 caught 4/4 bugs on buggy (0% Silent FP, 0% flakiness!)
+  * LOC: 186 | Mean wall: 4493.01 ms | Mean in-test evidence: 580.53 ms | Browsers: 0 | LLM: 0 ($0.00000)
+  * Fuzz cases: 17 | Race unique IDs detected: 5 | SARIF 2.1.0 findings: 6 across 4 rule IDs:
+    ['contract/schema_drift', 'security/bola-idor-access-violation', 'security/openapi-fuzz-5xx', 'security/openapi-fuzz-stack-trace']
+  * Token leak check in SARIF: tokens_leaked_in_sarif=False (0 leaks)
+
+VERDICT: Reinwright v1.5.0 catches 4/4 real backend bugs in 580.53 ms in-process with 0 browser startups and $0.00 LLM cost vs 0/4 (100% Silent FP) for standard pytest+httpx.
+================================================================================

@@ -1,4 +1,4 @@
-"""CLI for Reinwright (`init`, `report`, `summary`, `trends`, `verify-contract`, `perf-compare`, `doctor`, `mcp`)."""
+"""CLI for Reinwright (`init`, `report`, `summary`, `trends`, `verify-contract`, `api-diff`, `perf-compare`, `doctor`, `mcp`)."""
 
 from __future__ import annotations
 
@@ -981,6 +981,74 @@ def _cmd_trends(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_api_diff(args: argparse.Namespace) -> int:
+    from reinwright.contracts.snapshot import diff_traffic_snapshots, load_traffic_schema_snapshot
+
+    baseline_path = Path(args.baseline_json)
+    current_path = Path(args.current_path)
+    for label, path in (("baseline", baseline_path), ("current", current_path)):
+        if not path.exists():
+            print(f"Error: {label} file does not exist: {path}", file=sys.stderr)
+            return 2
+
+    try:
+        baseline = load_traffic_schema_snapshot(baseline_path)
+        current = load_traffic_schema_snapshot(current_path)
+    except (ValueError, json.JSONDecodeError, FileNotFoundError, ValidationError) as exc:
+        print(f"Error: failed to load API snapshot/evidence: {exc}", file=sys.stderr)
+        return 2
+
+    drift = diff_traffic_snapshots(baseline, current)
+    breaking = [item for item in drift if item.breaking]
+    fmt = getattr(args, "output_format", "text") or "text"
+
+    if fmt == "json":
+        payload = {
+            "baseline": str(baseline_path),
+            "current": str(current_path),
+            "total_changes": len(drift),
+            "breaking_changes": len(breaking),
+            "items": [item.model_dump(mode="json") for item in drift],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif not drift:
+        print("No API schema drift detected (0 changes, 0 breaking).")
+    else:
+        headers = ("METHOD", "ENDPOINT", "CHANGE", "FIELD", "BREAKING", "MESSAGE")
+        rows = [
+            (
+                item.method or "-",
+                item.endpoint or "-",
+                item.change_type,
+                item.field_path,
+                "YES" if item.breaking else "no",
+                item.message,
+            )
+            for item in drift
+        ]
+        widths = [
+            max(len(headers[i]), *(len(row[i]) for row in rows))
+            for i in range(len(headers) - 1)
+        ]
+        header_line = (
+            "  ".join(headers[i].ljust(widths[i]) for i in range(len(headers) - 1))
+            + f"  {headers[-1]}"
+        )
+        print(header_line)
+        print("-" * max(len(header_line), 64))
+        for row in rows:
+            prefix = "  ".join(row[i].ljust(widths[i]) for i in range(len(headers) - 1))
+            print(f"{prefix}  {row[-1]}")
+        print(
+            f"\nAPI Drift Summary: {len(drift)} change(s) detected, "
+            f"{len(breaking)} breaking."
+        )
+
+    if getattr(args, "fail_on_breaking", False) and breaking:
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level Reinwright CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -1142,6 +1210,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fail if undocumented paths are encountered (OpenAPI mode).",
     )
     verify_parser.set_defaults(handler=_cmd_verify_contract)
+
+    # reinwright api-diff
+    api_diff_parser = subparsers.add_parser(
+        "api-diff",
+        help="Compare a baseline API schema snapshot against current snapshot or evidence JSON.",
+    )
+    api_diff_parser.add_argument(
+        "baseline_json",
+        help="Path to baseline API traffic schema snapshot (or evidence.json).",
+    )
+    api_diff_parser.add_argument(
+        "current_path",
+        help="Path to current API snapshot JSON or Reinwright evidence.json.",
+    )
+    api_diff_parser.add_argument(
+        "--fail-on-breaking",
+        action="store_true",
+        default=False,
+        help="Exit non-zero (1) if any breaking API schema changes are detected.",
+    )
+    api_diff_parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=["text", "json"],
+        default="text",
+        help="Output format: text table or json (default: text).",
+    )
+    api_diff_parser.set_defaults(handler=_cmd_api_diff)
 
     # reinwright perf-compare
     perf_parser = subparsers.add_parser(

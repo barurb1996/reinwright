@@ -687,7 +687,8 @@ class TestOllamaAndTokenTelemetry:
         assert action.mark_id == 3
         assert captured["url"] == "http://localhost:11434/api/chat"
         assert captured["body"]["stream"] is False
-        assert captured["body"]["format"] == "json"
+        assert isinstance(captured["body"]["format"], dict)
+        assert "action" in captured["body"]["format"].get("properties", {})
         assert len(captured["body"]["messages"][1]["images"]) == 1
 
         usage = provider.last_token_usage
