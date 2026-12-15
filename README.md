@@ -58,7 +58,16 @@ Live benchmark against public web apps (`saucedemo.com`, `the-internet.herokuapp
 | :--- | :---: | :---: | :---: | :--- |
 | **S6 — Backend Oracles & Network Chaos** (`SQLOracle` + `WebhookCaptureServer` + `flaky_503`) | **`3/3` (`100%`)** | `4.75s` / **`918 ms`** | **`$0.00000`** | Seeded `flaky_503` injected `2/3` 503s -> retry succeeded + clean `unroute`; read-only SQLite + Pydantic webhook passed (`Authorization`/`X-Webhook-Secret` redacted); negative SQL check caught corrupted state. |
 | **S7 — MCP Probe, Trace on Failure & Trends** (`reinwright mcp`, `--reinwright-trace=on-failure`, `reinwright trends`) | **`3/3` (`100%`)** | `10.55s` / **`6.76s`** | **`$0.00000`** | Live MCP `probe_url_zero_trust` on SauceDemo in **`989 ms`** (`5/5` missing headers, `8` WCAG rules, CWV); failing test saved valid **`5.7 KB` `.zip` trace** (`0` zips on pass); offline SVG [`trends_v140.html`](benchmarks/reports/reinwright/trends_v140.html) (`15.8 KB`, S1 cost `-34.2%`, S3 flakiness flagged). |
-| **S8 — Drop-In Zero-Trust Overhead & Silent Bugs** (`harness.attach(page)` vs Raw Playwright) | **`3/3` (`100%`)** | `8.99s` / **`5.17s`** | **`$0.00000`** | **9 paired live runs** on SauceDemo: Raw `434.7 ms` vs Drop-In `436.1 ms` = **`+1.5 ms` (`+0.33%`) overhead**; caught `3/3` live JS `pageerror` + `3/3` silent HTTP `500` (`0% FP`). |
+| **S8 — Drop-In Zero-Trust Overhead & Silent Bugs** (`harness.attach(page)` vs Raw Playwright) | **`3/3` (`100%`)** | `8.99s` / **`5.17s`** | **`$0.00000`** | **9 paired live runs** on SauceDemo: Raw `434.7 ms` vs Drop-In `436.1 ms` = **`+1.5 ms` (`+0.33%`) overhead**; caught `3/3` live JS `pageerror` + `3/3` silent HTTP `500` (`0% FP`, vs Raw Playwright missing `2/2`). |
+
+#### External AI Tool Head-to-Head (`browser-use 1.0.12` vs Reinwright `v1.4.0`, `claude-haiku-4-5`)
+
+| Scenario / Metric | **`browser-use 1.0.12`** *(63 pkgs, `judge=True`)* | **Reinwright `v1.4.0`** *(4 core pkgs, Zero-Trust)* |
+| :--- | :---: | :---: |
+| **S2b — Silent HTTP `500`** (`GT: FAIL`) | `2/2` **Silent FP** (`judge.success=True`, `25.4s`, `$0.0298`/run) | **`2/2 TN` (`0% FP`)**, deterministic `no_5xx` (`$0.00` Drop-In) |
+| **S2c Stealth — Uncaught `onload` `TypeError`** (`GT: FAIL`) | `2/2` **Silent FP** (`judge.success=True`, `25.8s`, `$0.0330`/run) | **`100% TN` (`0% FP`)**, pre-load `no_page_errors` (`$0.00000`) |
+| **S1 Checkout** (`max_steps=20`, `GT: PASS`) | `0/1 FN` (`97.98s`, `22` LLM, `365.8k` in tok, **`$0.1789`/run**, no replay) | **Cold:** `2/2 PASS` (`25.45s`, `8` LLM, `31.7k` in, **`$0.0367`** — **4.9x cheaper**) · **Replay:** `3/3 PASS` (**`1.54s` ev., `0` LLM, `$0.0000`**) |
+| **S6–S8 Boilerplate vs Raw Playwright** (`N=3`, `$0.00`) | n/a (no SQL/Webhook/Chaos/MCP/Trends oracles) | Saves **`+177 LOC`** in S6, **`+236 LOC`** in S7 (plus native MCP/Trends/HTML-Trace), and **`+33 LOC`** for Zero-Trust hooks in S8 |
 
 ---
 

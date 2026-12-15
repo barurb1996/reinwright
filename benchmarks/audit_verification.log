@@ -521,3 +521,27 @@ Quality Gates:
 
 VERDICT: EXTENDED v1.4.0 BENCHMARK SUITE (S6-S8) 100% VERIFIED.
 ================================================================================
+
+
+================================================================================
+WAVE 6 HEAD-TO-HEAD BENCHMARK AUDIT LOG (Playwright S6-S8 + browser-use 1.0.12)
+Timestamp (UTC): 2026-12-15T17:15Z - 2026-12-15T17:27Z
+Platform: Windows-11 (Python 3.12.13, Playwright 1.66.0, pytest 9.2.0, reinwright 1.4.0)
+================================================================================
+
+[1] RAW PLAYWRIGHT S6-S8 EQUIVALENTS (N=3 = 9 live runs, $0.00000, -p no:reinwright)
+- Artifacts: benchmarks/results/playwright_v140_extended.json
+- S6: 3/3 PASS | wall=3.39s | ev=222.4ms | Total LOC=450 (+177 boilerplate LOC vs Reinwright 271 LOC) | sel=2
+- S7: 3/3 PASS | wall=4.75s | ev=1605.4ms | Total LOC=383 (+236 boilerplate LOC) | manual probe=1278.5ms | trace=9423B | native MCP=False, HTML trace link=False, Trends=False
+- S8: 3/3 PASS | wall=6.19s | ev=3451.5ms | SauceDemo baseline=461.0ms | DEFAULT MISSED 2/2 SILENT BUGS (100% Silent FP: pageerror + silent HTTP 500) | manual ZT requires +33 LOC
+
+[2] EXTERNAL AI TOOL HEAD-TO-HEAD: browser-use 1.0.12 (claude-haiku-4-5-20251001, judge=True)
+- Isolation: uv run --no-project --with browser-use==1.0.12 (63 packages vs Reinwright 4 core deps)
+- Artifacts: benchmarks/results/browser_use_v1_0_12.json (total spend: $0.352647 USD, 0 secret leaks)
+- S2b (HTTP 500, N=2):        2/2 Silent FP (judge.success=True, wall=25.72s/24.99s, 5-6 LLM, $0.02875/$0.03084)
+- S2c_live (/javascript_err): agent is_successful=False (45.75s, 7 LLM, $0.04817), judge.success=True (FP by judge)
+- S2c_stealth (onload error): 2/2 Silent FP (judge.success=True, wall=28.83s/22.75s, 5 LLM, $0.03543/$0.03055)
+- S1 (SauceDemo Checkout):    0/1 FN (97.98s wall / 78.27s loop, 22 LLM, 365,761 in + 6,617 out, $0.17891, max_steps=20 exhausted before Finish; honest False verdict, no $0.00 CI replay)
+- S3 (Mutated DOM):           Skipped by $0.35 budget guard (CDP dom_mutation.js injection verified offline at $0.00)
+VERDICT: Reinwright v1.4.0 achieves 0% Silent FP vs 100% Silent FP on S2b/S2c_stealth, 4.9x lower cold S1 cost ($0.0367 vs $0.1789), 3.9x faster cold S1, and $0.00 deterministic CI replay.
+================================================================================
