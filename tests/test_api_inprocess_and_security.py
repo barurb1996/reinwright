@@ -272,18 +272,20 @@ def test_from_asgi_get_post_recording_and_redaction() -> None:
         assert secret_token not in rec.model_dump_json()
 
 
-@pytest.mark.asyncio
-async def test_from_asgi_safe_inside_running_asyncio_event_loop() -> None:
-    """SyncASGITransport must work synchronously even when called inside pytest-asyncio."""
+def test_from_asgi_safe_inside_running_asyncio_event_loop() -> None:
+    """SyncASGITransport must work synchronously even inside an active asyncio event loop."""
     app = _make_asgi_app()
-    assert asyncio.get_running_loop().is_running()
 
-    with ReinwrightAPIClient.from_asgi(app) as api:
-        resp = api.get("/health").expect_status(200)
-        assert resp.json()["status"] == "ok"
+    async def _run_inside_loop() -> None:
+        assert asyncio.get_running_loop().is_running()
+        with ReinwrightAPIClient.from_asgi(app) as api:
+            resp = api.get("/health").expect_status(200)
+            assert resp.json()["status"] == "ok"
 
-        posted = api.post("/echo", json={"nested_loop": True}).expect_status(201)
-        assert posted.json()["received"] == {"nested_loop": True}
+            posted = api.post("/echo", json={"nested_loop": True}).expect_status(201)
+            assert posted.json()["received"] == {"nested_loop": True}
+
+    asyncio.run(_run_inside_loop())
 
 
 def test_from_wsgi_get_post_recording_and_redaction() -> None:
