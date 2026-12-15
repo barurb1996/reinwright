@@ -1,0 +1,491 @@
+{
+  "schema_version": "1.0",
+  "contender": "reinwright",
+  "model": "none ($0.00 deterministic)",
+  "environment": {
+    "reinwright_version": "1.4.0",
+    "python": "3.12.13",
+    "platform": "win32",
+    "suite": "extended_v140",
+    "scenarios": [
+      "S6",
+      "S7",
+      "S8"
+    ],
+    "viewport": "1280x720"
+  },
+  "updated_at_utc": "2026-12-15T16:56:39.676670+00:00",
+  "runs": [
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S6",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 4.775,
+      "loc": 271,
+      "selector_count": 3,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run1/report.html",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run1/evidence.json",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run1/junit.xml",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run1/results.sarif",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run1/pytest.log"
+      ],
+      "notes": "Chaos flaky_503 (seed=7) injected 2/3 503s; retry succeeded, clean unroute=True, SQLite+Webhook oracles PASS, sensitive headers redacted, negative SQL caught.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T16:55:29.305042+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 901.88,
+        "metrics": {
+          "chaos_seed": 7,
+          "chaos_failure_rate": 0.5,
+          "chaos_intercepted_count": 3,
+          "chaos_failed_503_count": 2,
+          "post_unroute_status": 200,
+          "unroute_clean": true,
+          "sql_oracle_passed": true,
+          "webhook_oracle_passed": true,
+          "webhook_calls_captured": 1,
+          "webhook_auth_redacted": true,
+          "webhook_secret_redacted": true,
+          "negative_sql_caught": true
+        }
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S6",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 4.713,
+      "loc": 271,
+      "selector_count": 3,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run2/report.html",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run2/evidence.json",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run2/junit.xml",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run2/results.sarif",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run2/pytest.log"
+      ],
+      "notes": "Chaos flaky_503 (seed=7) injected 2/3 503s; retry succeeded, clean unroute=True, SQLite+Webhook oracles PASS, sensitive headers redacted, negative SQL caught.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T16:55:34.279210+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 925.22,
+        "metrics": {
+          "chaos_seed": 7,
+          "chaos_failure_rate": 0.5,
+          "chaos_intercepted_count": 3,
+          "chaos_failed_503_count": 2,
+          "post_unroute_status": 200,
+          "unroute_clean": true,
+          "sql_oracle_passed": true,
+          "webhook_oracle_passed": true,
+          "webhook_calls_captured": 1,
+          "webhook_auth_redacted": true,
+          "webhook_secret_redacted": true,
+          "negative_sql_caught": true
+        }
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S6",
+      "run_idx": 3,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 4.762,
+      "loc": 271,
+      "selector_count": 3,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run3/report.html",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run3/evidence.json",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run3/junit.xml",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run3/results.sarif",
+        "benchmarks/reports/reinwright/extended_v140/runs/s6_run3/pytest.log"
+      ],
+      "notes": "Chaos flaky_503 (seed=7) injected 2/3 503s; retry succeeded, clean unroute=True, SQLite+Webhook oracles PASS, sensitive headers redacted, negative SQL caught.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T16:55:39.312293+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 927.11,
+        "metrics": {
+          "chaos_seed": 7,
+          "chaos_failure_rate": 0.5,
+          "chaos_intercepted_count": 3,
+          "chaos_failed_503_count": 2,
+          "post_unroute_status": 200,
+          "unroute_clean": true,
+          "sql_oracle_passed": true,
+          "webhook_oracle_passed": true,
+          "webhook_calls_captured": 1,
+          "webhook_auth_redacted": true,
+          "webhook_secret_redacted": true,
+          "negative_sql_caught": true
+        }
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S7",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 10.634,
+      "loc": 443,
+      "selector_count": 1,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run1/report.html",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run1/evidence.json",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run1/junit.xml",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run1/results.sarif",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run1/pytest.log"
+      ],
+      "notes": "Live MCP probe (979.31ms, 0 LLM, $0.00, 5/5 missing headers, 8 WCAG rules); Trace .zip=5655B (5 members, pass test wrote 0 zips); Trends HTML=15843B (S1 cost -34.17%, S3 flakiness=0.5).",
+      "model": "",
+      "timestamp_utc": "2026-12-15T16:55:50.278293+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 6763.93,
+        "metrics": {
+          "mcp_tools_count": 4,
+          "mcp_probe_ms": 979.31,
+          "mcp_llm_calls": 0,
+          "mcp_cost_usd": 0.0,
+          "mcp_missing_headers_count": 5,
+          "mcp_security_findings_count": 5,
+          "mcp_a11y_rules_checked": 8,
+          "mcp_a11y_violations_count": 0,
+          "mcp_web_vitals_dom_nodes": 43,
+          "mcp_web_vitals_lcp_ms": null,
+          "mcp_web_vitals_ttfb_ms": 27.300000000745058,
+          "mcp_web_vitals_fcp_ms": null,
+          "mcp_web_vitals_cls": null,
+          "mcp_web_vitals_transfer_kb": null,
+          "trace_zip_count": 1,
+          "trace_zip_bytes": 5655,
+          "trace_zip_members": 5,
+          "trace_pass_has_no_zip": true,
+          "trace_html_linked": true,
+          "trends_runs_count": 3,
+          "trends_tests_count": 5,
+          "trends_s3_flakiness_score": 0.5,
+          "trends_s1_record_cost_delta_pct": -34.17,
+          "trends_s1_replay_cost_delta_pct": -100.0,
+          "trends_flaky_gate_triggered": true,
+          "trends_cost_gate_passed": true,
+          "trends_html_bytes": 15843,
+          "trends_html_offline_svg": true
+        }
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S7",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 10.41,
+      "loc": 443,
+      "selector_count": 1,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run2/report.html",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run2/evidence.json",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run2/junit.xml",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run2/results.sarif",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run2/pytest.log"
+      ],
+      "notes": "Live MCP probe (1005.88ms, 0 LLM, $0.00, 5/5 missing headers, 8 WCAG rules); Trace .zip=5648B (5 members, pass test wrote 0 zips); Trends HTML=15843B (S1 cost -34.17%, S3 flakiness=0.5).",
+      "model": "",
+      "timestamp_utc": "2026-12-15T16:56:00.968601+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 6748.06,
+        "metrics": {
+          "mcp_tools_count": 4,
+          "mcp_probe_ms": 1005.88,
+          "mcp_llm_calls": 0,
+          "mcp_cost_usd": 0.0,
+          "mcp_missing_headers_count": 5,
+          "mcp_security_findings_count": 5,
+          "mcp_a11y_rules_checked": 8,
+          "mcp_a11y_violations_count": 0,
+          "mcp_web_vitals_dom_nodes": 43,
+          "mcp_web_vitals_lcp_ms": null,
+          "mcp_web_vitals_ttfb_ms": 19.899999998509884,
+          "mcp_web_vitals_fcp_ms": null,
+          "mcp_web_vitals_cls": null,
+          "mcp_web_vitals_transfer_kb": null,
+          "trace_zip_count": 1,
+          "trace_zip_bytes": 5648,
+          "trace_zip_members": 5,
+          "trace_pass_has_no_zip": true,
+          "trace_html_linked": true,
+          "trends_runs_count": 3,
+          "trends_tests_count": 5,
+          "trends_s3_flakiness_score": 0.5,
+          "trends_s1_record_cost_delta_pct": -34.17,
+          "trends_s1_replay_cost_delta_pct": -100.0,
+          "trends_flaky_gate_triggered": true,
+          "trends_cost_gate_passed": true,
+          "trends_html_bytes": 15843,
+          "trends_html_offline_svg": true
+        }
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S7",
+      "run_idx": 3,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 10.593,
+      "loc": 443,
+      "selector_count": 1,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run3/report.html",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run3/evidence.json",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run3/junit.xml",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run3/results.sarif",
+        "benchmarks/reports/reinwright/extended_v140/runs/s7_run3/pytest.log"
+      ],
+      "notes": "Live MCP probe (983.0ms, 0 LLM, $0.00, 5/5 missing headers, 8 WCAG rules); Trace .zip=5658B (5 members, pass test wrote 0 zips); Trends HTML=15843B (S1 cost -34.17%, S3 flakiness=0.5).",
+      "model": "",
+      "timestamp_utc": "2026-12-15T16:56:11.832683+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 6777.98,
+        "metrics": {
+          "mcp_tools_count": 4,
+          "mcp_probe_ms": 983.0,
+          "mcp_llm_calls": 0,
+          "mcp_cost_usd": 0.0,
+          "mcp_missing_headers_count": 5,
+          "mcp_security_findings_count": 5,
+          "mcp_a11y_rules_checked": 8,
+          "mcp_a11y_violations_count": 0,
+          "mcp_web_vitals_dom_nodes": 43,
+          "mcp_web_vitals_lcp_ms": null,
+          "mcp_web_vitals_ttfb_ms": 21.199999999254942,
+          "mcp_web_vitals_fcp_ms": null,
+          "mcp_web_vitals_cls": null,
+          "mcp_web_vitals_transfer_kb": null,
+          "trace_zip_count": 1,
+          "trace_zip_bytes": 5658,
+          "trace_zip_members": 5,
+          "trace_pass_has_no_zip": true,
+          "trace_html_linked": true,
+          "trends_runs_count": 3,
+          "trends_tests_count": 5,
+          "trends_s3_flakiness_score": 0.5,
+          "trends_s1_record_cost_delta_pct": -34.17,
+          "trends_s1_replay_cost_delta_pct": -100.0,
+          "trends_flaky_gate_triggered": true,
+          "trends_cost_gate_passed": true,
+          "trends_html_bytes": 15843,
+          "trends_html_offline_svg": true
+        }
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S8",
+      "run_idx": 1,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 8.91,
+      "loc": 163,
+      "selector_count": 8,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run1/report.html",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run1/evidence.json",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run1/junit.xml",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run1/results.sarif",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run1/pytest.log"
+      ],
+      "notes": "Drop-In Zero-Trust vs Raw Playwright: raw=428.08ms, dropin=422.58ms, overhead=-5.51ms (-1.29%); caught live JS pageerror=True & silent HTTP 500=True at $0.00.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T16:56:21.050613+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 5063.66,
+        "metrics": {
+          "raw_samples_ms": [
+            462.41,
+            415.87,
+            405.97
+          ],
+          "dropin_samples_ms": [
+            429.09,
+            419.13,
+            419.52
+          ],
+          "raw_mean_ms": 428.08,
+          "dropin_mean_ms": 422.58,
+          "overhead_ms": -5.51,
+          "overhead_pct": -1.29,
+          "js_error_caught": true,
+          "js_error_rules": [
+            "no_page_errors"
+          ],
+          "silent_500_caught": true,
+          "silent_500_rules": [
+            "no_5xx"
+          ],
+          "llm_calls": 0,
+          "cost_usd": 0.0
+        }
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S8",
+      "run_idx": 2,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 8.873,
+      "loc": 163,
+      "selector_count": 8,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run2/report.html",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run2/evidence.json",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run2/junit.xml",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run2/results.sarif",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run2/pytest.log"
+      ],
+      "notes": "Drop-In Zero-Trust vs Raw Playwright: raw=445.13ms, dropin=430.53ms, overhead=-14.60ms (-3.28%); caught live JS pageerror=True & silent HTTP 500=True at $0.00.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T16:56:30.198303+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 5173.06,
+        "metrics": {
+          "raw_samples_ms": [
+            426.19,
+            405.72,
+            503.49
+          ],
+          "dropin_samples_ms": [
+            440.51,
+            427.02,
+            424.07
+          ],
+          "raw_mean_ms": 445.13,
+          "dropin_mean_ms": 430.53,
+          "overhead_ms": -14.6,
+          "overhead_pct": -3.28,
+          "js_error_caught": true,
+          "js_error_rules": [
+            "no_page_errors"
+          ],
+          "silent_500_caught": true,
+          "silent_500_rules": [
+            "no_5xx"
+          ],
+          "llm_calls": 0,
+          "cost_usd": 0.0
+        }
+      }
+    },
+    {
+      "contender": "reinwright",
+      "mode": "standard",
+      "scenario": "S8",
+      "run_idx": 3,
+      "outcome": "PASS",
+      "ground_truth_match": "TP",
+      "duration_s": 9.198,
+      "loc": 163,
+      "selector_count": 8,
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "estimated_cost_usd": 0.0,
+      "artifacts": [
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run3/report.html",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run3/evidence.json",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run3/junit.xml",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run3/results.sarif",
+        "benchmarks/reports/reinwright/extended_v140/runs/s8_run3/pytest.log"
+      ],
+      "notes": "Drop-In Zero-Trust vs Raw Playwright: raw=430.88ms, dropin=455.33ms, overhead=+24.46ms (+5.68%); caught live JS pageerror=True & silent HTTP 500=True at $0.00.",
+      "model": "",
+      "timestamp_utc": "2026-12-15T16:56:39.674161+00:00",
+      "details": {
+        "pytest_exit_code": 0,
+        "evidence_duration_ms": 5266.91,
+        "metrics": {
+          "raw_samples_ms": [
+            416.81,
+            436.43,
+            439.39
+          ],
+          "dropin_samples_ms": [
+            495.49,
+            437.93,
+            432.57
+          ],
+          "raw_mean_ms": 430.88,
+          "dropin_mean_ms": 455.33,
+          "overhead_ms": 24.46,
+          "overhead_pct": 5.68,
+          "js_error_caught": true,
+          "js_error_rules": [
+            "no_page_errors"
+          ],
+          "silent_500_caught": true,
+          "silent_500_rules": [
+            "no_5xx"
+          ],
+          "llm_calls": 0,
+          "cost_usd": 0.0
+        }
+      }
+    }
+  ]
+}

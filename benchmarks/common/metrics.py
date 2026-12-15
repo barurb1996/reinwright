@@ -21,13 +21,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Contender = Literal["playwright", "reinwright", "ai_stuff"]
 RunMode = Literal["standard", "record", "replay", "heal"]
-ScenarioId = Literal["S1", "S2a", "S2b", "S2c", "S3", "S4", "S5"]
+ScenarioId = Literal["S1", "S2a", "S2b", "S2c", "S3", "S4", "S5", "S6", "S7", "S8"]
 Outcome = Literal["PASS", "FAIL", "ERROR"]
 GroundTruthMatch = Literal["TP", "TN", "FP", "FN"]
 
 CONTENDERS: tuple[Contender, ...] = ("playwright", "reinwright", "ai_stuff")
 BENCHMARK_SCENARIOS: tuple[ScenarioId, ...] = ("S1", "S2a", "S2b", "S2c", "S3", "S4", "S5")
-EXPECTED_PASS_SCENARIOS: frozenset[str] = frozenset({"S1", "S3", "S4", "S5"})
+EXTENDED_BENCHMARK_SCENARIOS: tuple[ScenarioId, ...] = ("S6", "S7", "S8")
+ALL_BENCHMARK_SCENARIOS: tuple[ScenarioId, ...] = BENCHMARK_SCENARIOS + EXTENDED_BENCHMARK_SCENARIOS
+EXPECTED_PASS_SCENARIOS: frozenset[str] = frozenset({"S1", "S3", "S4", "S5", "S6", "S7", "S8"})
 EXPECTED_FAIL_SCENARIOS: frozenset[str] = frozenset({"S2a", "S2b", "S2c"})
 
 BENCHMARKS_ROOT = Path(__file__).resolve().parent.parent
@@ -298,7 +300,7 @@ def append_result(
             )
         ]
     runs.append(record)
-    runs.sort(key=lambda r: (BENCHMARK_SCENARIOS.index(r.scenario), r.mode, r.run_idx))
+    runs.sort(key=lambda r: (ALL_BENCHMARK_SCENARIOS.index(r.scenario), r.mode, r.run_idx))
 
     merged_env = dict(existing.environment)
     if environment:

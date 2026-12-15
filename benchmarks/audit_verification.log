@@ -455,3 +455,69 @@ VERDICT: PASS (all 4 report formats valid, 0 secret leaks).
 
 VERDICT: RELEASE v1.4.0 VERIFIED & READY TO SHIP.
 ================================================================================
+
+
+================================================================================
+WAVE 5 EXTENDED v1.4.0 BENCHMARK AUDIT LOG (extended-benchmark-v140 — S6, S7, S8)
+Benchmark: Reinwright v1.4.0 Extended Suite (Backend Oracles, Network Chaos, MCP,
+           Playwright Trace on Failure, Historical Trends, Drop-In Zero-Trust)
+Timestamp (UTC): 2026-12-15T16:55Z - 2026-12-15T16:57Z
+Platform: Windows-11 (Python 3.12.13, Playwright 1.66.0, pytest 9.2.0, reinwright 1.4.0)
+LLM Spend (9 live runs): $0.00000 USD (0 LLM calls) | Secret Leaks: 0
+Overall Extended Ground Truth Accuracy: 9/9 PASS (100.0%: 9 TP, 0 FP, 0 FN, 0% flakiness)
+Core 19-Run S1-S5 Results (benchmarks/results/reinwright.json): 100% INTACT
+================================================================================
+
+--------------------------------------------------------------------------------
+[1] S6: BACKEND STATE ORACLES + DETERMINISTIC NETWORK CHAOS (N=3, $0.00000)
+--------------------------------------------------------------------------------
+Command: uv run --no-project --with-editable . --with pytest --with pyyaml --with pytest-asyncio python -m benchmarks.reinwright_suite.run_extended_v140
+Exact Measurements (benchmarks/results/reinwright_v140_extended.json):
+- s6_run1: PASS (TP) | wall=4.775s | ev=901.88ms | 503_injected=2/3 (seed=7, p=0.5) | unroute=200/clean | SQL=PASS | WH=PASS (redacted) | negSQL=caught
+- s6_run2: PASS (TP) | wall=4.713s | ev=925.22ms | 503_injected=2/3 (seed=7, p=0.5) | unroute=200/clean | SQL=PASS | WH=PASS (redacted) | negSQL=caught
+- s6_run3: PASS (TP) | wall=4.762s | ev=927.11ms | 503_injected=2/3 (seed=7, p=0.5) | unroute=200/clean | SQL=PASS | WH=PASS (redacted) | negSQL=caught
+- Mean S6: 3/3 PASS | wall=4.75s | ev=918.1ms | LOC=271 | sel=3 | llm=0 | cost=$0.00000
+VERDICT: PASS (3/3 TP, 0% flakiness, 0 unredacted secrets).
+
+--------------------------------------------------------------------------------
+[2] S7: AGENT-NATIVE MCP PROBE, PLAYWRIGHT TRACE ON FAILURE & TRENDS (N=3, $0.00000)
+--------------------------------------------------------------------------------
+Exact Measurements (benchmarks/results/reinwright_v140_extended.json):
+- s7_run1: PASS (TP) | wall=10.634s | ev=6763.93ms | MCP=979.31ms (5/5 hdr, 8 WCAG, dom=43, ttfb=27.3ms) | Trace=5655B (5 members, pass=0 zips) | Trends=15843B (S1 -34.17%, S3 flaky=0.50)
+- s7_run2: PASS (TP) | wall=10.410s | ev=6748.06ms | MCP=1005.88ms (5/5 hdr, 8 WCAG, dom=43, ttfb=19.9ms) | Trace=5648B (5 members, pass=0 zips) | Trends=15843B (S1 -34.17%, S3 flaky=0.50)
+- s7_run3: PASS (TP) | wall=10.593s | ev=6777.98ms | MCP=983.00ms (5/5 hdr, 8 WCAG, dom=43, ttfb=21.2ms) | Trace=5658B (5 members, pass=0 zips) | Trends=15843B (S1 -34.17%, S3 flaky=0.50)
+- Mean S7: 3/3 PASS | wall=10.55s | ev=6763.3ms | MCP mean=989.4ms | Trace mean=5653.7B | Trends HTML=15843B (inline SVG, 0 external CDNs) | LOC=443 | sel=1 | llm=0 | cost=$0.00000
+VERDICT: PASS (3/3 TP, real .zip trace & offline SVG trends_v140.html verified).
+
+--------------------------------------------------------------------------------
+[3] S8: DROP-IN PLAYWRIGHT ZERO-TRUST OVERHEAD & SILENT BUGS (N=3, 9 PAIRED RUNS, $0.00000)
+--------------------------------------------------------------------------------
+Exact Measurements (benchmarks/results/reinwright_v140_extended.json):
+- s8_run1: PASS (TP) | wall=8.910s | ev=5063.66ms | raw=428.08ms vs dropin=422.58ms (-5.51ms / -1.29%) | JS pageerror=caught | silent 500=caught
+- s8_run2: PASS (TP) | wall=8.873s | ev=5173.06ms | raw=445.13ms vs dropin=430.53ms (-14.60ms / -3.28%) | JS pageerror=caught | silent 500=caught
+- s8_run3: PASS (TP) | wall=9.198s | ev=5266.91ms | raw=430.88ms vs dropin=455.33ms (+24.46ms / +5.68%) | JS pageerror=caught | silent 500=caught
+- Pooled 9-Pair Mean: Raw Playwright=434.70ms vs Drop-In Zero-Trust=436.15ms -> Overhead=+1.45ms (+0.33%) | Median delta=+2.90ms (+0.68%)
+- Silent Bug Catch Rate: 3/3 live JS pageerror (the-internet/javascript_error) + 3/3 silent HTTP 500 = 100% (0% FP, $0.00000)
+- Mean S8: 3/3 PASS | wall=8.99s | ev=5167.9ms | LOC=163 | sel=8 | llm=0 | cost=$0.00000
+VERDICT: PASS (3/3 TP, <0.5% mean latency overhead, 100% silent bug detection).
+
+--------------------------------------------------------------------------------
+[4] EXTENDED ARTIFACTS & FINAL QUALITY GATE
+--------------------------------------------------------------------------------
+Unified Extended Artifacts (benchmarks/reports/reinwright/extended_v140/):
+- report.html      : 59,617 B (HTML5 v2, 3 scenarios)
+- evidence.json    : 17,652 B
+- junit.xml        :    971 B (3 testcases, 0 failures)
+- results.sarif    :    419 B (SARIF 2.1.0)
+- trace_sample/    : real valid .zip (5,658 B, 5 members) + linked report.html
+- trends_v140.html : 15,843 B (benchmarks/reports/reinwright/trends_v140.html, offline SVG)
+- results JSON     : benchmarks/results/reinwright_v140_extended.json (9 runs, $0.00000)
+
+Quality Gates:
+1. Ruff Lint Gate (src tests examples + all extended benchmark files): Exit 0 -> All checks passed!
+2. Full Unit/Integration Suite (pytest tests): Exit 0 -> 422 passed in 55s (100% PASS, 0 regressions).
+3. Secret Leak Scan (extended reports, trends HTML, results JSON): 0 API key leaks, 0 unredacted webhook secrets.
+4. Core S1-S5 Integrity: benchmarks/results/reinwright.json (19 runs, 19/19 GT) untouched; src/reinwright/ and pyproject.toml untouched.
+
+VERDICT: EXTENDED v1.4.0 BENCHMARK SUITE (S6-S8) 100% VERIFIED.
+================================================================================

@@ -9,10 +9,12 @@ from benchmarks.common.env import (
     require_env_var,
 )
 from benchmarks.common.metrics import (
+    ALL_BENCHMARK_SCENARIOS,
     BENCHMARK_SCENARIOS,
     CONTENDERS,
     EXPECTED_FAIL_SCENARIOS,
     EXPECTED_PASS_SCENARIOS,
+    EXTENDED_BENCHMARK_SCENARIOS,
     MODEL_PRICING_PER_1M,
     RESULTS_DIR,
     BenchmarkResultFile,
@@ -35,11 +37,13 @@ from benchmarks.common.metrics import (
 )
 
 __all__ = [
+    "ALL_BENCHMARK_SCENARIOS",
     "BENCHMARK_SCENARIOS",
     "CONTENDERS",
     "DEFAULT_ENV_KEYS",
     "EXPECTED_FAIL_SCENARIOS",
     "EXPECTED_PASS_SCENARIOS",
+    "EXTENDED_BENCHMARK_SCENARIOS",
     "MAIN_REPO_DOTENV_PATHS",
     "MODEL_PRICING_PER_1M",
     "RESULTS_DIR",

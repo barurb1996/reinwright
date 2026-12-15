@@ -52,6 +52,14 @@ Live benchmark against public web apps (`saucedemo.com`, `the-internet.herokuapp
 | **S5 Browserless API + OpenAPI 3.0 + Load SLA** | `3/3 PASS` (`2.75s`) | `0/2 PASS` | `3/3 PASS` (`3.32s` / `0.63s` ev.) | **`3/3 PASS` (`3.32s` / `0.63s` ev., `$0.00`)** |
 | **Unified 8-Test Report Size (`report.html` / `evidence.json`)** | n/a | n/a | `2.38 MiB` / `2.18 MiB` | **`2.51 MiB` (`-91.3%` vs v1.0) / `2.31 MiB` (`-89.1%`)** |
 
+#### Extended v1.4.0 Live Suite (`S6–S8`, `9/9 PASS`, `0` LLM Calls / `$0.00000`)
+
+| Extended Scenario (`N=3` each) | Pass Rate | Mean Duration (wall / ev.) | LLM Cost | Verified Live Measurements |
+| :--- | :---: | :---: | :---: | :--- |
+| **S6 — Backend Oracles & Network Chaos** (`SQLOracle` + `WebhookCaptureServer` + `flaky_503`) | **`3/3` (`100%`)** | `4.75s` / **`918 ms`** | **`$0.00000`** | Seeded `flaky_503` injected `2/3` 503s -> retry succeeded + clean `unroute`; read-only SQLite + Pydantic webhook passed (`Authorization`/`X-Webhook-Secret` redacted); negative SQL check caught corrupted state. |
+| **S7 — MCP Probe, Trace on Failure & Trends** (`reinwright mcp`, `--reinwright-trace=on-failure`, `reinwright trends`) | **`3/3` (`100%`)** | `10.55s` / **`6.76s`** | **`$0.00000`** | Live MCP `probe_url_zero_trust` on SauceDemo in **`989 ms`** (`5/5` missing headers, `8` WCAG rules, CWV); failing test saved valid **`5.7 KB` `.zip` trace** (`0` zips on pass); offline SVG [`trends_v140.html`](benchmarks/reports/reinwright/trends_v140.html) (`15.8 KB`, S1 cost `-34.2%`, S3 flakiness flagged). |
+| **S8 — Drop-In Zero-Trust Overhead & Silent Bugs** (`harness.attach(page)` vs Raw Playwright) | **`3/3` (`100%`)** | `8.99s` / **`5.17s`** | **`$0.00000`** | **9 paired live runs** on SauceDemo: Raw `434.7 ms` vs Drop-In `436.1 ms` = **`+1.5 ms` (`+0.33%`) overhead**; caught `3/3` live JS `pageerror` + `3/3` silent HTTP `500` (`0% FP`). |
+
 ---
 
 ## New in v1.3.0 – v1.4.0: Agent-Native Zero-Trust, State Oracles, Chaos & Trends

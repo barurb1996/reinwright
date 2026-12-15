@@ -29,6 +29,27 @@ W ramach wydania `v1.4.0` (obejmującego poprawki `v1.2.1`: sygnalizację przyci
 
 ---
 
+## 0B. Rozszerzony Benchmark v1.4.0 (`S6–S8`: State Oracles, Network Chaos, MCP Probe, Playwright Trace, Historical Trends & Drop-In Overhead)
+
+Poza bazową baterią `S1–S5` (19 uruchomień w [reinwright.json](results/reinwright.json) — zachowanych w 100% bez zmian), przeprowadzono na żywo rozszerzoną baterię **`S6–S8`** (`N=3` powtórzenia każdego scenariusza = **9 uruchomień**, **`0` wywołań LLM**, **`$0.00000 USD`**, `0` wycieków sekretów) weryfikującą nowe filary `v1.4.0` (wyniki w [reinwright_v140_extended.json](results/reinwright_v140_extended.json)):
+
+| Scenariusz | Wynik (`N=3`) | Śr. czas (wall / ev.) | LOC (plik / logika testu) | Selektory | LLM / Koszt | Kluczowe zmierzone wyniki na żywo |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **S6 — Backend State Oracles + Deterministic Network Chaos** (`SQLOracle`, `WebhookCaptureServer`, `flaky_503`) | **`3/3 PASS`** (`3 TP`) | `4,75s` / **`918,1 ms`** | `271` *(~65 LOC testu + lokalny serwer SQLite)* | `3` | `0` / **`$0.00000`** | Chaos `flaky_503` (`seed=7, p=0.5`) deterministycznie wstrzyknął **`2/3` błędy HTTP 503**; 3. próba zakończona sukcesem; czysty `unroute` (`200 OK`, `0` dalszych błędów); **SQLite read-only URI** (`ord-v140`, `paid`, `2999`) PASS; **Webhook Pydantic** (`POST /hooks/order-paid`) PASS z pełną redakcją `authorization=[REDACTED]` i `x-webhook-secret=[REDACTED]`; negatywna asercja SQLite wykryła zafałszowany stan (`refunded` -> `passed=False`). |
+| **S7 — Agent-Native MCP Probe + Playwright Trace on Failure + Historical Trends** (`reinwright mcp`, `--reinwright-trace=on-failure`, `reinwright trends`) | **`3/3 PASS`** (`3 TP`) | `10,55s` / **`6 763,3 ms`** | `443` *(3 podsystemy + serwer demo)* | `1` | `0` / **`$0.00000`** | **MCP JSON-RPC 2.0** (`initialize` -> `tools/list` (`4` narzędzia) -> `probe_url_zero_trust` na żywym `saucedemo.com`): **`989 ms`** śr. (`979`–`1 006 ms`), `0` LLM / `$0.00`, wykryte `5/5` brakujących nagłówków, `8/8` reguł WCAG, CWV (`dom_nodes=43`, `TTFB 19,9–27,3 ms`). **Playwright Trace**: test oblewający utworzył prawdziwe archiwum **`.zip` (`5 653 B` śr. / `5` plików)** zapisane w `metadata["trace_path"]` i podlinkowane w `report.html` (`Playwright Trace (.zip)` + `playwright show-trace`), a test zdający zapisał **`0` plików `.zip`**. **Historical Trends (`v1.0.0 -> v1.2.0 -> v1.4.0`)**: offline dashboard [trends_v140.html](reports/reinwright/trends_v140.html) (**`15 843 B`**, inline `<svg>`, `0` zewnętrznych CDN), wykryta niestabilność przejścia `S3` (`flakiness=0.50` -> gate `fail_on_flaky=True` aktywny), potwierdzony spadek kosztu `S1 record` o **`-34,2%`** (`-34,17%`) oraz `S1 replay` o **`-100,0%`**. |
+| **S8 — Drop-In Playwright Zero-Trust Overhead & Silent Bug Detection** (`harness.attach(page)` vs czysty Playwright) | **`3/3 PASS`** (`3 TP`) | `8,99s` / **`5 167,9 ms`** | `163` *(9 par AB/BA + 2 sondy)* | `8` | `0` / **`$0.00000`** | **9 sparowanych przebiegów AB/BA** na żywym `saucedemo.com` (logowanie + dodanie produktu + koszyk): czysty Playwright **`434,7 ms`** (mediana `426,2 ms`) vs Drop-In `harness.attach(page)` **`436,1 ms`** (mediana `429,1 ms`) -> narzut zaledwie **`+1,5 ms` (`+0,33%`)**! Ponadto `3/3` przebiegi bezbłędnie złapały **oba ciche błędy** (`0% FP`, `$0.00`): żywy nieprzechwycony `pageerror` (`the-internet/javascript_error` -> `no_page_errors`) oraz cichy `HTTP 500` ukryty za czystą stroną `"Checkout Successful"` (`no_5xx`). |
+| **Łącznie `S6–S8` (`v1.4.0` Extended)** | **`9/9 PASS` (`100,0%`)** | **`8,10s` śr. wall** | `877` łącznie | `12` | **`0` / `$0.00000`** | **`0%` flakiness, `0%` Silent FP, `0` wycieków sekretów.** Zunifikowany raport: `report.html` (`59 617 B`), `evidence.json` (`17 652 B`), `junit.xml` (`971 B`), `results.sarif` (`419 B`), `trace.zip` (`5 658 B`), `trends_v140.html` (`15 843 B`). |
+
+### Porównanie możliwości `S6–S8`: Raw Playwright vs Pure-AI vs Reinwright v1.4.0
+
+| Zdolność (`S6–S8`) | Raw Playwright | Pure-AI („AI-stuff”) | **Reinwright v1.4.0** |
+| :--- | :--- | :--- | :--- |
+| **SQLite + Webhook Oracles & Redakcja + Chaos (`S6`)** | Wymaga ręcznego serwera HTTP, klienta SQL, walidacji schematów, redakcji i własnych handlerów `page.route` (~180+ LOC) | Brak deterministycznej weryfikacji DB, webhooków i redakcji nagłówków | **Natywne `expect_sql_row` + `capture_webhooks` + `simulate_network` (`$0.00`, `918 ms` ev.)** ✅ |
+| **Agent-Native MCP + Trace on Failure + Trends (`S7`)** | Natywny Trace API (wymaga ręcznego spinania w fixture/raport); brak MCP servera i agregatora trendów kosztów/flakiness | Brak natywnego MCP Zero-Trust probe, brak Trace `.zip`, brak offline SVG Trends | **Natywne `reinwright mcp` (`989 ms`, `$0.00`) + `--reinwright-trace=on-failure` (`5,7 KB` `.zip`) + `reinwright trends` (`15,8 KB` SVG)** ✅ |
+| **Ochrona Drop-In przed cichymi błędami (`S8`)** | Brak domyślnej ochrony (`66,7%` Silent FP w S2); wymaga ręcznego boilerplate'u `page.on(...)` | `33,3%` Silent FP + koszt LLM na każdy przebieg | **1 linia `harness.attach(page)`: `+1,5 ms` (`+0,33%`) narzutu, `$0.00`, `100%` wykrywalności cichych 500 i `pageerror`** ✅ |
+
+---
+
 ## 0. Delta v1.0.0 -> v1.2.0 (Niezależny Re-Benchmark Wave 3)
 
 Wszystkie tymczasowe obejścia z v1.0.0 w `benchmarks/reinwright_suite/` zostały usunięte przed ponownym pomiarem na żywo: brak `_AI_CONTEXT`, brak ręcznego `wait_for_load_state("load")` w S2c, brak nadpisanej fixture `reinwright_agent_config` (natywne `--reinwright-cache-dir`, `turbo_replay=True`, `enable_action_batching=True`, `until_url`, `harness.require_url()`, kompresja JPEG zrzutów ekranu).
@@ -238,7 +259,8 @@ Wszystkie surowe logi zapisano w [audit_verification.log](audit_verification.log
 ## 7. Dowody źródłowe i artefakty
 
 - **Surowe wyniki JSON (zwalidowane schematem Pydantic):**
-  - [reinwright.json](results/reinwright.json) (Reinwright **v1.4.0**, 19 runów, **`19/19 = 100,0%` GT**, `$0.31837 USD`)
+  - [reinwright.json](results/reinwright.json) (Reinwright **v1.4.0** S1–S5, 19 runów, **`19/19 = 100,0%` GT**, `$0.31837 USD`)
+  - [reinwright_v140_extended.json](results/reinwright_v140_extended.json) (Reinwright **v1.4.0** Extended S6–S8, 9 runów, **`9/9 = 100,0%` GT**, **`$0.00000 USD`**)
   - [reinwright_v1_0_0.json](results/reinwright_v1_0_0.json) (archiwum przed Wave 3, 19 runów)
   - [playwright.json](results/playwright.json) (21 runów)
   - [ai_stuff.json](results/ai_stuff.json) (14 runów)
@@ -247,6 +269,8 @@ Wszystkie surowe logi zapisano w [audit_verification.log](audit_verification.log
   - [junit.xml](reports/reinwright/junit.xml) (JUnit XML, `6 588 B`, 8 testcases, 4 failures — S3 `[PASS]`)
   - [results.sarif](reports/reinwright/results.sarif) (SARIF 2.1.0, `17 074 B`, 9 reguł / 11 znalezisk)
   - [evidence.json](reports/reinwright/evidence.json) (**`2,31 MiB` / `2 427 151 B`**, `-89,1%` vs v1.0.0)
+  - [trends_v140.html](reports/reinwright/trends_v140.html) (Offline HTML5 + Inline SVG Trends `v1.0.0 -> v1.2.0 -> v1.4.0`, **`15 843 B`**)
+  - [extended_v140/report.html](reports/reinwright/extended_v140/report.html) (`59 617 B`), [extended_v140/evidence.json](reports/reinwright/extended_v140/evidence.json) (`17 652 B`), [extended_v140/junit.xml](reports/reinwright/extended_v140/junit.xml) (`971 B`), [extended_v140/results.sarif](reports/reinwright/extended_v140/results.sarif) (`419 B`) oraz próbka śladu [extended_v140/trace_sample/report.html](reports/reinwright/extended_v140/trace_sample/report.html) (`trace.zip` = `5 658 B`)
 - **Transkrypty Pure-AI i logi niezależnej weryfikacji:**
   - [ai_stuff_artifacts/](results/ai_stuff_artifacts/) (w tym [s2b_run99_transcript.json](results/ai_stuff_artifacts/s2b_run99_transcript.json))
   - [audit_verification.log](audit_verification.log) (pełny zapis weryfikacji Wave 2 `v1.0.0`, Wave 3 `v1.2.0` oraz Wave 4 `v1.4.0`)
