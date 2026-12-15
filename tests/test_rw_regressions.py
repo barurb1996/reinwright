@@ -105,6 +105,17 @@ def _local_html_server(html_body: str) -> Iterator[str]:
         thread.join(timeout=2.0)
 
 
+def _launch_playwright_or_skip(**kwargs: Any) -> PlaywrightDriver:
+    """Launch real Playwright Chromium or skip cleanly when browser binaries are absent."""
+    try:
+        return PlaywrightDriver.launch(**kwargs)
+    except Exception as exc:
+        msg = str(exc)
+        if "Executable doesn't exist" in msg or "playwright install" in msg:
+            pytest.skip(f"Playwright Chromium binary is not installed in this environment: {exc}")
+        raise
+
+
 def _make_non_uniform_png(width: int = 1280, height: int = 720) -> bytes:
     """Create a deterministic non-uniform PNG that compresses realistically in JPEG vs PNG."""
     rng = random.Random(42)
@@ -482,7 +493,7 @@ class TestRW02PlaywrightGotoLoadWait:
 </body>
 </html>"""
         with _local_html_server(html) as url:
-            driver = PlaywrightDriver.launch(headless=True)
+            driver = _launch_playwright_or_skip(headless=True)
             try:
                 harness = AssertionHarness(driver, test_name="rw02_onload")
                 harness.invariants(no_page_errors=True)
@@ -1100,7 +1111,7 @@ class TestRW06SelectOptionsPromptAndLoopDetector:
   </select>
 </body></html>"""
         with _local_html_server(html) as url:
-            driver = PlaywrightDriver.launch(headless=True, include_screenshots=False)
+            driver = _launch_playwright_or_skip(headless=True, include_screenshots=False)
             try:
                 driver.goto(url)
                 snap = driver.snapshot()
