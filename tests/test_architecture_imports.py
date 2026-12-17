@@ -1,11 +1,14 @@
 """AST Architecture Guard & Zero-Bloat / Zero-Trust Verification for Reinwright v1.0.0.
 
 Enforces:
-1. Foundation isolation (`__init__.py` top-level, `types.py`, `protocols.py`, `exceptions.py`).
+1. Foundation isolation (`__init__.py` top-level, `types.py`, `protocols.py`, `exceptions.py`,
+   `oracle_guard.py`).
 2. Strict acyclicity across the 6 independent pillars (`core`, `api`, `contracts`, `perf`,
-   `audits`, `reporter`) — none may import each other or `harness` anywhere in the AST.
+   `audits`, `reporter`) — none may import each other or `harness` anywhere in the AST,
+   including nested subpackages (e.g. `core/mobile/`).
 3. Zero-Trust separation of powers — `core/` and `api/` (including `AIDriver` and
-   `AIAPIExplorer`) MUST NOT define `assert_that`, `verify`, `ai_assert`, or `judge`.
+   `AIAPIExplorer`) MUST NOT define `assert_that`, `verify`, `ai_assert`, `judge`,
+   `check_that`, `assert_page`, or `llm_judge`.
 4. Zero-Bloat packaging — `pyproject.toml` pins `version = "1.0.0"`, core dependencies
    contain ONLY `playwright`, `pydantic`, `httpx`, `pillow`, and `pyyaml` lives strictly
    in `[project.optional-dependencies]`.
@@ -27,9 +30,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src" / "reinwright"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 
-FOUNDATION_MODULES = frozenset({"types", "protocols", "exceptions"})
+FOUNDATION_MODULES = frozenset({"types", "protocols", "exceptions", "oracle_guard"})
 INDEPENDENT_PILLARS = frozenset({"core", "api", "contracts", "perf", "audits", "reporter"})
-FORBIDDEN_ZERO_TRUST_NAMES = frozenset({"assert_that", "verify", "ai_assert", "judge"})
+FORBIDDEN_ZERO_TRUST_NAMES = frozenset(
+    {
+        "assert_that",
+        "verify",
+        "ai_assert",
+        "judge",
+        "check_that",
+        "assert_page",
+        "llm_judge",
+    }
+)
 EXPECTED_CORE_DEPS = frozenset({"playwright", "pydantic", "httpx", "pillow"})
 
 
@@ -204,7 +217,7 @@ def test_zero_bloat_pyproject_dependencies_and_version() -> None:
     data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
     project = data["project"]
 
-    assert project["version"] == "1.5.0"
+    assert project["version"] == "1.6.0"
     assert reinwright.__version__ == project["version"]
 
     raw_deps: list[str] = project["dependencies"]
@@ -218,3 +231,38 @@ def test_zero_bloat_pyproject_dependencies_and_version() -> None:
     all_optional = {_normalize_pkg_name(dep) for group in optional_deps.values() for dep in group}
     assert "pyyaml" not in normalized_deps
     assert "pyyaml" in all_optional
+
+
+def test_recursive_subpackage_relative_import_resolution() -> None:
+    """Nested subpackages under pillars (e.g. `core/mobile/`) resolve relative imports accurately."""
+    nested_file = SRC_ROOT / "core" / "mobile" / "appium_driver.py"
+    nested_init = SRC_ROOT / "core" / "mobile" / "__init__.py"
+
+    assert _module_parts_for_file(nested_file) == ["reinwright", "core", "mobile", "appium_driver"]
+    assert _module_parts_for_file(nested_init) == ["reinwright", "core", "mobile"]
+
+    # Sibling within core/mobile
+    node_local = ast.ImportFrom(module="gestures", names=[ast.alias(name="tap")], level=1)
+    assert _resolve_import_from(nested_file, node_local) == ["reinwright.core.mobile.gestures"]
+
+    # Parent within core
+    node_core = ast.ImportFrom(module="agent", names=[ast.alias(name="AIDriver")], level=2)
+    assert _resolve_import_from(nested_file, node_core) == ["reinwright.core.agent"]
+
+    # Forbidden cross-pillar / harness relative import from nested subpackage
+    node_harness = ast.ImportFrom(
+        module="harness.assertions",
+        names=[ast.alias(name="AssertionHarness")],
+        level=3,
+    )
+    assert _resolve_import_from(nested_file, node_harness) == ["reinwright.harness.assertions"]
+
+    # Re-export from nested __init__.py
+    node_init_local = ast.ImportFrom(
+        module=None,
+        names=[ast.alias(name="appium_driver")],
+        level=1,
+    )
+    assert _resolve_import_from(nested_init, node_init_local) == [
+        "reinwright.core.mobile.appium_driver"
+    ]

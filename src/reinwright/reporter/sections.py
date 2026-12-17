@@ -21,10 +21,12 @@ from reinwright.reporter.svg_charts import (
 from reinwright.types import (
     A11yReport,
     ActionType,
+    AppLogRecord,
     ContractViolation,
     InvariantConfig,
     InvariantViolation,
     LoadTestResult,
+    MobileA11yReport,
     NetworkExpectation,
     NetworkRecord,
     SecurityReport,
@@ -39,6 +41,34 @@ _BASE64_CLEAN_RE = re.compile(r"[^A-Za-z0-9+/=]")
 _SENSITIVE_FIELD_RE = re.compile(
     r"\b(password|passwd|pwd|secret|token|api[_-]?key|apikey|cvv|cvc|ssn|pin|passcode)\b",
     re.IGNORECASE,
+)
+_INLINE_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{12,}\b", re.IGNORECASE),
+    re.compile(r"\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b"),
+    re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
+    re.compile(
+        r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\s*([=:])\s*([^\s,;\"']{4,})"
+    ),
+)
+_MOBILE_CRASH_MARKERS_LOWER: tuple[str, ...] = (
+    "fatal exception",
+    "sigsegv",
+    "sigabrt",
+    "abort message:",
+    "has died",
+    "native crash",
+    "exc_bad_access",
+    "exc_crash",
+    "terminating app due to uncaught exception",
+    "fatal error:",
+)
+_MOBILE_ANR_MARKERS_LOWER: tuple[str, ...] = (
+    "anr in",
+    "application not responding",
+    "input dispatching timed out",
 )
 _REGEX_ONLY_TOKENS = (".*", ".+", "\\", "^", "$", "(", ")", "{", "}", "|", "+")
 _DEFAULT_MIN_COMPRESS_BYTES = 16_384
@@ -57,6 +87,27 @@ def esc(value: Any) -> str:
 
 
 _esc = esc
+
+
+def _redact_inline_secrets(text: str) -> str:
+    """Redact bearer tokens, API keys, JWTs, and inline secret assignments."""
+    if not text:
+        return text
+    redacted = text
+    for pattern in _INLINE_SECRET_PATTERNS[:-1]:
+        redacted = pattern.sub("[REDACTED]", redacted)
+    kv_pat = _INLINE_SECRET_PATTERNS[-1]
+    redacted = kv_pat.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", redacted)
+    return redacted
+
+
+def _classify_mobile_log(log: AppLogRecord) -> str | None:
+    haystack = f"{log.tag} {log.message}".lower()
+    if any(marker in haystack for marker in _MOBILE_CRASH_MARKERS_LOWER):
+        return "CRASH"
+    if any(marker in haystack for marker in _MOBILE_ANR_MARKERS_LOWER):
+        return "ANR"
+    return None
 
 
 def _sanitize_b64(data: str | None) -> str | None:
@@ -558,6 +609,11 @@ def _collect_a11y_reports(ev: TestEvidence) -> list[A11yReport]:
     return _dedup_models(ev.a11y_reports, extra)
 
 
+def _collect_mobile_a11y_reports(ev: TestEvidence) -> list[MobileA11yReport]:
+    extra = ev.verification.mobile_a11y_reports if ev.verification is not None else ()
+    return _dedup_models(ev.mobile_a11y_reports, extra)
+
+
 def _collect_security_reports(ev: TestEvidence) -> list[SecurityReport]:
     extra = ev.verification.security_reports if ev.verification is not None else ()
     return _dedup_models(ev.security_reports, extra)
@@ -619,7 +675,7 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
         covered_rules.add(rule)
         rule_violations = by_rule.get(rule, [])
         if rule_violations:
-            msg = "; ".join(v.message for v in rule_violations)
+            msg = "; ".join(_redact_inline_secrets(v.message) for v in rule_violations)
             rows.append(
                 {
                     "status": "FAIL",
@@ -668,9 +724,7 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
         "0 HTTP 4xx responses",
         f"{status_4xx} HTTP 4xx",
     )
-    failed_reqs = sum(
-        1 for n in ev.network if n.failed and not _is_ignored_failed_request(n, cfg)
-    )
+    failed_reqs = sum(1 for n in ev.network if n.failed and not _is_ignored_failed_request(n, cfg))
     _add_rule(
         "max_failed_requests",
         cfg.max_failed_requests is not None,
@@ -771,6 +825,20 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
         "secure/httponly cookie flags",
         "cookies compliant",
     )
+    if ev.app_logs or "no_app_crashes" in by_rule:
+        _add_rule(
+            "no_app_crashes",
+            cfg.no_app_crashes,
+            "0 native app crashes",
+            f"0 crashes across {len(ev.app_logs)} log(s)",
+        )
+    if ev.app_logs or "no_anr" in by_rule:
+        _add_rule(
+            "no_anr",
+            cfg.no_anr,
+            "0 Android ANR events",
+            f"0 ANRs across {len(ev.app_logs)} log(s)",
+        )
 
     # Include any additional invariant violations (e.g., max_steps, timeout, custom rules)
     for rule, rule_violations in by_rule.items():
@@ -915,6 +983,95 @@ def _render_runtime_errors_section(ev: TestEvidence) -> str:
         f"{len(ev.console_errors) + len(ev.page_errors)} error(s)</span>"
         "</div>"
         f"{''.join(blocks)}"
+        "</section>"
+    )
+
+
+def _render_oracle_guard_section(ev: TestEvidence) -> str:
+    if not ev.oracle_violations:
+        return ""
+    rows: list[str] = []
+    strict_count = 0
+    for event in ev.oracle_violations:
+        is_strict = event.mode == "strict"
+        if is_strict:
+            strict_count += 1
+        badge_cls = "badge-fail" if is_strict else "badge-warn"
+        row_cls = "row-fail" if is_strict else "row-warn"
+        redacted_excerpt = _redact_inline_secrets(event.prompt_excerpt)
+        rows.append(
+            f'<tr class="{row_cls}">'
+            f'<td><span class="badge {badge_cls}">{esc(event.mode.upper())}</span></td>'
+            f'<td class="mono">{esc(event.entrypoint)}</td>'
+            f'<td class="mono">{esc(event.matched_rule)}</td>'
+            f'<td class="mono cell-wrap"><code>{esc(redacted_excerpt or "—")}</code></td>'
+            f'<td class="cell-wrap">{esc(event.suggestion or "—")}</td>'
+            "</tr>"
+        )
+    meta_cls = "badge-fail" if strict_count else "badge-warn"
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>Zero-Trust AI Oracle Guard (<code>zero-trust/prohibited-ai-oracle</code>)</h3>"
+        f'<span class="section-meta badge {meta_cls}">'
+        f"{len(ev.oracle_violations)} event(s)</span>"
+        "</div>"
+        '<div class="table-wrap"><table class="data-table">'
+        "<thead><tr>"
+        "<th>Mode</th><th>Entrypoint</th><th>Matched Rule</th>"
+        "<th>Prompt Excerpt</th><th>Remediation</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody>"
+        "</table></div>"
+        "</section>"
+    )
+
+
+def _render_mobile_logs_section(ev: TestEvidence) -> str:
+    if not ev.app_logs:
+        return ""
+    rows: list[str] = []
+    incident_count = 0
+    for log in ev.app_logs:
+        kind = _classify_mobile_log(log)
+        if kind is not None:
+            incident_count += 1
+            row_cls = "row-fail"
+            status_badge = f'<span class="badge badge-fail">{esc(kind)}</span>'
+        else:
+            row_cls = ""
+            status_badge = '<span class="badge badge-neutral">OK</span>'
+        safe_tag = _redact_inline_secrets(log.tag)
+        safe_msg = _redact_inline_secrets(log.message)
+        rows.append(
+            f'<tr class="{row_cls}">'
+            f"<td>{status_badge}</td>"
+            f'<td><span class="cat-pill">{esc(log.platform.value)}</span></td>'
+            f'<td class="mono">{esc(log.level)}</td>'
+            f'<td class="mono small">{esc(safe_tag or "—")}</td>'
+            f'<td class="mono cell-wrap">{esc(safe_msg)}</td>'
+            f'<td class="mono small">{esc(log.timestamp or "—")}</td>'
+            "</tr>"
+        )
+    meta_html = (
+        f'<span class="section-meta badge badge-fail">{incident_count} crash/ANR · '
+        f"{len(ev.app_logs)} log(s)</span>"
+        if incident_count
+        else f'<span class="section-meta">{len(ev.app_logs)} log(s)</span>'
+    )
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>Mobile Device &amp; App Logs (Crash / ANR Oracle)</h3>"
+        f"{meta_html}"
+        "</div>"
+        '<div class="table-wrap"><table class="data-table">'
+        "<thead><tr>"
+        "<th>Status</th><th>Platform</th><th>Level</th>"
+        "<th>Tag</th><th>Message</th><th>Timestamp</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody>"
+        "</table></div>"
         "</section>"
     )
 
@@ -1528,8 +1685,9 @@ def _render_performance_section(ev: TestEvidence) -> str:
 
 def _render_a11y_security_section(ev: TestEvidence) -> str:
     a11y_reports = _collect_a11y_reports(ev)
+    mobile_a11y_reports = _collect_mobile_a11y_reports(ev)
     sec_reports = _collect_security_reports(ev)
-    if not a11y_reports and not sec_reports:
+    if not a11y_reports and not mobile_a11y_reports and not sec_reports:
         return (
             '<section class="evidence-section">'
             '<div class="section-header"><h3>Accessibility &amp; Security Audits</h3></div>'
@@ -1585,6 +1743,58 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
             f'<span class="section-meta">{len(a11y_reports)} audit(s)</span>'
             "</div>"
             f"{''.join(a11y_cards)}"
+        )
+
+    if mobile_a11y_reports:
+        mobile_cards: list[str] = []
+        for rep in mobile_a11y_reports:
+            badge = (
+                '<span class="badge badge-pass">MOBILE A11Y PASS</span>'
+                if rep.passed
+                else '<span class="badge badge-fail">MOBILE A11Y FAIL</span>'
+            )
+            if rep.violations:
+                rows = "".join(
+                    '<tr class="row-fail">'
+                    f'<td><span class="badge badge-fail">{esc(v.impact.value.upper())}</span></td>'
+                    f'<td class="mono">{esc(v.rule_id)}</td>'
+                    f'<td class="mono small cell-wrap">{esc(v.element_id or v.element_class or "—")}</td>'
+                    f'<td class="mono small">{esc(str(v.bounds) if v.bounds is not None else "—")}</td>'
+                    f'<td class="cell-wrap">{esc(v.message)}'
+                    + (
+                        f'<div class="muted small" style="margin-top:4px;">{esc(v.suggestion)}</div>'
+                        if v.suggestion
+                        else ""
+                    )
+                    + "</td>"
+                    "</tr>"
+                    for v in rep.violations
+                )
+                body = (
+                    '<div class="table-wrap"><table class="data-table">'
+                    "<thead><tr><th>Impact</th><th>Rule</th><th>Element</th><th>Bounds</th><th>Details</th></tr></thead>"
+                    f"<tbody>{rows}</tbody></table></div>"
+                )
+            else:
+                body = '<p class="empty-state">0 mobile accessibility violations detected.</p>'
+            mobile_cards.append(
+                '<div class="audit-card">'
+                '<div class="audit-header">'
+                f'<div><span class="cat-pill">{esc(rep.platform.value)}</span> '
+                f'<span class="mono small">{esc(rep.screen or "Mobile Screen")}</span></div>'
+                f'<div>{badge} <span class="chip">checked: {rep.checked_elements}/{rep.total_elements}</span> '
+                f'<span class="chip">min: {esc(rep.min_impact.value)}</span></div>'
+                "</div>"
+                f"{body}"
+                "</div>"
+            )
+        margin_style = ' style="margin-top:16px;"' if a11y_reports else ""
+        parts.append(
+            f'<div class="section-header"{margin_style}>'
+            "<h3>Mobile Accessibility Audits</h3>"
+            f'<span class="section-meta">{len(mobile_a11y_reports)} audit(s)</span>'
+            "</div>"
+            f"{''.join(mobile_cards)}"
         )
 
     if sec_reports:
@@ -1817,8 +2027,7 @@ def _render_trace_bar(trace_path: str) -> str:
         )
     else:
         link_html = (
-            '<span class="trace-link" style="font-weight:600">'
-            "Playwright Trace (.zip)</span>"
+            '<span class="trace-link" style="font-weight:600">Playwright Trace (.zip)</span>'
         )
     return (
         '<div class="trace-bar" style="display:flex;flex-wrap:wrap;align-items:center;'
@@ -1872,11 +2081,12 @@ def _render_test_card(
     # Error / Failure banner
     banner_lines: list[str] = []
     if ev.error_message:
-        banner_lines.append(ev.error_message)
+        banner_lines.append(_redact_inline_secrets(ev.error_message))
     if ev.verification is not None:
         for failure in ev.verification.all_failures:
-            if failure not in banner_lines:
-                banner_lines.append(failure)
+            safe_failure = _redact_inline_secrets(failure)
+            if safe_failure not in banner_lines:
+                banner_lines.append(safe_failure)
 
     error_banner = ""
     if banner_lines:
@@ -1891,7 +2101,7 @@ def _render_test_card(
     elif ev.status == TestStatus.SKIPPED and ev.metadata.get("skip_reason"):
         error_banner = (
             '<div class="skip-banner">'
-            f'<strong>Skipped:</strong> {esc(ev.metadata["skip_reason"])}'
+            f"<strong>Skipped:</strong> {esc(ev.metadata['skip_reason'])}"
             "</div>"
         )
 
@@ -1913,7 +2123,9 @@ def _render_test_card(
         )
 
     oracle_html = _render_oracle_section(ev)
+    oracle_guard_html = _render_oracle_guard_section(ev)
     runtime_err_html = _render_runtime_errors_section(ev)
+    mobile_logs_html = _render_mobile_logs_section(ev)
     timeline_html = _render_timeline_section(
         ev,
         test_idx,
@@ -1939,11 +2151,19 @@ def _render_test_card(
 
     contracts_count = len(_collect_contracts(ev)) + len(ev.cdc_contracts)
     perf_count = len(ev.web_vitals) + len(_collect_load_results(ev))
-    a11y_sec_count = sum(len(r.violations) for r in _collect_a11y_reports(ev)) + sum(
-        len(r.findings) for r in _collect_security_reports(ev)
+    a11y_sec_count = (
+        sum(len(r.violations) for r in _collect_a11y_reports(ev))
+        + sum(len(r.violations) for r in _collect_mobile_a11y_reports(ev))
+        + sum(len(r.findings) for r in _collect_security_reports(ev))
     )
     visual_count = len(_collect_visual_diffs(ev))
     agg_tokens = _aggregate_token_usage(ev)
+    raw_platform = ev.metadata.get("platform")
+    platform_pill_html = (
+        f'<span class="chip mono">{esc(raw_platform)}</span>'
+        if isinstance(raw_platform, str) and raw_platform in ("android", "ios")
+        else ""
+    )
 
     tabs: list[tuple[str, str, str, str]] = [
         (
@@ -1993,6 +2213,7 @@ def _render_test_card(
         f'<span class="test-name mono">{esc(ev.test_name)}</span>'
         "</div>"
         '<div class="test-kpis">'
+        f"{platform_pill_html}"
         f"{trace_pill_html}"
         f"<span>{len(ev.goals)} goals</span>"
         f"<span>{len(ev.steps)} steps</span>"
@@ -2005,7 +2226,9 @@ def _render_test_card(
         f"{error_banner}"
         f"{goals_html}"
         f"{oracle_html}"
+        f"{oracle_guard_html}"
         f"{runtime_err_html}"
+        f"{mobile_logs_html}"
         f"{tabs_html}"
         "</div>"
         "</details>"

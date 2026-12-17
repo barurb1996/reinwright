@@ -479,7 +479,7 @@ class TestPytestTraceIntegration:
                 assert ai.achieve("Clean flow").completed is True
 
             def test_assert_failure(ai, harness):
-                assert ai.achieve("Normal assert fail").completed is True
+                assert ai.achieve("Normal step fail").completed is True
                 assert False, "boom assertion"
 
             def test_zero_trust_failure(ai, harness, reinwright_driver):

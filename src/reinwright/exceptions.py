@@ -32,6 +32,43 @@ class ZeroTrustViolationError(ReinwrightError):
         self.report = report
 
 
+class AIOracleForbiddenError(ZeroTrustViolationError):
+    """Raised when an AI actuator/sensor entrypoint is misused as a pass/fail test oracle.
+
+    Enforces Reinwright's Zero-Trust Separation of Powers ("AI Drives & Probes, Human Judges")
+    before any LLM call is dispatched.
+    """
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        entrypoint: str,
+        matched_rule: str,
+        prompt_excerpt: str = "",
+        suggestion: str = "",
+        report: VerificationReport | None = None,
+    ) -> None:
+        self.entrypoint = entrypoint
+        self.matched_rule = matched_rule
+        self.prompt_excerpt = prompt_excerpt
+        self.suggestion = suggestion or (
+            "Extract typed factual fields with ai.read(..., Schema) and assert deterministically "
+            "using Python `assert` or `harness.expect_*()`."
+        )
+        if message is None:
+            parts = [
+                f"Zero-Trust Oracle Guard blocked `{entrypoint}` (rule={matched_rule}).",
+            ]
+            if prompt_excerpt:
+                parts.append(f"Prompt excerpt: {prompt_excerpt!r}.")
+            parts.append(f"Suggestion: {self.suggestion}")
+            formatted = " ".join(parts)
+        else:
+            formatted = message
+        super().__init__(formatted, report=report)
+
+
 class InvariantViolationError(ZeroTrustViolationError):
     """Raised when one or more runtime invariants are violated."""
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from reinwright.types import (
     A11yImpact,
     A11yReport,
     ContractViolation,
+    MobileA11yReport,
     SecurityReport,
     SecuritySeverity,
     TestEvidence,
@@ -21,6 +23,30 @@ SARIF_SCHEMA_URI = (
     "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json"
 )
 SARIF_VERSION = "2.1.0"
+
+_INLINE_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{12,}\b", re.IGNORECASE),
+    re.compile(r"\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b"),
+    re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
+    re.compile(
+        r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\s*([=:])\s*([^\s,;\"']{4,})"
+    ),
+)
+
+
+def _redact_inline_secrets(text: str) -> str:
+    """Redact common bearer tokens, API keys, JWTs, and inline secret assignments."""
+    if not text:
+        return text
+    redacted = text
+    for pattern in _INLINE_SECRET_PATTERNS[:-1]:
+        redacted = pattern.sub("[REDACTED]", redacted)
+    kv_pat = _INLINE_SECRET_PATTERNS[-1]
+    redacted = kv_pat.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", redacted)
+    return redacted
 
 
 def _normalize_evidences(
@@ -220,6 +246,157 @@ def render_sarif_report(
                     },
                 }
             )
+
+        # Zero-Trust AI Oracle Guard violations / warnings
+        for event in ev.oracle_violations:
+            sarif_rule_id = "zero-trust/prohibited-ai-oracle"
+            level = "error" if event.mode == "strict" else "warning"
+            r_idx = _ensure_rule(
+                sarif_rule_id,
+                name="prohibited-ai-oracle",
+                short_desc=(
+                    "Zero-Trust Oracle Guard: AI entrypoints must not be used as pass/fail test oracles."
+                ),
+                level="error",
+                tags=["zero-trust", "oracle-guard"],
+            )
+            redacted_excerpt = _redact_inline_secrets(event.prompt_excerpt)
+            msg_parts = [
+                f"[{ev.test_name}] Prohibited AI oracle in `{event.entrypoint}` "
+                f"(rule={event.matched_rule}, mode={event.mode})"
+            ]
+            if redacted_excerpt:
+                msg_parts.append(f"prompt={redacted_excerpt!r}")
+            if event.suggestion:
+                msg_parts.append(f"suggestion={event.suggestion}")
+            results.append(
+                {
+                    "ruleId": sarif_rule_id,
+                    "ruleIndex": r_idx,
+                    "level": level,
+                    "message": {"text": " | ".join(msg_parts)},
+                    "locations": [
+                        {
+                            "physicalLocation": {"artifactLocation": {"uri": ev.test_name}},
+                            "logicalLocations": [
+                                {"name": event.entrypoint, "kind": "function"},
+                            ],
+                        }
+                    ],
+                    "properties": {
+                        "category": "zero-trust",
+                        "entrypoint": event.entrypoint,
+                        "matched_rule": event.matched_rule,
+                        "mode": event.mode,
+                        "prompt_excerpt": redacted_excerpt,
+                        "suggestion": event.suggestion,
+                        "test_name": ev.test_name,
+                    },
+                }
+            )
+
+        # Mobile Accessibility (Android / iOS) violations
+        mobile_a11y_reports: list[MobileA11yReport] = _dedup_models(
+            ev.mobile_a11y_reports,
+            ev.verification.mobile_a11y_reports if ev.verification is not None else (),
+        )
+        for rep in mobile_a11y_reports:
+            for v in rep.violations:
+                sarif_rule_id = (
+                    v.rule_id
+                    if v.rule_id.startswith("mobile-a11y/")
+                    else f"mobile-a11y/{v.rule_id}"
+                )
+                level = _a11y_level(v.impact)
+                r_idx = _ensure_rule(
+                    sarif_rule_id,
+                    name=v.rule_id,
+                    short_desc=f"Mobile accessibility rule ({rep.platform.value}): {v.rule_id}",
+                    level=level,
+                    tags=["accessibility", "mobile", rep.platform.value],
+                )
+                artifact_uri = rep.screen or ev.test_name
+                loc = {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
+                logical_name = v.element_id or v.element_class
+                if logical_name:
+                    loc["logicalLocations"] = [{"name": logical_name, "kind": "element"}]
+                results.append(
+                    {
+                        "ruleId": sarif_rule_id,
+                        "ruleIndex": r_idx,
+                        "level": level,
+                        "message": {"text": f"[{ev.test_name}] {v.message}"},
+                        "locations": [loc],
+                        "properties": {
+                            "category": "mobile-accessibility",
+                            "platform": rep.platform.value,
+                            "impact": v.impact.value,
+                            "element_id": v.element_id,
+                            "element_class": v.element_class,
+                            "bounds": list(v.bounds) if v.bounds is not None else None,
+                            "suggestion": v.suggestion,
+                            "test_name": ev.test_name,
+                        },
+                    }
+                )
+
+        # Mobile native crash / ANR invariant violations
+        if ev.verification is not None:
+            for inv in ev.verification.invariant_violations:
+                if inv.rule == "no_app_crashes":
+                    sarif_rule_id = "zero-trust/app-crash"
+                    r_idx = _ensure_rule(
+                        sarif_rule_id,
+                        name="no_app_crashes",
+                        short_desc="Mobile native application crash detected in device logs.",
+                        level="error",
+                        tags=["zero-trust", "mobile", "crash"],
+                    )
+                    results.append(
+                        {
+                            "ruleId": sarif_rule_id,
+                            "ruleIndex": r_idx,
+                            "level": "error",
+                            "message": {
+                                "text": f"[{ev.test_name}] {_redact_inline_secrets(inv.message)}"
+                            },
+                            "locations": [
+                                {"physicalLocation": {"artifactLocation": {"uri": ev.test_name}}}
+                            ],
+                            "properties": {
+                                "category": "zero-trust",
+                                "invariant": inv.rule,
+                                "test_name": ev.test_name,
+                            },
+                        }
+                    )
+                elif inv.rule == "no_anr":
+                    sarif_rule_id = "zero-trust/app-anr"
+                    r_idx = _ensure_rule(
+                        sarif_rule_id,
+                        name="no_anr",
+                        short_desc="Android Application Not Responding (ANR) detected in device logs.",
+                        level="error",
+                        tags=["zero-trust", "mobile", "anr"],
+                    )
+                    results.append(
+                        {
+                            "ruleId": sarif_rule_id,
+                            "ruleIndex": r_idx,
+                            "level": "error",
+                            "message": {
+                                "text": f"[{ev.test_name}] {_redact_inline_secrets(inv.message)}"
+                            },
+                            "locations": [
+                                {"physicalLocation": {"artifactLocation": {"uri": ev.test_name}}}
+                            ],
+                            "properties": {
+                                "category": "zero-trust",
+                                "invariant": inv.rule,
+                                "test_name": ev.test_name,
+                            },
+                        }
+                    )
 
     return {
         "$schema": SARIF_SCHEMA_URI,

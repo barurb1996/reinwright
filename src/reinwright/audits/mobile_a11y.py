@@ -1,0 +1,690 @@
+"""Deterministic mobile accessibility audits for Android UIAutomator2 and iOS XCUITest XML.
+
+Parses native view hierarchy XML via Python stdlib :mod:`xml.etree.ElementTree`
+and evaluates deterministic rules without any LLM oracle or external dependencies:
+
+* ``mobile-a11y/missing-label`` (``critical``): Interactive controls missing both an
+  accessible label (``content-desc`` on Android; ``label``/``name`` on iOS) and
+  visible text (including visible descendant text/labels).
+* ``mobile-a11y/touch-target-size`` (``serious``): Interactive controls smaller than
+  platform touch-target minimums (``48dp`` Android Material Design; ``44pt`` iOS HIG).
+* ``mobile-a11y/duplicate-id`` (``moderate``): Duplicate non-empty ``resource-id``
+  (Android) or accessibility ``name`` (iOS) across interactive controls on the same screen.
+"""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from collections.abc import Collection
+from typing import Any
+
+from reinwright.types import (
+    A11yImpact,
+    MobileA11yReport,
+    MobileA11yViolation,
+    MobilePlatform,
+)
+
+RULE_MISSING_LABEL = "mobile-a11y/missing-label"
+RULE_TOUCH_TARGET_SIZE = "mobile-a11y/touch-target-size"
+RULE_DUPLICATE_ID = "mobile-a11y/duplicate-id"
+
+CHECKED_MOBILE_A11Y_RULES: tuple[str, ...] = (
+    RULE_MISSING_LABEL,
+    RULE_TOUCH_TARGET_SIZE,
+    RULE_DUPLICATE_ID,
+)
+
+ANDROID_MIN_TOUCH_TARGET_DP: float = 48.0
+IOS_MIN_TOUCH_TARGET_PT: float = 44.0
+
+_IMPACT_ORDER: dict[A11yImpact, int] = {
+    A11yImpact.MINOR: 0,
+    A11yImpact.MODERATE: 1,
+    A11yImpact.SERIOUS: 2,
+    A11yImpact.CRITICAL: 3,
+}
+
+_RULE_DEFAULT_IMPACT: dict[str, A11yImpact] = {
+    RULE_MISSING_LABEL: A11yImpact.CRITICAL,
+    RULE_TOUCH_TARGET_SIZE: A11yImpact.SERIOUS,
+    RULE_DUPLICATE_ID: A11yImpact.MODERATE,
+}
+
+_WRAPPER_TAGS: frozenset[str] = frozenset({"hierarchy", "AppiumAUT"})
+
+IOS_INTERACTIVE_TYPES: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypeButton",
+        "XCUIElementTypeLink",
+        "XCUIElementTypeTextField",
+        "XCUIElementTypeSecureTextField",
+        "XCUIElementTypeSearchField",
+        "XCUIElementTypeTextView",
+        "XCUIElementTypeSwitch",
+        "XCUIElementTypeSlider",
+        "XCUIElementTypeStepper",
+        "XCUIElementTypeSegmentedControl",
+        "XCUIElementTypeTab",
+        "XCUIElementTypeCheckBox",
+        "XCUIElementTypeRadioButton",
+        "XCUIElementTypeMenuItem",
+        "XCUIElementTypePopUpButton",
+        "XCUIElementTypeComboBox",
+        "XCUIElementTypeDisclosureTriangle",
+        "XCUIElementTypeToggle",
+        "XCUIElementTypePickerWheel",
+        "XCUIElementTypeDatePicker",
+    }
+)
+
+_ANDROID_BOUNDS_RE = re.compile(
+    r"^\s*\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]\s*\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]\s*$"
+)
+_EPSILON = 1e-9
+
+
+def _strip_ns(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _attr_bool(elem: ET.Element, name: str, *, default: bool) -> bool:
+    raw = elem.attrib.get(name)
+    if raw is None:
+        return default
+    lowered = raw.strip().lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    return default
+
+
+def _normalize_impact(value: A11yImpact | str) -> A11yImpact:
+    if isinstance(value, A11yImpact):
+        return value
+    raw = str(value).strip().lower()
+    try:
+        return A11yImpact(raw)
+    except ValueError as exc:
+        valid = ", ".join(m.value for m in A11yImpact)
+        raise ValueError(f"Invalid min_impact {value!r}; expected one of: {valid}.") from exc
+
+
+def _normalize_platform(platform: MobilePlatform | str) -> MobilePlatform:
+    if isinstance(platform, MobilePlatform):
+        resolved = platform
+    else:
+        raw = str(platform).strip().lower()
+        try:
+            resolved = MobilePlatform(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid mobile platform {platform!r}; expected 'android' or 'ios'."
+            ) from exc
+    if resolved == MobilePlatform.WEB:
+        raise ValueError(
+            "Mobile accessibility auditing supports 'android' and 'ios' platforms, not 'web'."
+        )
+    return resolved
+
+
+def _detect_platform(root: ET.Element) -> MobilePlatform:
+    root_tag = _strip_ns(root.tag)
+    if root_tag == "AppiumAUT" or root_tag.startswith("XCUIElementType"):
+        return MobilePlatform.IOS
+    for elem in root.iter():
+        tag = _strip_ns(elem.tag)
+        if tag.startswith("XCUIElementType") or (elem.attrib.get("type") or "").startswith(
+            "XCUIElementType"
+        ):
+            return MobilePlatform.IOS
+        if "resource-id" in elem.attrib or "content-desc" in elem.attrib or "bounds" in elem.attrib:
+            return MobilePlatform.ANDROID
+    return MobilePlatform.ANDROID
+
+
+def _resolve_rules(rules: Collection[str] | None) -> tuple[str, ...]:
+    if rules is None:
+        return CHECKED_MOBILE_A11Y_RULES
+    requested = {str(r).strip() for r in rules if str(r).strip()}
+    unknown = sorted(requested - set(CHECKED_MOBILE_A11Y_RULES))
+    if unknown:
+        raise ValueError(
+            f"Unknown mobile a11y rule(s): {unknown}. "
+            f"Supported rules: {list(CHECKED_MOBILE_A11Y_RULES)}."
+        )
+    return tuple(rule for rule in CHECKED_MOBILE_A11Y_RULES if rule in requested)
+
+
+def _validate_positive_scale(value: float, name: str) -> float:
+    scale = float(value)
+    if scale <= 0:
+        raise ValueError(f"{name} must be greater than 0, got {value!r}.")
+    return scale
+
+
+def _parse_android_bounds(
+    elem: ET.Element,
+) -> tuple[tuple[int, int, int, int] | None, tuple[float, float] | None, bool]:
+    """Return ``(bounds_tuple, (width_px, height_px), has_bounds_attr)``."""
+    raw = (elem.attrib.get("bounds") or "").strip()
+    if not raw:
+        return None, None, False
+    match = _ANDROID_BOUNDS_RE.match(raw)
+    if not match:
+        return None, None, False
+    x1, y1, x2, y2 = (int(match.group(i)) for i in range(1, 5))
+    return (x1, y1, x2, y2), (float(x2 - x1), float(y2 - y1)), True
+
+
+def _parse_ios_bounds(
+    elem: ET.Element,
+) -> tuple[tuple[int, int, int, int] | None, tuple[float, float] | None, bool]:
+    """Return ``(bounds_tuple, (width, height), has_bounds_attr)``."""
+    raw_w = elem.attrib.get("width")
+    raw_h = elem.attrib.get("height")
+    if raw_w is not None and raw_h is not None:
+        try:
+            x = float(elem.attrib.get("x", "0"))
+            y = float(elem.attrib.get("y", "0"))
+            w = float(raw_w)
+            h = float(raw_h)
+        except ValueError:
+            return None, None, False
+        x1 = int(round(x))
+        y1 = int(round(y))
+        x2 = int(round(x + w))
+        y2 = int(round(y + h))
+        return (x1, y1, x2, y2), (w, h), True
+    return _parse_android_bounds(elem)
+
+
+def _is_zero_or_offscreen(
+    bounds: tuple[int, int, int, int] | None,
+    size: tuple[float, float] | None,
+    has_bounds: bool,
+) -> bool:
+    if not has_bounds or bounds is None or size is None:
+        return False
+    width, height = size
+    _, _, x2, y2 = bounds
+    return width <= 0 or height <= 0 or x2 <= 0 or y2 <= 0
+
+
+def _android_element_class(elem: ET.Element) -> str:
+    cls = (elem.attrib.get("class") or "").strip()
+    if cls:
+        return cls
+    tag = _strip_ns(elem.tag)
+    return "" if tag == "node" else tag
+
+
+def _ios_element_class(elem: ET.Element) -> str:
+    explicit = (elem.attrib.get("type") or "").strip()
+    if explicit:
+        return explicit
+    return _strip_ns(elem.tag)
+
+
+def _is_android_visible(elem: ET.Element) -> bool:
+    if not _attr_bool(elem, "displayed", default=True):
+        return False
+    if not _attr_bool(elem, "visible-to-user", default=True):
+        return False
+    bounds, size, has_bounds = _parse_android_bounds(elem)
+    return not _is_zero_or_offscreen(bounds, size, has_bounds)
+
+
+def _is_ios_visible(elem: ET.Element) -> bool:
+    if not _attr_bool(elem, "visible", default=True):
+        return False
+    bounds, size, has_bounds = _parse_ios_bounds(elem)
+    return not _is_zero_or_offscreen(bounds, size, has_bounds)
+
+
+def _is_android_interactive(elem: ET.Element) -> bool:
+    if not _attr_bool(elem, "clickable", default=False):
+        return False
+    if not _attr_bool(elem, "enabled", default=True):
+        return False
+    return _is_android_visible(elem)
+
+
+def _is_ios_interactive(elem: ET.Element) -> bool:
+    elem_type = _ios_element_class(elem)
+    if elem_type not in IOS_INTERACTIVE_TYPES:
+        return False
+    if not _attr_bool(elem, "enabled", default=True):
+        return False
+    return _is_ios_visible(elem)
+
+
+def _has_android_accessible_label(elem: ET.Element) -> bool:
+    if (elem.attrib.get("content-desc") or "").strip():
+        return True
+    if (elem.attrib.get("text") or "").strip():
+        return True
+    if (elem.attrib.get("value") or "").strip():
+        return True
+    stack = list(elem)
+    while stack:
+        child = stack.pop()
+        if not _is_android_visible(child):
+            continue
+        if (child.attrib.get("text") or "").strip():
+            return True
+        if (child.attrib.get("content-desc") or "").strip():
+            return True
+        if (child.attrib.get("value") or "").strip():
+            return True
+        stack.extend(child)
+    return False
+
+
+def _ios_own_text_value(elem: ET.Element) -> str:
+    elem_type = _ios_element_class(elem)
+    val = (elem.attrib.get("value") or "").strip()
+    if elem_type == "XCUIElementTypeSwitch" and val in {"0", "1"}:
+        return ""
+    if val:
+        return val
+    return (elem.attrib.get("text") or "").strip()
+
+
+def _has_ios_accessible_label(elem: ET.Element) -> bool:
+    if (elem.attrib.get("label") or "").strip():
+        return True
+    if (elem.attrib.get("name") or "").strip():
+        return True
+    if _ios_own_text_value(elem):
+        return True
+    stack = list(elem)
+    while stack:
+        child = stack.pop()
+        if not _is_ios_visible(child):
+            continue
+        if (child.attrib.get("label") or "").strip():
+            return True
+        if (child.attrib.get("name") or "").strip():
+            return True
+        if _ios_own_text_value(child):
+            return True
+        stack.extend(child)
+    return False
+
+
+class MobileA11yAuditor:
+    """Deterministic accessibility auditor for Android UIAutomator2 & iOS XCUITest XML.
+
+    Parameters
+    ----------
+    min_impact:
+        Minimum :class:`~reinwright.types.A11yImpact` severity included in returned
+        reports. Defaults to ``A11yImpact.MODERATE`` so all three built-in rules
+        (``missing-label`` [critical], ``touch-target-size`` [serious],
+        ``duplicate-id`` [moderate]) are reported unless filtered higher.
+    density:
+        Android display density factor (``px / density = dp``). Also used as the
+        default iOS coordinate scale when ``scale`` is omitted. Defaults to ``1.0``.
+    scale:
+        Optional iOS display scale override (``px / scale = pt``). When ``None``,
+        falls back to ``density`` (default ``1.0``, matching XCUITest logical points).
+    rules:
+        Optional subset of rule IDs from :data:`CHECKED_MOBILE_A11Y_RULES`.
+    android_min_target_dp:
+        Minimum interactive touch target dimension on Android in dp (default ``48.0``).
+    ios_min_target_pt:
+        Minimum interactive touch target dimension on iOS in pt (default ``44.0``).
+    """
+
+    def __init__(
+        self,
+        *,
+        min_impact: A11yImpact | str = A11yImpact.MODERATE,
+        density: float = 1.0,
+        scale: float | None = None,
+        rules: Collection[str] | None = None,
+        android_min_target_dp: float = ANDROID_MIN_TOUCH_TARGET_DP,
+        ios_min_target_pt: float = IOS_MIN_TOUCH_TARGET_PT,
+    ) -> None:
+        self.min_impact: A11yImpact = _normalize_impact(min_impact)
+        self.density: float = _validate_positive_scale(density, "density")
+        self.scale: float | None = (
+            _validate_positive_scale(scale, "scale") if scale is not None else None
+        )
+        self.rules: tuple[str, ...] = _resolve_rules(rules)
+        self.android_min_target_dp: float = _validate_positive_scale(
+            android_min_target_dp, "android_min_target_dp"
+        )
+        self.ios_min_target_pt: float = _validate_positive_scale(
+            ios_min_target_pt, "ios_min_target_pt"
+        )
+
+    def audit_xml(
+        self,
+        xml_source: str,
+        *,
+        platform: MobilePlatform | str | None = None,
+        screen: str = "",
+        min_impact: A11yImpact | str | None = None,
+        density: float | None = None,
+        scale: float | None = None,
+        rules: Collection[str] | None = None,
+    ) -> MobileA11yReport:
+        """Audit a mobile view hierarchy XML string deterministically.
+
+        Empty or whitespace-only XML returns a clean passing :class:`MobileA11yReport`
+        with ``total_elements=0`` and ``checked_elements=0``. Malformed XML raises
+        :class:`ValueError`.
+        """
+        if not isinstance(xml_source, str):
+            raise TypeError(f"xml_source must be a str, got {type(xml_source).__name__}.")
+
+        resolved_min = _normalize_impact(min_impact) if min_impact is not None else self.min_impact
+        active_rules = _resolve_rules(rules) if rules is not None else self.rules
+        resolved_density = (
+            _validate_positive_scale(density, "density") if density is not None else self.density
+        )
+        resolved_scale = (
+            _validate_positive_scale(scale, "scale")
+            if scale is not None
+            else (self.scale if self.scale is not None else resolved_density)
+        )
+
+        explicit_platform = _normalize_platform(platform) if platform is not None else None
+        stripped = xml_source.strip()
+        if not stripped:
+            return MobileA11yReport(
+                platform=explicit_platform or MobilePlatform.ANDROID,
+                screen=screen,
+                violations=[],
+                min_impact=resolved_min,
+                total_elements=0,
+                checked_elements=0,
+                checked_rules=list(active_rules),
+                passed=True,
+            )
+
+        try:
+            root = ET.fromstring(stripped)
+        except ET.ParseError as exc:
+            raise ValueError(f"Malformed mobile view hierarchy XML: {exc}") from exc
+
+        resolved_platform = explicit_platform or _detect_platform(root)
+        active_rule_set = set(active_rules)
+        threshold_rank = _IMPACT_ORDER[resolved_min]
+
+        total_elements = 0
+        checked_elements = 0
+        raw_violations: list[MobileA11yViolation] = []
+        seen_ids: dict[str, int] = {}
+
+        is_android = resolved_platform == MobilePlatform.ANDROID
+        effective_divisor = resolved_density if is_android else resolved_scale
+        min_target = self.android_min_target_dp if is_android else self.ios_min_target_pt
+        unit = "dp" if is_android else "pt"
+
+        def _visit(elem: ET.Element, *, ancestor_hidden: bool) -> None:
+            nonlocal total_elements, checked_elements
+
+            tag = _strip_ns(elem.tag)
+            is_wrapper = tag in _WRAPPER_TAGS
+            node_visible = (
+                True
+                if is_wrapper
+                else (_is_android_visible(elem) if is_android else _is_ios_visible(elem))
+            )
+            hidden = ancestor_hidden or not node_visible
+
+            if not is_wrapper:
+                total_elements += 1
+                if not hidden:
+                    interactive = (
+                        _is_android_interactive(elem) if is_android else _is_ios_interactive(elem)
+                    )
+                    if interactive:
+                        checked_elements += 1
+                        self._audit_interactive_element(
+                            elem,
+                            is_android=is_android,
+                            active_rule_set=active_rule_set,
+                            effective_divisor=effective_divisor,
+                            min_target=min_target,
+                            unit=unit,
+                            seen_ids=seen_ids,
+                            raw_violations=raw_violations,
+                        )
+
+            for child in elem:
+                _visit(child, ancestor_hidden=hidden)
+
+        _visit(root, ancestor_hidden=False)
+
+        filtered_violations = [
+            v for v in raw_violations if _IMPACT_ORDER[v.impact] >= threshold_rank
+        ]
+
+        return MobileA11yReport(
+            platform=resolved_platform,
+            screen=screen,
+            violations=filtered_violations,
+            min_impact=resolved_min,
+            total_elements=total_elements,
+            checked_elements=checked_elements,
+            checked_rules=list(active_rules),
+            passed=len(filtered_violations) == 0,
+        )
+
+    def _audit_interactive_element(
+        self,
+        elem: ET.Element,
+        *,
+        is_android: bool,
+        active_rule_set: set[str],
+        effective_divisor: float,
+        min_target: float,
+        unit: str,
+        seen_ids: dict[str, int],
+        raw_violations: list[MobileA11yViolation],
+    ) -> None:
+        if is_android:
+            elem_class = _android_element_class(elem)
+            res_id = (elem.attrib.get("resource-id") or "").strip()
+            content_desc = (elem.attrib.get("content-desc") or "").strip()
+            text = (elem.attrib.get("text") or "").strip()
+            element_id = res_id or content_desc or text
+            dedup_id = res_id
+            bounds, size, has_bounds = _parse_android_bounds(elem)
+            has_label = _has_android_accessible_label(elem)
+        else:
+            elem_class = _ios_element_class(elem)
+            acc_name = (elem.attrib.get("name") or "").strip()
+            acc_label = (elem.attrib.get("label") or "").strip()
+            element_id = acc_name or acc_label
+            dedup_id = acc_name
+            bounds, size, has_bounds = _parse_ios_bounds(elem)
+            has_label = _has_ios_accessible_label(elem)
+
+        # 1. mobile-a11y/missing-label
+        if RULE_MISSING_LABEL in active_rule_set and not has_label:
+            target_desc = f"{elem_class or 'element'}"
+            if element_id:
+                target_desc = f"{target_desc} ({element_id})"
+            suggestion = (
+                "Add a descriptive android:contentDescription (content-desc) attribute "
+                "or visible text label to this interactive element."
+                if is_android
+                else "Set a descriptive accessibilityLabel (or visible label text) "
+                "on this interactive control."
+            )
+            raw_violations.append(
+                MobileA11yViolation(
+                    rule_id=RULE_MISSING_LABEL,
+                    impact=_RULE_DEFAULT_IMPACT[RULE_MISSING_LABEL],
+                    message=(f"Interactive {target_desc} has no accessible label or visible text."),
+                    element_id=element_id,
+                    element_class=elem_class,
+                    bounds=bounds,
+                    suggestion=suggestion,
+                )
+            )
+
+        # 2. mobile-a11y/touch-target-size
+        if (
+            RULE_TOUCH_TARGET_SIZE in active_rule_set
+            and has_bounds
+            and bounds is not None
+            and size is not None
+        ):
+            width_units = size[0] / effective_divisor
+            height_units = size[1] / effective_divisor
+            if width_units + _EPSILON < min_target or height_units + _EPSILON < min_target:
+                guideline = (
+                    "Material Design (48dp x 48dp)" if is_android else "Apple HIG (44pt x 44pt)"
+                )
+                suggestion = (
+                    "Increase touch target size to at least 48dp x 48dp "
+                    '(e.g. via android:minWidth="48dp", android:minHeight="48dp", '
+                    "or touch padding)."
+                    if is_android
+                    else "Increase touch target size to at least 44pt x 44pt "
+                    "(e.g. via Auto Layout constraints or contentEdgeInsets)."
+                )
+                raw_violations.append(
+                    MobileA11yViolation(
+                        rule_id=RULE_TOUCH_TARGET_SIZE,
+                        impact=_RULE_DEFAULT_IMPACT[RULE_TOUCH_TARGET_SIZE],
+                        message=(
+                            f"Interactive {elem_class or 'element'} touch target is "
+                            f"{width_units:.1f}{unit} x {height_units:.1f}{unit}, "
+                            f"below minimum {min_target:.0f}{unit} x {min_target:.0f}{unit} "
+                            f"({guideline})."
+                        ),
+                        element_id=element_id,
+                        element_class=elem_class,
+                        bounds=bounds,
+                        suggestion=suggestion,
+                    )
+                )
+
+        # 3. mobile-a11y/duplicate-id
+        if RULE_DUPLICATE_ID in active_rule_set and dedup_id:
+            count = seen_ids.get(dedup_id, 0) + 1
+            seen_ids[dedup_id] = count
+            if count >= 2:
+                id_kind = "resource-id" if is_android else "accessibility name"
+                suggestion = (
+                    f"Assign a unique resource-id to each interactive control "
+                    f'(duplicate: "{dedup_id}").'
+                    if is_android
+                    else f"Assign a unique accessibilityIdentifier/name to each "
+                    f'interactive control (duplicate: "{dedup_id}").'
+                )
+                raw_violations.append(
+                    MobileA11yViolation(
+                        rule_id=RULE_DUPLICATE_ID,
+                        impact=_RULE_DEFAULT_IMPACT[RULE_DUPLICATE_ID],
+                        message=(
+                            f'Duplicate {id_kind} "{dedup_id}" found on interactive '
+                            f"{elem_class or 'element'} (occurrence #{count})."
+                        ),
+                        element_id=dedup_id,
+                        element_class=elem_class,
+                        bounds=bounds,
+                        suggestion=suggestion,
+                    )
+                )
+
+    def audit_driver(
+        self,
+        driver: Any,
+        *,
+        screen: str = "",
+        min_impact: A11yImpact | str | None = None,
+        density: float | None = None,
+        scale: float | None = None,
+        rules: Collection[str] | None = None,
+    ) -> MobileA11yReport:
+        """Audit the current screen of any driver exposing ``page_source()`` and ``platform``."""
+        page_source_fn = getattr(driver, "page_source", None)
+        if not callable(page_source_fn):
+            raise TypeError(
+                "audit_driver requires a mobile driver exposing a callable .page_source() method."
+            )
+        xml_source = page_source_fn()
+        driver_platform = getattr(driver, "platform", None)
+        resolved_screen = screen
+        if not resolved_screen:
+            current_url_fn = getattr(driver, "current_url", None)
+            if callable(current_url_fn):
+                try:
+                    val = current_url_fn()
+                    if isinstance(val, str):
+                        resolved_screen = val
+                except Exception:
+                    pass
+        return self.audit_xml(
+            xml_source,
+            platform=driver_platform,
+            screen=resolved_screen,
+            min_impact=min_impact,
+            density=density,
+            scale=scale,
+            rules=rules,
+        )
+
+
+def audit_mobile_xml(
+    xml_source: str,
+    platform: MobilePlatform | str | None = None,
+    *,
+    screen: str = "",
+    min_impact: A11yImpact | str = A11yImpact.MODERATE,
+    density: float = 1.0,
+    scale: float | None = None,
+    rules: Collection[str] | None = None,
+) -> MobileA11yReport:
+    """Convenience function to audit Android UIAutomator2 or iOS XCUITest XML.
+
+    Parameters
+    ----------
+    xml_source:
+        Raw XML view hierarchy string from UIAutomator2 or XCUITest. Empty/whitespace
+        input returns a clean empty :class:`MobileA11yReport`; malformed XML raises
+        :class:`ValueError`.
+    platform:
+        ``MobilePlatform.ANDROID``, ``MobilePlatform.IOS``, ``"android"``, ``"ios"``,
+        or ``None`` to auto-detect from the XML structure.
+    screen:
+        Optional screen/activity identifier attached to the returned report.
+    min_impact:
+        Minimum :class:`~reinwright.types.A11yImpact` threshold (default ``MODERATE``).
+    density:
+        Android display density factor (``px / density = dp``, default ``1.0``).
+    scale:
+        Optional iOS scale factor (``px / scale = pt``; defaults to ``density``).
+    rules:
+        Optional subset of rule IDs from :data:`CHECKED_MOBILE_A11Y_RULES`.
+    """
+    auditor = MobileA11yAuditor(
+        min_impact=min_impact,
+        density=density,
+        scale=scale,
+        rules=rules,
+    )
+    return auditor.audit_xml(xml_source, platform=platform, screen=screen)
+
+
+__all__ = [
+    "ANDROID_MIN_TOUCH_TARGET_DP",
+    "CHECKED_MOBILE_A11Y_RULES",
+    "IOS_INTERACTIVE_TYPES",
+    "IOS_MIN_TOUCH_TARGET_PT",
+    "MobileA11yAuditor",
+    "RULE_DUPLICATE_ID",
+    "RULE_MISSING_LABEL",
+    "RULE_TOUCH_TARGET_SIZE",
+    "audit_mobile_xml",
+]

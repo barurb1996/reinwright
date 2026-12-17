@@ -26,7 +26,7 @@
    - Optional dependencies (such as `pyyaml` for YAML OpenAPI specs) live strictly in `[project.optional-dependencies]`.
    - OpenAI, Anthropic Claude, Google Gemini, and local Ollama adapters communicate directly over REST via `httpx.Client`, accepting `transport: httpx.BaseTransport | None = None` for 100% offline testability.
 5. **Strict Acyclic Dependency Graph (Enforced by AST Guard)**
-   - **Foundation** (`types.py`, `protocols.py`, `exceptions.py`): depends ONLY on Python stdlib + `pydantic` + foundation modules. `__init__.py` top-level runtime imports never eagerly load pillar or harness modules (using `TYPE_CHECKING` + `_LAZY_EXPORTS`).
+   - **Foundation** (`types.py`, `protocols.py`, `exceptions.py`, `oracle_guard.py`): depends ONLY on Python stdlib + `pydantic` + foundation modules. `__init__.py` top-level runtime imports never eagerly load pillar or harness modules (using `TYPE_CHECKING` + `_LAZY_EXPORTS`).
    - **Independent Pillars** (`core/`, `api/`, `contracts/`, `perf/`, `audits/`, `reporter/`): NEVER import each other and NEVER import `harness/` (even inside functions or `if TYPE_CHECKING:`). All cross-pillar data flows exclusively through `reinwright.types`, `reinwright.protocols`, and `reinwright.exceptions`.
    - **Wiring Layer** (`harness/`): the ONLY subsystem permitted to import across the 6 pillars (`AssertionHarness`, `ZeroTrustEvaluator`, `plugin.py`, `cli.py`).
    - Verified automatically on every run by `tests/test_architecture_imports.py`.
@@ -37,20 +37,20 @@
 
 ```text
 Foundation Layer (stdlib + pydantic ONLY):
-  reinwright.types  |  reinwright.protocols  |  reinwright.exceptions
+  reinwright.types  |  reinwright.protocols  |  reinwright.exceptions  |  reinwright.oracle_guard
        │
-       ├──► reinwright.core       (PlaywrightDriver, Grounding, AIDriver, ReplayCache, Visual, Providers)
+       ├──► reinwright.core       (PlaywrightDriver, core/mobile/ AppiumW3CDriver, Grounding, AIDriver, ReplayCache, Visual, Providers)
        ├──► reinwright.api        (ReinwrightAPIClient, APIResponse, AIAPIExplorer)
        ├──► reinwright.contracts  (OpenAPIValidator, Schema Drift, CDC Pact-lite, Realtime WS)
        ├──► reinwright.perf       (Web Vitals, LoadRunner, SLAGate, Journey Bridge)
-       ├──► reinwright.audits     (WCAG 2.1 A/AA Auditor, Security Headers/Cookies/Secrets)
+       ├──► reinwright.audits     (WCAG 2.1 A/AA Auditor, Mobile A11y Auditor, Security Headers/Cookies/Secrets)
        ├──► reinwright.reporter   (HTML5 v2 + Inline SVG, JUnit XML, SARIF 2.1.0, xdist merge)
        │
        └──► reinwright.harness    (ONLY cross-pillar wiring layer)
               ├── AssertionHarness   (implements HarnessHook, wires observers + all 6 pillars)
               ├── ZeroTrustEvaluator (renders deterministic VerificationReport + typed exceptions)
-              ├── plugin.py          (lazy Playwright launch, decoupled api/harness fixtures, xdist)
-              └── cli.py             (init, report, verify-contract, perf-compare, doctor)
+              ├── plugin.py          (lazy Playwright & polymorphic MobileDriver launch, decoupled api/harness fixtures, xdist)
+              └── cli.py             (init, report, summary, trends, verify-contract, api-diff, perf-compare, doctor, mcp)
 ```
 
 ```text
@@ -92,17 +92,19 @@ Foundation Layer (stdlib + pydantic ONLY):
 ## 3. Subsystem Responsibilities & Layout
 
 ### Foundation (`src/reinwright/`)
-- `types.py`: Strict Pydantic v2 contracts (`ConfigDict(extra="forbid")`) for steps, network, WebSockets, OpenAPI/CDC contracts, Web Vitals, load tests, SLA budgets, visual diffs, accessibility reports, security findings, token usage, and `TestEvidence`. All v1.0.0 additions provide safe defaults preserving 100% `v0.1.0` backward compatibility.
-- `protocols.py`: `@runtime_checkable` structural Protocols (`LLMProvider`, `BrowserDriver`, `HarnessHook`, `EvidenceSink`, `TokenAwareProvider`, `RouteMockableDriver`, `APIClientProtocol`).
-- `exceptions.py`: `ZeroTrustViolationError` hierarchy (`InvariantViolationError`, `NetworkContractError`, `ContractViolationError`, `SLABudgetError`, `AccessibilityViolationError`, `SecurityViolationError`, `VisualRegressionError`) plus operational errors (`MaxStepsExceededError`, `GoalTimeoutError`, `ActionExecutionError`, `SensorValidationError`, `ProviderError`, `ReplayCacheError`, `ContractSchemaError`).
+- `types.py`: Strict Pydantic v2 contracts (`ConfigDict(extra="forbid")`) for steps, network, WebSockets, OpenAPI/CDC contracts, Web Vitals, load tests, SLA budgets, visual diffs, web & mobile accessibility reports, security findings, mobile device profiles/configs/app logs, `OracleGuardEvent`, token usage, and `TestEvidence`. All additions provide safe defaults preserving 100% backward compatibility.
+- `protocols.py`: `@runtime_checkable` structural Protocols (`LLMProvider`, `BrowserDriver`, `MobileDriver`, `HarnessHook`, `EvidenceSink`, `TokenAwareProvider`, `RouteMockableDriver`, `APIClientProtocol`).
+- `exceptions.py`: `ZeroTrustViolationError` hierarchy (`AIOracleForbiddenError`, `InvariantViolationError`, `NetworkContractError`, `ContractViolationError`, `SLABudgetError`, `AccessibilityViolationError`, `SecurityViolationError`, `VisualRegressionError`) plus operational errors (`MaxStepsExceededError`, `GoalTimeoutError`, `ActionExecutionError`, `SensorValidationError`, `ProviderError`, `ReplayCacheError`, `ContractSchemaError`).
+- `oracle_guard.py`: Foundation-only active Zero-Trust AI Oracle Guard (`validate_no_ai_oracle`, `OracleGuardMode`) enforcing Separation of Powers across `AIDriver` and `AIAPIExplorer` before any LLM call.
 - `__init__.py`: Eager exports for foundation contracts + `_LAZY_EXPORTS` / `TYPE_CHECKING` for subsystem entrypoints.
 
 ### Independent Pillars (`src/reinwright/<pillar>/`)
-1. **`core/`** (`agent.py`, `driver.py`, `grounding.py`, `replay_cache.py`, `visual.py`, `providers/`):
+1. **`core/`** (`agent.py`, `driver.py`, `grounding.py`, `mobile/`, `replay_cache.py`, `visual.py`, `providers/`):
    - Set-of-Mark DOM extraction with open `shadowRoot` and `<iframe>` traversal + DOM-only mode (`include_screenshot=False`).
-   - `PlaywrightDriver`: 17 `ActionType`s (`click`, `fill`, `type`, `select`, `press`, `scroll`, `navigate`, `wait`, `done`, `fail`, `hover`, `double_click`, `right_click`, `drag_and_drop`, `upload_file`, `handle_dialog`, `switch_tab`), `mock_route`/`clear_routes`, and WebSocket frame observer.
-   - `ReplayCacheStore`: atomic SHA-256 `(goal, path, step_index, marks) -> AgentAction` persistence supporting `off`, `record`, `replay` (0 LLM calls), and `heal` (recovers broken steps only).
-   - `visual.py`: Pillow pixel comparison (`compare_screenshots`) with `MaskRegion`, mismatch ratio threshold, and base64 diff PNG generation.
+   - `PlaywrightDriver`: Web + mobile touch `ActionType`s (`click`, `fill`, `type`, `select`, `press`, `scroll`, `navigate`, `wait`, `done`, `fail`, `hover`, `double_click`, `right_click`, `drag_and_drop`, `upload_file`, `handle_dialog`, `switch_tab`, `tap`, `long_press`, `swipe`, `pinch`, `press_back`, `hide_keyboard`, `deep_link`, `background_app`), mobile web `DEVICE_PROFILES` (`PlaywrightDriver.launch(..., device=...)`), `mock_route`/`clear_routes`, and WebSocket frame observer.
+   - `core/mobile/` (`grounding.py`, `appium_driver.py`): Zero-bloat stdlib XML Android UIAutomator2 & iOS XCUITest grounding (`MobileGrounding`), synchronous `AppiumW3CDriver` over `httpx.Client` (no Appium/Selenium SDK), and 100% offline `FakeMobileDriver`.
+   - `ReplayCacheStore`: atomic SHA-256 `(goal, path, step_index, marks) -> AgentAction` persistence with web & mobile element fingerprinting (`accessibility_id`, `resource_id`, `element_class`) supporting `off`, `record`, `replay` (0 LLM calls), and `heal`.
+   - `visual.py`: Pillow pixel comparison (`compare_screenshots`) with `MaskRegion`, `default_mobile_mask_regions`, mismatch ratio threshold, and base64 diff PNG generation.
    - `providers/`: Native `httpx` adapters for OpenAI, Anthropic, Gemini, local `OllamaProvider`, token/cost telemetry (`MODEL_PRICING_PER_1M`), and scripted `MockProvider`.
 2. **`api/`** (`client.py`, `assertions.py`, `explorer.py`):
    - `ReinwrightAPIClient`: synchronous `httpx.Client` wrapper for REST & `graphql()`, auth helpers (`bearer_auth`, `basic_auth`, `api_key_auth`), and automatic `redact_headers` masking sensitive headers before emitting `NetworkRecord`.
@@ -118,18 +120,19 @@ Foundation Layer (stdlib + pydantic ONLY):
    - `LoadRunner`: concurrent `ThreadPoolExecutor` + `httpx.Client` load generator supporting `constant_vus`, `ramp_up`, `spike`, `fixed_iterations` and exact percentiles (`p50`, `p90`, `p95`, `p99`).
    - `SLAGate` & `compare_perf_baselines`: deterministic SLA enforcement and regression detection.
    - `records_to_load_targets`: converts captured UI/API `NetworkRecord`s into load test targets.
-5. **`audits/`** (`a11y.py`, `security.py`):
+5. **`audits/`** (`a11y.py`, `mobile_a11y.py`, `security.py`):
    - `a11y.py`: deterministic WCAG 2.1 Level A/AA JS auditor (`img-alt`, `form-label`, `button-name`, `link-name`, `html-has-lang`, `duplicate-id`, `heading-order`, `color-contrast`) filtered by `A11yImpact`.
+   - `mobile_a11y.py`: deterministic stdlib XML Android & iOS accessibility auditor (`MobileA11yAuditor`, `audit_mobile_xml`) checking `mobile-a11y/missing-label`, `mobile-a11y/touch-target-size` (48dp Android / 44pt iOS), and `mobile-a11y/duplicate-id`.
    - `security.py`: security header checks, cookie flag audits, mixed-content detection, and `scan_secrets` (AWS, OpenAI, Anthropic, GitHub, PEM keys, hardcoded passwords, stack traces) with mandatory `mask_secret_match` redaction so raw secrets never enter `redacted_evidence`.
 6. **`reporter/`** (`html_report.py`, `styles.py`, `scripts.py`, `sections.py`, `svg_charts.py`, `junit.py`, `sarif.py`, `merge.py`, `summary.py`):
-   - Modular self-contained HTML5 v2 report (7 interactive tabs, inline SVG Network Waterfall & Percentile SLA charts, zero external CDNs, strict `html.escape(..., quote=True)`).
-   - `JUnitXMLSink`, `SARIFSink` (SARIF 2.1.0), `save_worker_evidence` / `merge_evidences` for `pytest-xdist`, and terminal summary formatting.
+   - Modular self-contained HTML5 v2 report (7 interactive tabs, Zero-Trust AI Oracle Guard section, Mobile Device Logs crash/ANR section, Mobile Accessibility audits, inline SVG Network Waterfall & Percentile SLA charts, zero external CDNs, strict `html.escape(..., quote=True)` & inline secret redaction).
+   - `JUnitXMLSink`, `SARIFSink` (SARIF 2.1.0 including `zero-trust/prohibited-ai-oracle`, `mobile-a11y/*`, `zero-trust/app-crash`, `zero-trust/app-anr`), `save_worker_evidence` / `merge_evidences` for `pytest-xdist`, and terminal summary formatting.
 
 ### Wiring Layer (`src/reinwright/harness/`)
-- `assertions.py`: `AssertionHarness` connecting all 6 pillars into a single deterministic test lifecycle.
-- `evaluator.py`: `ZeroTrustEvaluator` evaluating all invariants, network contracts, pillar results, and state assertions.
-- `plugin.py`: `pytest11` plugin with lazy `reinwright_driver`, browserless `api`/`ai_api` fixtures, CLI flags (`--reinwright-cache`, `--reinwright-update-baselines`, `--reinwright-no-screenshots`, `--reinwright-junit`, `--reinwright-sarif`), automatic teardown verification, and `pytest-xdist` worker collection & controller merge.
-- `cli.py`: `reinwright init`, `reinwright report`, `reinwright verify-contract`, `reinwright perf-compare`, and `reinwright doctor`.
+- `assertions.py`: `AssertionHarness` connecting all 6 pillars into a single deterministic test lifecycle (including `audit_mobile_a11y`, `record_app_log`, `collect_device_logs`, `record_oracle_violation`/`on_oracle_violation`, and `expect_visual_match(..., mask_mobile_bars=True)`).
+- `evaluator.py`: `ZeroTrustEvaluator` evaluating all invariants (including native Android/iOS `no_app_crashes` & Android `no_anr`), network contracts, pillar results (including `mobile_a11y_reports`), and state assertions.
+- `plugin.py`: `pytest11` plugin with lazy polymorphic `reinwright_driver` & `mobile_driver`, browserless `api`/`ai_api` fixtures, CLI flags (`--reinwright-oracle-guard`, `--reinwright-platform`, `--reinwright-device`, `--reinwright-appium-url`, `--reinwright-app`, `--reinwright-udid`, `--reinwright-cache`, `--reinwright-update-baselines`, `--reinwright-no-screenshots`, `--reinwright-junit`, `--reinwright-sarif`), automatic teardown verification & device log draining, and `pytest-xdist` worker collection & controller merge.
+- `cli.py`: `reinwright init` (`--template ui|api|mobile|full`), `reinwright report`, `reinwright summary`, `reinwright trends`, `reinwright verify-contract`, `reinwright api-diff`, `reinwright perf-compare`, `reinwright doctor` (with non-blocking `adb`/`xcrun simctl`/Appium checks), and `reinwright mcp`.
 
 ---
 

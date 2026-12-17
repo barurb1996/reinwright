@@ -15,7 +15,7 @@ import json
 import re
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlparse
@@ -26,12 +26,14 @@ from reinwright.core.grounding import draw_action_marker, encode_compressed_scre
 from reinwright.core.replay_cache import ReplayCacheStore
 from reinwright.exceptions import (
     ActionExecutionError,
+    AIOracleForbiddenError,
     GoalTimeoutError,
     MaxStepsExceededError,
     ProviderError,
     ReplayCacheError,
     SensorValidationError,
 )
+from reinwright.oracle_guard import validate_no_ai_oracle
 from reinwright.protocols import BrowserDriver, HarnessHook, LLMProvider
 from reinwright.types import (
     ActionOutcome,
@@ -41,6 +43,7 @@ from reinwright.types import (
     CacheMode,
     ExtractionRecord,
     GoalResult,
+    OracleGuardEvent,
     PageSnapshot,
     StepRecord,
     TokenUsage,
@@ -58,6 +61,10 @@ _BATCHABLE_ACTIONS: frozenset[ActionType] = frozenset(
         ActionType.HOVER,
         ActionType.DONE,
     }
+)
+
+_FORBIDDEN_DEEP_LINK_SCHEMES: frozenset[str] = frozenset(
+    {"javascript", "data", "vbscript", "file"}
 )
 
 
@@ -650,12 +657,14 @@ class AIDriver:
         hooks: Sequence[HarnessHook] | None = None,
         cache_store: ReplayCacheStore | None = None,
         test_name: str = "default",
+        on_oracle_event: Callable[[OracleGuardEvent], None] | None = None,
     ) -> None:
         self.driver = driver
         self.provider = provider
         self.config = config or AgentConfig()
         self._hooks: list[HarnessHook] = list(hooks or ())
         self._test_name = test_name
+        self._on_oracle_event = on_oracle_event
         if cache_store is None and self.config.cache_mode != CacheMode.OFF:
             self._cache_store: ReplayCacheStore | None = ReplayCacheStore(self.config.cache_dir)
         else:
@@ -664,6 +673,75 @@ class AIDriver:
     def add_hook(self, hook: HarnessHook) -> None:
         """Register an additional lifecycle hook."""
         self._hooks.append(hook)
+
+    def _has_oracle_listeners(self) -> bool:
+        if self._on_oracle_event is not None:
+            return True
+        return any(callable(getattr(hook, "on_oracle_violation", None)) for hook in self._hooks)
+
+    def _emit_oracle_event(self, event: OracleGuardEvent) -> None:
+        if self._on_oracle_event is not None:
+            self._on_oracle_event(event)
+        for hook in self._hooks:
+            cb = getattr(hook, "on_oracle_violation", None)
+            if callable(cb):
+                cb(event)
+
+    def _enforce_oracle_guard(
+        self,
+        prompt: str,
+        *,
+        entrypoint: str,
+        schema: Any = None,
+    ) -> None:
+        mode = self.config.oracle_guard_mode
+        if mode == "off":
+            return
+        if mode == "warn":
+            if self._has_oracle_listeners():
+                try:
+                    validate_no_ai_oracle(
+                        prompt,
+                        entrypoint=entrypoint,
+                        schema=schema,
+                        mode="strict",
+                    )
+                except AIOracleForbiddenError as exc:
+                    self._emit_oracle_event(
+                        OracleGuardEvent(
+                            entrypoint=exc.entrypoint,
+                            matched_rule=exc.matched_rule,
+                            prompt_excerpt=exc.prompt_excerpt,
+                            suggestion=exc.suggestion,
+                            mode="warn",
+                        )
+                    )
+            validate_no_ai_oracle(
+                prompt,
+                entrypoint=entrypoint,
+                schema=schema,
+                mode="warn",
+            )
+            return
+
+        try:
+            validate_no_ai_oracle(
+                prompt,
+                entrypoint=entrypoint,
+                schema=schema,
+                mode=mode,
+            )
+        except AIOracleForbiddenError as exc:
+            self._emit_oracle_event(
+                OracleGuardEvent(
+                    entrypoint=exc.entrypoint,
+                    matched_rule=exc.matched_rule,
+                    prompt_excerpt=exc.prompt_excerpt,
+                    suggestion=exc.suggestion,
+                    mode="strict",
+                )
+            )
+            raise
 
     def _take_snapshot(
         self,
@@ -751,6 +829,30 @@ class AIDriver:
                     error=(
                         f"NAVIGATE blocked by Zero-Trust guardrail: scheme {scheme!r} "
                         "is not allowed (only http/https)"
+                    ),
+                    url_after=self.driver.current_url() or url_before,
+                    duration_ms=0.0,
+                )
+        elif action.action == ActionType.DEEP_LINK:
+            raw_url = (action.url or "").strip()
+            scheme = urlparse(raw_url).scheme.lower() if raw_url else ""
+            if not raw_url or "\x00" in raw_url or not scheme or scheme in _FORBIDDEN_DEEP_LINK_SCHEMES:
+                return ActionOutcome(
+                    success=False,
+                    error=(
+                        f"DEEP_LINK blocked by Zero-Trust guardrail: scheme {scheme!r} "
+                        "is not allowed"
+                    ),
+                    url_after=self.driver.current_url() or url_before,
+                    duration_ms=0.0,
+                )
+            supports_native_deep_link = callable(getattr(self.driver, "open_deep_link", None))
+            if not supports_native_deep_link and scheme not in ("http", "https"):
+                return ActionOutcome(
+                    success=False,
+                    error=(
+                        f"DEEP_LINK blocked by Zero-Trust guardrail: scheme {scheme!r} "
+                        "is not allowed on web drivers (only http/https)"
                     ),
                     url_after=self.driver.current_url() or url_before,
                     duration_ms=0.0,
@@ -981,6 +1083,10 @@ class AIDriver:
         NOTE: `GoalResult(completed=True)` only indicates the AI actuator stopped
         driving. Under Zero-Trust, it NEVER implies a test passed.
         """
+        self._enforce_oracle_guard(goal, entrypoint="ai.achieve")
+        if context and context.strip():
+            self._enforce_oracle_guard(context, entrypoint="ai.achieve")
+
         effective_max_steps = max_steps if max_steps is not None else self.config.max_steps
         effective_timeout_s = timeout_s if timeout_s is not None else self.config.timeout_s
         effective_context = _merge_context(context, data)
@@ -1614,6 +1720,8 @@ class AIDriver:
         include_screenshot: bool = True,
     ) -> T:
         """Extract typed data from the current page and validate strictly via Pydantic v2."""
+        self._enforce_oracle_guard(prompt, entrypoint="ai.read", schema=schema)
+
         start = time.perf_counter()
         cache_mode = self.config.cache_mode
         cache_store = self._cache_store

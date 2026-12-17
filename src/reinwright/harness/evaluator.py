@@ -27,11 +27,14 @@ from reinwright.audits.security import (
 from reinwright.types import (
     A11yImpact,
     A11yReport,
+    AppLogRecord,
     AssertionResult,
     ContractViolation,
     InvariantConfig,
     InvariantViolation,
     LoadTestResult,
+    MobileA11yReport,
+    MobilePlatform,
     NetworkExpectation,
     NetworkRecord,
     SecurityFinding,
@@ -44,6 +47,45 @@ from reinwright.types import (
 )
 
 _REGEX_ONLY_TOKENS = (".*", ".+", "\\", "^", "$", "(", ")", "{", "}", "|", "+")
+
+_ANDROID_CRASH_MARKERS: tuple[str, ...] = (
+    "FATAL EXCEPTION",
+    "SIGSEGV",
+    "SIGABRT",
+    "Abort message:",
+    "has died",
+    "Native crash",
+)
+_ANDROID_ANR_MARKERS: tuple[str, ...] = (
+    "ANR in",
+    "Application Not Responding",
+    "Input dispatching timed out",
+)
+_IOS_CRASH_MARKERS: tuple[str, ...] = (
+    "EXC_BAD_ACCESS",
+    "EXC_CRASH",
+    "Terminating app due to uncaught exception",
+    "Fatal error:",
+    "SIGABRT",
+    "SIGSEGV",
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\s*([=:])\s*([^\s,;\"']{4,})"
+)
+_BEARER_SECRET_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{12,}\b", re.IGNORECASE)
+_SK_SECRET_RE = re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{16,}\b")
+
+
+def _redact_mobile_log_text(text: str) -> str:
+    """Redact inline tokens, API keys, Bearer headers, and key=value secrets in app logs."""
+    if not text:
+        return text
+    redacted = _redact_inline_secrets(text)
+    redacted = _BEARER_SECRET_RE.sub("[REDACTED]", redacted)
+    redacted = _SK_SECRET_RE.sub("[REDACTED]", redacted)
+    redacted = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", redacted)
+    return redacted
+
 
 _A11Y_IMPACT_ORDER: dict[A11yImpact, int] = {
     A11yImpact.MINOR: 0,
@@ -211,6 +253,23 @@ def _dedupe_findings(findings: Sequence[SecurityFinding]) -> list[SecurityFindin
     return unique
 
 
+def _match_app_log_marker(record: AppLogRecord, markers: Sequence[str]) -> str | None:
+    haystack = f"{record.tag} {record.message}".lower()
+    for marker in markers:
+        if marker.lower() in haystack:
+            return marker
+    return None
+
+
+def _format_app_log_excerpt(record: AppLogRecord, *, redact: bool, max_len: int = 180) -> str:
+    msg = (_redact_mobile_log_text(record.message) if redact else record.message).strip()
+    if len(msg) > max_len:
+        msg = msg[: max_len - 3] + "..."
+    tag = (_redact_mobile_log_text(record.tag) if redact else record.tag).strip()
+    prefix = f"[{record.platform.value}" + (f"/{tag}" if tag else "") + "]"
+    return f"{prefix} {msg}" if msg else prefix
+
+
 class ZeroTrustEvaluator:
     """Pure, deterministic evaluator producing a :class:`VerificationReport`."""
 
@@ -229,6 +288,7 @@ class ZeroTrustEvaluator:
         token_usage: TokenUsage | None = None,
         web_vitals: Sequence[WebVitalsReport] = (),
         a11y_reports: Sequence[A11yReport] = (),
+        mobile_a11y_reports: Sequence[MobileA11yReport] = (),
         security_reports: Sequence[SecurityReport] = (),
         contract_violations: Sequence[ContractViolation] = (),
         visual_diffs: Sequence[VisualDiffResult] = (),
@@ -236,6 +296,7 @@ class ZeroTrustEvaluator:
         cookies: Sequence[Mapping[str, Any]] = (),
         current_url: str = "",
         local_storage: Mapping[str, str] | None = None,
+        app_logs: Sequence[AppLogRecord] = (),
     ) -> VerificationReport:
         """Evaluate all invariants, network contracts, pillars, and human assertions."""
         invariant_violations = self._evaluate_invariants(
@@ -253,6 +314,7 @@ class ZeroTrustEvaluator:
             cookies=cookies,
             current_url=current_url,
             local_storage=local_storage,
+            app_logs=app_logs,
         )
         network_results = [
             self._evaluate_network_rule(rule, network_records) for rule in network_rules
@@ -262,6 +324,7 @@ class ZeroTrustEvaluator:
         visuals_list = list(visual_diffs)
         sla_list = list(sla_results)
         a11y_list = list(a11y_reports)
+        mobile_a11y_list = list(mobile_a11y_reports)
         security_list = list(security_reports)
 
         passed = (
@@ -272,6 +335,7 @@ class ZeroTrustEvaluator:
             and all(diff.passed for diff in visuals_list)
             and all(res.sla_passed for res in sla_list)
             and all(rep.passed for rep in a11y_list)
+            and all(rep.passed for rep in mobile_a11y_list)
             and all(rep.passed for rep in security_list)
         )
         return VerificationReport(
@@ -283,6 +347,7 @@ class ZeroTrustEvaluator:
             visual_diffs=visuals_list,
             sla_results=sla_list,
             a11y_reports=a11y_list,
+            mobile_a11y_reports=mobile_a11y_list,
             security_reports=security_list,
         )
 
@@ -303,6 +368,7 @@ class ZeroTrustEvaluator:
         cookies: Sequence[Mapping[str, Any]] = (),
         current_url: str = "",
         local_storage: Mapping[str, str] | None = None,
+        app_logs: Sequence[AppLogRecord] = (),
     ) -> list[InvariantViolation]:
         violations: list[InvariantViolation] = []
         redact_secrets = bool(invariants.no_secret_leaks)
@@ -673,6 +739,84 @@ class ZeroTrustEvaluator:
                 local_storage=local_storage,
                 violations=violations,
             )
+
+        # 14. Mobile native app crashes (Android logcat / iOS syslog)
+        if invariants.no_app_crashes and app_logs:
+            crash_hits: list[dict[str, str]] = []
+            crash_excerpts: list[str] = []
+            for log in app_logs:
+                if log.platform == MobilePlatform.IOS:
+                    markers: Sequence[str] = _IOS_CRASH_MARKERS
+                elif log.platform == MobilePlatform.ANDROID:
+                    markers = _ANDROID_CRASH_MARKERS
+                else:
+                    markers = (*_ANDROID_CRASH_MARKERS, *_IOS_CRASH_MARKERS)
+                matched_marker = _match_app_log_marker(log, markers)
+                if matched_marker is not None:
+                    excerpt = _format_app_log_excerpt(log, redact=True)
+                    crash_excerpts.append(excerpt)
+                    crash_hits.append(
+                        {
+                            "platform": log.platform.value,
+                            "level": log.level,
+                            "tag": _redact_mobile_log_text(log.tag),
+                            "marker": matched_marker,
+                            "message": _redact_mobile_log_text(log.message),
+                            "timestamp": log.timestamp,
+                        }
+                    )
+            if crash_hits:
+                preview = "; ".join(crash_excerpts[:3])
+                suffix = f" (+{len(crash_excerpts) - 3} more)" if len(crash_excerpts) > 3 else ""
+                violations.append(
+                    InvariantViolation(
+                        rule="no_app_crashes",
+                        message=(
+                            f"Detected {len(crash_hits)} mobile app crash(es): {preview}{suffix}"
+                        ),
+                        details={
+                            "count": len(crash_hits),
+                            "logs": crash_hits,
+                        },
+                    )
+                )
+
+        # 15. Mobile Android ANR (Application Not Responding)
+        if invariants.no_anr and app_logs:
+            anr_hits: list[dict[str, str]] = []
+            anr_excerpts: list[str] = []
+            for log in app_logs:
+                if log.platform == MobilePlatform.IOS:
+                    continue
+                matched_marker = _match_app_log_marker(log, _ANDROID_ANR_MARKERS)
+                if matched_marker is not None:
+                    excerpt = _format_app_log_excerpt(log, redact=True)
+                    anr_excerpts.append(excerpt)
+                    anr_hits.append(
+                        {
+                            "platform": log.platform.value,
+                            "level": log.level,
+                            "tag": _redact_mobile_log_text(log.tag),
+                            "marker": matched_marker,
+                            "message": _redact_mobile_log_text(log.message),
+                            "timestamp": log.timestamp,
+                        }
+                    )
+            if anr_hits:
+                preview = "; ".join(anr_excerpts[:3])
+                suffix = f" (+{len(anr_excerpts) - 3} more)" if len(anr_excerpts) > 3 else ""
+                violations.append(
+                    InvariantViolation(
+                        rule="no_anr",
+                        message=(
+                            f"Detected {len(anr_hits)} mobile ANR event(s): {preview}{suffix}"
+                        ),
+                        details={
+                            "count": len(anr_hits),
+                            "logs": anr_hits,
+                        },
+                    )
+                )
 
         return violations
 

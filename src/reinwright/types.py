@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def utc_now() -> datetime:
@@ -51,6 +51,22 @@ class ActionType(StrEnum):
     UPLOAD_FILE = "upload_file"
     HANDLE_DIALOG = "handle_dialog"
     SWITCH_TAB = "switch_tab"
+    TAP = "tap"
+    LONG_PRESS = "long_press"
+    SWIPE = "swipe"
+    PINCH = "pinch"
+    PRESS_BACK = "press_back"
+    HIDE_KEYBOARD = "hide_keyboard"
+    DEEP_LINK = "deep_link"
+    BACKGROUND_APP = "background_app"
+
+
+class MobilePlatform(StrEnum):
+    """Target execution platform for browser emulation or native mobile drivers."""
+
+    WEB = "web"
+    ANDROID = "android"
+    IOS = "ios"
 
 
 class TestStatus(StrEnum):
@@ -164,6 +180,7 @@ class AgentConfig(BaseModel):
     enable_action_batching: bool = True
     enable_batching: bool | None = None
     max_batch_size: int = Field(default=4, ge=1, le=10)
+    oracle_guard_mode: Literal["strict", "warn", "off"] = "strict"
 
     @property
     def batching_enabled(self) -> bool:
@@ -215,6 +232,10 @@ class ElementMark(BaseModel):
     in_shadow_dom: bool = False
     options: list[dict[str, str | bool]] = Field(default_factory=list)
     context: str = ""
+    accessibility_id: str | None = None
+    resource_id: str | None = None
+    element_class: str | None = None
+    platform_xpath: str | None = None
 
 
 class PageSnapshot(BaseModel):
@@ -646,6 +667,106 @@ class A11yReport(BaseModel):
     checked_rules: list[str] = Field(default_factory=list)
 
 
+class DeviceProfile(BaseModel):
+    """Mobile or tablet device emulation profile for browser viewport testing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    platform: MobilePlatform = MobilePlatform.WEB
+    viewport_width: int = Field(default=390, ge=1)
+    viewport_height: int = Field(default=844, ge=1)
+    device_scale_factor: float = Field(default=3.0, gt=0)
+    is_mobile: bool = True
+    has_touch: bool = True
+    user_agent: str = ""
+    locale: str = "en-US"
+    timezone_id: str | None = None
+
+
+class MobileDeviceConfig(BaseModel):
+    """Connection and session capability settings for an Appium mobile driver."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    platform: MobilePlatform = MobilePlatform.ANDROID
+    appium_url: str = "http://127.0.0.1:4723"
+    device_name: str = ""
+    udid: str | None = None
+    app_path: str | None = None
+    app_package: str | None = None
+    app_activity: str | None = None
+    bundle_id: str | None = None
+    automation_name: str | None = None
+    no_reset: bool = True
+    orientation: Literal["PORTRAIT", "LANDSCAPE"] = "PORTRAIT"
+    capabilities_extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class AppLogRecord(BaseModel):
+    """Single native device/application log entry (e.g. Android logcat or iOS syslog)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: str = ""
+    level: str = "INFO"
+    tag: str = ""
+    message: str = ""
+    platform: MobilePlatform = MobilePlatform.ANDROID
+
+
+class MobileA11yViolation(BaseModel):
+    """Single deterministic mobile accessibility rule violation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rule_id: str
+    impact: A11yImpact = A11yImpact.SERIOUS
+    message: str
+    element_id: str = ""
+    element_class: str = ""
+    bounds: tuple[int, int, int, int] | None = None
+    suggestion: str = ""
+
+
+class MobileA11yReport(BaseModel):
+    """Aggregated deterministic accessibility audit report for a mobile view hierarchy."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    platform: MobilePlatform = MobilePlatform.ANDROID
+    screen: str = ""
+    violations: list[MobileA11yViolation] = Field(default_factory=list)
+    min_impact: A11yImpact = A11yImpact.SERIOUS
+    total_elements: int = 0
+    checked_elements: int = 0
+    checked_rules: list[str] = Field(default_factory=list)
+    passed: bool = True
+
+    @model_validator(mode="after")
+    def _sync_passed(self) -> MobileA11yReport:
+        if "passed" not in self.model_fields_set:
+            self.passed = len(self.violations) == 0
+        return self
+
+    @property
+    def violation_count(self) -> int:
+        return len(self.violations)
+
+
+class OracleGuardEvent(BaseModel):
+    """Audit record of a Zero-Trust AI Oracle Guard block or warning."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entrypoint: str
+    matched_rule: str
+    prompt_excerpt: str = ""
+    suggestion: str = ""
+    mode: Literal["strict", "warn"] = "strict"
+    timestamp: datetime = Field(default_factory=utc_now)
+
+
 class SecurityFinding(BaseModel):
     """Single deterministic security hygiene finding (never stores raw secrets)."""
 
@@ -816,6 +937,8 @@ class InvariantConfig(BaseModel):
     secure_cookies: bool = False
     ignore_aborted_requests: bool = True
     ignore_failure_patterns: list[str] = Field(default_factory=list)
+    no_app_crashes: bool = True
+    no_anr: bool = True
 
 
 class InvariantViolation(BaseModel):
@@ -856,6 +979,7 @@ class VerificationReport(BaseModel):
     visual_diffs: list[VisualDiffResult] = Field(default_factory=list)
     sla_results: list[LoadTestResult] = Field(default_factory=list)
     a11y_reports: list[A11yReport] = Field(default_factory=list)
+    mobile_a11y_reports: list[MobileA11yReport] = Field(default_factory=list)
     security_reports: list[SecurityReport] = Field(default_factory=list)
     auth_matrix_reports: list[AuthMatrixReport] = Field(default_factory=list)
     fuzz_reports: list[FuzzReport] = Field(default_factory=list)
@@ -885,6 +1009,10 @@ class VerificationReport(BaseModel):
             if not r.passed:
                 for a in r.violations:
                     failures.append(f"[a11y:{a.rule_id}] {a.message}")
+        for r in self.mobile_a11y_reports:
+            if not r.passed:
+                for a in r.violations:
+                    failures.append(f"[mobile_a11y:{a.rule_id}] {a.message}")
         for r in self.security_reports:
             if not r.passed:
                 for f in r.findings:
@@ -921,8 +1049,11 @@ class TestEvidence(BaseModel):
     visual_diffs: list[VisualDiffResult] = Field(default_factory=list)
     contract_violations: list[ContractViolation] = Field(default_factory=list)
     a11y_reports: list[A11yReport] = Field(default_factory=list)
+    mobile_a11y_reports: list[MobileA11yReport] = Field(default_factory=list)
     security_reports: list[SecurityReport] = Field(default_factory=list)
     auth_matrix_reports: list[AuthMatrixReport] = Field(default_factory=list)
     fuzz_reports: list[FuzzReport] = Field(default_factory=list)
     idempotency_reports: list[IdempotencyReport] = Field(default_factory=list)
     cdc_contracts: list[CDCContract] = Field(default_factory=list)
+    app_logs: list[AppLogRecord] = Field(default_factory=list)
+    oracle_violations: list[OracleGuardEvent] = Field(default_factory=list)

@@ -25,9 +25,12 @@ import pytest
 
 from reinwright.exceptions import ZeroTrustViolationError
 from reinwright.harness.assertions import AssertionHarness
+from reinwright.oracle_guard import OracleGuardMode
 from reinwright.types import (
     AgentConfig,
     CacheMode,
+    MobileDeviceConfig,
+    MobilePlatform,
     ProviderConfig,
     ProviderName,
     TestEvidence,
@@ -40,7 +43,7 @@ if TYPE_CHECKING:
     from reinwright.api.client import ReinwrightAPIClient
     from reinwright.api.explorer import AIAPIExplorer
     from reinwright.core.agent import AIDriver
-    from reinwright.protocols import BrowserDriver, LLMProvider
+    from reinwright.protocols import BrowserDriver, LLMProvider, MobileDriver
 
 _EVIDENCES_KEY = "_reinwright_evidences"
 _REPORT_PATHS_KEY = "_reinwright_report_paths"
@@ -181,6 +184,55 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Disable automatic Zero-Trust verification at test completion.",
     )
+    group.addoption(
+        "--reinwright-oracle-guard",
+        action="store",
+        default=None,
+        choices=("strict", "warn", "off"),
+        help=(
+            "Zero-Trust AI Oracle Guard mode: strict, warn, off "
+            "(env: REINWRIGHT_ORACLE_GUARD, default: strict)."
+        ),
+    )
+    group.addoption(
+        "--reinwright-platform",
+        action="store",
+        default=None,
+        choices=("web", "android", "ios"),
+        help=(
+            "Target execution platform: web, android, ios (env: REINWRIGHT_PLATFORM, default: web)."
+        ),
+    )
+    group.addoption(
+        "--reinwright-device",
+        action="store",
+        default=None,
+        help=(
+            "Device preset for mobile web emulation or mobile device name "
+            "(e.g. 'iPhone 15', 'Pixel 8'; env: REINWRIGHT_DEVICE)."
+        ),
+    )
+    group.addoption(
+        "--reinwright-appium-url",
+        action="store",
+        default=None,
+        help=(
+            "Appium W3C server base URL for Android/iOS runs "
+            "(env: REINWRIGHT_APPIUM_URL, default: http://127.0.0.1:4723)."
+        ),
+    )
+    group.addoption(
+        "--reinwright-app",
+        action="store",
+        default=None,
+        help="Path or URI to the mobile app (.apk/.ipa/.app) (env: REINWRIGHT_APP).",
+    )
+    group.addoption(
+        "--reinwright-udid",
+        action="store",
+        default=None,
+        help="Target mobile device/emulator UDID or serial (env: REINWRIGHT_UDID).",
+    )
 
     parser.addini(
         "reinwright_provider",
@@ -245,6 +297,36 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addini(
         "reinwright_sarif",
         "Default output path for SARIF 2.1.0 report.",
+        default="",
+    )
+    parser.addini(
+        "reinwright_oracle_guard",
+        "Default Zero-Trust AI Oracle Guard mode (strict, warn, off).",
+        default="",
+    )
+    parser.addini(
+        "reinwright_platform",
+        "Default execution platform (web, android, ios).",
+        default="",
+    )
+    parser.addini(
+        "reinwright_device",
+        "Default mobile emulation preset or device name.",
+        default="",
+    )
+    parser.addini(
+        "reinwright_appium_url",
+        "Default Appium W3C server URL for mobile testing.",
+        default="",
+    )
+    parser.addini(
+        "reinwright_app",
+        "Default mobile application path (.apk/.ipa/.app).",
+        default="",
+    )
+    parser.addini(
+        "reinwright_udid",
+        "Default mobile device/emulator UDID.",
         default="",
     )
 
@@ -507,6 +589,123 @@ def _resolve_sarif_path(config: pytest.Config) -> Path | None:
     return Path(str(raw)) if raw else None
 
 
+_VALID_ORACLE_GUARD_MODES: tuple[str, ...] = ("strict", "warn", "off")
+
+
+def _resolve_oracle_guard_mode(config: pytest.Config) -> OracleGuardMode:
+    """Resolve Zero-Trust Oracle Guard mode: CLI > env > ini > 'strict'."""
+    raw: str | None = None
+    for candidate in (
+        config.getoption("--reinwright-oracle-guard"),
+        os.environ.get("REINWRIGHT_ORACLE_GUARD"),
+        _get_ini_str(config, "reinwright_oracle_guard"),
+    ):
+        if candidate is not None:
+            cleaned = str(candidate).strip()
+            if cleaned:
+                raw = cleaned
+                break
+    if raw is None:
+        return "strict"
+    normalized = raw.lower()
+    if normalized not in _VALID_ORACLE_GUARD_MODES:
+        raise ValueError(
+            f"Invalid Reinwright oracle guard mode {raw!r}; expected one of: strict, warn, off."
+        )
+    return normalized  # type: ignore[return-value]
+
+
+def _resolve_platform(config: pytest.Config) -> MobilePlatform:
+    """Resolve execution platform: CLI > env > ini > 'web'."""
+    raw: str | None = None
+    for candidate in (
+        config.getoption("--reinwright-platform"),
+        os.environ.get("REINWRIGHT_PLATFORM"),
+        _get_ini_str(config, "reinwright_platform"),
+    ):
+        if candidate is not None:
+            cleaned = str(candidate).strip()
+            if cleaned:
+                raw = cleaned
+                break
+    if raw is None:
+        return MobilePlatform.WEB
+    return MobilePlatform(raw.lower())
+
+
+def _resolve_device(config: pytest.Config) -> str | None:
+    """Resolve device profile/name: CLI > env > ini > None."""
+    for candidate in (
+        config.getoption("--reinwright-device"),
+        os.environ.get("REINWRIGHT_DEVICE"),
+        _get_ini_str(config, "reinwright_device"),
+    ):
+        if candidate is not None:
+            cleaned = str(candidate).strip()
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _resolve_appium_url(config: pytest.Config) -> str:
+    """Resolve Appium server URL: CLI > env > ini > 'http://127.0.0.1:4723'."""
+    for candidate in (
+        config.getoption("--reinwright-appium-url"),
+        os.environ.get("REINWRIGHT_APPIUM_URL"),
+        _get_ini_str(config, "reinwright_appium_url"),
+    ):
+        if candidate is not None:
+            cleaned = str(candidate).strip()
+            if cleaned:
+                return cleaned
+    return "http://127.0.0.1:4723"
+
+
+def _resolve_app(config: pytest.Config) -> str | None:
+    """Resolve mobile app path/URI: CLI > env > ini > None."""
+    for candidate in (
+        config.getoption("--reinwright-app"),
+        os.environ.get("REINWRIGHT_APP"),
+        _get_ini_str(config, "reinwright_app"),
+    ):
+        if candidate is not None:
+            cleaned = str(candidate).strip()
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _resolve_udid(config: pytest.Config) -> str | None:
+    """Resolve mobile device UDID/serial: CLI > env > ini > None."""
+    for candidate in (
+        config.getoption("--reinwright-udid"),
+        os.environ.get("REINWRIGHT_UDID"),
+        _get_ini_str(config, "reinwright_udid"),
+    ):
+        if candidate is not None:
+            cleaned = str(candidate).strip()
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _build_mobile_device_config(
+    config: pytest.Config,
+    *,
+    platform: MobilePlatform | None = None,
+) -> MobileDeviceConfig:
+    resolved_platform = platform if platform is not None else _resolve_platform(config)
+    if resolved_platform == MobilePlatform.WEB:
+        resolved_platform = MobilePlatform.ANDROID
+    return MobileDeviceConfig(
+        platform=resolved_platform,
+        appium_url=_resolve_appium_url(config),
+        device_name=_resolve_device(config) or "",
+        udid=_resolve_udid(config),
+        app_path=_resolve_app(config),
+    )
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
     """Automatically run Zero-Trust verification at the end of passing test calls."""
@@ -614,6 +813,7 @@ def reinwright_agent_config(request: pytest.FixtureRequest) -> AgentConfig:
         include_screenshots=include_screenshots,
         screenshot_mode=screenshot_mode,
         turbo_replay=turbo_replay,
+        oracle_guard_mode=_resolve_oracle_guard_mode(cfg),
     )
 
 
@@ -653,51 +853,81 @@ def reinwright_wsgi_app() -> Any:
 
 
 @pytest.fixture
+def reinwright_mobile_transport() -> httpx.BaseTransport | None:
+    """Optional `httpx.BaseTransport` override for offline `mobile_driver` / Appium tests."""
+    return None
+
+
+@pytest.fixture
+def mobile_driver(
+    request: pytest.FixtureRequest,
+    reinwright_agent_config: AgentConfig,
+    reinwright_mobile_transport: httpx.BaseTransport | None,
+) -> Generator[MobileDriver, None, None]:
+    """Lazily instantiate a zero-bloat :class:`AppiumW3CDriver` for Android/iOS tests."""
+    from reinwright.core.mobile import AppiumW3CDriver
+
+    mobile_cfg = _build_mobile_device_config(request.config)
+    driver = AppiumW3CDriver(
+        mobile_cfg,
+        transport=reinwright_mobile_transport,
+        annotate_som=reinwright_agent_config.annotate_som,
+        include_screenshots=reinwright_agent_config.include_screenshots,
+        max_elements=reinwright_agent_config.max_dom_elements,
+    )
+    try:
+        yield driver
+    finally:
+        with contextlib.suppress(Exception):
+            driver.close()
+
+
+@pytest.fixture
 def reinwright_driver(
     request: pytest.FixtureRequest,
     reinwright_agent_config: AgentConfig,
 ) -> Generator[BrowserDriver, None, None]:
-    """Lazily launch a Playwright browser and yield a :class:`PlaywrightDriver`.
+    """Lazily launch a Playwright browser or polymorphic mobile driver.
+
+    When ``--reinwright-platform`` is ``android`` or ``ios``, delegates to
+    :func:`mobile_driver` so tests requesting ``(ai, harness)`` work
+    polymorphically without changing test code. When ``web`` (default),
+    launches :meth:`PlaywrightDriver.launch` with optional ``--reinwright-device``.
 
     Override this fixture in `conftest.py` with a fake/mock driver for 100% offline
     unit tests. Never runs unless a test requests `reinwright_driver` or `ai`.
     """
-    from playwright.sync_api import sync_playwright
+    platform = _resolve_platform(request.config)
+    if platform in (MobilePlatform.ANDROID, MobilePlatform.IOS):
+        driver_mobile: BrowserDriver = request.getfixturevalue("mobile_driver")
+        yield driver_mobile
+        return
 
     from reinwright.core.driver import PlaywrightDriver
 
     browser_name = _resolve_browser(request.config)
     headed = bool(request.config.getoption("--reinwright-headed"))
+    device = _resolve_device(request.config)
 
-    pw = sync_playwright().start()
-    browser = None
-    context = None
     driver: PlaywrightDriver | None = None
     try:
-        launcher = getattr(pw, browser_name)
-        browser = launcher.launch(headless=not headed)
-        context = browser.new_context()
-        page = context.new_page()
-        driver = PlaywrightDriver(
-            page,
+        driver = PlaywrightDriver.launch(
+            browser_type=browser_name,
+            headless=not headed,
+            device=device,
             annotate_som=reinwright_agent_config.annotate_som,
             max_elements=reinwright_agent_config.max_dom_elements,
             include_screenshots=reinwright_agent_config.include_screenshots,
-            allowed_upload_dirs=reinwright_agent_config.allowed_upload_dirs,
         )
+        if reinwright_agent_config.allowed_upload_dirs is not None:
+            driver._allowed_upload_dirs = tuple(
+                Path(d) for d in reinwright_agent_config.allowed_upload_dirs
+            )
         yield driver
     finally:
         if driver is not None:
             with contextlib.suppress(Exception):
                 driver.close()
-        if context is not None:
-            with contextlib.suppress(Exception):
-                context.close()
-        if browser is not None:
-            with contextlib.suppress(Exception):
-                browser.close()
-        with contextlib.suppress(Exception):
-            pw.stop()
 
 
 @pytest.fixture
@@ -732,6 +962,9 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
                     started = bool(start_tracing_fn())
                 if started:
                     request.node._reinwright_trace_stopper = stop_tracing_fn  # type: ignore[attr-defined]
+    elif "mobile_driver" in request.fixturenames:
+        mobile_drv: BrowserDriver = request.getfixturevalue("mobile_driver")
+        active_harness.attach_driver(mobile_drv)
 
     request.node._reinwright_harness = active_harness  # type: ignore[attr-defined]
     request.node._reinwright_verified_in_call = False  # type: ignore[attr-defined]
@@ -797,16 +1030,19 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
             or active_harness.token_usage is not None
         )
         provider_label = (
-            "none"
-            if (is_dropin and not uses_llm)
-            else _resolve_provider_name(request.config).value
+            "none" if (is_dropin and not uses_llm) else _resolve_provider_name(request.config).value
         )
 
+        platform = _resolve_platform(request.config)
+        device = _resolve_device(request.config)
         metadata: dict[str, Any] = {
             "nodeid": request.node.nodeid,
             "provider": provider_label,
             "browser": _resolve_browser(request.config),
+            "platform": platform.value,
         }
+        if device:
+            metadata["device"] = device
         if is_dropin and not uses_llm:
             metadata["mode"] = "drop-in-zero-trust"
         if skip_reason:
@@ -968,9 +1204,7 @@ def zero_trust_page(
             rep_setup: pytest.TestReport | None = getattr(
                 request.node, "_reinwright_rep_setup", None
             )
-            rep_call: pytest.TestReport | None = getattr(
-                request.node, "_reinwright_rep_call", None
-            )
+            rep_call: pytest.TestReport | None = getattr(request.node, "_reinwright_rep_call", None)
             setup_failed = rep_setup is not None and rep_setup.failed
             call_failed = rep_call is not None and rep_call.failed
             skipped = (rep_setup is not None and rep_setup.skipped) or (
@@ -1078,13 +1312,20 @@ def api(
 
 @pytest.fixture
 def ai_api(
+    request: pytest.FixtureRequest,
     api: ReinwrightAPIClient,
     reinwright_provider: LLMProvider,
+    harness: AssertionHarness,
 ) -> AIAPIExplorer:
     """Bounded AI API probe explorer wired to the active `api` client and LLM provider."""
     from reinwright.api.explorer import AIAPIExplorer
 
-    return AIAPIExplorer(api, reinwright_provider)
+    return AIAPIExplorer(
+        api,
+        reinwright_provider,
+        oracle_guard_mode=_resolve_oracle_guard_mode(request.config),
+        on_oracle_event=harness.record_oracle_violation,
+    )
 
 
 def _merge_local_and_worker_evidences(

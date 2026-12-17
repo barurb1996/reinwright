@@ -11,7 +11,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import posixpath
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -19,11 +19,14 @@ import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from reinwright.api.client import ReinwrightAPIClient
+from reinwright.exceptions import AIOracleForbiddenError
+from reinwright.oracle_guard import OracleGuardMode, validate_no_ai_oracle
 from reinwright.protocols import LLMProvider
 from reinwright.types import (
     APIExploreConfig,
     APIExploreReport,
     NetworkRecord,
+    OracleGuardEvent,
     PageSnapshot,
 )
 
@@ -113,9 +116,59 @@ def _format_probe_snapshot(
 class AIAPIExplorer:
     """Bounded AI-driven API probe generator using ``ReinwrightAPIClient``."""
 
-    def __init__(self, client: ReinwrightAPIClient, provider: LLMProvider) -> None:
+    def __init__(
+        self,
+        client: ReinwrightAPIClient,
+        provider: LLMProvider,
+        *,
+        oracle_guard_mode: OracleGuardMode = "strict",
+        on_oracle_event: Callable[[OracleGuardEvent], None] | None = None,
+    ) -> None:
         self._client = client
         self._provider = provider
+        self.oracle_guard_mode: OracleGuardMode = oracle_guard_mode
+        self._on_oracle_event = on_oracle_event
+
+    def _enforce_oracle_guard(
+        self,
+        prompt: str,
+        *,
+        entrypoint: str = "ai_api.explore",
+    ) -> None:
+        mode = self.oracle_guard_mode
+        if mode == "off":
+            return
+        if mode == "warn":
+            if self._on_oracle_event is not None:
+                try:
+                    validate_no_ai_oracle(prompt, entrypoint=entrypoint, mode="strict")
+                except AIOracleForbiddenError as exc:
+                    self._on_oracle_event(
+                        OracleGuardEvent(
+                            entrypoint=exc.entrypoint,
+                            matched_rule=exc.matched_rule,
+                            prompt_excerpt=exc.prompt_excerpt,
+                            suggestion=exc.suggestion,
+                            mode="warn",
+                        )
+                    )
+            validate_no_ai_oracle(prompt, entrypoint=entrypoint, mode="warn")
+            return
+
+        try:
+            validate_no_ai_oracle(prompt, entrypoint=entrypoint, mode=mode)
+        except AIOracleForbiddenError as exc:
+            if self._on_oracle_event is not None:
+                self._on_oracle_event(
+                    OracleGuardEvent(
+                        entrypoint=exc.entrypoint,
+                        matched_rule=exc.matched_rule,
+                        prompt_excerpt=exc.prompt_excerpt,
+                        suggestion=exc.suggestion,
+                        mode="strict",
+                    )
+                )
+            raise
 
     def explore(
         self,
@@ -127,6 +180,10 @@ class AIAPIExplorer:
         seed_context: str | None = None,
     ) -> APIExploreReport:
         """Probe API endpoints toward *goal* within deterministic safety guardrails."""
+        self._enforce_oracle_guard(goal, entrypoint="ai_api.explore")
+        if seed_context and seed_context.strip():
+            self._enforce_oracle_guard(seed_context, entrypoint="ai_api.explore")
+
         config = APIExploreConfig(
             goal=goal,
             allowed_methods=[m.strip().upper() for m in allowed_methods if m.strip()],

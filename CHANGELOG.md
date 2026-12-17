@@ -5,6 +5,19 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-17
+
+### Added
+- **Active Zero-Trust AI Oracle Guard (`reinwright.oracle_guard`, `AIOracleForbiddenError`)**:
+  - Added Foundation-only `validate_no_ai_oracle()` and `OracleGuardMode = Literal["strict", "warn", "off"]` blocking EN & PL verdict prompts, bare/Optional/Annotated `bool` schemas, and recursive Pydantic verdict boolean fields in `AIDriver.read()`, `AIDriver.achieve()`, and `AIAPIExplorer.explore()` **before any LLM call (`$0.00`)**.
+  - Added `--reinwright-oracle-guard=strict|warn|off` (`REINWRIGHT_ORACLE_GUARD` / `reinwright_oracle_guard`, default `strict`), `AssertionHarness.record_oracle_violation()` / `on_oracle_violation()` hook, `TestEvidence.oracle_violations`, SARIF 2.1.0 rule `zero-trust/prohibited-ai-oracle`, and XSS-escaped, secret-redacted HTML5 Oracle Guard reporting.
+- **Zero-Bloat Mobile Support — Android, iOS & Mobile Web Emulation (0 New Core Dependencies)**:
+  - **Mobile Web Emulation (`reinwright.core.driver`)**: Added `DEVICE_PROFILES` (`iPhone 15`, `iPhone 15 Pro`, `Pixel 8`, `Galaxy S24`, `iPad Air`), `PlaywrightDriver.launch(..., device=...)`, `--reinwright-device`, and mobile gesture `ActionType`s (`TAP`, `LONG_PRESS`, `SWIPE`, `PINCH`, `PRESS_BACK`, `HIDE_KEYBOARD`, `DEEP_LINK`, `BACKGROUND_APP`).
+  - **Native Appium W3C Driver & XML Grounding (`reinwright.core.mobile`)**: Added `MobileDriver` protocol, stdlib XML Android UIAutomator2 & iOS XCUITest grounding (`MobileGrounding`), pure `httpx.Client` `AppiumW3CDriver`, 100% offline `FakeMobileDriver`, mobile replay cache fingerprinting (`accessibility_id`, `resource_id`, `element_class`), and `default_mobile_mask_regions()` (`expect_visual_match(..., mask_mobile_bars=True)`).
+  - **Polymorphic Pytest Plugin Wiring (`reinwright.harness.plugin`)**: Added `--reinwright-platform=web|android|ios`, `--reinwright-device`, `--reinwright-appium-url`, `--reinwright-app`, `--reinwright-udid` (plus env/ini fallbacks), `mobile_driver` & `reinwright_mobile_transport` fixtures, polymorphic `(ai, harness)` driver selection, and automatic device log draining.
+  - **Deterministic Mobile Crash/ANR Oracles & Mobile A11y (`reinwright.harness`, `reinwright.audits.mobile_a11y`)**: Added deterministic `no_app_crashes` (Android logcat & iOS syslog crash markers) and `no_anr` (Android ANR markers) invariants with inline secret redaction, `MobileA11yAuditor` / `harness.audit_mobile_a11y()` (`mobile-a11y/missing-label`, `mobile-a11y/touch-target-size`, `mobile-a11y/duplicate-id`), and full SARIF 2.1.0 (`zero-trust/app-crash`, `zero-trust/app-anr`, `mobile-a11y/*`) + HTML5 reporting.
+  - **Mobile CLI Extensions (`reinwright.harness.cli`)**: Added `reinwright init --template mobile` scaffolding a starter Zero-Trust mobile test + `pytest.ini` + `.env.example`, and non-blocking optional `adb` / `xcrun simctl` / Appium `/status` checks in `reinwright doctor`.
+
 ## [1.5.0] - 2026-12-15
 
 ### Added

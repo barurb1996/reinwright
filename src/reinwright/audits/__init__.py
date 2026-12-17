@@ -1,4 +1,4 @@
-"""Deterministic accessibility (WCAG 2.1 A/AA) and security audits for Reinwright."""
+"""Deterministic accessibility (WCAG 2.1 A/AA, Mobile Android/iOS) and security audits."""
 
 from __future__ import annotations
 
@@ -7,6 +7,17 @@ from reinwright.audits.a11y import (
     CHECKED_A11Y_RULES,
     evaluate_a11y_findings,
     run_a11y_audit,
+)
+from reinwright.audits.mobile_a11y import (
+    ANDROID_MIN_TOUCH_TARGET_DP,
+    CHECKED_MOBILE_A11Y_RULES,
+    IOS_INTERACTIVE_TYPES,
+    IOS_MIN_TOUCH_TARGET_PT,
+    RULE_DUPLICATE_ID,
+    RULE_MISSING_LABEL,
+    RULE_TOUCH_TARGET_SIZE,
+    MobileA11yAuditor,
+    audit_mobile_xml,
 )
 from reinwright.audits.security import (
     REQUIRED_SECURITY_HEADERS,
@@ -20,10 +31,19 @@ from reinwright.audits.security import (
 
 __all__ = [
     "A11Y_AUDIT_JS",
+    "ANDROID_MIN_TOUCH_TARGET_DP",
     "CHECKED_A11Y_RULES",
+    "CHECKED_MOBILE_A11Y_RULES",
+    "IOS_INTERACTIVE_TYPES",
+    "IOS_MIN_TOUCH_TARGET_PT",
+    "MobileA11yAuditor",
     "REQUIRED_SECURITY_HEADERS",
+    "RULE_DUPLICATE_ID",
+    "RULE_MISSING_LABEL",
+    "RULE_TOUCH_TARGET_SIZE",
     "audit_cookies",
     "audit_mixed_content",
+    "audit_mobile_xml",
     "audit_security_headers",
     "evaluate_a11y_findings",
     "mask_secret_match",

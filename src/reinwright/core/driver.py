@@ -22,12 +22,140 @@ from reinwright.types import (
     ActionOutcome,
     ActionType,
     AgentAction,
+    DeviceProfile,
     ElementMark,
+    MobilePlatform,
     MockRouteConfig,
     NetworkRecord,
     PageSnapshot,
     WebSocketMessageRecord,
 )
+
+DEVICE_PROFILES: dict[str, DeviceProfile] = {
+    "iPhone 15": DeviceProfile(
+        name="iPhone 15",
+        platform=MobilePlatform.IOS,
+        viewport_width=393,
+        viewport_height=852,
+        device_scale_factor=3.0,
+        is_mobile=True,
+        has_touch=True,
+        user_agent=(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+            "Mobile/15E148 Safari/604.1"
+        ),
+        locale="en-US",
+    ),
+    "iPhone 15 Pro": DeviceProfile(
+        name="iPhone 15 Pro",
+        platform=MobilePlatform.IOS,
+        viewport_width=393,
+        viewport_height=852,
+        device_scale_factor=3.0,
+        is_mobile=True,
+        has_touch=True,
+        user_agent=(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 "
+            "Mobile/15E148 Safari/604.1"
+        ),
+        locale="en-US",
+    ),
+    "Pixel 8": DeviceProfile(
+        name="Pixel 8",
+        platform=MobilePlatform.ANDROID,
+        viewport_width=412,
+        viewport_height=915,
+        device_scale_factor=2.625,
+        is_mobile=True,
+        has_touch=True,
+        user_agent=(
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 "
+            "Mobile Safari/537.36"
+        ),
+        locale="en-US",
+    ),
+    "Galaxy S24": DeviceProfile(
+        name="Galaxy S24",
+        platform=MobilePlatform.ANDROID,
+        viewport_width=360,
+        viewport_height=780,
+        device_scale_factor=3.0,
+        is_mobile=True,
+        has_touch=True,
+        user_agent=(
+            "Mozilla/5.0 (Linux; Android 14; SM-S921B) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 "
+            "Mobile Safari/537.36"
+        ),
+        locale="en-US",
+    ),
+    "iPad Air": DeviceProfile(
+        name="iPad Air",
+        platform=MobilePlatform.IOS,
+        viewport_width=820,
+        viewport_height=1180,
+        device_scale_factor=2.0,
+        is_mobile=True,
+        has_touch=True,
+        user_agent=(
+            "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+            "Mobile/15E148 Safari/604.1"
+        ),
+        locale="en-US",
+    ),
+}
+
+_DEVICE_PROFILE_LOOKUP: dict[str, DeviceProfile] = {
+    re.sub(r"[\s_-]+", " ", key.strip().lower()): profile
+    for key, profile in DEVICE_PROFILES.items()
+}
+
+
+def resolve_device_profile(device: str | DeviceProfile) -> DeviceProfile:
+    """Resolve a preset device name (case-insensitive) or return a `DeviceProfile` directly."""
+    if isinstance(device, DeviceProfile):
+        return device
+    if not isinstance(device, str) or not device.strip():
+        raise ValueError("Device profile name must be a non-empty string or DeviceProfile")
+
+    direct = DEVICE_PROFILES.get(device)
+    if direct is not None:
+        return direct
+
+    normalized = re.sub(r"[\s_-]+", " ", device.strip().lower())
+    matched = _DEVICE_PROFILE_LOOKUP.get(normalized)
+    if matched is not None:
+        return matched
+
+    available = ", ".join(sorted(DEVICE_PROFILES.keys()))
+    raise ValueError(f"Unknown device profile {device!r}. Available profiles: {available}")
+
+
+def build_device_context_options(
+    device: str | DeviceProfile,
+    *,
+    viewport: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Build Playwright `browser.new_context(...)` kwargs from a `DeviceProfile`."""
+    profile = resolve_device_profile(device)
+    options: dict[str, Any] = {
+        "viewport": viewport
+        or {"width": profile.viewport_width, "height": profile.viewport_height},
+        "device_scale_factor": profile.device_scale_factor,
+        "is_mobile": profile.is_mobile,
+        "has_touch": profile.has_touch,
+    }
+    if profile.user_agent:
+        options["user_agent"] = profile.user_agent
+    if profile.locale:
+        options["locale"] = profile.locale
+    if profile.timezone_id:
+        options["timezone_id"] = profile.timezone_id
+    return options
 
 _SELECT_BY_POINT_JS = """([x, y, desired]) => {
   const target = document.elementFromPoint(x, y);
@@ -253,6 +381,7 @@ class PlaywrightDriver:
         pierce_shadow_dom: bool = True,
         pierce_iframes: bool = True,
         allowed_upload_dirs: Sequence[str | Path] | None = None,
+        device_profile: DeviceProfile | None = None,
         _owned_context: Any | None = None,
         _owned_browser: Any | None = None,
         _owned_playwright: Any | None = None,
@@ -265,6 +394,7 @@ class PlaywrightDriver:
         self._action_timeout_ms = action_timeout_ms
         self._pierce_shadow_dom = pierce_shadow_dom
         self._pierce_iframes = pierce_iframes
+        self._device_profile = device_profile
         self._allowed_upload_dirs: tuple[Path, ...] | None = (
             tuple(Path(d) for d in allowed_upload_dirs) if allowed_upload_dirs is not None else None
         )
@@ -293,6 +423,7 @@ class PlaywrightDriver:
         browser_type: str = "chromium",
         headless: bool = True,
         viewport: dict[str, int] | None = None,
+        device: str | DeviceProfile | None = None,
         timeout_ms: int = 10_000,
         annotate_som: bool = True,
         max_elements: int = 120,
@@ -302,13 +433,19 @@ class PlaywrightDriver:
         pierce_iframes: bool = True,
     ) -> PlaywrightDriver:
         """Launch a managed synchronous Playwright browser session."""
+        profile = resolve_device_profile(device) if device is not None else None
+
         from playwright.sync_api import sync_playwright
 
         pw = sync_playwright().start()
         try:
             launcher = getattr(pw, browser_type)
             browser = launcher.launch(headless=headless)
-            context = browser.new_context(viewport=viewport or {"width": 1280, "height": 720})
+            if profile is not None:
+                context_kwargs = build_device_context_options(profile, viewport=viewport)
+                context = browser.new_context(**context_kwargs)
+            else:
+                context = browser.new_context(viewport=viewport or {"width": 1280, "height": 720})
             page = context.new_page()
             page.set_default_timeout(timeout_ms)
         except Exception:
@@ -324,6 +461,7 @@ class PlaywrightDriver:
             action_timeout_ms=timeout_ms,
             pierce_shadow_dom=pierce_shadow_dom,
             pierce_iframes=pierce_iframes,
+            device_profile=profile,
             _owned_context=context,
             _owned_browser=browser,
             _owned_playwright=pw,
@@ -333,6 +471,11 @@ class PlaywrightDriver:
     def page(self) -> Any:
         """Underlying Playwright Page object."""
         return self._page
+
+    @property
+    def device_profile(self) -> DeviceProfile | None:
+        """Active mobile/tablet emulation `DeviceProfile`, if launched with `device=`."""
+        return self._device_profile
 
     def goto(
         self,
@@ -628,6 +771,126 @@ class PlaywrightDriver:
                 if callable(bring_to_front):
                     bring_to_front()
                 target_desc = target_desc or f"switch_tab[{action.tab_index}]"
+
+            elif action.action == ActionType.TAP:
+                if target_x is None or target_y is None:
+                    raise ValueError("TAP action requires a valid mark_id or (x, y) coordinates")
+                touchscreen = getattr(self._page, "touchscreen", None)
+                tap_fn = getattr(touchscreen, "tap", None)
+                tapped = False
+                if callable(tap_fn):
+                    try:
+                        tap_fn(target_x, target_y)
+                        tapped = True
+                    except Exception:
+                        tapped = False
+                if not tapped:
+                    self._page.mouse.click(target_x, target_y)
+                self._settle_after_navigation()
+
+            elif action.action == ActionType.LONG_PRESS:
+                if target_x is None or target_y is None:
+                    raise ValueError(
+                        "LONG_PRESS action requires a valid mark_id or (x, y) coordinates"
+                    )
+                hold_ms = max(50, int(action.duration_ms if action.duration_ms is not None else 800))
+                self._page.mouse.move(target_x, target_y)
+                self._page.mouse.down()
+                wait_fn = getattr(self._page, "wait_for_timeout", None)
+                if callable(wait_fn):
+                    wait_fn(hold_ms)
+                else:
+                    time.sleep(hold_ms / 1000.0)
+                self._page.mouse.up()
+
+            elif action.action == ActionType.SWIPE:
+                viewport = getattr(self._page, "viewport_size", None) or {}
+                vw = int(viewport.get("width") or 390) if isinstance(viewport, dict) else 390
+                vh = int(viewport.get("height") or 844) if isinstance(viewport, dict) else 844
+                has_explicit_dest = action.target_mark_id is not None or (
+                    action.target_x is not None and action.target_y is not None
+                )
+                direction = (action.direction or action.text or "up").strip().lower()
+                if target_x is not None and target_y is not None and has_explicit_dest:
+                    sx, sy = target_x, target_y
+                    ex, ey = self._resolve_drag_destination(action, marks)
+                else:
+                    sx = target_x if target_x is not None else vw / 2.0
+                    sy = target_y if target_y is not None else vh / 2.0
+                    distance = (
+                        int(action.amount)
+                        if action.amount is not None
+                        else max(40, int(min(vw, vh) * 0.45))
+                    )
+                    if direction == "up":
+                        ex, ey = sx, max(10.0, sy - distance)
+                    elif direction == "down":
+                        ex, ey = sx, min(float(vh - 10), sy + distance)
+                    elif direction == "left":
+                        ex, ey = max(10.0, sx - distance), sy
+                    elif direction == "right":
+                        ex, ey = min(float(vw - 10), sx + distance), sy
+                    else:
+                        ex, ey = sx, max(10.0, sy - distance)
+                self._page.mouse.move(sx, sy)
+                self._page.mouse.down()
+                try:
+                    self._page.mouse.move(ex, ey, steps=10)
+                except TypeError:
+                    self._page.mouse.move(ex, ey)
+                self._page.mouse.up()
+                target_desc = target_desc or f"swipe:{direction}"
+
+            elif action.action == ActionType.PRESS_BACK:
+                go_back = getattr(self._page, "go_back", None)
+                if not callable(go_back):
+                    raise ValueError("PRESS_BACK is not supported on this page")
+                try:
+                    go_back(timeout=self._action_timeout_ms)
+                except TypeError:
+                    go_back()
+                self._settle_after_navigation()
+                target_desc = target_desc or "press_back"
+
+            elif action.action == ActionType.DEEP_LINK:
+                url = (action.url or action.text or "").strip()
+                if not url:
+                    raise ValueError("DEEP_LINK action requires `url`")
+                parsed_dl = urlparse(url)
+                if parsed_dl.scheme.lower() not in ("http", "https"):
+                    raise ValueError(
+                        "DEEP_LINK action only permits http/https URLs on web driver, "
+                        f"got scheme {parsed_dl.scheme!r}"
+                    )
+                self.goto(url)
+                target_desc = target_desc or f"deep_link:{url}"
+
+            elif action.action == ActionType.HIDE_KEYBOARD:
+                eval_fn = getattr(self._page, "evaluate", None)
+                if callable(eval_fn):
+                    with contextlib.suppress(Exception):
+                        eval_fn(
+                            "() => { if (document.activeElement && "
+                            "typeof document.activeElement.blur === 'function') "
+                            "document.activeElement.blur(); }"
+                        )
+                target_desc = target_desc or "hide_keyboard"
+
+            elif action.action == ActionType.PINCH:
+                direction = (action.direction or action.text or "out").strip().lower()
+                delta_y = -120 if direction in ("in", "zoom_in", "expand") else 120
+                with contextlib.suppress(Exception):
+                    self._page.mouse.wheel(0, delta_y)
+                target_desc = target_desc or f"pinch:{direction}"
+
+            elif action.action == ActionType.BACKGROUND_APP:
+                ms = max(0, min(int(action.duration_ms if action.duration_ms is not None else 200), 5000))
+                wait_fn = getattr(self._page, "wait_for_timeout", None)
+                if callable(wait_fn):
+                    wait_fn(ms)
+                elif ms > 0:
+                    time.sleep(ms / 1000.0)
+                target_desc = target_desc or f"background_app:{ms}ms"
 
             else:
                 raise ValueError(f"Unsupported action type: {action.action}")

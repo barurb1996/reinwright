@@ -342,7 +342,10 @@ class TestAIDriverTypedRead:
         expected: Any,
     ) -> None:
         provider = MockProvider(extractions=[raw_payload])
-        ai = AIDriver(fake_driver, provider)
+        # Bare `bool` coercion is only allowed when the Zero-Trust Oracle Guard is
+        # explicitly disabled (strict mode intentionally blocks bare `bool`).
+        config = AgentConfig(oracle_guard_mode="off") if schema is bool else None
+        ai = AIDriver(fake_driver, provider, config=config)
 
         value = ai.read("Extract typed value", schema)
         assert value == expected

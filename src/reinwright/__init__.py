@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from reinwright.exceptions import (
     AccessibilityViolationError,
     ActionExecutionError,
+    AIOracleForbiddenError,
     ContractSchemaError,
     ContractViolationError,
     GoalTimeoutError,
@@ -45,12 +46,17 @@ from reinwright.exceptions import (
     VisualRegressionError,
     ZeroTrustViolationError,
 )
+from reinwright.oracle_guard import (
+    OracleGuardMode,
+    validate_no_ai_oracle,
+)
 from reinwright.protocols import (
     APIClientProtocol,
     BrowserDriver,
     EvidenceSink,
     HarnessHook,
     LLMProvider,
+    MobileDriver,
     RouteMockableDriver,
     TokenAwareProvider,
 )
@@ -64,6 +70,7 @@ from reinwright.types import (
     AgentConfig,
     APIExploreConfig,
     APIExploreReport,
+    AppLogRecord,
     AssertionResult,
     AuthMatrixCase,
     AuthMatrixFinding,
@@ -73,6 +80,7 @@ from reinwright.types import (
     CDCContract,
     CDCInteraction,
     ContractViolation,
+    DeviceProfile,
     ElementMark,
     ExtractionRecord,
     FuzzFinding,
@@ -86,9 +94,14 @@ from reinwright.types import (
     LoadTestConfig,
     LoadTestResult,
     MaskRegion,
+    MobileA11yReport,
+    MobileA11yViolation,
+    MobileDeviceConfig,
+    MobilePlatform,
     MockRouteConfig,
     NetworkExpectation,
     NetworkRecord,
+    OracleGuardEvent,
     PageSnapshot,
     PerfRegressionDiff,
     ProviderConfig,
@@ -193,7 +206,7 @@ if TYPE_CHECKING:
         render_trends_html,
     )
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AIDriver": ("reinwright.core.agent", "AIDriver"),
@@ -286,6 +299,7 @@ __all__ = [
     # Exceptions
     "ReinwrightError",
     "ZeroTrustViolationError",
+    "AIOracleForbiddenError",
     "InvariantViolationError",
     "NetworkContractError",
     "ContractViolationError",
@@ -300,8 +314,12 @@ __all__ = [
     "ActionExecutionError",
     "SensorValidationError",
     "ProviderError",
+    # Oracle Guard
+    "OracleGuardMode",
+    "validate_no_ai_oracle",
     # Protocols
     "BrowserDriver",
+    "MobileDriver",
     "EvidenceSink",
     "HarnessHook",
     "LLMProvider",
@@ -318,6 +336,7 @@ __all__ = [
     "AgentConfig",
     "APIExploreConfig",
     "APIExploreReport",
+    "AppLogRecord",
     "AssertionResult",
     "AuthMatrixCase",
     "AuthMatrixFinding",
@@ -327,6 +346,7 @@ __all__ = [
     "CDCContract",
     "CDCInteraction",
     "ContractViolation",
+    "DeviceProfile",
     "ElementMark",
     "ExtractionRecord",
     "FuzzFinding",
@@ -340,9 +360,14 @@ __all__ = [
     "LoadTestConfig",
     "LoadTestResult",
     "MaskRegion",
+    "MobileA11yReport",
+    "MobileA11yViolation",
+    "MobileDeviceConfig",
+    "MobilePlatform",
     "MockRouteConfig",
     "NetworkExpectation",
     "NetworkRecord",
+    "OracleGuardEvent",
     "PageSnapshot",
     "PerfRegressionDiff",
     "ProviderConfig",

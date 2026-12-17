@@ -822,6 +822,7 @@ class TestRW03ReadReplayCache:
         store = ReplayCacheStore(cache_dir)
 
         # 1. RECORD on "Status: untrue" must NOT synthesize a broken substring recipe
+        # Bare `bool` extraction requires explicitly disabling the Zero-Trust Oracle Guard.
         untrue_driver = FakeBrowserDriver(
             url="https://app.example.com/status",
             page_text="Status: untrue",
@@ -829,7 +830,11 @@ class TestRW03ReadReplayCache:
         untrue_ai = AIDriver(
             untrue_driver,
             MockProvider(extractions=[{"value": True}]),
-            config=AgentConfig(cache_mode=CacheMode.RECORD, cache_dir=str(cache_dir)),
+            config=AgentConfig(
+                cache_mode=CacheMode.RECORD,
+                cache_dir=str(cache_dir),
+                oracle_guard_mode="off",
+            ),
             test_name="test_bool_untrue_record",
         )
         assert untrue_ai.read("Read status flag", bool) is True
@@ -843,7 +848,11 @@ class TestRW03ReadReplayCache:
         valid_ai = AIDriver(
             valid_driver,
             MockProvider(extractions=[{"value": True}]),
-            config=AgentConfig(cache_mode=CacheMode.RECORD, cache_dir=str(cache_dir)),
+            config=AgentConfig(
+                cache_mode=CacheMode.RECORD,
+                cache_dir=str(cache_dir),
+                oracle_guard_mode="off",
+            ),
             test_name="test_bool_word_boundary_replay",
         )
         assert valid_ai.read("Read status flag", bool) is True
@@ -855,7 +864,11 @@ class TestRW03ReadReplayCache:
         replay_ai = AIDriver(
             replay_untrue_driver,
             MockProvider(extractions=[]),
-            config=AgentConfig(cache_mode=CacheMode.REPLAY, cache_dir=str(cache_dir)),
+            config=AgentConfig(
+                cache_mode=CacheMode.REPLAY,
+                cache_dir=str(cache_dir),
+                oracle_guard_mode="off",
+            ),
             test_name="test_bool_word_boundary_replay",
         )
         with pytest.raises(SensorValidationError):

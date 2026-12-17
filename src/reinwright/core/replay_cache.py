@@ -15,7 +15,7 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -288,12 +288,136 @@ def _normalize_url_path(url: str) -> str:
     if not url:
         return "/"
     parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme and scheme not in ("http", "https"):
+        path = parsed.path or ""
+        return f"{scheme}://{parsed.netloc}{path}"
     path = parsed.path or "/"
     return path
 
 
+def element_fingerprint(mark: ElementMark) -> dict[str, Any]:
+    """Build a deterministic attribute fingerprint for a web or mobile `ElementMark`."""
+    return {
+        "tag": mark.tag,
+        "role": mark.role,
+        "name": mark.name,
+        "text": mark.text,
+        "placeholder": mark.placeholder,
+        "aria_label": mark.aria_label,
+        "input_type": mark.input_type,
+        "selector": mark.selector,
+        "accessibility_id": mark.accessibility_id or "",
+        "resource_id": mark.resource_id or "",
+        "element_class": mark.element_class or "",
+        "platform_xpath": mark.platform_xpath or "",
+    }
+
+
+def _as_fingerprint_dict(item: ElementMark | Mapping[str, Any]) -> dict[str, str]:
+    raw = element_fingerprint(item) if isinstance(item, ElementMark) else dict(item)
+    return {
+        "tag": str(raw.get("tag") or "").strip().lower(),
+        "role": str(raw.get("role") or "").strip().lower(),
+        "name": str(raw.get("name") or "").strip().lower(),
+        "text": str(raw.get("text") or "").strip().lower(),
+        "placeholder": str(raw.get("placeholder") or "").strip().lower(),
+        "aria_label": str(raw.get("aria_label") or "").strip().lower(),
+        "input_type": str(raw.get("input_type") or "").strip().lower(),
+        "selector": str(raw.get("selector") or "").strip(),
+        "accessibility_id": str(raw.get("accessibility_id") or "").strip(),
+        "resource_id": str(raw.get("resource_id") or "").strip(),
+        "element_class": str(raw.get("element_class") or "").strip(),
+        "platform_xpath": str(raw.get("platform_xpath") or "").strip(),
+    }
+
+
+def compute_mark_similarity(
+    reference: ElementMark | Mapping[str, Any],
+    candidate: ElementMark | Mapping[str, Any],
+) -> float:
+    """Compute a deterministic `[0.0, 1.0]` similarity score between two marks.
+
+    Strong weight is given to exact mobile `accessibility_id` and `resource_id`
+    matches as well as `element_class`, while still supporting web selectors
+    and accessible names/text.
+    """
+    a = _as_fingerprint_dict(reference)
+    b = _as_fingerprint_dict(candidate)
+
+    weighted_fields: tuple[tuple[str, float], ...] = (
+        ("accessibility_id", 0.45),
+        ("resource_id", 0.40),
+        ("selector", 0.25),
+        ("element_class", 0.15),
+        ("name", 0.15),
+        ("text", 0.15),
+        ("aria_label", 0.12),
+        ("placeholder", 0.08),
+        ("tag", 0.08),
+        ("role", 0.06),
+        ("input_type", 0.05),
+    )
+
+    matched_weight = 0.0
+    total_weight = 0.0
+    for field, weight in weighted_fields:
+        va = a[field]
+        vb = b[field]
+        if not va and not vb:
+            continue
+        total_weight += weight
+        if va and vb and va == vb:
+            matched_weight += weight
+
+    if total_weight <= 0.0:
+        return 0.0
+    return min(1.0, matched_weight / total_weight)
+
+
+def find_matching_mark(
+    reference: ElementMark | Mapping[str, Any],
+    candidates: Sequence[ElementMark],
+    *,
+    min_score: float = 0.5,
+) -> ElementMark | None:
+    """Return the best matching candidate mark above `min_score`, or `None`."""
+    if not candidates:
+        return None
+    ref = _as_fingerprint_dict(reference)
+    ref_a11y = ref["accessibility_id"]
+    ref_res = ref["resource_id"]
+
+    # Immediate exact match on strong mobile identifiers when unambiguous.
+    if ref_a11y:
+        a11y_matches = [c for c in candidates if (c.accessibility_id or "").strip() == ref_a11y]
+        if len(a11y_matches) == 1:
+            return a11y_matches[0]
+        if len(a11y_matches) > 1:
+            candidates = a11y_matches
+
+    if ref_res:
+        res_matches = [c for c in candidates if (c.resource_id or "").strip() == ref_res]
+        if len(res_matches) == 1:
+            return res_matches[0]
+        if len(res_matches) > 1:
+            candidates = res_matches
+
+    best_mark: ElementMark | None = None
+    best_score = -1.0
+    for candidate in candidates:
+        score = compute_mark_similarity(ref, candidate)
+        if score > best_score:
+            best_score = score
+            best_mark = candidate
+
+    if best_mark is not None and best_score >= min_score:
+        return best_mark
+    return None
+
+
 def _mark_signature(mark: ElementMark) -> tuple[Any, ...]:
-    return (
+    base: tuple[Any, ...] = (
         mark.mark_id,
         mark.tag,
         mark.role,
@@ -306,6 +430,18 @@ def _mark_signature(mark: ElementMark) -> tuple[Any, ...]:
         mark.in_shadow_dom,
         tuple(mark.frame_path),
     )
+    if (
+        mark.accessibility_id is not None
+        or mark.resource_id is not None
+        or mark.element_class is not None
+    ):
+        return (
+            *base,
+            mark.accessibility_id or "",
+            mark.resource_id or "",
+            mark.element_class or "",
+        )
+    return base
 
 
 class ReplayCacheStore:
@@ -485,5 +621,8 @@ __all__ = [
     "ReplayCacheStore",
     "atomic_write_json",
     "compute_extraction_key",
+    "compute_mark_similarity",
+    "element_fingerprint",
+    "find_matching_mark",
     "sanitize_test_name",
 ]

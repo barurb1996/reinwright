@@ -27,6 +27,7 @@ Automated testing is trapped between two bad options:
   - `ai.achieve(goal)` drives the browser via Set-of-Mark visual + DOM grounding (Shadow DOM, iframes, Replay Cache, Self-Healing).
   - `ai.read(prompt, schema)` acts strictly as a typed data sensor validated by Pydantic v2 `TypeAdapter`.
   - `ai_api.explore(goal, ...)` proposes API probes strictly inside deterministic `allowed_methods`, `allowed_paths`, and `max_requests` bounds.
+  - **Zero-Trust AI Oracle Guard (`oracle_guard.py`)**: Actively blocks prohibited pass/fail verdict prompts (English & Polish) and bare `bool` / verdict-bool Pydantic schemas across `ai.read()`, `ai.achieve()`, and `ai_api.explore()` **before any LLM call (`$0.00`)** via `--reinwright-oracle-guard=strict|warn|off` (default: `strict`), recording `OracleGuardEvent`s to SARIF (`zero-trust/prohibited-ai-oracle`) and HTML5 reports.
   - **There is deliberately NO `ai.assert_that()`, `ai.verify()`, `ai.ai_assert()`, or `judge()` anywhere in `core/` or `api/`.**
 - **Deterministic Human Oracle (`harness`)**:
   - Observes browser and API runtime directly (HTTP traffic, GraphQL errors, WebSocket frames, `console.error`, uncaught `pageerror`, URL, cookies, `localStorage`, DOM text).
@@ -118,6 +119,17 @@ def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
             harness.expect_sql_row(tmp_path / "app.db", "SELECT status FROM orders WHERE id = ?", (resp.body["id"],), expected={"status": "paid"}, timeout_s=2.0)
             harness.expect_schema_snapshot("contracts/orders_snapshot.json")
 ```
+
+---
+
+## Zero-Trust AI Oracle Guard & Zero-Bloat Mobile Support
+
+- **Active Zero-Trust AI Oracle Guard (`--reinwright-oracle-guard=strict|warn|off`, default `strict`):** Blocks pass/fail verdict prompts (EN & PL) and bare `bool` / verdict-boolean Pydantic fields in `ai.read()`, `ai.achieve()`, and `ai_api.explore()` before any snapshot, HTTP request, or LLM token is spent (`$0.00`), raising `AIOracleForbiddenError` and emitting `zero-trust/prohibited-ai-oracle` findings in SARIF 2.1.0 & HTML5 reports.
+- **Zero-Bloat Mobile Support (Android, iOS & Mobile Web Emulation — still 4 core packages):**
+  - **Mobile Web Emulation**: `PlaywrightDriver.launch(..., device="iPhone 15")` and `--reinwright-device="iPhone 15"|"Pixel 8"|"Galaxy S24"|"iPad Air"` (`DEVICE_PROFILES`) plus touch gestures (`TAP`, `LONG_PRESS`, `SWIPE`, `PINCH`, `PRESS_BACK`, `HIDE_KEYBOARD`, `DEEP_LINK`, `BACKGROUND_APP`).
+  - **Native Android & iOS via Appium W3C (`AppiumW3CDriver`, `mobile_driver`)**: Pure `httpx.Client` W3C WebDriver client (zero Appium/Selenium SDK bloat) with stdlib XML grounding (`MobileGrounding`), mobile replay cache fingerprinting, polymorphic `--reinwright-platform=web|android|ios` execution for `(ai, harness)`, and 100% offline `FakeMobileDriver`.
+  - **Deterministic Mobile Oracles & Audits**: Native Android/iOS Crash (`no_app_crashes`) and Android ANR (`no_anr`) logcat/syslog invariants, deterministic `MobileA11yAuditor` / `harness.audit_mobile_a11y()` (`mobile-a11y/missing-label`, `mobile-a11y/touch-target-size`, `mobile-a11y/duplicate-id`), and `expect_visual_match(..., mask_mobile_bars=True)` (`default_mobile_mask_regions`).
+  - **Mobile CLI & Reporting**: `reinwright init --template mobile`, optional non-blocking `adb` / `xcrun simctl` / Appium checks in `reinwright doctor`, and full SARIF 2.1.0 + XSS-safe, secret-redacted HTML5 reporting.
 
 ---
 
@@ -392,8 +404,8 @@ See [`examples/`](examples/README.md) for runnable UI, Drop-In Playwright, API/C
 ### CLI v2 Commands
 
 ```bash
-# Scaffold starter UI, API, or full tests + .env.example
-reinwright init [--dir PATH] [--template ui|api|full] [--force]
+# Scaffold starter UI, API, mobile, or full tests + .env.example
+reinwright init [--dir PATH] [--template ui|api|mobile|full] [--force]
 
 # Render HTML5 v2, JUnit XML, and SARIF 2.1.0 from evidence.json or xdist workers/
 reinwright report [EVIDENCE_JSON_OR_DIR] [-o report.html] [--title "..."] [--junit out.xml] [--sarif out.sarif]
@@ -413,8 +425,8 @@ reinwright verify-contract <CONTRACT_OR_SPEC> --base-url https://api.example.com
 # Compare baseline vs. current load test results against regression thresholds
 reinwright perf-compare baseline.json current.json --max-p95-pct 20 --max-rps-drop-pct 20
 
-# Inspect Python, dependencies, and LLM env var presence (never prints secret values)
-reinwright doctor
+# Inspect Python, dependencies, LLM env var presence, and optional mobile tools (adb/simctl/Appium)
+reinwright doctor [--appium-url http://127.0.0.1:4723]
 ```
 
 ### Pytest Plugin Options
@@ -442,6 +454,12 @@ Reinwright registers automatically as a `pytest11` plugin. Both Playwright (`rei
 | `--reinwright-junit` | `None` | Optional output path for JUnit XML report |
 | `--reinwright-sarif` | `None` | Optional output path for SARIF 2.1.0 report |
 | `--reinwright-no-auto-verify` | `False` | Disable automatic `harness.verify()` at test teardown |
+| `--reinwright-oracle-guard` | `REINWRIGHT_ORACLE_GUARD` or `strict` | Zero-Trust AI Oracle Guard mode: `strict`, `warn`, or `off` |
+| `--reinwright-platform` | `REINWRIGHT_PLATFORM` or `web` | Execution platform: `web`, `android`, or `ios` (polymorphic `ai` + `harness`) |
+| `--reinwright-device` | `REINWRIGHT_DEVICE` or `None` | Device preset for mobile web emulation or mobile device name (e.g. `iPhone 15`, `Pixel 8`) |
+| `--reinwright-appium-url` | `REINWRIGHT_APPIUM_URL` or `http://127.0.0.1:4723` | Appium W3C server base URL for Android/iOS runs |
+| `--reinwright-app` | `REINWRIGHT_APP` or `None` | Path or URI to native mobile application (`.apk`, `.ipa`, `.app`) |
+| `--reinwright-udid` | `REINWRIGHT_UDID` or `None` | Target mobile device or emulator UDID / serial |
 
 ---
 
@@ -451,13 +469,13 @@ Reinwright enforces a strict, acyclic dependency graph guarded by AST tests (`te
 
 ```text
 Foundation Layer (stdlib + pydantic ONLY):
-  types.py  |  protocols.py  |  exceptions.py
+  types.py  |  protocols.py  |  exceptions.py  |  oracle_guard.py
        │
-       ├──► core/       (AIDriver, PlaywrightDriver, Grounding, Chaos, ReplayCache, Visual, Providers)
+       ├──► core/       (AIDriver, PlaywrightDriver, core/mobile/ AppiumW3CDriver, Grounding, Chaos, ReplayCache, Visual, Providers)
        ├──► api/        (ReinwrightAPIClient, APIResponse, AIAPIExplorer)
        ├──► contracts/  (OpenAPIValidator, Schema Drift, CDC Pact-lite, Realtime WS)
        ├──► perf/       (Web Vitals, LoadRunner, SLAGate, Journey Bridge)
-       ├──► audits/     (WCAG 2.1 A/AA Auditor, Security Headers/Cookies/Secrets)
+       ├──► audits/     (WCAG 2.1 A/AA Auditor, Mobile A11y Auditor, Security Headers/Cookies/Secrets)
        ├──► reporter/   (HTML5 v2 + Inline SVG, Trends, JUnit XML, SARIF 2.1.0, xdist merge)
        │
        └──► harness/    (Wiring Layer: AssertionHarness, Oracles, Evaluator, MCP Server, pytest11, CLI)

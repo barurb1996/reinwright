@@ -15,10 +15,12 @@ from reinwright.reporter.sections import (
     _DEFAULT_MAX_WIDTH,
     _apply_screenshot_mode,
     _maybe_compress_b64,
+    _redact_inline_secrets,
 )
 from reinwright.types import (
     A11yReport,
     LoadTestResult,
+    MobileA11yReport,
     SecurityReport,
     TestEvidence,
     TestStatus,
@@ -38,6 +40,19 @@ _SENSITIVE_STEP_RE = re.compile(
     r"(password|passwd|secret|token|api[_-]?key|credit|card|cvv|ssn)",
     re.IGNORECASE,
 )
+
+
+def _redact_nested_strings(value: Any) -> Any:
+    """Recursively redact inline secrets in nested string/list/dict values."""
+    if isinstance(value, str):
+        return _redact_inline_secrets(value)
+    if isinstance(value, list):
+        return [_redact_nested_strings(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_nested_strings(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _redact_nested_strings(v) for k, v in value.items()}
+    return value
 
 
 def _redact_header_map(headers: dict[str, str]) -> dict[str, str]:
@@ -153,27 +168,81 @@ def _sanitize_evidence_for_disk(
         new_visual_diffs.append(diff)
 
     new_verification = working.verification
-    if working.verification is not None and working.verification.visual_diffs:
-        ver_diffs = []
-        ver_diffs_changed = False
-        for diff in working.verification.visual_diffs:
-            if diff.diff_image_b64:
-                comp_diff = _maybe_compress_b64(
-                    diff.diff_image_b64,
-                    compress_screenshots=compress_screenshots,
-                    jpeg_quality=jpeg_quality,
-                    max_width=max_width,
-                )
-                if comp_diff != diff.diff_image_b64:
-                    ver_diffs_changed = True
-                    ver_diffs.append(diff.model_copy(update={"diff_image_b64": comp_diff}))
-                    continue
-            ver_diffs.append(diff)
-        if ver_diffs_changed:
+    if working.verification is not None:
+        ver_updates: dict[str, Any] = {}
+        if working.verification.visual_diffs:
+            ver_diffs = []
+            ver_diffs_changed = False
+            for diff in working.verification.visual_diffs:
+                if diff.diff_image_b64:
+                    comp_diff = _maybe_compress_b64(
+                        diff.diff_image_b64,
+                        compress_screenshots=compress_screenshots,
+                        jpeg_quality=jpeg_quality,
+                        max_width=max_width,
+                    )
+                    if comp_diff != diff.diff_image_b64:
+                        ver_diffs_changed = True
+                        ver_diffs.append(diff.model_copy(update={"diff_image_b64": comp_diff}))
+                        continue
+                ver_diffs.append(diff)
+            if ver_diffs_changed:
+                ver_updates["visual_diffs"] = ver_diffs
+
+        if mask_sensitive and working.verification.invariant_violations:
+            ver_invs = []
+            ver_invs_changed = False
+            for inv in working.verification.invariant_violations:
+                red_msg = _redact_inline_secrets(inv.message)
+                red_details = _redact_nested_strings(inv.details) if inv.details else inv.details
+                if red_msg != inv.message or red_details != inv.details:
+                    ver_invs_changed = True
+                    ver_invs.append(
+                        inv.model_copy(update={"message": red_msg, "details": red_details})
+                    )
+                else:
+                    ver_invs.append(inv)
+            if ver_invs_changed:
+                ver_updates["invariant_violations"] = ver_invs
+
+        if ver_updates:
             changed = True
-            new_verification = working.verification.model_copy(update={"visual_diffs": ver_diffs})
+            new_verification = working.verification.model_copy(update=ver_updates)
 
     if diffs_changed:
+        changed = True
+
+    new_error_message = working.error_message
+    if mask_sensitive and working.error_message:
+        red_err = _redact_inline_secrets(working.error_message)
+        if red_err != working.error_message:
+            changed = True
+            new_error_message = red_err
+
+    new_app_logs = []
+    app_logs_changed = False
+    for log in working.app_logs:
+        red_msg = _redact_inline_secrets(log.message) if mask_sensitive else log.message
+        red_tag = _redact_inline_secrets(log.tag) if mask_sensitive else log.tag
+        if red_msg != log.message or red_tag != log.tag:
+            app_logs_changed = True
+            new_app_logs.append(log.model_copy(update={"message": red_msg, "tag": red_tag}))
+        else:
+            new_app_logs.append(log)
+
+    new_oracle_violations = []
+    oracle_changed = False
+    for event in working.oracle_violations:
+        red_excerpt = (
+            _redact_inline_secrets(event.prompt_excerpt) if mask_sensitive else event.prompt_excerpt
+        )
+        if red_excerpt != event.prompt_excerpt:
+            oracle_changed = True
+            new_oracle_violations.append(event.model_copy(update={"prompt_excerpt": red_excerpt}))
+        else:
+            new_oracle_violations.append(event)
+
+    if app_logs_changed or oracle_changed:
         changed = True
 
     if not changed:
@@ -186,6 +255,12 @@ def _sanitize_evidence_for_disk(
         ev_updates["visual_diffs"] = new_visual_diffs
     if new_verification is not working.verification:
         ev_updates["verification"] = new_verification
+    if new_error_message != working.error_message:
+        ev_updates["error_message"] = new_error_message
+    if app_logs_changed:
+        ev_updates["app_logs"] = new_app_logs
+    if oracle_changed:
+        ev_updates["oracle_violations"] = new_oracle_violations
     return working.model_copy(update=ev_updates)
 
 
@@ -353,6 +428,7 @@ def format_terminal_summary(
     healed_steps = sum(1 for ev in items for s in ev.steps if s.healed)
 
     a11y_reports: list[A11yReport] = []
+    mobile_a11y_reports: list[MobileA11yReport] = []
     sec_reports: list[SecurityReport] = []
     sla_results: list[LoadTestResult] = []
     for ev in items:
@@ -360,6 +436,12 @@ def format_terminal_summary(
             _dedup_items(
                 ev.a11y_reports,
                 ev.verification.a11y_reports if ev.verification is not None else (),
+            )
+        )
+        mobile_a11y_reports.extend(
+            _dedup_items(
+                ev.mobile_a11y_reports,
+                ev.verification.mobile_a11y_reports if ev.verification is not None else (),
             )
         )
         sec_reports.extend(
@@ -409,11 +491,18 @@ def format_terminal_summary(
             f" | Cache hits: {cache_hits} | Healed: {healed_steps}"
         )
 
-    if a11y_reports or sec_reports:
+    if a11y_reports or mobile_a11y_reports or sec_reports:
         a11y_violations = sum(len(r.violations) for r in a11y_reports)
+        mobile_a11y_violations = sum(len(r.violations) for r in mobile_a11y_reports)
         sec_findings = sum(len(r.findings) for r in sec_reports)
+        mobile_part = (
+            f" | Mobile A11y {len(mobile_a11y_reports)} audit(s) ({mobile_a11y_violations} violation(s))"
+            if mobile_a11y_reports
+            else ""
+        )
         lines.append(
             f"Audits: A11y {len(a11y_reports)} audit(s) ({a11y_violations} violation(s))"
+            f"{mobile_part}"
             f" | Security {len(sec_reports)} audit(s) ({sec_findings} finding(s))"
         )
 
