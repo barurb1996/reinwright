@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -241,19 +242,29 @@ def test_discover_evidence_files_directory_and_explicit_order(tmp_path: Path) ->
     nested = tmp_path / "history"
     (nested / "b_dir").mkdir(parents=True)
     (nested / "a_dir").mkdir(parents=True)
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
 
-    f_b = save_evidence([TestEvidence(test_name="t1")], nested / "b_dir" / "02.json")
-    f_a = save_evidence([TestEvidence(test_name="t1")], nested / "a_dir" / "01.json")
-    f_root = save_evidence([TestEvidence(test_name="t1")], nested / "00_root.json")
+    f_b = save_evidence(
+        [TestEvidence(test_name="t1", started_at=t0)],
+        nested / "b_dir" / "02.json",
+    )
+    f_a = save_evidence(
+        [TestEvidence(test_name="t1", started_at=t0 + timedelta(minutes=1))],
+        nested / "a_dir" / "01.json",
+    )
+    f_root = save_evidence(
+        [TestEvidence(test_name="t1", started_at=t0 + timedelta(minutes=2))],
+        nested / "00_root.json",
+    )
     (nested / "ignore.txt").write_text("not json", encoding="utf-8")
 
-    # Directory expansion is deterministically sorted by relative POSIX path
+    # Directory expansion is sorted chronologically by started_at (not lexicographical path)
     from_dir = discover_evidence_files([nested])
-    assert [p.resolve() for p in from_dir] == [f_root, f_a, f_b]
+    assert [p.resolve() for p in from_dir] == [f_b, f_a, f_root]
 
-    # Explicit file order is preserved verbatim (even reverse alphabetical)
-    explicit = discover_evidence_files([f_b, f_root, f_a])
-    assert [p.resolve() for p in explicit] == [f_b, f_root, f_a]
+    # Explicit file order is preserved verbatim (even reverse chronological)
+    explicit = discover_evidence_files([f_root, f_b, f_a])
+    assert [p.resolve() for p in explicit] == [f_root, f_b, f_a]
 
     # Missing path raises FileNotFoundError
     with pytest.raises(FileNotFoundError):
@@ -316,12 +327,14 @@ def test_cost_increase_pct_zero_edge_cases(tmp_path: Path) -> None:
 def test_format_markdown_json_and_offline_html_with_xss_escaping(tmp_path: Path) -> None:
     xss_name = '<script>alert("xss")</script> & "test"'
     xss_title = 'Trends <img src=x onerror="alert(1)">'
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
 
     p1 = save_evidence(
         [
             TestEvidence(
                 test_name=xss_name,
                 status=TestStatus.PASSED,
+                started_at=t0,
                 duration_ms=400.0,
                 token_usage=TokenUsage(cost_usd=0.010),
                 load_results=[LoadTestResult(name="api", p95_ms=100.0)],
@@ -335,16 +348,31 @@ def test_format_markdown_json_and_offline_html_with_xss_escaping(tmp_path: Path)
             TestEvidence(
                 test_name=xss_name,
                 status=TestStatus.FAILED,
+                started_at=t0 + timedelta(hours=1),
+                duration_ms=500.0,
+                token_usage=TokenUsage(cost_usd=0.015),
+                load_results=[LoadTestResult(name="api", p95_ms=125.0)],
+                web_vitals=[WebVitalsReport(lcp_ms=1500.0, cls=0.08)],
+            )
+        ],
+        tmp_path / "run_2.json",
+    )
+    p3 = save_evidence(
+        [
+            TestEvidence(
+                test_name=xss_name,
+                status=TestStatus.PASSED,
+                started_at=t0 + timedelta(hours=2),
                 duration_ms=600.0,
                 token_usage=TokenUsage(cost_usd=0.020),
                 load_results=[LoadTestResult(name="api", p95_ms=150.0)],
                 web_vitals=[WebVitalsReport(lcp_ms=1800.0, cls=0.11)],
             )
         ],
-        tmp_path / "run_2.json",
+        tmp_path / "run_3.json",
     )
 
-    report = compute_trends([p1, p2], title=xss_title)
+    report = compute_trends([p1, p2, p3], title=xss_title)
 
     # Markdown formatting
     md = format_trends_markdown(report)
@@ -358,7 +386,7 @@ def test_format_markdown_json_and_offline_html_with_xss_escaping(tmp_path: Path)
     # JSON round-trip
     raw_json = format_trends_json(report)
     parsed = json.loads(raw_json)
-    assert parsed["run_count"] == 2
+    assert parsed["run_count"] == 3
     round_tripped = TrendReport.model_validate_json(raw_json)
     assert round_tripped == report
 

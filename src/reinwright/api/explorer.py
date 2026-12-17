@@ -11,6 +11,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import posixpath
+import re
 from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -18,8 +19,13 @@ from urllib.parse import unquote, urlparse
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from reinwright.api.client import ReinwrightAPIClient
-from reinwright.exceptions import AIOracleForbiddenError
+from reinwright.api.client import (
+    ReinwrightAPIClient,
+    redact_body,
+    redact_text,
+    redact_url,
+)
+from reinwright.exceptions import AIOracleForbiddenError, ProviderError
 from reinwright.oracle_guard import OracleGuardMode, validate_no_ai_oracle
 from reinwright.protocols import LLMProvider
 from reinwright.types import (
@@ -28,6 +34,20 @@ from reinwright.types import (
     NetworkRecord,
     OracleGuardEvent,
     PageSnapshot,
+    TokenUsage,
+)
+
+_PREVIEW_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
+        r"[\s\S]{0,8192}?-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
+    ),
+    re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\b(?:(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
 )
 
 
@@ -44,26 +64,101 @@ class _APIProbeProposal(BaseModel):
     reason: str = ""
 
 
+def _unquote_fully(value: str, *, max_rounds: int = 10) -> str:
+    """Iteratively percent-decode *value* until it stabilizes (bounded by *max_rounds*)."""
+    current = value
+    for _ in range(max_rounds):
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return current
+
+
 def _has_unsafe_path_syntax(raw_path: str) -> bool:
-    """Detect backslashes, null bytes, or dot-segment traversal (raw or percent-encoded)."""
+    """Detect backslashes, null bytes, or dot-segment traversal (raw or multi-encoded)."""
     if "\\" in raw_path or "\x00" in raw_path:
         return True
-    parsed = urlparse(raw_path.strip())
-    decoded = unquote(parsed.path)
-    if "\\" in decoded or "\x00" in decoded:
+    stripped = raw_path.strip()
+    parsed = urlparse(stripped)
+    decoded_path = _unquote_fully(parsed.path)
+    if "\\" in decoded_path or "\x00" in decoded_path:
         return True
-    return any(seg == ".." for seg in decoded.split("/"))
+    if any(seg == ".." for seg in decoded_path.split("/")):
+        return True
+    decoded_raw = _unquote_fully(stripped)
+    if "\\" in decoded_raw or "\x00" in decoded_raw:
+        return True
+    parsed_decoded = urlparse(decoded_raw)
+    return any(seg == ".." for seg in parsed_decoded.path.split("/"))
 
 
 def _normalize_path(raw_path: str) -> str:
     parsed = urlparse(raw_path.strip())
-    decoded = unquote(parsed.path) or "/"
+    decoded = _unquote_fully(parsed.path) or "/"
     if not decoded.startswith("/"):
         decoded = f"/{decoded}"
     normalized = posixpath.normpath(decoded)
     if not normalized.startswith("/"):
         normalized = f"/{normalized}"
     return normalized
+
+
+def _redact_preview_text(text: str) -> str:
+    """Scrub sensitive fields, credentials, and secret token patterns before LLM preview."""
+    if not text:
+        return text
+    out = redact_text(text)
+    for pattern in _PREVIEW_SECRET_PATTERNS:
+        out = pattern.sub("[REDACTED]", out)
+    return out
+
+
+def _build_redacted_body_preview(body: Any, text: str, *, max_chars: int = 200) -> str:
+    """Build a bounded, redacted preview string safe to send back to an untrusted LLM."""
+    rendered = ""
+    if body is not None:
+        safe_body = redact_body(body)
+        if isinstance(safe_body, str):
+            rendered = safe_body
+        else:
+            try:
+                rendered = json.dumps(safe_body, ensure_ascii=False)
+            except TypeError:
+                rendered = str(safe_body)
+    elif text:
+        rendered = str(redact_body(text))
+    if not rendered:
+        return ""
+    return _redact_preview_text(rendered)[:max_chars]
+
+
+def _aggregate_token_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
+    """Aggregate per-iteration ``TokenUsage`` entries into one report summary."""
+    if not usages:
+        return None
+    if len(usages) == 1:
+        return usages[0]
+    prompt_tokens = sum(u.prompt_tokens for u in usages)
+    completion_tokens = sum(u.completion_tokens for u in usages)
+    total_tokens = sum(u.total_tokens for u in usages)
+    cost_usd = sum(u.cost_usd for u in usages)
+    cache_creation_tokens = sum(u.cache_creation_tokens for u in usages)
+    cache_read_tokens = sum(u.cache_read_tokens for u in usages)
+    model = next((u.model for u in reversed(usages) if u.model), "")
+    provider = next((u.provider for u in reversed(usages) if u.provider), "")
+    all_cached = all(u.cached for u in usages)
+    return TokenUsage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        cost_usd=cost_usd,
+        model=model,
+        provider=provider,
+        cached=all_cached,
+        cache_creation_tokens=cache_creation_tokens,
+        cache_read_tokens=cache_read_tokens,
+    )
 
 
 def _is_path_allowed(raw_path: str, allowed_paths: Sequence[str]) -> bool:
@@ -91,9 +186,10 @@ def _format_probe_snapshot(
     history_lines: Sequence[str],
     seed_context: str | None,
 ) -> PageSnapshot:
+    safe_base = redact_url(base_url) if base_url else ""
     lines: list[str] = [
         f"Goal: {config.goal}",
-        f"Base URL: {base_url or '(relative)'}",
+        f"Base URL: {safe_base or '(relative)'}",
         f"Allowed Methods: {', '.join(config.allowed_methods) or '(none)'}",
         f"Allowed Paths: {', '.join(config.allowed_paths) if config.allowed_paths else '(any)'}",
         f"Remaining Budget: {config.max_requests - requests_sent} / {config.max_requests}",
@@ -107,7 +203,7 @@ def _format_probe_snapshot(
         lines.append("Probe History: (none yet)")
 
     return PageSnapshot(
-        url=base_url or "api://explorer",
+        url=safe_base or "api://explorer",
         title=f"API Exploration: {config.goal}",
         text_excerpt="\n".join(lines),
     )
@@ -128,6 +224,10 @@ class AIAPIExplorer:
         self._provider = provider
         self.oracle_guard_mode: OracleGuardMode = oracle_guard_mode
         self._on_oracle_event = on_oracle_event
+
+    def _read_provider_token_usage(self) -> TokenUsage | None:
+        usage = getattr(self._provider, "last_token_usage", None)
+        return usage if isinstance(usage, TokenUsage) else None
 
     def _enforce_oracle_guard(
         self,
@@ -178,6 +278,7 @@ class AIAPIExplorer:
         allowed_paths: Sequence[str] = (),
         max_requests: int = 10,
         seed_context: str | None = None,
+        max_rejections: int = 3,
     ) -> APIExploreReport:
         """Probe API endpoints toward *goal* within deterministic safety guardrails."""
         self._enforce_oracle_guard(goal, entrypoint="ai_api.explore")
@@ -200,7 +301,26 @@ class AIAPIExplorer:
         endpoints_probed: list[str] = []
         records: list[NetworkRecord] = []
         history_lines: list[str] = []
+        step_usages: list[TokenUsage] = []
         stopped_reason = "max_requests_reached"
+        consecutive_rejections = 0
+        last_rejection: str | None = None
+        rejection_limit = max(1, int(max_rejections)) if max_rejections > 0 else 1
+
+        def _handle_rejection(reason: str, detail: str) -> bool:
+            """Record guardrail rejection feedback; return True if exploration should stop."""
+            nonlocal consecutive_rejections, last_rejection, stopped_reason
+            consecutive_rejections += 1
+            last_rejection = reason
+            history_lines.append(
+                f"REJECTED ({_redact_preview_text(reason)}): {_redact_preview_text(detail)}. "
+                f"Choose an allowed method in {config.allowed_methods} and path in "
+                f"{config.allowed_paths or ['*']}, or set done=true."
+            )
+            if max_rejections <= 0 or consecutive_rejections >= rejection_limit:
+                stopped_reason = reason
+                return True
+            return False
 
         while requests_sent < config.max_requests:
             snapshot = _format_probe_snapshot(
@@ -215,56 +335,104 @@ class AIAPIExplorer:
                 f"Only use allowed methods {config.allowed_methods} and allowed paths "
                 f"{config.allowed_paths or ['*']}. Set done=true when exploration is complete."
             )
-            raw_proposal = self._provider.extract(
-                prompt=prompt,
-                json_schema=probe_schema,
-                snapshot=snapshot,
-                include_screenshot=False,
-            )
+            if last_rejection is not None:
+                prompt += (
+                    f" Note: your previous proposal was rejected by guardrails "
+                    f"({_redact_preview_text(last_rejection)}). "
+                    "Propose a valid allowed request or set done=true."
+                )
+
+            try:
+                raw_proposal = self._provider.extract(
+                    prompt=prompt,
+                    json_schema=probe_schema,
+                    snapshot=snapshot,
+                    include_screenshot=False,
+                )
+            except ProviderError:
+                if last_rejection is not None:
+                    stopped_reason = last_rejection
+                    break
+                raise
+
+            usage = self._read_provider_token_usage()
+            if usage is not None:
+                step_usages.append(usage)
 
             try:
                 proposal = _APIProbeProposal.model_validate(raw_proposal)
             except ValidationError as exc:
-                stopped_reason = f"invalid_proposal: {exc.error_count()} validation error(s)"
-                break
+                reason = f"invalid_proposal: {exc.error_count()} validation error(s)"
+                if _handle_rejection(reason, "proposal did not match required JSON schema"):
+                    break
+                continue
 
             if proposal.done:
                 stopped_reason = proposal.reason or "completed"
                 break
 
             if not proposal.method or not proposal.path:
-                stopped_reason = "invalid_proposal: missing method or path"
-                break
+                if _handle_rejection(
+                    "invalid_proposal: missing method or path",
+                    "proposal omitted method or path",
+                ):
+                    break
+                continue
 
             method = proposal.method.strip().upper()
             raw_path = proposal.path.strip()
+            safe_path = redact_url(raw_path)
 
             # Deterministic policy enforcement BEFORE dispatching any HTTP call
             if method not in allowed_methods_set:
-                stopped_reason = f"disallowed_method:{method}"
-                break
+                if _handle_rejection(
+                    f"disallowed_method:{method}",
+                    f"method {method} for {safe_path} is not allowed",
+                ):
+                    break
+                continue
 
             parsed_target = urlparse(raw_path)
             if parsed_target.scheme or parsed_target.netloc:
                 if not base_netloc or parsed_target.netloc != base_netloc:
-                    stopped_reason = f"disallowed_host:{parsed_target.netloc or raw_path}"
-                    break
+                    if _handle_rejection(
+                        f"disallowed_host:{parsed_target.netloc or raw_path}",
+                        f"target host in {safe_path} is outside base URL",
+                    ):
+                        break
+                    continue
                 if (
                     parsed_target.scheme
                     and base_scheme
                     and parsed_target.scheme.lower() != base_scheme
                 ):
-                    stopped_reason = f"disallowed_scheme:{parsed_target.scheme.lower()}"
-                    break
+                    if _handle_rejection(
+                        f"disallowed_scheme:{parsed_target.scheme.lower()}",
+                        f"scheme in {safe_path} does not match base URL scheme",
+                    ):
+                        break
+                    continue
 
             if _has_unsafe_path_syntax(raw_path):
-                stopped_reason = f"disallowed_path:{raw_path}"
-                break
+                if _handle_rejection(
+                    f"disallowed_path:{raw_path}",
+                    f"path {safe_path} contains unsafe traversal or control syntax",
+                ):
+                    break
+                continue
 
             norm_path = _normalize_path(raw_path)
             if not _is_path_allowed(norm_path, config.allowed_paths):
-                stopped_reason = f"disallowed_path:{norm_path}"
-                break
+                if _handle_rejection(
+                    f"disallowed_path:{norm_path}",
+                    f"path {norm_path} is outside allowed_paths",
+                ):
+                    break
+                continue
+
+            # Valid proposal: reset consecutive rejection tracking
+            consecutive_rejections = 0
+            last_rejection = None
 
             dispatch_path = (
                 f"{norm_path}?{parsed_target.query}" if parsed_target.query else norm_path
@@ -282,20 +450,16 @@ class AIAPIExplorer:
             except httpx.HTTPError as exc:
                 if self._client.records:
                     records.append(self._client.records[-1])
-                history_lines.append(f"{method} {raw_path} -> ERROR ({exc})")
+                history_lines.append(
+                    f"{method} {safe_path} -> ERROR ({_redact_preview_text(str(exc))})"
+                )
                 continue
 
             records.append(response.record)
-            body_preview = ""
-            if response.body is not None:
-                try:
-                    rendered = json.dumps(response.body, ensure_ascii=False)
-                except TypeError:
-                    rendered = str(response.body)
-                body_preview = rendered[:200]
-            elif response.text:
-                body_preview = response.text[:200]
-            history_lines.append(f"{method} {raw_path} -> {response.status_code} ({body_preview})")
+            body_preview = _build_redacted_body_preview(response.body, response.text)
+            history_lines.append(
+                f"{method} {safe_path} -> {response.status_code} ({body_preview})"
+            )
 
         return APIExploreReport(
             goal=config.goal,
@@ -303,6 +467,7 @@ class AIAPIExplorer:
             endpoints_probed=endpoints_probed,
             stopped_reason=stopped_reason,
             records=records,
+            token_usage=_aggregate_token_usages(step_usages),
         )
 
 

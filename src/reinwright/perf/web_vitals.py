@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reinwright.exceptions import ReinwrightError
 from reinwright.types import WebVitalsReport
+
+_CLS_MAX_GAP_MS = 1000.0
+_CLS_MAX_WINDOW_MS = 5000.0
 
 WEB_VITALS_JS = """async () => {
   const result = {
@@ -33,11 +37,22 @@ WEB_VITALS_JS = """async () => {
     result.js_heap_mb = performance.memory.usedJSHeapSize / (1024 * 1024);
   }
 
-  const collectBuffered = (entryType) => new Promise((resolve) => {
+  const getEntriesFallback = (entryType) => {
+    try {
+      return typeof performance.getEntriesByType === 'function'
+        ? (performance.getEntriesByType(entryType) || [])
+        : [];
+    } catch (_) {
+      return [];
+    }
+  };
+
+  const collectBuffered = (entryType, extraOpts) => new Promise((resolve) => {
     const collected = [];
     if (typeof PerformanceObserver === 'function') {
       let observer = null;
       let settled = false;
+      let observed = false;
       const finish = () => {
         if (settled) return;
         settled = true;
@@ -50,18 +65,10 @@ WEB_VITALS_JS = """async () => {
           if (observer) observer.disconnect();
         } catch (_) {}
         if (collected.length > 0) {
-          resolve(collected);
+          resolve({ entries: collected, observed });
           return;
         }
-        try {
-          resolve(
-            typeof performance.getEntriesByType === 'function'
-              ? (performance.getEntriesByType(entryType) || [])
-              : []
-          );
-        } catch (_) {
-          resolve([]);
-        }
+        resolve({ entries: getEntriesFallback(entryType), observed });
       };
       try {
         observer = new PerformanceObserver((list) => {
@@ -69,7 +76,19 @@ WEB_VITALS_JS = """async () => {
             collected.push(entry);
           }
         });
-        observer.observe({ type: entryType, buffered: true });
+        const baseOpts = { type: entryType, buffered: true };
+        const observeOpts = extraOpts ? Object.assign({}, baseOpts, extraOpts) : baseOpts;
+        try {
+          observer.observe(observeOpts);
+          observed = true;
+        } catch (_) {
+          if (extraOpts) {
+            observer.observe(baseOpts);
+            observed = true;
+          } else {
+            throw _;
+          }
+        }
         setTimeout(finish, 50);
         return;
       } catch (_) {
@@ -77,15 +96,8 @@ WEB_VITALS_JS = """async () => {
         return;
       }
     }
-    try {
-      resolve(
-        typeof performance.getEntriesByType === 'function'
-          ? (performance.getEntriesByType(entryType) || [])
-          : []
-      );
-    } catch (_) {
-      resolve([]);
-    }
+    const entries = getEntriesFallback(entryType);
+    resolve({ entries, observed: entries.length > 0 });
   });
 
   if (typeof performance.getEntriesByType === 'function') {
@@ -93,11 +105,11 @@ WEB_VITALS_JS = """async () => {
     if (navEntries.length > 0) {
       const nav = navEntries[0];
       if (typeof nav.responseStart === 'number') {
-        const reqStart = typeof nav.requestStart === 'number' ? nav.requestStart : 0;
-        const ttfb = nav.responseStart - reqStart;
-        if (ttfb >= 0) {
-          result.ttfb_ms = ttfb;
-        }
+        const activationStart =
+          typeof nav.activationStart === 'number' && nav.activationStart > 0
+            ? nav.activationStart
+            : 0;
+        result.ttfb_ms = Math.max(0, nav.responseStart - activationStart);
       }
     }
 
@@ -128,12 +140,17 @@ WEB_VITALS_JS = """async () => {
     }
   }
 
-  const [lcpEntries, lsEntries, eventEntries, firstInputEntries] = await Promise.all([
+  const [lcpRes, lsRes, eventRes, firstInputRes] = await Promise.all([
     collectBuffered('largest-contentful-paint'),
     collectBuffered('layout-shift'),
-    collectBuffered('event'),
+    collectBuffered('event', { durationThreshold: 16 }),
     collectBuffered('first-input'),
   ]);
+
+  const lcpEntries = lcpRes.entries;
+  const lsEntries = lsRes.entries;
+  const eventEntries = eventRes.entries;
+  const firstInputEntries = firstInputRes.entries;
 
   if (lcpEntries.length > 0) {
     const last = lcpEntries[lcpEntries.length - 1];
@@ -142,34 +159,170 @@ WEB_VITALS_JS = """async () => {
     }
   }
 
-  if (lsEntries.length > 0) {
-    let clsScore = 0;
-    for (const entry of lsEntries) {
-      if (!entry.hadRecentInput && typeof entry.value === 'number') {
-        clsScore += entry.value;
+  // W3C CLS session window algorithm (max 5s window, max 1s gap between entries).
+  if (lsRes.observed || lsEntries.length > 0) {
+    const qualifying = lsEntries
+      .filter((e) => e && !e.hadRecentInput && typeof e.value === 'number' && e.value > 0)
+      .slice()
+      .sort((a, b) => (typeof a.startTime === 'number' ? a.startTime : 0) - (typeof b.startTime === 'number' ? b.startTime : 0));
+
+    let maxSessionValue = 0;
+    let sessionValue = 0;
+    let firstEntryTime = 0;
+    let lastEntryTime = 0;
+
+    for (const entry of qualifying) {
+      const ts = typeof entry.startTime === 'number' ? entry.startTime : 0;
+      if (
+        sessionValue > 0 &&
+        ts - lastEntryTime <= 1000 &&
+        ts - firstEntryTime <= 5000
+      ) {
+        sessionValue += entry.value;
+        lastEntryTime = ts;
+      } else {
+        sessionValue = entry.value;
+        firstEntryTime = ts;
+        lastEntryTime = ts;
+      }
+      if (sessionValue > maxSessionValue) {
+        maxSessionValue = sessionValue;
       }
     }
-    result.cls = clsScore;
+    result.cls = maxSessionValue;
   }
 
-  let maxInp = null;
+  // W3C INP: group Event Timing entries by interactionId (max duration per interaction),
+  // then select the p98 high-percentile interaction (ignoring 1 outlier per 50 interactions).
+  const interactionsById = new Map();
   for (const entry of eventEntries) {
-    if (entry.interactionId && typeof entry.duration === 'number') {
-      if (maxInp === null || entry.duration > maxInp) {
-        maxInp = entry.duration;
+    if (entry && entry.interactionId && typeof entry.duration === 'number' && entry.duration >= 0) {
+      const prev = interactionsById.get(entry.interactionId);
+      if (prev === undefined || entry.duration > prev) {
+        interactionsById.set(entry.interactionId, entry.duration);
       }
     }
   }
-  if (maxInp === null && firstInputEntries.length > 0) {
+
+  let inpMs = null;
+  if (interactionsById.size > 0) {
+    const durationsDesc = Array.from(interactionsById.values()).sort((a, b) => b - a);
+    const p98Idx = Math.min(durationsDesc.length - 1, Math.floor(durationsDesc.length / 50));
+    inpMs = durationsDesc[p98Idx];
+  } else if (firstInputEntries.length > 0) {
     const first = firstInputEntries[0];
-    if (typeof first.processingStart === 'number') {
-      maxInp = Math.max(0, first.processingStart - first.startTime);
+    if (typeof first.duration === 'number' && first.duration >= 0) {
+      inpMs = first.duration;
+    } else if (typeof first.processingStart === 'number') {
+      inpMs = Math.max(0, first.processingStart - first.startTime);
     }
   }
-  result.inp_ms = maxInp;
+  result.inp_ms = inpMs;
 
   return result;
 }"""
+
+
+def compute_cls_session_window(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    observed: bool = True,
+) -> float | None:
+    """Compute CLS via the W3C session window algorithm (max 5s window, max 1s gap).
+
+    Returns ``0.0`` when observation succeeded and zero qualifying layout shifts occurred,
+    or ``None`` when ``observed=False`` and no entries were provided.
+    """
+    if not observed and not entries:
+        return None
+
+    qualifying: list[tuple[float, float]] = []
+    for entry in entries:
+        if entry.get("hadRecentInput"):
+            continue
+        val = _to_float(entry.get("value"))
+        if val is None or val <= 0.0:
+            continue
+        ts = _to_float(entry.get("startTime"))
+        qualifying.append((ts if ts is not None else 0.0, val))
+
+    qualifying.sort(key=lambda item: item[0])
+
+    max_session_value = 0.0
+    session_value = 0.0
+    first_entry_time = 0.0
+    last_entry_time = 0.0
+
+    for ts, val in qualifying:
+        if (
+            session_value > 0.0
+            and (ts - last_entry_time) <= _CLS_MAX_GAP_MS
+            and (ts - first_entry_time) <= _CLS_MAX_WINDOW_MS
+        ):
+            session_value += val
+            last_entry_time = ts
+        else:
+            session_value = val
+            first_entry_time = ts
+            last_entry_time = ts
+        if session_value > max_session_value:
+            max_session_value = session_value
+
+    return max_session_value
+
+
+def compute_inp_p98(
+    event_entries: Sequence[Mapping[str, Any]],
+    first_input_entries: Sequence[Mapping[str, Any]] = (),
+) -> float | None:
+    """Compute W3C INP by grouping Event Timing entries by ``interactionId`` and taking p98.
+
+    For each non-zero ``interactionId``, the maximum event duration is kept as that
+    interaction's latency. Among all interactions sorted descending, the index
+    ``min(n - 1, n // 50)`` yields the W3C p98 latency (worst interaction when ``n < 50``,
+    ignoring 1 outlier per 50 interactions when ``n >= 50``).
+    """
+    interactions_by_id: dict[Any, float] = {}
+    for entry in event_entries:
+        interaction_id = entry.get("interactionId")
+        if not interaction_id or isinstance(interaction_id, bool):
+            continue
+        duration = _to_float(entry.get("duration"))
+        if duration is None or duration < 0.0:
+            continue
+        prev = interactions_by_id.get(interaction_id)
+        if prev is None or duration > prev:
+            interactions_by_id[interaction_id] = duration
+
+    if interactions_by_id:
+        durations_desc = sorted(interactions_by_id.values(), reverse=True)
+        p98_idx = min(len(durations_desc) - 1, len(durations_desc) // 50)
+        return durations_desc[p98_idx]
+
+    if first_input_entries:
+        first = first_input_entries[0]
+        duration = _to_float(first.get("duration"))
+        if duration is not None and duration >= 0.0:
+            return duration
+        proc_start = _to_float(first.get("processingStart"))
+        start_time = _to_float(first.get("startTime"))
+        if proc_start is not None and start_time is not None:
+            return max(0.0, proc_start - start_time)
+
+    return None
+
+
+def compute_ttfb_ms(navigation_entry: Mapping[str, Any] | None) -> float | None:
+    """Compute standard W3C TTFB as ``max(0.0, responseStart - activationStart)``."""
+    if not isinstance(navigation_entry, Mapping):
+        return None
+    response_start = _to_float(navigation_entry.get("responseStart"))
+    if response_start is None:
+        return None
+    activation_start = _to_float(navigation_entry.get("activationStart"))
+    if activation_start is None or activation_start < 0.0:
+        activation_start = 0.0
+    return max(0.0, response_start - activation_start)
 
 
 def _to_float(value: Any) -> float | None:

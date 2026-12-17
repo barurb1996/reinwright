@@ -5,6 +5,54 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-17
+
+### Added
+- **Zero-Dependency `.env` Auto-Loading (`reinwright.harness.dotenv`)**:
+  - Added stdlib-only `.env` parser and loader (`KEY=VALUE`, single/double quotes with escape handling, `export KEY=...`, `#` comments, blank lines) using `setdefault` semantics so real environment variables ALWAYS win.
+  - Auto-loaded `.env` in both the pytest plugin (disableable via `--reinwright-no-dotenv` or `REINWRIGHT_NO_DOTENV=1`) and CLI (disableable via `--no-dotenv` or `REINWRIGHT_NO_DOTENV=1`).
+- **Webhook Raw HMAC Verification & Chunked Transfer Encoding (`reinwright.harness.oracles`)**:
+  - Added `WebhookCall.verify_hmac(secret, header="x-hub-signature-256", algorithm="sha256", prefix=None)` using constant-time `hmac.compare_digest` over internal unredacted headers and raw payload bytes while keeping persisted `call.headers` strictly `[REDACTED]`.
+  - Added `Transfer-Encoding: chunked` request body decoding with configurable `max_body_bytes` cap (HTTP 413 on overflow) in `WebhookCaptureServer`.
+- **Schema & Foundation Extensions (`reinwright.types`)**:
+  - Added `InvariantConfig.ignore_http_urls` & `ignore_console_patterns`, `NetworkRecord.is_negative_probe` / `source_service` / `trace_id`, `APIExploreReport.token_usage`, and `LoadTestResult.error_buckets` (100% backward compatible with v1.0–v1.6 JSON payloads).
+
+### Fixed
+- **Harness & Evaluator Hardening (`reinwright.harness.evaluator`, `reinwright.harness.assertions`)**:
+  - Fixed `allowed_domains` to inspect `current_url` AND `network_records` (in addition to `steps`) so it enforces cleanly on `zero_trust_page` and browserless `(api, harness)` tests.
+  - Tagged network records captured during `expect_auth_matrix()`, `fuzz_openapi()`, and `simulate_network()` with `is_negative_probe=True`, excluding negative probes and records explicitly matched by `expect_network(..., status=4xx|5xx)` from tripping `no_4xx`/`no_5xx` (and excluding negative probes from `max_failed_requests`).
+  - Synced `ignore_http_urls` and `ignore_console_patterns` into `InvariantConfig` (with `merge_ignores: bool = True` option) so persisted `TestEvidence.invariants` always carries effective ignore patterns for HTML5 reporters.
+  - Wired `mobile_a11y_reports` into `no_a11y_violations` invariant evaluation.
+- **SQL Oracle Hardening (`reinwright.harness.oracles`)**:
+  - URL-quoted SQLite paths (`urllib.parse.quote`) in `file:...?mode=ro` URIs so paths containing `#`, `?`, `%`, or spaces open reliably.
+  - Added `conn.rollback()` between polling retries on non-SQLite DB-API 2.0 connections (preventing Postgres `InFailedSqlTransaction` and MySQL `REPEATABLE READ` stale snapshots), omitted empty `params=()` on parameterless queries (preventing literal `%` substitution errors), and failed fast on non-transient `ProgrammingError` / SQL syntax `OperationalError` while preserving async table/file polling.
+- **Pytest Plugin, xdist & MCP Stdio Framing (`reinwright.harness.plugin`, `xdist_merge.py`, `mcp_server.py`)**:
+  - Prevented `(ai, zero_trust_page, harness)` from launching two browsers by reusing the active `reinwright_driver` page when present, and respected `--reinwright-device` in standalone `zero_trust_page`.
+  - Passed `screenshot_mode` into `save_worker_shard()`, stopped double-writing legacy `workers/*.json` shards by default (`also_write_legacy_workers_dir=False`), and deduplicated reruns by `test_name` keeping the final attempt in `merge_worker_shards()`.
+  - Upgraded MCP stdio transport to binary `sys.stdin.buffer` / `sys.stdout.buffer` (with clean `StringIO` text fallback for tests) so multi-byte UTF-8 and Windows `\r\n` frames never hang or corrupt, mirrored incoming framing style (`Content-Length` vs NDJSON) on responses, and strictly enforced `"jsonrpc": "2.0"`.
+- **CLI Hardening (`reinwright.harness.cli`)**:
+  - Fixed `reinwright report <dir>` to use `discover_worker_shards()` (preventing 2x shard + `evidence.json` duplication) and exit non-zero on Zero-Trust failures.
+  - Fixed `reinwright perf-compare` to scan all entries in a `TestEvidence` list for `load_results` instead of only `data[0]`.
+  - Updated `reinwright doctor` to exit non-zero when required core packages are missing and to report Playwright Chromium binary and `.env` status.
+- **Core Drivers, Mobile & Grounding (`reinwright.core.driver`, `grounding.py`, `core/mobile/appium_driver.py`)**:
+  - Exposed `allowed_upload_dirs` on `PlaywrightDriver.launch()` and hardened `_validate_upload_paths()` against path escapes, symlinks, and directories; narrowed `clear_routes()` to unroute only mock routes without clobbering active `NetworkChaosController` routes; replaced `id(request)` tracking with `WeakKeyDictionary`/`WeakSet`.
+  - Merged accessible same-origin child `<iframe>` text into `PageSnapshot.text_excerpt`.
+  - Added Appium `WEBVIEW_*` JS DOM extraction & `local_storage()`, buffered/deduplicated `device_logs(clear=True)`, guarded `open_deep_link()` `_last_url` updates, and cleared focused inputs before coordinate-fallback `FILL`.
+- **Replay Cache, Live-DOM Extraction & Providers (`reinwright.core.agent`, `replay_cache.py`, `providers/`)**:
+  - Hardened Live-DOM `ai.read()` float extraction for US/EU/space-grouped thousands separators and currency values (`$1,234.56`, `1.234,56 €`, etc.).
+  - Replaced `_PATH_LOCKS` eviction race with `WeakValueDictionary`, preserved non-volatile query params & SPA `#hash` routes and context hashes in cache keys, and wired fuzzy element-fingerprint replay/healing (`find_fuzzy_action()`).
+  - Added all 8 mobile actions + mobile prompt addendum across OpenAI/Anthropic/Gemini/Ollama, thread-safe provider token telemetry locks, and Gemini 2.5 `thinkingConfig` + `responseSchema` conversion with HTTP 400 fallback.
+- **API, ASGI Lifespan & Contracts (`reinwright.api`, `reinwright.contracts`)**:
+  - Added ASGI 3.0 `lifespan` startup/shutdown support and `asyncio.wait_for` timeout cancellation in `SyncASGITransport`; added raw binary `APIResponse.content`, multi-encoded path traversal blocking, LLM history secret redaction, `APIExploreReport.token_usage`, and guardrail self-correction retries in `AIAPIExplorer`.
+  - Added OpenAPI query/header param validation, JSON Schema `format` checks, and `Content-Type` media-type matching; hardened `run_openapi_fuzz()` to always record redacted secret findings, catch per-case request exceptions, fuzz query/header params, and apply `servers` prefixes; added `response_headers` verification and `[REDACTED]` placeholder handling in `ContractVerifier`.
+- **Performance & Audits (`reinwright.perf`, `reinwright.audits`)**:
+  - Implemented W3C CLS session windows, W3C INP p98, and `activationStart`-adjusted TTFB in `web_vitals.py`; added configurable `expected_statuses`, `error_buckets`, and thread-safe transport access in `LoadRunner`; added empty-run rejection, `absolute_floor_ms`, and `evaluate_web_vitals()` in `sla.py`; added failed/error skipping, `same_origin_only`, and `auth_headers` injection in `journey_bridge.py`.
+  - Added CORS misconfiguration auditing (`audit_cors_headers`), real CSP directive validation, strict HSTS/`nosniff` checks, and final-document header selection in `audits/security.py`; improved WCAG `getAccessibleName`, `img-alt` visibility, `<label><select>` text, and CSS `opacity` Porter-Duff contrast compositing in `audits/a11y.py`; improved Android `checkable`/`focusable` and list-scoped `duplicate-id` checks in `audits/mobile_a11y.py`.
+- **Reporters & Trends (`reinwright.reporter`)**:
+  - Fixed HTML5 v2 monotonic screenshot indices, eliminated 2x base64 duplication, rendered v1.5 security/fuzz/idempotency sections, fixed network contract glob matching, and surfaced active vs ignored console/HTTP counts via `TestEvidence.invariants`.
+  - Updated SARIF 2.1.0 `$schema` URI to `https://json.schemastore.org/sarif-2.1.0.json`, exported security invariant violations without requiring `audit_security()`, and added deterministic SHA-256 `partialFingerprints` + repo-relative POSIX URIs.
+  - Required true oscillation (`transitions >= 2`) for flakiness, excluded worker shards & sorted chronologically by `started_at` in `discover_evidence_files()`, added zero-baseline cost floor (`min_cost_delta_usd`), improved JUnit `classname` & `<testsuites>` aggregates, and excluded Zero-Trust failures from terminal summary `passed`.
+
 ## [1.6.1] - 2026-12-17
 
 ### Security

@@ -65,6 +65,29 @@ _TOKEN_RE = re.compile(
 
 _HOP_BY_HOP_HEADERS = frozenset({"host", "content-length", "connection", "transfer-encoding"})
 
+_VOLATILE_RESPONSE_HEADERS = frozenset(
+    {
+        "date",
+        "etag",
+        "last-modified",
+        "age",
+        "expires",
+        "x-request-id",
+        "x-correlation-id",
+        "x-trace-id",
+        "cf-ray",
+        "server",
+        "via",
+        "content-length",
+        "connection",
+        "transfer-encoding",
+        "keep-alive",
+    }
+)
+
+_REDACTED_SENTINELS = frozenset({"[REDACTED]", "[REDACTED_EMAIL]"})
+_NOT_FOUND: Any = object()
+
 
 def _is_sensitive_key(key: str) -> bool:
     lowered = key.strip().lower()
@@ -360,6 +383,273 @@ def _compare_contract_body(
     return []
 
 
+def _lookup_replacement(
+    replacements: dict[str, Any] | None,
+    *,
+    scope: str,
+    dotted_path: str,
+    key: str | None,
+    placeholder: str,
+) -> Any:
+    if not replacements:
+        return _NOT_FOUND
+    candidates: list[str] = []
+    if dotted_path:
+        candidates.append(f"{scope}.{dotted_path}")
+        candidates.append(dotted_path)
+    if key:
+        candidates.append(f"{scope}.{key}")
+        candidates.append(key)
+    candidates.append(placeholder)
+    for cand in candidates:
+        if cand in replacements:
+            return replacements[cand]
+    return _NOT_FOUND
+
+
+def _contains_redacted_placeholder(text: str) -> bool:
+    return "[REDACTED]" in text or "[REDACTED_EMAIL]" in text
+
+
+def _substitute_redacted_string(
+    text: str,
+    *,
+    replacements: dict[str, Any] | None,
+    scope: str,
+    dotted_path: str,
+    key: str | None,
+) -> tuple[bool, Any]:
+    """Return `(keep, resolved_value)` for a string that may contain redacted placeholders."""
+    if not _contains_redacted_placeholder(text):
+        return True, text
+
+    if text in _REDACTED_SENTINELS:
+        found = _lookup_replacement(
+            replacements,
+            scope=scope,
+            dotted_path=dotted_path,
+            key=key,
+            placeholder=text,
+        )
+        if found is _NOT_FOUND:
+            return False, None
+        return True, found
+
+    updated = text
+    for sentinel in ("[REDACTED_EMAIL]", "[REDACTED]"):
+        if sentinel not in updated:
+            continue
+        found = _lookup_replacement(
+            replacements,
+            scope=scope,
+            dotted_path=dotted_path,
+            key=key,
+            placeholder=sentinel,
+        )
+        if found is not _NOT_FOUND:
+            updated = updated.replace(sentinel, str(found))
+    if _contains_redacted_placeholder(updated):
+        return False, None
+    return True, updated
+
+
+def _resolve_redacted_query(
+    query: dict[str, Any],
+    replacements: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Replace or strip redacted placeholders in CDC query parameters before replay."""
+    resolved: dict[str, Any] = {}
+    for key, value in query.items():
+        if isinstance(value, str):
+            keep, new_val = _substitute_redacted_string(
+                value,
+                replacements=replacements,
+                scope="query",
+                dotted_path=key,
+                key=key,
+            )
+            if keep:
+                resolved[key] = new_val
+        elif isinstance(value, list):
+            new_items: list[Any] = []
+            for item in value:
+                if isinstance(item, str):
+                    keep, new_val = _substitute_redacted_string(
+                        item,
+                        replacements=replacements,
+                        scope="query",
+                        dotted_path=key,
+                        key=key,
+                    )
+                    if keep:
+                        new_items.append(new_val)
+                else:
+                    new_items.append(item)
+            if new_items:
+                resolved[key] = new_items
+        else:
+            resolved[key] = value
+    return resolved
+
+
+def _resolve_redacted_body(
+    body: Any,
+    replacements: dict[str, Any] | None,
+    *,
+    dotted_path: str = "",
+    key: str | None = None,
+) -> tuple[bool, Any]:
+    """Recursively replace or strip redacted placeholders in a CDC request body."""
+    if isinstance(body, dict):
+        cleaned: dict[Any, Any] = {}
+        for k, v in body.items():
+            k_str = str(k)
+            child_path = f"{dotted_path}.{k_str}" if dotted_path else k_str
+            keep, new_val = _resolve_redacted_body(
+                v,
+                replacements,
+                dotted_path=child_path,
+                key=k_str,
+            )
+            if keep:
+                cleaned[k] = new_val
+        return True, cleaned
+    if isinstance(body, list):
+        cleaned_list: list[Any] = []
+        for idx, item in enumerate(body):
+            child_path = f"{dotted_path}[{idx}]" if dotted_path else f"[{idx}]"
+            keep, new_val = _resolve_redacted_body(
+                item,
+                replacements,
+                dotted_path=child_path,
+                key=key,
+            )
+            if keep:
+                cleaned_list.append(new_val)
+        return True, cleaned_list
+    if isinstance(body, str):
+        if _contains_redacted_placeholder(body):
+            # Support form-urlencoded raw body strings like "user=ada&password=[REDACTED]"
+            if "=" in body and "\n" not in body and "\r" not in body and not body.lstrip().startswith(("{", "[", "<")):
+                pairs = body.split("&")
+                kept_pairs: list[str] = []
+                for pair in pairs:
+                    if "=" in pair:
+                        p_key, p_val = pair.split("=", 1)
+                        if _contains_redacted_placeholder(p_val):
+                            keep_p, new_p = _substitute_redacted_string(
+                                p_val,
+                                replacements=replacements,
+                                scope="body",
+                                dotted_path=p_key,
+                                key=p_key,
+                            )
+                            if keep_p:
+                                kept_pairs.append(f"{p_key}={new_p}")
+                            continue
+                    kept_pairs.append(pair)
+                return True, "&".join(kept_pairs)
+            return _substitute_redacted_string(
+                body,
+                replacements=replacements,
+                scope="body",
+                dotted_path=dotted_path,
+                key=key,
+            )
+        return True, body
+    return True, body
+
+
+def _verify_response_headers(
+    *,
+    expected_headers: dict[str, str],
+    actual_headers: httpx.Headers,
+    endpoint: str,
+    method: str,
+) -> list[ContractViolation]:
+    """Verify recorded CDC `response_headers` against the provider's actual response headers."""
+    if not expected_headers:
+        return []
+    violations: list[ContractViolation] = []
+    actual_lower = {k.lower(): v for k, v in actual_headers.items()}
+
+    for exp_name, exp_val in expected_headers.items():
+        lower_name = exp_name.lower()
+        if lower_name in _VOLATILE_RESPONSE_HEADERS:
+            continue
+        if lower_name not in actual_lower:
+            violations.append(
+                ContractViolation(
+                    kind="cdc_missing_response_header",
+                    endpoint=endpoint,
+                    method=method,
+                    path=f"responseHeaders.{exp_name}",
+                    message=(
+                        f"Provider response for {method} {endpoint} missing expected header "
+                        f"{exp_name!r}."
+                    ),
+                    expected=exp_val,
+                    actual=None,
+                )
+            )
+            continue
+
+        actual_val = actual_lower[lower_name]
+        if "[REDACTED" in exp_val:
+            if not actual_val:
+                violations.append(
+                    ContractViolation(
+                        kind="cdc_header_mismatch",
+                        endpoint=endpoint,
+                        method=method,
+                        path=f"responseHeaders.{exp_name}",
+                        message=(
+                            f"Header {exp_name!r} for {method} {endpoint} expected non-empty "
+                            "redacted value, got empty string."
+                        ),
+                        expected="non-empty value",
+                        actual=actual_val,
+                    )
+                )
+            continue
+
+        if lower_name == "content-type":
+            exp_mt = exp_val.split(";", 1)[0].strip().lower()
+            act_mt = actual_val.split(";", 1)[0].strip().lower()
+            if exp_mt != act_mt:
+                violations.append(
+                    ContractViolation(
+                        kind="cdc_header_mismatch",
+                        endpoint=endpoint,
+                        method=method,
+                        path=f"responseHeaders.{exp_name}",
+                        message=(
+                            f"Header {exp_name!r} mismatch for {method} {endpoint}: "
+                            f"expected {exp_mt!r}, got {act_mt!r}."
+                        ),
+                        expected=exp_mt,
+                        actual=act_mt,
+                    )
+                )
+        elif actual_val.strip() != exp_val.strip():
+            violations.append(
+                ContractViolation(
+                    kind="cdc_header_mismatch",
+                    endpoint=endpoint,
+                    method=method,
+                    path=f"responseHeaders.{exp_name}",
+                    message=(
+                        f"Header {exp_name!r} mismatch for {method} {endpoint}: "
+                        f"expected {exp_val!r}, got {actual_val!r}."
+                    ),
+                    expected=exp_val,
+                    actual=actual_val,
+                )
+            )
+
+    return violations
+
+
 class ContractVerifier:
     """Deterministic HTTP replay verifier for Consumer-Driven Contracts (0 LLM calls)."""
 
@@ -378,6 +668,8 @@ class ContractVerifier:
         *,
         base_url: str,
         headers: dict[str, str] | None = None,
+        replacements: dict[str, Any] | None = None,
+        verify_response_headers: bool = True,
     ) -> list[ContractViolation]:
         """Replay every interaction in `contract` against `base_url` and collect violations."""
         loaded = (
@@ -405,24 +697,41 @@ class ContractVerifier:
                         f"got {interaction.path!r}"
                     )
 
-                req_headers = {
-                    k: v for k, v in interaction.request_headers.items() if "[REDACTED" not in v
-                }
+                # Case-insensitive header override (omitting unreplaced redacted headers)
+                header_map: dict[str, tuple[str, str]] = {}
+                for k, v in interaction.request_headers.items():
+                    if "[REDACTED" in v:
+                        continue
+                    header_map[k.lower()] = (k, v)
                 if headers:
-                    req_headers.update(headers)
+                    for k, v in headers.items():
+                        header_map[k.lower()] = (k, v)
+                req_headers = {orig_k: val for orig_k, val in header_map.values()}
+
+                resolved_query = (
+                    _resolve_redacted_query(interaction.query, replacements)
+                    if interaction.query
+                    else {}
+                )
 
                 request_kwargs: dict[str, Any] = {
                     "method": interaction.method,
                     "url": interaction.path,
                     "headers": req_headers or None,
-                    "params": interaction.query or None,
+                    "params": resolved_query or None,
                 }
-                if isinstance(interaction.request_body, (dict, list)):
-                    request_kwargs["json"] = interaction.request_body
-                elif isinstance(interaction.request_body, str):
-                    request_kwargs["content"] = interaction.request_body
-                elif interaction.request_body is not None:
-                    request_kwargs["json"] = interaction.request_body
+                if interaction.request_body is not None:
+                    keep_body, resolved_body = _resolve_redacted_body(
+                        interaction.request_body,
+                        replacements,
+                    )
+                    if keep_body:
+                        if isinstance(resolved_body, (dict, list)):
+                            request_kwargs["json"] = resolved_body
+                        elif isinstance(resolved_body, str):
+                            request_kwargs["content"] = resolved_body
+                        elif resolved_body is not None:
+                            request_kwargs["json"] = resolved_body
 
                 try:
                     response = client.request(**request_kwargs)
@@ -456,6 +765,16 @@ class ContractVerifier:
                             ),
                             expected=interaction.response_status,
                             actual=response.status_code,
+                        )
+                    )
+
+                if verify_response_headers and interaction.response_headers:
+                    violations.extend(
+                        _verify_response_headers(
+                            expected_headers=interaction.response_headers,
+                            actual_headers=response.headers,
+                            endpoint=interaction.path,
+                            method=interaction.method,
                         )
                     )
 

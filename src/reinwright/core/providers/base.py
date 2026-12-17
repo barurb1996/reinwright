@@ -6,11 +6,13 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import ValidationError
@@ -95,6 +97,7 @@ def _parse_retry_after_seconds(
     return min(seconds, max_delay_s)
 
 _PROVIDER_LOGGER = logging.getLogger("reinwright.core.providers")
+_WARNED_MODELS_LOCK = threading.Lock()
 _WARNED_UNKNOWN_MODELS: set[str] = set()
 _PROVIDER_PREFIXES = ("anthropic/", "openai/", "google/", "gemini/")
 
@@ -132,8 +135,11 @@ def estimate_cost_usd(
         if best_key:
             rates = MODEL_PRICING_PER_1M[best_key]
     if rates is None:
-        if normalized not in _WARNED_UNKNOWN_MODELS:
-            _WARNED_UNKNOWN_MODELS.add(normalized)
+        with _WARNED_MODELS_LOCK:
+            should_warn = normalized not in _WARNED_UNKNOWN_MODELS
+            if should_warn:
+                _WARNED_UNKNOWN_MODELS.add(normalized)
+        if should_warn:
             _PROVIDER_LOGGER.warning(
                 "Unknown LLM model %r has no entry in MODEL_PRICING_PER_1M; "
                 "cost_usd will be estimated as $0.00 unless ProviderConfig.pricing_per_1m is set.",
@@ -149,27 +155,27 @@ def estimate_cost_usd(
     ) / 1_000_000.0
 
 
-ACTION_SYSTEM_PROMPT = """You are Reinwright's browser actuator ("AI Drives, Human Judges").
-Your job is ONLY to drive the browser UI step-by-step toward the user's goal.
+ACTION_SYSTEM_PROMPT = """You are Reinwright's UI actuator ("AI Drives, Human Judges").
+Your job is ONLY to drive the browser or mobile app UI step-by-step toward the user's goal.
 You NEVER judge whether a test passed or failed; deterministic human code performs verification.
 
 You receive:
-- The current page URL, title, visible text excerpt, and numbered Set-of-Mark interactive elements `[1]..[N]`.
+- The current screen/page URL, title, visible text excerpt, and numbered Set-of-Mark interactive elements `[1]..[N]`.
 - Optionally an annotated screenshot showing matching numeric badges on interactive elements.
 - Recent action history.
 
 Return ONLY a single valid JSON object matching this exact schema (no markdown prose):
 {
-  "action": "click" | "fill" | "type" | "select" | "press" | "scroll" | "navigate" | "wait" | "hover" | "double_click" | "right_click" | "drag_and_drop" | "upload_file" | "handle_dialog" | "switch_tab" | "done" | "fail",
-  "mark_id": <int or null, required for click/fill/select/hover/double_click/right_click/upload_file targeting an element>,
+  "action": "click" | "fill" | "type" | "select" | "press" | "scroll" | "navigate" | "wait" | "hover" | "double_click" | "right_click" | "drag_and_drop" | "upload_file" | "handle_dialog" | "switch_tab" | "tap" | "long_press" | "swipe" | "pinch" | "press_back" | "hide_keyboard" | "deep_link" | "background_app" | "done" | "fail",
+  "mark_id": <int or null, required for element actions such as click/tap/long_press/fill/select/hover/double_click/right_click/upload_file>,
   "x": <float or null, fallback viewport coordinate if mark_id unavailable>,
   "y": <float or null, fallback viewport coordinate if mark_id unavailable>,
   "text": <string or null, required for fill/type/select>,
   "key": <string or null, e.g. "Enter", "Tab", "Escape" for press>,
-  "url": <string or null, required for navigate>,
-  "direction": <"down" | "up" | "left" | "right" or null, for scroll>,
-  "amount": <int CSS pixels (typically 400 to 600, e.g. 500) or null, for scroll>,
-  "duration_ms": <int ms or null, for wait>,
+  "url": <string or null, required for navigate/deep_link>,
+  "direction": <"down" | "up" | "left" | "right" | "in" | "out" or null, for scroll/swipe/pinch>,
+  "amount": <int pixels (typically 400 to 600, e.g. 500) or null, for scroll/swipe/pinch>,
+  "duration_ms": <int ms or null, for wait/long_press/background_app>,
   "target_mark_id": <int or null, destination element mark for drag_and_drop>,
   "target_x": <float or null, destination coordinate for drag_and_drop>,
   "target_y": <float or null, destination coordinate for drag_and_drop>,
@@ -184,19 +190,18 @@ Rules:
 - First check CURRENT PAGE URL and visible text; if the requested UI driving goal is already achieved, immediately return `action: "done"`.
 - Prefer `mark_id` from the grounded element list over raw `(x, y)` coordinates.
 - For `<select>` dropdowns, NEVER use `"click"` to open them; always use `action: "select"` with `mark_id` and `text` set to one of the listed option labels or values.
-- Prefer `<button>` or `<input type="submit">` CTAs over product title/image `<a>` links when adding/removing items or submitting forms, using `(in: "...")` context to pick the right item.
-- NEVER click an `<a>` [LINK] ("View details...") when looking for an "Add to cart" / "Put in basket" `<button>` [CTA], and NEVER click "Remove" / "Drop item" when looking for the Cart.
-- If the exact target `<button>` [CTA] (such as "Put in basket" for a second item, or "Finish" / "Complete order") or Cart link is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) to bring it into view rather than clicking a different element.
-- If the desired CTA button (e.g., Add to cart / Put in basket / Finish) is listed under OFF-SCREEN BELOW VIEWPORT, IMMEDIATELY scroll down instead of clicking a product title/image link (or scroll up if listed under OFF-SCREEN ABOVE VIEWPORT).
-- Verify from the visible text/cart badge and recent history that ALL required items were actually added before opening the cart or finishing.
+- Prefer primary `<button>` or `<input type="submit">` [CTA] controls over navigational `<a>` [LINK] elements when triggering an action or submitting a form, using `(in: "...")` container context to pick the right instance.
+- If the exact target control is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) or `action: "swipe"` on mobile to bring it into view rather than clicking a different element.
+- If the desired control is listed under OFF-SCREEN BELOW VIEWPORT, IMMEDIATELY scroll down to reveal it (or scroll up if listed under OFF-SCREEN ABOVE VIEWPORT).
+- Verify from the visible text and recent history that all requested steps are complete before returning `action: "done"`.
 - Use `fill` to replace text in an input field; use `type` to append keystrokes.
 - Return `action: "done"` as soon as the requested UI driving goal has been completed.
-- Return `action: "fail"` only if the goal is genuinely impossible on the current page.
+- Return `action: "fail"` only if the goal is genuinely impossible on the current screen.
 - Never include keys outside the schema above.
 """
 
-BATCH_ACTION_SYSTEM_PROMPT = """You are Reinwright's browser actuator ("AI Drives, Human Judges").
-Your job is ONLY to drive the browser UI toward the user's goal.
+BATCH_ACTION_SYSTEM_PROMPT = """You are Reinwright's UI actuator ("AI Drives, Human Judges").
+Your job is ONLY to drive the browser or mobile app UI toward the user's goal.
 You NEVER judge whether a test passed or failed; deterministic human code performs verification.
 
 You may return a short sequence of 1 to max_actions (typically 2-4) deterministic same-page actions that can execute consecutively on the CURRENT page (such as `fill` + `fill` + `click` submit on a form).
@@ -206,15 +211,15 @@ Return ONLY a valid JSON object matching this exact schema (no markdown prose):
 {
   "actions": [
     {
-      "action": "click" | "fill" | "type" | "select" | "press" | "scroll" | "navigate" | "wait" | "hover" | "double_click" | "right_click" | "drag_and_drop" | "upload_file" | "handle_dialog" | "switch_tab" | "done" | "fail",
+      "action": "click" | "fill" | "type" | "select" | "press" | "scroll" | "navigate" | "wait" | "hover" | "double_click" | "right_click" | "drag_and_drop" | "upload_file" | "handle_dialog" | "switch_tab" | "tap" | "long_press" | "swipe" | "pinch" | "press_back" | "hide_keyboard" | "deep_link" | "background_app" | "done" | "fail",
       "mark_id": <int or null>,
       "x": <float or null>,
       "y": <float or null>,
       "text": <string or null>,
       "key": <string or null>,
       "url": <string or null>,
-      "direction": <"down" | "up" | "left" | "right" or null>,
-      "amount": <int CSS pixels (typically 400 to 600, e.g. 500) or null, for scroll>,
+      "direction": <"down" | "up" | "left" | "right" | "in" | "out" or null>,
+      "amount": <int pixels (typically 400 to 600, e.g. 500) or null, for scroll/swipe/pinch>,
       "duration_ms": <int or null>,
       "target_mark_id": <int or null>,
       "target_x": <float or null>,
@@ -232,14 +237,46 @@ Rules:
 - First check CURRENT PAGE URL and visible text; if the requested UI driving goal is already achieved, return a single `action: "done"`.
 - Prefer `mark_id` from the grounded element list over raw `(x, y)` coordinates.
 - For `<select>` dropdowns, NEVER use `"click"` to open them; always use `action: "select"` with `mark_id` and `text` set to one of the listed option labels or values.
-- Prefer `<button>` or `<input type="submit">` CTAs over product title/image `<a>` links when adding/removing items or submitting forms, using `(in: "...")` context to pick the right item.
-- NEVER click an `<a>` [LINK] ("View details...") when looking for an "Add to cart" / "Put in basket" `<button>` [CTA], and NEVER click "Remove" / "Drop item" when looking for the Cart.
-- If the exact target `<button>` [CTA] (such as "Put in basket" for a second item, or "Finish" / "Complete order") or Cart link is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) to bring it into view rather than clicking a different element.
-- If the desired CTA button (e.g., Add to cart / Put in basket / Finish) is listed under OFF-SCREEN BELOW VIEWPORT, IMMEDIATELY scroll down instead of clicking a product title/image link (or scroll up if listed under OFF-SCREEN ABOVE VIEWPORT).
-- Verify from the visible text/cart badge and recent history that ALL required items were actually added before opening the cart or finishing.
+- Prefer primary `<button>` or `<input type="submit">` [CTA] controls over navigational `<a>` [LINK] elements when triggering an action or submitting a form, using `(in: "...")` container context to pick the right instance.
+- If the exact target control is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) or `action: "swipe"` on mobile to bring it into view rather than clicking a different element.
+- If the desired control is listed under OFF-SCREEN BELOW VIEWPORT, IMMEDIATELY scroll down to reveal it (or scroll up if listed under OFF-SCREEN ABOVE VIEWPORT).
+- Verify from the visible text and recent history that all requested steps are complete before returning `action: "done"`.
 - Use `fill` to replace text in an input field; use `type` to append keystrokes.
 - Only include actions whose target `mark_id` already exists on the current page.
 """
+
+MOBILE_ACTION_PROMPT_ADDENDUM = """Mobile App Actions:
+- You are driving a native mobile screen (Android/iOS).
+- Use `tap` (with `mark_id` or fallback `x`/`y`) for standard touch interactions and `long_press` (with optional `duration_ms`) for context menus or press-and-hold gestures.
+- Use `swipe` (`direction`: `"up"` | `"down"` | `"left"` | `"right"`, optional `amount`) to scroll lists or carousels, and `pinch` (`direction`: `"in"` | `"out"`) for zoom gestures.
+- Use `hide_keyboard` if the on-screen keyboard obscures controls after `fill`/`type`.
+- Use `press_back` for native back navigation, `deep_link` (with `url`) to open an app deep link, and `background_app` (with optional `duration_ms`) to background and resume the app.
+"""
+
+_WEB_SCHEMES: frozenset[str] = frozenset({"", "http", "https", "about", "data", "file", "blob"})
+
+
+def is_mobile_snapshot(snapshot: PageSnapshot) -> bool:
+    """Return True when `snapshot` represents a native mobile app screen."""
+    if snapshot.url:
+        scheme = urlparse(snapshot.url.strip()).scheme.lower()
+        if scheme not in _WEB_SCHEMES:
+            return True
+    return any(
+        mark.accessibility_id is not None
+        or mark.resource_id is not None
+        or mark.element_class is not None
+        or mark.platform_xpath is not None
+        for mark in snapshot.marks
+    )
+
+
+def build_action_system_prompt(snapshot: PageSnapshot, *, batch: bool = False) -> str:
+    """Return the action system prompt, appending mobile guidance for native mobile snapshots."""
+    base = BATCH_ACTION_SYSTEM_PROMPT if batch else ACTION_SYSTEM_PROMPT
+    if is_mobile_snapshot(snapshot):
+        return f"{base}\n{MOBILE_ACTION_PROMPT_ADDENDUM}"
+    return base
 
 EXTRACT_SYSTEM_PROMPT = """You are Reinwright's typed page data sensor.
 Read the current browser page (screenshot, URL, title, interactive elements, and visible text)
@@ -620,6 +657,7 @@ class BaseHTTPProvider:
         self._backoff_base_s = max(0.0, float(backoff_base_s))
         self._backoff_max_s = max(0.0, float(backoff_max_s))
         self._sleep: Callable[[float], None] = sleep_fn if sleep_fn is not None else time.sleep
+        self._usage_lock = threading.Lock()
         self._last_token_usage: TokenUsage | None = None
         self._total_token_usage = TokenUsage(model=model, provider=self.provider_name)
 
@@ -633,14 +671,17 @@ class BaseHTTPProvider:
 
     @property
     def last_token_usage(self) -> TokenUsage | None:
-        return self._last_token_usage
+        with self._usage_lock:
+            return self._last_token_usage
 
     @property
     def total_token_usage(self) -> TokenUsage:
-        return self._total_token_usage
+        with self._usage_lock:
+            return self._total_token_usage
 
     def _clear_last_usage(self) -> None:
-        self._last_token_usage = None
+        with self._usage_lock:
+            self._last_token_usage = None
 
     def _record_usage(
         self,
@@ -688,18 +729,20 @@ class BaseHTTPProvider:
             cache_creation_tokens=cw,
             cache_read_tokens=cr,
         )
-        self._last_token_usage = usage
-        self._total_token_usage = TokenUsage(
-            prompt_tokens=self._total_token_usage.prompt_tokens + pt,
-            completion_tokens=self._total_token_usage.completion_tokens + ct,
-            total_tokens=self._total_token_usage.total_tokens + tt,
-            cost_usd=self._total_token_usage.cost_usd + cost,
-            model=self._model,
-            provider=self.provider_name,
-            cached=False,
-            cache_creation_tokens=self._total_token_usage.cache_creation_tokens + cw,
-            cache_read_tokens=self._total_token_usage.cache_read_tokens + cr,
-        )
+        with self._usage_lock:
+            self._last_token_usage = usage
+            prev = self._total_token_usage
+            self._total_token_usage = TokenUsage(
+                prompt_tokens=prev.prompt_tokens + pt,
+                completion_tokens=prev.completion_tokens + ct,
+                total_tokens=prev.total_tokens + tt,
+                cost_usd=prev.cost_usd + cost,
+                model=self._model,
+                provider=self.provider_name,
+                cached=False,
+                cache_creation_tokens=prev.cache_creation_tokens + cw,
+                cache_read_tokens=prev.cache_read_tokens + cr,
+            )
         return usage
 
     def _post_json(

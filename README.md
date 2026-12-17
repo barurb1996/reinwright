@@ -3,7 +3,7 @@
 **Zero-Trust AI Testing Platform for Python — *"AI Drives & Probes, Human Judges."***
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![Version 1.5.0](https://img.shields.io/badge/version-1.5.0-0A9EDC)](https://github.com/barurb1996/reinwright)
+[![Version 1.7.0](https://img.shields.io/badge/version-1.7.0-0A9EDC)](https://github.com/barurb1996/reinwright)
 [![Docs & Benchmarks](https://img.shields.io/badge/docs%20%26%20benchmarks-GitHub%20Pages-10B981)](https://barurb1996.github.io/reinwright/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml)
@@ -21,7 +21,7 @@ Automated testing is trapped between two bad options:
 1. **Traditional selector-driven tests (CSS / XPath / brittle locators)** break whenever a class name changes or a component wrapper shifts, forcing teams to maintain test plumbing instead of shipping features.
 2. **"AI-everything" tools (`aiAssert`, `aiVerify`, LLM-as-a-judge)** invite **silent false positives**: an LLM happily reports *"Checkout looks successful!"* while a `500 Internal Server Error` fired in the background, an uncaught `TypeError` crashed analytics, an API response broke its schema, or a secret key leaked into `localStorage`.
 
-**Reinwright v1.5.0 enforces a strict Zero-Trust separation of powers across 6 pillars:**
+**Reinwright v1.7.0 enforces a strict Zero-Trust separation of powers across 6 pillars:**
 
 - **Untrusted AI Actuators & Probes (`ai`, `ai_api`)**:
   - `ai.achieve(goal)` drives the browser via Set-of-Mark visual + DOM grounding (Shadow DOM, iframes, Replay Cache, Self-Healing).
@@ -156,7 +156,7 @@ def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
 
 ---
 
-## The 6 Pillars of Reinwright v1.5.0
+## The 6 Pillars of Reinwright v1.7.0
 
 | Pillar | Package | Key Capabilities |
 | :--- | :--- | :--- |
@@ -198,7 +198,7 @@ playwright install chromium
 # OpenAI (default provider, default model: gpt-4o-mini)
 export OPENAI_API_KEY="sk-..."
 
-# Or Anthropic Claude (default model: claude-3-5-sonnet-latest)
+# Or Anthropic Claude (default model: claude-sonnet-4-6)
 export REINWRIGHT_PROVIDER="anthropic"
 export ANTHROPIC_API_KEY="sk-ant-..."
 
@@ -210,6 +210,8 @@ export GEMINI_API_KEY="..."
 export REINWRIGHT_PROVIDER="ollama"
 export OLLAMA_HOST="http://localhost:11434"
 ```
+
+> **Automatic `.env` Loading (v1.7.0):** Both `pytest` and the `reinwright` CLI automatically load a local `.env` file using Python stdlib only (real process environment variables always win). Disable with `--reinwright-no-dotenv` / `--no-dotenv` or `REINWRIGHT_NO_DOTENV=1`.
 
 ### 3. Scaffold & Run
 
@@ -422,11 +424,14 @@ reinwright mcp
 # Verify a CDC contract or OpenAPI 3.0/3.1 spec deterministically (0 LLM calls)
 reinwright verify-contract <CONTRACT_OR_SPEC> --base-url https://api.example.com [--header "X-Env: ci"]
 
+# Diff API traffic schema snapshots (or evidence.json) and gate CI on breaking changes
+reinwright api-diff <BASELINE_SNAPSHOT> <CURRENT_SNAPSHOT_OR_EVIDENCE> [--fail-on-breaking] [--format text|json]
+
 # Compare baseline vs. current load test results against regression thresholds
 reinwright perf-compare baseline.json current.json --max-p95-pct 20 --max-rps-drop-pct 20
 
-# Inspect Python, dependencies, LLM env var presence, and optional mobile tools (adb/simctl/Appium)
-reinwright doctor [--appium-url http://127.0.0.1:4723]
+# Inspect Python, core deps (exits non-zero if missing), Chromium binary, .env, env vars, and mobile tools
+reinwright doctor [--appium-url http://127.0.0.1:4723] [--no-dotenv]
 ```
 
 ### Pytest Plugin Options
@@ -436,7 +441,7 @@ Reinwright registers automatically as a `pytest11` plugin. Both Playwright (`rei
 | Flag | Default / Env Var | Description |
 | :--- | :--- | :--- |
 | `--reinwright-provider` | `REINWRIGHT_PROVIDER` or `openai` | LLM backend: `openai`, `anthropic`, `gemini`, `ollama`, or `mock` |
-| `--reinwright-model` | `REINWRIGHT_MODEL` or provider default | Model override (e.g. `gpt-4o`, `claude-3-5-sonnet-latest`, `gemini-2.5-flash`, `llama3.2-vision`) |
+| `--reinwright-model` | `REINWRIGHT_MODEL` or provider default | Model override (e.g. `gpt-4o`, `claude-sonnet-4-6`, `gemini-2.5-flash`, `llama3.2-vision`) |
 | `--reinwright-api-key` | Provider env var | Explicit API key override (never logged or written to reports) |
 | `--reinwright-base-url` | Provider default | Custom REST base URL for LLM provider |
 | `--reinwright-api-base-url` | `REINWRIGHT_API_BASE_URL` | Base URL for `api` (`ReinwrightAPIClient`) fixture |
@@ -449,11 +454,13 @@ Reinwright registers automatically as a `pytest11` plugin. Both Playwright (`rei
 | `--reinwright-screenshots` | `REINWRIGHT_SCREENSHOTS` or `all` | Screenshot retention mode: `all`, `on-failure`, `none`, `external`, `off` |
 | `--reinwright-trace` | `REINWRIGHT_TRACE` or `off` | Playwright trace recording mode: `off`, `on-failure`, `all` (`traces/<test>.zip`) |
 | `--reinwright-update-baselines` | `False` | Update Visual Diff baseline PNGs instead of failing on mismatch |
+| `--reinwright-update-contracts` | `False` | Update API traffic schema snapshot baselines instead of failing on breaking drift |
 | `--reinwright-no-screenshots` | `False` | Disable screenshots for DOM-only grounding mode |
 | `--reinwright-report-dir` | `.reinwright-report` | Output directory for `evidence.json`, `evidence.<worker_id>.json`, and `report.html` |
 | `--reinwright-junit` | `None` | Optional output path for JUnit XML report |
 | `--reinwright-sarif` | `None` | Optional output path for SARIF 2.1.0 report |
 | `--reinwright-no-auto-verify` | `False` | Disable automatic `harness.verify()` at test teardown |
+| `--reinwright-no-dotenv` | `REINWRIGHT_NO_DOTENV=1` or `False` | Disable automatic loading of local `.env` file |
 | `--reinwright-oracle-guard` | `REINWRIGHT_ORACLE_GUARD` or `strict` | Zero-Trust AI Oracle Guard mode: `strict`, `warn`, or `off` |
 | `--reinwright-platform` | `REINWRIGHT_PLATFORM` or `web` | Execution platform: `web`, `android`, or `ios` (polymorphic `ai` + `harness`) |
 | `--reinwright-device` | `REINWRIGHT_DEVICE` or `None` | Device preset for mobile web emulation or mobile device name (e.g. `iPhone 15`, `Pixel 8`) |
@@ -472,13 +479,13 @@ Foundation Layer (stdlib + pydantic ONLY):
   types.py  |  protocols.py  |  exceptions.py  |  oracle_guard.py
        │
        ├──► core/       (AIDriver, PlaywrightDriver, core/mobile/ AppiumW3CDriver, Grounding, Chaos, ReplayCache, Visual, Providers)
-       ├──► api/        (ReinwrightAPIClient, APIResponse, AIAPIExplorer)
-       ├──► contracts/  (OpenAPIValidator, Schema Drift, CDC Pact-lite, Realtime WS)
+       ├──► api/        (ReinwrightAPIClient, APIResponse, AIAPIExplorer, ASGI/WSGI Transports, OWASP Security Probes)
+       ├──► contracts/  (OpenAPIValidator, Fuzzer, Traffic Snapshots, Schema Drift, CDC Pact-lite, Realtime WS/SSE)
        ├──► perf/       (Web Vitals, LoadRunner, SLAGate, Journey Bridge)
-       ├──► audits/     (WCAG 2.1 A/AA Auditor, Mobile A11y Auditor, Security Headers/Cookies/Secrets)
+       ├──► audits/     (WCAG 2.1 A/AA Auditor, Mobile A11y Auditor, Security Headers/CORS/Cookies/Secrets)
        ├──► reporter/   (HTML5 v2 + Inline SVG, Trends, JUnit XML, SARIF 2.1.0, xdist merge)
        │
-       └──► harness/    (Wiring Layer: AssertionHarness, Oracles, Evaluator, MCP Server, pytest11, CLI)
+       └──► harness/    (Wiring Layer: AssertionHarness, Evaluator, Oracles, UpstreamMock, Dotenv, Bridge, xdist, MCP Server, pytest11, CLI)
 ```
 
 None of the 6 independent pillars (`core/`, `api/`, `contracts/`, `perf/`, `audits/`, `reporter/`) ever import each other or `harness/`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete specification.

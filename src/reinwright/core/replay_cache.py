@@ -15,19 +15,48 @@ import re
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from pydantic import ValidationError
 
 from reinwright.exceptions import ReplayCacheError
-from reinwright.types import AgentAction, ElementMark
+from reinwright.types import ActionType, AgentAction, ElementMark
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_DIGITS_RE = re.compile(r"\d+")
+_VOLATILE_QUERY_PARAMS: frozenset[str] = frozenset(
+    {
+        "token",
+        "access_token",
+        "id_token",
+        "csrf",
+        "csrf_token",
+        "nonce",
+        "state",
+        "session",
+        "session_id",
+        "sid",
+        "utm",
+        "fbclid",
+        "gclid",
+        "msclkid",
+        "_t",
+        "ts",
+        "timestamp",
+        "cb",
+        "cachebust",
+        "cache_bust",
+        "sig",
+        "signature",
+        "expires",
+    }
+)
 _PATH_LOCKS_GUARD = threading.Lock()
-_PATH_LOCKS: dict[str, threading.RLock] = {}
+_PATH_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 _HELD_LOCK_DEPTHS: dict[tuple[str, int], int] = {}
 _HELD_LOCK_TOKENS: dict[tuple[str, int], str] = {}
 
@@ -48,8 +77,6 @@ def _lock_for_path(path: Path) -> threading.RLock:
     with _PATH_LOCKS_GUARD:
         lock = _PATH_LOCKS.get(key)
         if lock is None:
-            if len(_PATH_LOCKS) >= 1024:
-                _PATH_LOCKS.clear()
             lock = threading.RLock()
             _PATH_LOCKS[key] = lock
         return lock
@@ -284,16 +311,122 @@ def compute_extraction_key(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _normalize_query_string(query: str) -> str:
+    """Return a sorted, deterministic query string with volatile tracking/token params stripped."""
+    if not query:
+        return ""
+    kept: list[tuple[str, str]] = []
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        low = key.strip().lower()
+        if not low or low in _VOLATILE_QUERY_PARAMS or low.startswith("utm_"):
+            continue
+        kept.append((key, value))
+    if not kept:
+        return ""
+    kept.sort()
+    return urlencode(kept, doseq=False)
+
+
+def _normalize_fragment(fragment: str) -> str:
+    """Preserve SPA `#hash` routes while normalizing any embedded query string."""
+    frag = fragment.strip()
+    if not frag:
+        return ""
+    if "?" in frag:
+        frag_route, frag_query = frag.split("?", 1)
+        norm_fq = _normalize_query_string(frag_query)
+        return f"{frag_route}?{norm_fq}" if norm_fq else frag_route
+    return frag
+
+
 def _normalize_url_path(url: str) -> str:
     if not url:
         return "/"
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
     if scheme and scheme not in ("http", "https"):
-        path = parsed.path or ""
-        return f"{scheme}://{parsed.netloc}{path}"
-    path = parsed.path or "/"
-    return path
+        base = f"{scheme}://{parsed.netloc}{parsed.path or ''}"
+    else:
+        base = parsed.path or "/"
+    norm_query = _normalize_query_string(parsed.query)
+    norm_frag = _normalize_fragment(parsed.fragment)
+    if norm_query:
+        base = f"{base}?{norm_query}"
+    if norm_frag:
+        base = f"{base}#{norm_frag}"
+    return base
+
+
+def _compute_context_hash(
+    *,
+    context: str | None = None,
+    data: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return a stable SHA-256 digest of optional `context` and `data`, or `None` if empty."""
+    norm_ctx = (
+        " ".join(context.strip().split())
+        if isinstance(context, str) and context.strip()
+        else None
+    )
+    has_data = data is not None and (not isinstance(data, Mapping) or len(data) > 0)
+    if norm_ctx is None and not has_data:
+        return None
+    payload_obj: dict[str, Any] = {}
+    if norm_ctx is not None:
+        payload_obj["context"] = norm_ctx
+    if has_data:
+        payload_obj["data"] = data
+    serialized = json.dumps(
+        payload_obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        default=str,
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _extract_native_ids(marks: Sequence[ElementMark]) -> list[str]:
+    """Return sorted unique non-empty native mobile identifiers across `marks`."""
+    found: set[str] = set()
+    for m in marks:
+        if m.accessibility_id and m.accessibility_id.strip():
+            found.add(f"a11y:{m.accessibility_id.strip()}")
+        if m.resource_id and m.resource_id.strip():
+            found.add(f"res:{m.resource_id.strip()}")
+    return sorted(found)
+
+
+def _norm_counter_text(value: str) -> str:
+    return _DIGITS_RE.sub("#", " ".join(value.strip().lower().split()))
+
+
+def _fingerprint_matches_page_structure(
+    recorded_fp: Mapping[str, Any],
+    candidates: Sequence[ElementMark],
+) -> bool:
+    """Return True if a recorded page mark still resembles an element in `candidates`."""
+    if find_matching_mark(recorded_fp, candidates, min_score=0.5) is not None:
+        return True
+    ref = _as_fingerprint_dict(recorded_fp)
+    ref_tag = ref["tag"]
+    ref_role = ref["role"]
+    ref_name_norm = _norm_counter_text(ref["name"]) if ref["name"] else ""
+    ref_text_norm = _norm_counter_text(ref["text"]) if ref["text"] else ""
+    if not ref_name_norm and not ref_text_norm:
+        return False
+    for cand in candidates:
+        if ref_tag and cand.tag.strip().lower() != ref_tag:
+            continue
+        if ref_role and cand.role.strip().lower() != ref_role:
+            continue
+        cand_name_norm = _norm_counter_text(cand.name) if cand.name else ""
+        cand_text_norm = _norm_counter_text(cand.text) if cand.text else ""
+        if (ref_name_norm and cand_name_norm == ref_name_norm) or (
+            ref_text_norm and cand_text_norm == ref_text_norm
+        ):
+            return True
+    return False
 
 
 def element_fingerprint(mark: ElementMark) -> dict[str, Any]:
@@ -476,15 +609,20 @@ class ReplayCacheStore:
         url: str,
         step_index: int,
         marks: Sequence[ElementMark],
+        context: str | None = None,
+        data: Mapping[str, Any] | None = None,
     ) -> str:
-        """Compute a deterministic SHA-256 cache key from goal, URL path, step, and marks."""
+        """Compute a deterministic SHA-256 cache key from goal, URL, step, marks, and inputs."""
         signatures = sorted(_mark_signature(m) for m in marks)
-        canonical = {
+        canonical: dict[str, Any] = {
             "goal": _normalize_goal(goal),
             "path": _normalize_url_path(url),
             "step_index": int(step_index),
             "marks": signatures,
         }
+        ctx_hash = _compute_context_hash(context=context, data=data)
+        if ctx_hash is not None:
+            canonical["context_hash"] = ctx_hash
         payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -500,7 +638,7 @@ class ReplayCacheStore:
 
     def _read_document(self, path: Path) -> dict[str, Any]:
         if not path.exists():
-            return {"version": 1, "entries": {}, "extractions": {}}
+            return {"version": 1, "entries": {}, "extractions": {}, "entry_meta": {}}
         try:
             raw = path.read_text(encoding="utf-8")
             decoded = json.loads(raw)
@@ -512,8 +650,12 @@ class ReplayCacheStore:
                 f"Invalid replay cache structure in {path}: expected JSON object"
             )
 
-        if "entries" not in decoded and "extractions" not in decoded:
-            return {"version": 1, "entries": dict(decoded), "extractions": {}}
+        if (
+            "entries" not in decoded
+            and "extractions" not in decoded
+            and "entry_meta" not in decoded
+        ):
+            return {"version": 1, "entries": dict(decoded), "extractions": {}, "entry_meta": {}}
 
         doc = dict(decoded)
         entries = doc.get("entries")
@@ -535,6 +677,16 @@ class ReplayCacheStore:
             )
         else:
             doc["extractions"] = dict(extractions)
+
+        entry_meta = doc.get("entry_meta")
+        if entry_meta is None:
+            doc["entry_meta"] = {}
+        elif not isinstance(entry_meta, dict):
+            raise ReplayCacheError(
+                f"Invalid replay cache 'entry_meta' in {path}: expected JSON object"
+            )
+        else:
+            doc["entry_meta"] = dict(entry_meta)
 
         return doc
 
@@ -561,20 +713,205 @@ class ReplayCacheStore:
                 f"Corrupt cached AgentAction for key={key!r} in {path}: {exc}"
             ) from exc
 
-    def put_action(self, test_name: str, key: str, action: AgentAction) -> Path:
-        """Atomically persist `(key -> action)` into the JSON cache file for `test_name`."""
+    def get_entry_meta(self, test_name: str, key: str) -> dict[str, Any] | None:
+        """Look up stored metadata (including `target_fingerprint`) for a cached entry."""
+        path = self.path_for(test_name)
+        if not path.parent.exists():
+            return None
+        with self._file_lock(path):
+            doc = self._read_document(path)
+        entry_meta = doc.get("entry_meta") or {}
+        raw_meta = entry_meta.get(key)
+        if raw_meta is None:
+            return None
+        return dict(raw_meta) if isinstance(raw_meta, dict) else None
+
+    def put_action(
+        self,
+        test_name: str,
+        key: str,
+        action: AgentAction,
+        *,
+        marks: Sequence[ElementMark] | None = None,
+        target_mark: ElementMark | None = None,
+        target_fingerprint: Mapping[str, Any] | None = None,
+        destination_mark: ElementMark | None = None,
+        destination_fingerprint: Mapping[str, Any] | None = None,
+        goal: str | None = None,
+        url: str | None = None,
+        step_index: int | None = None,
+        context: str | None = None,
+        data: Mapping[str, Any] | None = None,
+    ) -> Path:
+        """Atomically persist `(key -> action)` and optional target fingerprint metadata."""
+        resolved_target_fp: dict[str, Any] | None = None
+        if target_fingerprint is not None:
+            resolved_target_fp = dict(target_fingerprint)
+        elif target_mark is not None:
+            resolved_target_fp = element_fingerprint(target_mark)
+        elif marks is not None and action.mark_id is not None:
+            found_mark = next((m for m in marks if m.mark_id == action.mark_id), None)
+            if found_mark is not None:
+                resolved_target_fp = element_fingerprint(found_mark)
+
+        resolved_dest_fp: dict[str, Any] | None = None
+        if destination_fingerprint is not None:
+            resolved_dest_fp = dict(destination_fingerprint)
+        elif destination_mark is not None:
+            resolved_dest_fp = element_fingerprint(destination_mark)
+        elif marks is not None and action.target_mark_id is not None:
+            found_dest = next((m for m in marks if m.mark_id == action.target_mark_id), None)
+            if found_dest is not None:
+                resolved_dest_fp = element_fingerprint(found_dest)
+
+        meta: dict[str, Any] = {}
+        if resolved_target_fp is not None:
+            meta["target_fingerprint"] = resolved_target_fp
+        if resolved_dest_fp is not None:
+            meta["destination_fingerprint"] = resolved_dest_fp
+        if goal is not None:
+            meta["goal"] = _normalize_goal(goal)
+        if url is not None:
+            meta["path"] = _normalize_url_path(url)
+        if step_index is not None:
+            meta["step_index"] = int(step_index)
+        ctx_hash = _compute_context_hash(context=context, data=data)
+        if ctx_hash is not None:
+            meta["context_hash"] = ctx_hash
+        if marks is not None:
+            native_ids = _extract_native_ids(marks)
+            if native_ids:
+                meta["native_ids"] = native_ids
+            if action.mark_id is None:
+                meta["page_fingerprints"] = [element_fingerprint(m) for m in marks[:60]]
+        if meta:
+            meta["recorded_at"] = time.time()
+
         path = self.path_for(test_name)
         with self._file_lock(path):
             doc = self._read_document(path)
             entries = dict(doc.get("entries") or {})
             entries[key] = action.model_dump(mode="json")
 
+            entry_meta = dict(doc.get("entry_meta") or {})
+            if meta:
+                entry_meta[key] = meta
+
             doc["version"] = doc.get("version", 1)
             doc["test_name"] = test_name
             doc["entries"] = entries
+            if entry_meta:
+                doc["entry_meta"] = entry_meta
+            else:
+                doc.pop("entry_meta", None)
             if not doc.get("extractions"):
                 doc.pop("extractions", None)
             return self._write_document(path, doc)
+
+    def find_fuzzy_action(
+        self,
+        test_name: str,
+        *,
+        goal: str,
+        url: str,
+        step_index: int,
+        marks: Sequence[ElementMark],
+        context: str | None = None,
+        data: Mapping[str, Any] | None = None,
+        min_score: float = 0.5,
+    ) -> AgentAction | None:
+        """Resolve a cached action via `target_fingerprint` + `find_matching_mark` on minor drift.
+
+        Handles minor `mark_id` shifts and unrelated page counter changes (e.g.
+        `"Inbox (3)" -> "Inbox (4)"`) while rejecting redesigned native screens or
+        dissimilar pages.
+        """
+        path = self.path_for(test_name)
+        if not path.parent.exists() or not path.exists():
+            return None
+        with self._file_lock(path):
+            doc = self._read_document(path)
+
+        entries = doc.get("entries") or {}
+        entry_meta = doc.get("entry_meta") or {}
+        if not entries or not entry_meta:
+            return None
+
+        norm_goal = _normalize_goal(goal)
+        norm_path = _normalize_url_path(url)
+        target_step = int(step_index)
+        ctx_hash = _compute_context_hash(context=context, data=data)
+
+        candidates: list[tuple[float, str, dict[str, Any]]] = []
+        for entry_key, meta in entry_meta.items():
+            if not isinstance(meta, dict) or entry_key not in entries:
+                continue
+            if (
+                meta.get("goal") == norm_goal
+                and meta.get("path") == norm_path
+                and meta.get("step_index") == target_step
+                and meta.get("context_hash") == ctx_hash
+            ):
+                recorded_at = float(meta.get("recorded_at") or 0.0)
+                candidates.append((recorded_at, entry_key, meta))
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        current_native_ids = set(_extract_native_ids(marks))
+
+        for _, entry_key, meta in candidates:
+            raw_action = entries.get(entry_key)
+            if raw_action is None:
+                continue
+            try:
+                cached_action = AgentAction.model_validate(raw_action)
+            except ValidationError:
+                continue
+            if cached_action.action == ActionType.FAIL:
+                continue
+
+            rec_native_ids = set(meta.get("native_ids") or ())
+            if rec_native_ids and current_native_ids:
+                missing_ids = rec_native_ids - current_native_ids
+                added_ids = current_native_ids - rec_native_ids
+                if missing_ids and added_ids:
+                    continue
+
+            if cached_action.mark_id is not None:
+                target_fp = meta.get("target_fingerprint")
+                if not isinstance(target_fp, Mapping) or not target_fp:
+                    continue
+                matched = find_matching_mark(target_fp, marks, min_score=min_score)
+                if matched is None:
+                    continue
+                updates: dict[str, Any] = {"mark_id": matched.mark_id}
+                if cached_action.target_mark_id is not None:
+                    dest_fp = meta.get("destination_fingerprint")
+                    if not isinstance(dest_fp, Mapping) or not dest_fp:
+                        continue
+                    matched_dest = find_matching_mark(dest_fp, marks, min_score=min_score)
+                    if matched_dest is None:
+                        continue
+                    updates["target_mark_id"] = matched_dest.mark_id
+                return cached_action.model_copy(update=updates)
+
+            # Actions without a mark_id (e.g. DONE, SCROLL, SWIPE, HIDE_KEYBOARD)
+            rec_fps = meta.get("page_fingerprints")
+            if isinstance(rec_fps, list) and rec_fps:
+                if not marks:
+                    continue
+                matched_count = sum(
+                    1
+                    for fp in rec_fps
+                    if isinstance(fp, Mapping) and _fingerprint_matches_page_structure(fp, marks)
+                )
+                if (matched_count / len(rec_fps)) < 0.5:
+                    continue
+            return cached_action
+
+        return None
 
     def get_extraction(self, test_name: str, key: str) -> dict[str, Any] | None:
         """Look up a cached live-DOM extraction recipe by `test_name` and `key`."""
@@ -605,6 +942,8 @@ class ReplayCacheStore:
             doc["test_name"] = test_name
             doc["entries"] = dict(doc.get("entries") or {})
             doc["extractions"] = extractions
+            if not doc.get("entry_meta"):
+                doc.pop("entry_meta", None)
             return self._write_document(path, doc)
 
     def invalidate(self, test_name: str) -> None:

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import posixpath
+import re
 import sys
 from collections.abc import Sequence
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from reinwright.protocols import EvidenceSink
 from reinwright.reporter.sections import (
+    _redact_body,
     _redact_inline_secrets,
     _redact_url,
 )
@@ -25,11 +30,47 @@ from reinwright.types import (
     TestEvidence,
 )
 
-SARIF_SCHEMA_URI = (
-    "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json"
-)
+SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION = "2.1.0"
-_FALLBACK_TOOL_VERSION = "1.6.1"
+_FALLBACK_TOOL_VERSION = "1.7.0"
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
+_URL_SCHEME_RE = re.compile(r"^(?:https?|wss?)://", re.IGNORECASE)
+_RUNTIME_LOCATOR_PREFIXES = ("network:", "localstorage:", "sessionstorage:", "console:", "cookie:")
+_SOURCE_FILE_EXT_RE = re.compile(
+    r"\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|html?|css|scss|json|ya?ml|xml|toml|md|kt|kts|java|swift|go|rs|rb|php|sh)$",
+    re.IGNORECASE,
+)
+
+_SECURITY_INVARIANT_META: dict[str, tuple[str, str, str, str, tuple[str, ...]]] = {
+    "no_secret_leaks": (
+        "security/no_secret_leaks",
+        "Security invariant violated: potential secret or stack trace leak detected.",
+        "error",
+        "secret",
+        ("security", "secret", "invariant"),
+    ),
+    "require_security_headers": (
+        "security/require_security_headers",
+        "Security invariant violated: required HTTP security headers missing or misconfigured.",
+        "error",
+        "headers",
+        ("security", "headers", "invariant"),
+    ),
+    "https_only": (
+        "security/https_only",
+        "Security invariant violated: insecure HTTP or mixed-content URL detected.",
+        "error",
+        "transport",
+        ("security", "transport", "invariant"),
+    ),
+    "secure_cookies": (
+        "security/secure_cookies",
+        "Security invariant violated: cookie missing Secure/HttpOnly/SameSite attributes.",
+        "error",
+        "cookies",
+        ("security", "cookies", "invariant"),
+    ),
+}
 
 
 def _default_tool_version() -> str:
@@ -51,6 +92,106 @@ def _redact_artifact_uri(value: str) -> str:
     if "://" in value:
         return _redact_inline_secrets(_redact_url(value))
     return _redact_inline_secrets(value)
+
+
+def _normalize_file_path_to_rel_uri(raw_path: str, *, repo_root: Path | None = None) -> str:
+    """Convert a local/file:// path or pytest nodeid into a repo-relative POSIX URI."""
+    cleaned = _redact_artifact_uri(raw_path).strip()
+    if not cleaned:
+        return ""
+    if cleaned.lower().startswith("file://"):
+        cleaned = unquote(cleaned[7:])
+        # file:///C:/path -> C:/path
+        if len(cleaned) >= 3 and cleaned[0] == "/" and cleaned[2] == ":":
+            cleaned = cleaned[1:]
+    if "::" in cleaned:
+        cleaned = cleaned.split("::", 1)[0].strip()
+    cleaned = cleaned.replace("\\", "/")
+
+    root_path = (repo_root if repo_root is not None else Path.cwd()).resolve()
+    root_posix = root_path.as_posix().rstrip("/")
+
+    if cleaned.startswith("/") or _WIN_DRIVE_RE.match(cleaned):
+        norm_abs = posixpath.normpath(cleaned)
+        # Case-insensitive drive comparison when comparing Windows-style paths
+        if norm_abs.lower().startswith(root_posix.lower() + "/"):
+            cleaned = norm_abs[len(root_posix) + 1 :]
+        elif norm_abs.lower() == root_posix.lower():
+            cleaned = ""
+        else:
+            cleaned = _WIN_DRIVE_RE.sub("", norm_abs).lstrip("/")
+
+    if not cleaned:
+        return ""
+    norm_rel = posixpath.normpath(cleaned)
+    while norm_rel.startswith("../"):
+        norm_rel = norm_rel[3:]
+    norm_rel = norm_rel.lstrip("/")
+    return "" if norm_rel in ("", ".") else norm_rel
+
+
+def _extract_test_file_uri(ev: TestEvidence, *, repo_root: Path | None = None) -> str | None:
+    """Extract a repo-relative source file URI from test metadata or pytest nodeid."""
+    for key in ("file", "test_file", "source_file"):
+        raw = ev.metadata.get(key)
+        if isinstance(raw, str) and raw.strip():
+            norm = _normalize_file_path_to_rel_uri(raw, repo_root=repo_root)
+            if norm:
+                return norm
+    if "::" in ev.test_name:
+        norm = _normalize_file_path_to_rel_uri(ev.test_name, repo_root=repo_root)
+        if norm:
+            return norm
+    lower_name = ev.test_name.lower()
+    if lower_name.endswith(".py") or "/" in ev.test_name or "\\" in ev.test_name:
+        norm = _normalize_file_path_to_rel_uri(ev.test_name, repo_root=repo_root)
+        if norm:
+            return norm
+    return None
+
+
+def _looks_like_source_file(value: str) -> bool:
+    lowered = value.lower()
+    if _URL_SCHEME_RE.match(value) or lowered.startswith(_RUNTIME_LOCATOR_PREFIXES):
+        return False
+    if lowered.startswith("file://") or "::" in value:
+        return True
+    cleaned = value.replace("\\", "/")
+    return bool(_SOURCE_FILE_EXT_RE.search(cleaned))
+
+
+def _normalize_artifact_uri(
+    value: str,
+    *,
+    fallback_file: str | None = None,
+    repo_root: Path | None = None,
+) -> str:
+    """Normalize a location into a GitHub Code Scanning compliant repo-relative URI."""
+    redacted = _redact_artifact_uri(value).strip()
+    if not redacted:
+        return fallback_file or "unknown"
+    lowered = redacted.lower()
+    if _URL_SCHEME_RE.match(redacted) or lowered.startswith(_RUNTIME_LOCATOR_PREFIXES):
+        if fallback_file:
+            return fallback_file
+        return redacted
+    if fallback_file and not _looks_like_source_file(redacted):
+        return fallback_file
+    normalized = _normalize_file_path_to_rel_uri(redacted, repo_root=repo_root)
+    return normalized or fallback_file or redacted
+
+
+def _compute_partial_fingerprints(
+    *,
+    rule_id: str,
+    artifact_uri: str,
+    test_name: str,
+    discriminator: str = "",
+) -> dict[str, str]:
+    """Compute deterministic SHA-256 partialFingerprints for GitHub Code Scanning."""
+    payload = "\0".join((rule_id, artifact_uri, test_name, discriminator))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return {"primaryLocationLineHash": digest}
 
 
 def _normalize_evidences(
@@ -101,12 +242,14 @@ def render_sarif_report(
     evidences: Sequence[TestEvidence] | TestEvidence,
     *,
     tool_version: str | None = None,
+    repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Render A11y, Security, and Contract findings as a SARIF 2.1.0 dict.
+    """Render A11y, Security, Security Invariant, and Contract findings as SARIF 2.1.0.
 
     Security findings emit ONLY redacted evidence and never persist raw secrets.
     """
     resolved_version = tool_version if tool_version is not None else _default_tool_version()
+    resolved_root = Path(repo_root) if repo_root is not None else None
     items = _normalize_evidences(evidences)
     rules: list[dict[str, Any]] = []
     rule_index_by_id: dict[str, int] = {}
@@ -140,6 +283,12 @@ def render_sarif_report(
 
     for ev in items:
         safe_test_name = _redact_inline_secrets(ev.test_name)
+        test_file_uri = _extract_test_file_uri(ev, repo_root=resolved_root)
+        default_test_uri = test_file_uri or _normalize_artifact_uri(
+            ev.test_name,
+            repo_root=resolved_root,
+        )
+
         a11y_reports: list[A11yReport] = _dedup_models(
             ev.a11y_reports,
             ev.verification.a11y_reports if ev.verification is not None else (),
@@ -156,7 +305,12 @@ def render_sarif_report(
                     help_uri=v.help_url,
                     tags=["accessibility", f"wcag-{v.wcag}"],
                 )
-                artifact_uri = _redact_artifact_uri(rep.url or ev.test_name)
+                raw_target = _redact_artifact_uri(rep.url or ev.test_name)
+                artifact_uri = _normalize_artifact_uri(
+                    rep.url or ev.test_name,
+                    fallback_file=test_file_uri,
+                    repo_root=resolved_root,
+                )
                 safe_selector = _redact_inline_secrets(v.selector)
                 safe_msg = _redact_inline_secrets(v.message)
                 loc: dict[str, Any] = {
@@ -171,11 +325,18 @@ def render_sarif_report(
                         "level": level,
                         "message": {"text": f"[{safe_test_name}] {safe_msg}"},
                         "locations": [loc],
+                        "partialFingerprints": _compute_partial_fingerprints(
+                            rule_id=sarif_rule_id,
+                            artifact_uri=artifact_uri,
+                            test_name=safe_test_name,
+                            discriminator=f"{raw_target}|{safe_selector or safe_msg}",
+                        ),
                         "properties": {
                             "category": "accessibility",
                             "wcag": v.wcag,
                             "impact": v.impact.value,
                             "selector": safe_selector,
+                            "target_uri": raw_target,
                             "test_name": safe_test_name,
                         },
                     }
@@ -185,8 +346,23 @@ def render_sarif_report(
             ev.security_reports,
             ev.verification.security_reports if ev.verification is not None else (),
         )
+        covered_sec_categories: set[str] = set()
         for rep in sec_reports:
             for f in rep.findings:
+                if f.category in ("secret", "information-disclosure") or f.rule_id.startswith(
+                    "secret-"
+                ):
+                    covered_sec_categories.add("secret")
+                if f.category == "headers" or f.rule_id.startswith("missing-header-"):
+                    covered_sec_categories.add("headers")
+                if f.category == "transport" or f.rule_id in (
+                    "insecure-http-page",
+                    "mixed-content",
+                ):
+                    covered_sec_categories.add("transport")
+                if f.category == "cookies" or f.rule_id.startswith("cookie-missing-"):
+                    covered_sec_categories.add("cookies")
+
                 sarif_rule_id = f"security/{f.rule_id}"
                 level = _security_level(f.severity)
                 r_idx = _ensure_rule(
@@ -196,7 +372,12 @@ def render_sarif_report(
                     level=level,
                     tags=["security", f.category],
                 )
-                artifact_uri = _redact_artifact_uri(f.location or rep.url or ev.test_name)
+                raw_location = _redact_artifact_uri(f.location or rep.url or ev.test_name)
+                artifact_uri = _normalize_artifact_uri(
+                    f.location or rep.url or ev.test_name,
+                    fallback_file=test_file_uri,
+                    repo_root=resolved_root,
+                )
                 safe_msg = _redact_inline_secrets(f.message)
                 safe_evidence = _redact_inline_secrets(f.redacted_evidence)
                 msg_text = f"[{safe_test_name}] {safe_msg}"
@@ -211,10 +392,17 @@ def render_sarif_report(
                         "locations": [
                             {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
                         ],
+                        "partialFingerprints": _compute_partial_fingerprints(
+                            rule_id=sarif_rule_id,
+                            artifact_uri=artifact_uri,
+                            test_name=safe_test_name,
+                            discriminator=f"{raw_location}|{safe_evidence or safe_msg}",
+                        ),
                         "properties": {
                             "category": "security",
                             "security_category": f.category,
                             "severity": f.severity.value,
+                            "location": raw_location,
                             "redacted_evidence": safe_evidence,
                             "test_name": safe_test_name,
                         },
@@ -238,7 +426,11 @@ def render_sarif_report(
             safe_endpoint = _redact_artifact_uri(cv.endpoint) if cv.endpoint else ""
             safe_path = _redact_inline_secrets(cv.path)
             safe_msg = _redact_inline_secrets(cv.message)
-            artifact_uri = safe_endpoint or safe_path or safe_test_name
+            artifact_uri = _normalize_artifact_uri(
+                cv.endpoint or cv.path or ev.test_name,
+                fallback_file=test_file_uri,
+                repo_root=resolved_root,
+            )
             results.append(
                 {
                     "ruleId": sarif_rule_id,
@@ -248,6 +440,12 @@ def render_sarif_report(
                     "locations": [
                         {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
                     ],
+                    "partialFingerprints": _compute_partial_fingerprints(
+                        rule_id=sarif_rule_id,
+                        artifact_uri=artifact_uri,
+                        test_name=safe_test_name,
+                        discriminator=f"{cv.method}|{safe_endpoint}|{safe_path}",
+                    ),
                     "properties": {
                         "category": "contract",
                         "kind": cv.kind,
@@ -290,12 +488,18 @@ def render_sarif_report(
                     "message": {"text": " | ".join(msg_parts)},
                     "locations": [
                         {
-                            "physicalLocation": {"artifactLocation": {"uri": safe_test_name}},
+                            "physicalLocation": {"artifactLocation": {"uri": default_test_uri}},
                             "logicalLocations": [
                                 {"name": event.entrypoint, "kind": "function"},
                             ],
                         }
                     ],
+                    "partialFingerprints": _compute_partial_fingerprints(
+                        rule_id=sarif_rule_id,
+                        artifact_uri=default_test_uri,
+                        test_name=safe_test_name,
+                        discriminator=f"{event.entrypoint}|{event.matched_rule}|{event.mode}",
+                    ),
                     "properties": {
                         "category": "zero-trust",
                         "entrypoint": event.entrypoint,
@@ -328,7 +532,12 @@ def render_sarif_report(
                     level=level,
                     tags=["accessibility", "mobile", rep.platform.value],
                 )
-                artifact_uri = _redact_artifact_uri(rep.screen or ev.test_name)
+                raw_screen = _redact_artifact_uri(rep.screen or ev.test_name)
+                artifact_uri = _normalize_artifact_uri(
+                    rep.screen or ev.test_name,
+                    fallback_file=test_file_uri,
+                    repo_root=resolved_root,
+                )
                 safe_msg = _redact_inline_secrets(v.message)
                 safe_suggestion = _redact_inline_secrets(v.suggestion)
                 loc = {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
@@ -342,6 +551,12 @@ def render_sarif_report(
                         "level": level,
                         "message": {"text": f"[{safe_test_name}] {safe_msg}"},
                         "locations": [loc],
+                        "partialFingerprints": _compute_partial_fingerprints(
+                            rule_id=sarif_rule_id,
+                            artifact_uri=artifact_uri,
+                            test_name=safe_test_name,
+                            discriminator=f"{rep.platform.value}|{raw_screen}|{logical_name or safe_msg}",
+                        ),
                         "properties": {
                             "category": "mobile-accessibility",
                             "platform": rep.platform.value,
@@ -355,7 +570,7 @@ def render_sarif_report(
                     }
                 )
 
-        # Mobile native crash / ANR invariant violations
+        # Invariant violations (mobile native crash/ANR + security invariants)
         if ev.verification is not None:
             for inv in ev.verification.invariant_violations:
                 if inv.rule == "no_app_crashes":
@@ -367,17 +582,26 @@ def render_sarif_report(
                         level="error",
                         tags=["zero-trust", "mobile", "crash"],
                     )
+                    safe_inv_msg = _redact_inline_secrets(inv.message)
                     results.append(
                         {
                             "ruleId": sarif_rule_id,
                             "ruleIndex": r_idx,
                             "level": "error",
-                            "message": {
-                                "text": f"[{safe_test_name}] {_redact_inline_secrets(inv.message)}"
-                            },
+                            "message": {"text": f"[{safe_test_name}] {safe_inv_msg}"},
                             "locations": [
-                                {"physicalLocation": {"artifactLocation": {"uri": safe_test_name}}}
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": default_test_uri}
+                                    }
+                                }
                             ],
+                            "partialFingerprints": _compute_partial_fingerprints(
+                                rule_id=sarif_rule_id,
+                                artifact_uri=default_test_uri,
+                                test_name=safe_test_name,
+                                discriminator=f"{inv.rule}|{safe_inv_msg}",
+                            ),
                             "properties": {
                                 "category": "zero-trust",
                                 "invariant": inv.rule,
@@ -394,20 +618,72 @@ def render_sarif_report(
                         level="error",
                         tags=["zero-trust", "mobile", "anr"],
                     )
+                    safe_inv_msg = _redact_inline_secrets(inv.message)
                     results.append(
                         {
                             "ruleId": sarif_rule_id,
                             "ruleIndex": r_idx,
                             "level": "error",
-                            "message": {
-                                "text": f"[{safe_test_name}] {_redact_inline_secrets(inv.message)}"
-                            },
+                            "message": {"text": f"[{safe_test_name}] {safe_inv_msg}"},
                             "locations": [
-                                {"physicalLocation": {"artifactLocation": {"uri": safe_test_name}}}
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": default_test_uri}
+                                    }
+                                }
                             ],
+                            "partialFingerprints": _compute_partial_fingerprints(
+                                rule_id=sarif_rule_id,
+                                artifact_uri=default_test_uri,
+                                test_name=safe_test_name,
+                                discriminator=f"{inv.rule}|{safe_inv_msg}",
+                            ),
                             "properties": {
                                 "category": "zero-trust",
                                 "invariant": inv.rule,
+                                "test_name": safe_test_name,
+                            },
+                        }
+                    )
+                elif inv.rule in _SECURITY_INVARIANT_META:
+                    sarif_rule_id, short_desc, level, sec_cat, tags = _SECURITY_INVARIANT_META[
+                        inv.rule
+                    ]
+                    if sec_cat in covered_sec_categories:
+                        continue
+                    r_idx = _ensure_rule(
+                        sarif_rule_id,
+                        name=inv.rule,
+                        short_desc=short_desc,
+                        level=level,
+                        tags=list(tags),
+                    )
+                    safe_inv_msg = _redact_inline_secrets(inv.message)
+                    redacted_details = _redact_body(inv.details) if inv.details else {}
+                    results.append(
+                        {
+                            "ruleId": sarif_rule_id,
+                            "ruleIndex": r_idx,
+                            "level": level,
+                            "message": {"text": f"[{safe_test_name}] {safe_inv_msg}"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": default_test_uri}
+                                    }
+                                }
+                            ],
+                            "partialFingerprints": _compute_partial_fingerprints(
+                                rule_id=sarif_rule_id,
+                                artifact_uri=default_test_uri,
+                                test_name=safe_test_name,
+                                discriminator=f"{inv.rule}|{safe_inv_msg}",
+                            ),
+                            "properties": {
+                                "category": "security",
+                                "security_category": sec_cat,
+                                "invariant": inv.rule,
+                                "details": redacted_details,
                                 "test_name": safe_test_name,
                             },
                         }
@@ -437,11 +713,16 @@ def generate_sarif_report(
     output_path: str | Path,
     *,
     tool_version: str | None = None,
+    repo_root: str | Path | None = None,
 ) -> Path:
     """Render and write a SARIF 2.1.0 JSON report to `output_path`."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    payload = render_sarif_report(evidences, tool_version=tool_version)
+    payload = render_sarif_report(
+        evidences,
+        tool_version=tool_version,
+        repo_root=repo_root,
+    )
     out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return out.resolve()
 
@@ -449,8 +730,14 @@ def generate_sarif_report(
 class SARIFSink(EvidenceSink):
     """`EvidenceSink` implementation writing SARIF 2.1.0 reports."""
 
-    def __init__(self, *, tool_version: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        tool_version: str | None = None,
+        repo_root: str | Path | None = None,
+    ) -> None:
         self.tool_version = tool_version
+        self.repo_root = repo_root
 
     def write(
         self,
@@ -461,6 +748,7 @@ class SARIFSink(EvidenceSink):
             evidences,
             output_path,
             tool_version=self.tool_version,
+            repo_root=self.repo_root,
         )
 
 

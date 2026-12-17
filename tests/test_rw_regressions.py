@@ -1644,7 +1644,7 @@ class TestRW10IgnoreAbortedRequests:
         ev = harness.build_evidence(status=TestStatus.PASSED)
         rows = {row["name"]: row for row in _build_invariant_rows(ev)}
         assert rows["max_failed_requests"]["status"] == "PASS"
-        assert rows["max_failed_requests"]["actual"] == "0 failed request(s)"
+        assert rows["max_failed_requests"]["actual"] == "0 failed request(s) (1 ignored)"
         html_doc = render_html_report(ev)
         assert "0 failed request(s)" in html_doc
 

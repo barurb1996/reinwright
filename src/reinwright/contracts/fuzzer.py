@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -121,7 +122,26 @@ _MUTATION_PRIORITY: dict[str, int] = {
     "path_param_zero": 14,
     "path_param_invalid": 15,
     "path_param_extreme": 16,
-    "baseline": 17,
+    "query_param_missing": 17,
+    "query_param_wrong_type": 18,
+    "query_param_negative": 19,
+    "query_param_zero": 20,
+    "query_param_extreme": 21,
+    "query_param_empty": 22,
+    "query_param_long": 23,
+    "query_param_sqli_canary": 24,
+    "query_param_xss_canary": 25,
+    "query_param_invalid_enum": 26,
+    "header_param_missing": 27,
+    "header_param_wrong_type": 28,
+    "header_param_negative": 29,
+    "header_param_extreme": 30,
+    "header_param_empty": 31,
+    "header_param_long": 32,
+    "header_param_sqli_canary": 33,
+    "header_param_xss_canary": 34,
+    "header_param_invalid_enum": 35,
+    "baseline": 36,
 }
 
 
@@ -395,6 +415,112 @@ def _sample_path_param_value(name: str, schema: dict[str, Any]) -> str:
     return "sample"
 
 
+def _extract_server_base_prefix(spec: dict[str, Any]) -> str:
+    """Return the normalized base path prefix from `spec["servers"][0]["url"]`, if any."""
+    servers = spec.get("servers")
+    if not isinstance(servers, list):
+        return ""
+    for srv in servers:
+        if not isinstance(srv, dict):
+            continue
+        raw_url = srv.get("url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        url = raw_url.strip()
+        variables = srv.get("variables")
+        if isinstance(variables, dict):
+            for var_name, var_spec in variables.items():
+                if isinstance(var_spec, dict) and "default" in var_spec:
+                    url = url.replace(f"{{{var_name}}}", str(var_spec["default"]))
+        parsed = urlsplit(url)
+        prefix = parsed.path.rstrip("/")
+        if not prefix or prefix == "/":
+            return ""
+        return prefix if prefix.startswith("/") else f"/{prefix}"
+    return ""
+
+
+def _join_server_prefix(prefix: str, path: str) -> str:
+    norm_path = path if path.startswith("/") else f"/{path}"
+    if not prefix:
+        return norm_path
+    if norm_path == "/":
+        return prefix
+    if norm_path == prefix or norm_path.startswith(f"{prefix}/"):
+        return norm_path
+    return f"{prefix}{norm_path}"
+
+
+def _collect_query_and_header_params(
+    spec: dict[str, Any],
+    path_item: dict[str, Any],
+    operation: dict[str, Any],
+) -> tuple[dict[str, tuple[bool, dict[str, Any]]], dict[str, tuple[bool, dict[str, Any]]]]:
+    """Return `(query_params, header_params)` mapping name -> `(required, norm_schema)`."""
+    query_params: dict[str, tuple[bool, dict[str, Any]]] = {}
+    header_params_ci: dict[str, tuple[str, bool, dict[str, Any]]] = {}
+    for source_list in (path_item.get("parameters"), operation.get("parameters")):
+        if not isinstance(source_list, list):
+            continue
+        for raw_param in source_list:
+            param, _, cyclic = _resolve_ref(spec, raw_param)
+            if cyclic or not isinstance(param, dict):
+                continue
+            loc = param.get("in")
+            name = param.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            raw_schema = param.get("schema")
+            norm_schema, _ = (
+                _normalize_schema(spec, raw_schema) if isinstance(raw_schema, dict) else ({}, frozenset())
+            )
+            required = param.get("required") is True
+            if loc == "query":
+                query_params[name] = (required, norm_schema)
+            elif loc == "header":
+                header_params_ci[name.lower()] = (name, required, norm_schema)
+    header_params = {orig_name: (req, schema) for orig_name, req, schema in header_params_ci.values()}
+    return query_params, header_params
+
+
+def _sample_scalar_param_value(name: str, schema: dict[str, Any]) -> str:
+    if isinstance(schema.get("enum"), list) and schema["enum"]:
+        return str(schema["enum"][0])
+    if "example" in schema and schema["example"] is not None:
+        return str(schema["example"])
+    if "default" in schema and schema["default"] is not None:
+        return str(schema["default"])
+    kind = _primary_type(schema) if schema else ""
+    if kind == "integer":
+        return "1"
+    if kind == "number":
+        return "1.5"
+    if kind == "boolean":
+        return "true"
+    fmt = str(schema.get("format") or "").lower()
+    if fmt == "email":
+        return "fuzz-user@example.com"
+    if fmt == "uuid":
+        return "00000000-0000-4000-8000-000000000001"
+    if fmt == "date-time":
+        return "2026-01-01T00:00:00Z"
+    if fmt == "ipv4":
+        return "127.0.0.1"
+    if fmt in {"uri", "url"}:
+        return "https://example.com/resource"
+    if name.lower() == "id" or name.lower().endswith("_id") or name.lower().endswith("id"):
+        return "1"
+    return "sample"
+
+
+def _attach_query_params(path: str, query_values: dict[str, str]) -> str:
+    if not query_values:
+        return path
+    encoded = urlencode(sorted(query_values.items()))
+    sep = "&" if "?" in path else "?"
+    return f"{path}{sep}{encoded}"
+
+
 def _substitute_path(template: str, values: dict[str, str]) -> str:
     def _replace(match: re.Match[str]) -> str:
         param_name = match.group(1)
@@ -484,6 +610,7 @@ def generate_fuzz_cases(
         return []
 
     rng = random.Random(seed)
+    server_prefix = _extract_server_base_prefix(loaded_spec)
     cases: list[FuzzCase] = []
     case_counter = 0
 
@@ -505,11 +632,28 @@ def generate_fuzz_cases(
             placeholders, param_schemas = _collect_path_params(
                 loaded_spec, template, path_item, operation
             )
+            query_params, header_params = _collect_query_and_header_params(
+                loaded_spec, path_item, operation
+            )
             valid_param_values = {
                 name: _sample_path_param_value(name, param_schemas.get(name, {}))
                 for name in placeholders
             }
-            valid_path = _substitute_path(template, valid_param_values)
+            valid_base_path = _join_server_prefix(
+                server_prefix, _substitute_path(template, valid_param_values)
+            )
+            baseline_query = {
+                q_name: _sample_scalar_param_value(q_name, q_schema)
+                for q_name, (q_req, q_schema) in sorted(query_params.items())
+                if q_req
+            }
+            valid_path = _attach_query_params(valid_base_path, baseline_query)
+
+            baseline_extra_headers = {
+                h_name: _sample_scalar_param_value(h_name, h_schema)
+                for h_name, (h_req, h_schema) in sorted(header_params.items())
+                if h_req
+            }
 
             # Resolve JSON requestBody schema if present.
             req_schema: dict[str, Any] | None = None
@@ -524,8 +668,12 @@ def generate_fuzz_cases(
 
             # Candidate tuple: (mutation, field_path, concrete_path, headers, json_body)
             candidates: list[tuple[str, str, str, dict[str, str], Any]] = []
-            base_headers = {"Accept": "application/json"}
-            json_headers = {"Accept": "application/json", "Content-Type": "application/json"}
+            base_headers = {"Accept": "application/json", **baseline_extra_headers}
+            json_headers = {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                **baseline_extra_headers,
+            }
 
             # 1. Request body mutations (for endpoints declaring JSON requestBody)
             if req_schema is not None:
@@ -619,15 +767,15 @@ def generate_fuzz_cases(
                     candidates.append(("wrong_root_type", "$", valid_path, json_headers, "invalid"))
 
             # 2. Path parameter boundary/negative mutations
+            baseline_body = (
+                _build_sample_value(loaded_spec, req_schema) if req_schema is not None else None
+            )
+            param_headers = json_headers if req_schema is not None else base_headers
             if placeholders:
-                baseline_body = (
-                    _build_sample_value(loaded_spec, req_schema) if req_schema is not None else None
-                )
-                param_headers = json_headers if req_schema is not None else base_headers
                 if not candidates:
                     # Include a valid sample substitution for path-only endpoints
                     candidates.append(
-                        ("baseline", "", valid_path, param_headers, baseline_body)
+                        ("baseline", "", valid_path, param_headers, copy.deepcopy(baseline_body))
                     )
                 for param_name in placeholders:
                     for mut_name, bad_val in (
@@ -638,7 +786,12 @@ def generate_fuzz_cases(
                     ):
                         mutated_params = dict(valid_param_values)
                         mutated_params[param_name] = bad_val
-                        mutated_path = _substitute_path(template, mutated_params)
+                        mutated_path = _attach_query_params(
+                            _join_server_prefix(
+                                server_prefix, _substitute_path(template, mutated_params)
+                            ),
+                            baseline_query,
+                        )
                         candidates.append(
                             (
                                 mut_name,
@@ -649,7 +802,126 @@ def generate_fuzz_cases(
                             )
                         )
 
-            # 3. Endpoints without requestBody or path parameters still get a baseline probe
+            # 3. Query parameter boundary/negative mutations
+            if query_params:
+                for q_name in sorted(query_params.keys()):
+                    q_req, q_schema = query_params[q_name]
+                    q_type = _primary_type(q_schema) if q_schema else "string"
+                    if q_req:
+                        omitted_q = {k: v for k, v in baseline_query.items() if k != q_name}
+                        candidates.append(
+                            (
+                                "query_param_missing",
+                                f"query.{q_name}",
+                                _attach_query_params(valid_base_path, omitted_q),
+                                param_headers,
+                                copy.deepcopy(baseline_body),
+                            )
+                        )
+                    q_mutations: list[tuple[str, str]] = [("query_param_empty", "")]
+                    if q_type in {"integer", "number"}:
+                        q_mutations.extend(
+                            [
+                                ("query_param_negative", "-1"),
+                                ("query_param_zero", "0"),
+                                ("query_param_wrong_type", "not-a-number"),
+                                ("query_param_extreme", "999999999999"),
+                            ]
+                        )
+                    elif q_type == "boolean":
+                        q_mutations.append(("query_param_wrong_type", "not-a-bool"))
+                    else:
+                        q_mutations.extend(
+                            [
+                                ("query_param_long", "A" * 2048),
+                                ("query_param_sqli_canary", _SQLI_CANARY),
+                                ("query_param_xss_canary", _XSS_CANARY),
+                            ]
+                        )
+                    q_enum = q_schema.get("enum")
+                    if isinstance(q_enum, list) and q_enum:
+                        invalid_q_enum = (
+                            "__invalid_enum_value__"
+                            if "__invalid_enum__" in q_enum
+                            else "__invalid_enum__"
+                        )
+                        q_mutations.append(("query_param_invalid_enum", invalid_q_enum))
+
+                    for mut_name, bad_val in q_mutations:
+                        mutated_q = dict(baseline_query)
+                        mutated_q[q_name] = bad_val
+                        candidates.append(
+                            (
+                                mut_name,
+                                f"query.{q_name}",
+                                _attach_query_params(valid_base_path, mutated_q),
+                                param_headers,
+                                copy.deepcopy(baseline_body),
+                            )
+                        )
+
+            # 4. Header parameter boundary/negative mutations
+            if header_params:
+                for h_name in sorted(header_params.keys()):
+                    h_req, h_schema = header_params[h_name]
+                    h_type = _primary_type(h_schema) if h_schema else "string"
+                    if h_req:
+                        omitted_h = {
+                            k: v for k, v in param_headers.items() if k.lower() != h_name.lower()
+                        }
+                        candidates.append(
+                            (
+                                "header_param_missing",
+                                f"header.{h_name}",
+                                valid_path,
+                                omitted_h,
+                                copy.deepcopy(baseline_body),
+                            )
+                        )
+                    h_mutations: list[tuple[str, str]] = [("header_param_empty", "")]
+                    if h_type in {"integer", "number"}:
+                        h_mutations.extend(
+                            [
+                                ("header_param_negative", "-1"),
+                                ("header_param_wrong_type", "not-a-number"),
+                                ("header_param_extreme", "999999999999"),
+                            ]
+                        )
+                    elif h_type == "boolean":
+                        h_mutations.append(("header_param_wrong_type", "not-a-bool"))
+                    else:
+                        h_mutations.extend(
+                            [
+                                ("header_param_long", "A" * 2048),
+                                ("header_param_sqli_canary", _SQLI_CANARY),
+                                ("header_param_xss_canary", _XSS_CANARY),
+                            ]
+                        )
+                    h_enum = h_schema.get("enum")
+                    if isinstance(h_enum, list) and h_enum:
+                        invalid_h_enum = (
+                            "__invalid_enum_value__"
+                            if "__invalid_enum__" in h_enum
+                            else "__invalid_enum__"
+                        )
+                        h_mutations.append(("header_param_invalid_enum", invalid_h_enum))
+
+                    for mut_name, bad_val in h_mutations:
+                        mutated_h = {
+                            k: v for k, v in param_headers.items() if k.lower() != h_name.lower()
+                        }
+                        mutated_h[h_name] = bad_val
+                        candidates.append(
+                            (
+                                mut_name,
+                                f"header.{h_name}",
+                                valid_path,
+                                mutated_h,
+                                copy.deepcopy(baseline_body),
+                            )
+                        )
+
+            # 5. Endpoints without requestBody or parameters still get a baseline probe
             if not candidates:
                 candidates.append(("baseline", "", valid_path, base_headers, None))
 
@@ -790,6 +1062,7 @@ def run_openapi_fuzz(
     findings: list[FuzzFinding] = []
     security_findings: list[SecurityFinding] = []
     server_errors = 0
+    request_errors = 0
     stack_trace_leaks = 0
     secret_leaks = 0
 
@@ -799,9 +1072,34 @@ def run_openapi_fuzz(
             seen_endpoints.add(endpoint_key)
             endpoints_tested.append(endpoint_key)
 
-        record = request_fn(case.method, case.path, dict(case.headers), case.json_body)
-        response_text = _response_body_to_text(record.response_body)
         safe_payload = _redact_and_truncate_payload(case.json_body)
+        try:
+            record = request_fn(case.method, case.path, dict(case.headers), case.json_body)
+        except Exception as exc:  # noqa: BLE001
+            request_errors += 1
+            safe_err = _make_safe_excerpt(f"{type(exc).__name__}: {exc}")
+            msg = (
+                f"Request error ({type(exc).__name__}) on {case.method} {case.path} "
+                f"(mutation={case.mutation}, field={case.field_path or '$'}): {safe_err}"
+            )
+            findings.append(
+                FuzzFinding(
+                    case_id=case.case_id,
+                    method=case.method,
+                    path=case.path,
+                    mutation=case.mutation,
+                    field_path=case.field_path,
+                    status=None,
+                    kind="request_error",
+                    severity=SecuritySeverity.HIGH,
+                    message=msg,
+                    redacted_payload=safe_payload,
+                    response_excerpt=safe_err,
+                )
+            )
+            continue
+
+        response_text = _response_body_to_text(record.response_body)
         safe_excerpt = _make_safe_excerpt(response_text)
 
         # 1. HTTP 5xx detection
@@ -872,8 +1170,8 @@ def run_openapi_fuzz(
                 )
             )
 
-        # 3. Secret leak detection (always redacted)
-        if fail_on_secret_leak and response_text:
+        # 3. Secret leak detection (always detected & redacted; fail_on_secret_leak only gates pass/fail)
+        if response_text:
             for secret_label in _detect_secrets(response_text):
                 secret_leaks += 1
                 msg = (
@@ -907,7 +1205,7 @@ def run_openapi_fuzz(
                 )
 
     failed = (
-        (fail_on_5xx and server_errors > 0)
+        (fail_on_5xx and (server_errors > 0 or request_errors > 0))
         or stack_trace_leaks > 0
         or (fail_on_secret_leak and secret_leaks > 0)
     )

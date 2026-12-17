@@ -338,8 +338,8 @@ def test_run_openapi_fuzz_fail_flags_behavior() -> None:
     )
     assert report.passed is True
     assert report.server_errors == 1
-    assert report.secret_leaks == 0
-    # Even when fail_on_secret_leak=False, excerpt still redacts secrets for safety
+    assert report.secret_leaks == 1
+    # Even when fail_on_secret_leak=False, secrets are still detected, recorded, and redacted
     assert fake_jwt not in report.model_dump_json()
 
 

@@ -457,7 +457,7 @@ class TestSARIFReport:
         sarif = render_sarif_report(evidences)
 
         assert sarif["version"] == "2.1.0"
-        assert "sarif-schema-2.1.0.json" in sarif["$schema"]
+        assert sarif["$schema"] == "https://json.schemastore.org/sarif-2.1.0.json"
         assert len(sarif["runs"]) == 1
         run = sarif["runs"][0]
         assert run["tool"]["driver"]["name"] == "Reinwright"

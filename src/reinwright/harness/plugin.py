@@ -233,6 +233,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=None,
         help="Target mobile device/emulator UDID or serial (env: REINWRIGHT_UDID).",
     )
+    group.addoption(
+        "--reinwright-no-dotenv",
+        action="store_true",
+        default=False,
+        help="Disable automatic loading of local .env file (env: REINWRIGHT_NO_DOTENV=1).",
+    )
 
     parser.addini(
         "reinwright_provider",
@@ -332,7 +338,16 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Initialize per-session evidence storage, markers, and xdist worker cleanup."""
+    """Initialize per-session evidence storage, `.env` auto-loading, markers, and xdist cleanup."""
+    from reinwright.harness.dotenv import auto_load_dotenv
+
+    no_dotenv = bool(config.getoption("--reinwright-no-dotenv"))
+    search_dirs: list[Path] = [Path.cwd()]
+    rootpath = getattr(config, "rootpath", None)
+    if rootpath is not None:
+        search_dirs.append(Path(rootpath))
+    auto_load_dotenv(search_dirs=search_dirs, disabled=no_dotenv)
+
     setattr(config, _EVIDENCES_KEY, [])
     setattr(config, _REPORT_PATHS_KEY, None)
     config.addinivalue_line(
@@ -1173,6 +1188,18 @@ def zero_trust_page(
             pw = None
 
     try:
+        reused_driver_page: Any = None
+        if harness._driver is not None:
+            reused_driver_page = getattr(harness._driver, "page", None) or getattr(
+                harness._driver, "_page", None
+            )
+
+        if reused_driver_page is not None:
+            page = reused_driver_page
+            yielded = True
+            yield page
+            return
+
         if _has_fixture(request, "page"):
             page = request.getfixturevalue("page")
         else:
@@ -1180,10 +1207,16 @@ def zero_trust_page(
 
             browser_name = _resolve_browser(request.config)
             headed = bool(request.config.getoption("--reinwright-headed"))
+            device = _resolve_device(request.config)
+            context_kwargs: dict[str, Any] = {}
+            if device:
+                from reinwright.core.driver import build_device_context_options
+
+                context_kwargs = build_device_context_options(device)
             pw = sync_playwright().start()
             launcher = getattr(pw, browser_name)
             browser = launcher.launch(headless=not headed)
-            context = browser.new_context()
+            context = browser.new_context(**context_kwargs)
             owned_page = context.new_page()
             page = owned_page
 
@@ -1361,7 +1394,14 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if worker_id:
         if not evidences:
             return
-        save_worker_shard(evidences, report_dir, worker_id, also_write_legacy_workers_dir=True)
+        screenshot_mode = _resolve_screenshot_mode(session.config)
+        save_worker_shard(
+            evidences,
+            report_dir,
+            worker_id,
+            also_write_legacy_workers_dir=False,
+            screenshot_mode=screenshot_mode,
+        )
         return
 
     has_worker_files = bool(discover_worker_shards(report_dir))

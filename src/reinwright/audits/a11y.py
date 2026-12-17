@@ -256,14 +256,32 @@ A11Y_AUDIT_JS: str = """() => {
     return false;
   };
 
+  const parseOpacity = (style) => {
+    if (!style || style.opacity === undefined || style.opacity === '') return 1;
+    const val = parseFloat(style.opacity);
+    if (!Number.isFinite(val)) return 1;
+    return Math.max(0, Math.min(1, val));
+  };
+
   const isVisible = (el, win, ariaHidden) => {
     if (!el || el.nodeType !== 1) return false;
     if (ariaHidden) return false;
     try {
       if (el.hasAttribute && el.hasAttribute('hidden')) return false;
-      const style = (win || window).getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      const view = win || window;
+      const style = view.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || parseOpacity(style) <= 0) {
         return false;
+      }
+      // Check ancestor opacity: 0 / display: none / hidden
+      let anc = el.parentElement;
+      while (anc && anc.nodeType === 1) {
+        if (anc.hasAttribute && anc.hasAttribute('hidden')) return false;
+        const ancStyle = view.getComputedStyle(anc);
+        if (ancStyle.display === 'none' || parseOpacity(ancStyle) <= 0) {
+          return false;
+        }
+        anc = anc.parentElement;
       }
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0 && el.tagName.toLowerCase() !== 'html') {
@@ -275,7 +293,69 @@ A11Y_AUDIT_JS: str = """() => {
     return true;
   };
 
-  const resolveAriaLabelledBy = (el, rootNode, doc) => {
+  const skipTextTags = new Set(['script', 'style', 'noscript', 'template']);
+  const formControlTags = new Set(['select', 'option', 'optgroup', 'textarea', 'input']);
+
+  const collectAccessibleText = (node, win, skipEl, skipFormControls) => {
+    if (!node) return '';
+    if (node.nodeType === 3) {
+      return node.nodeValue || '';
+    }
+    if (node.nodeType !== 1) return '';
+    if (skipEl && node === skipEl) return '';
+    const tag = node.tagName ? node.tagName.toLowerCase() : '';
+    if (skipTextTags.has(tag)) return '';
+    if (skipFormControls && formControlTags.has(tag)) return '';
+    if ((node.getAttribute && (node.getAttribute('aria-hidden') || '').trim().toLowerCase() === 'true')) {
+      return '';
+    }
+    if (hasHiddenCss(node, win)) return '';
+    if (tag === 'img') {
+      const alt = (node.getAttribute('alt') || '').trim();
+      return alt ? ' ' + alt + ' ' : '';
+    }
+    const parts = [];
+    const childAriaLabel = node.getAttribute ? (node.getAttribute('aria-label') || '').trim() : '';
+    if (childAriaLabel && node !== skipEl && !skipFormControls && node.childNodes && node.childNodes.length === 0) {
+      return ' ' + childAriaLabel + ' ';
+    }
+    if (node.childNodes) {
+      for (const child of node.childNodes) {
+        const piece = collectAccessibleText(child, win, skipEl, skipFormControls);
+        if (piece) parts.push(piece);
+      }
+    }
+    const joined = parts.join('').replace(/\\s+/g, ' ').trim();
+    if (joined) return ' ' + joined + ' ';
+    if (childAriaLabel) return ' ' + childAriaLabel + ' ';
+    return '';
+  };
+
+  const getAccessibleText = (el, win) => {
+    if (!el) return '';
+    const parts = [];
+    if (el.childNodes) {
+      for (const child of el.childNodes) {
+        const piece = collectAccessibleText(child, win, null, false);
+        if (piece) parts.push(piece);
+      }
+    }
+    return parts.join('').replace(/\\s+/g, ' ').trim();
+  };
+
+  const getLabelOwnText = (labelEl, controlEl, win) => {
+    if (!labelEl) return '';
+    const parts = [];
+    if (labelEl.childNodes) {
+      for (const child of labelEl.childNodes) {
+        const piece = collectAccessibleText(child, win, controlEl, true);
+        if (piece) parts.push(piece);
+      }
+    }
+    return parts.join('').replace(/\\s+/g, ' ').trim();
+  };
+
+  const resolveAriaLabelledBy = (el, rootNode, doc, win) => {
     const raw = el.getAttribute ? el.getAttribute('aria-labelledby') : '';
     if (!raw) return '';
     const texts = [];
@@ -295,32 +375,23 @@ A11Y_AUDIT_JS: str = """() => {
         } catch (e) {}
       }
       if (ref) {
-        const txt = (ref.innerText || ref.textContent || '').trim();
+        const txt = getAccessibleText(ref, win) || (ref.textContent || '').trim();
         if (txt) texts.push(txt);
       }
     }
     return texts.join(' ').trim();
   };
 
-  const getAccessibleName = (el, rootNode, doc) => {
+  const getAccessibleName = (el, rootNode, doc, win) => {
+    // W3C AccName precedence: aria-labelledby -> aria-label -> visible text/descendants -> title
+    const labelledBy = resolveAriaLabelledBy(el, rootNode, doc, win);
+    if (labelledBy) return labelledBy;
     const ariaLabel = (el.getAttribute('aria-label') || '').trim();
     if (ariaLabel) return ariaLabel;
-    const labelledBy = resolveAriaLabelledBy(el, rootNode, doc);
-    if (labelledBy) return labelledBy;
+    const text = getAccessibleText(el, win);
+    if (text) return text;
     const title = (el.getAttribute('title') || '').trim();
     if (title) return title;
-    const text = (el.innerText || el.textContent || '').trim();
-    if (text) return text;
-    const imgs = el.querySelectorAll ? el.querySelectorAll('img[alt]') : [];
-    for (const img of imgs) {
-      const alt = (img.getAttribute('alt') || '').trim();
-      if (alt) return alt;
-    }
-    const labelledChildren = el.querySelectorAll ? el.querySelectorAll('[aria-label]') : [];
-    for (const child of labelledChildren) {
-      const childLabel = (child.getAttribute('aria-label') || '').trim();
-      if (childLabel) return childLabel;
-    }
     return '';
   };
 
@@ -395,15 +466,41 @@ A11Y_AUDIT_JS: str = """() => {
     };
   };
 
-  const getEffectiveBg = (el, win) => {
-    const layers = [];
+  const over = (top, bottom) => {
+    const a = top.a + bottom.a * (1 - top.a);
+    if (a <= 0) return { r: 0, g: 0, b: 0, a: 0 };
+    return {
+      r: (top.r * top.a + bottom.r * bottom.a * (1 - top.a)) / a,
+      g: (top.g * top.a + bottom.g * bottom.a * (1 - top.a)) / a,
+      b: (top.b * top.a + bottom.b * bottom.a * (1 - top.a)) / a,
+      a
+    };
+  };
+
+  const hasNonSolidBackgroundImage = (style) => {
+    if (!style) return false;
+    const bgImg = String(style.backgroundImage || '').trim().toLowerCase();
+    return Boolean(bgImg && bgImg !== 'none');
+  };
+
+  const resolveEffectiveColors = (el, rawFg, win) => {
+    const view = win || window;
+    const chain = [];
     let cur = el;
     while (cur && cur.nodeType === 1) {
       try {
-        const bg = parseRgba((win || window).getComputedStyle(cur).backgroundColor);
-        if (bg && bg.a > 0) {
-          layers.unshift(bg);
-          if (bg.a >= 0.999) break;
+        const st = view.getComputedStyle(cur);
+        const op = parseOpacity(st);
+        if (op <= 0) {
+          return { skip: true };
+        }
+        if (hasNonSolidBackgroundImage(st)) {
+          return { skip: true };
+        }
+        const bg = parseRgba(st.backgroundColor) || { r: 0, g: 0, b: 0, a: 0 };
+        chain.push({ bg, opacity: op });
+        if (bg.a >= 0.999 && op >= 0.999) {
+          break;
         }
       } catch (e) {}
       if (cur.parentElement) {
@@ -413,11 +510,22 @@ A11Y_AUDIT_JS: str = """() => {
         cur = rn && rn.host ? rn.host : null;
       }
     }
-    let result = { r: 255, g: 255, b: 255, a: 1 };
-    for (const layer of layers) {
-      result = blend(layer, result);
+
+    let bgLayer = { r: 0, g: 0, b: 0, a: 0 };
+    let fgLayer = { r: rawFg.r, g: rawFg.g, b: rawFg.b, a: rawFg.a };
+    for (const layer of chain) {
+      bgLayer = over(bgLayer, layer.bg);
+      fgLayer = over(fgLayer, layer.bg);
+      bgLayer = { r: bgLayer.r, g: bgLayer.g, b: bgLayer.b, a: bgLayer.a * layer.opacity };
+      fgLayer = { r: fgLayer.r, g: fgLayer.g, b: fgLayer.b, a: fgLayer.a * layer.opacity };
     }
-    return result;
+
+    const white = { r: 255, g: 255, b: 255, a: 1 };
+    return {
+      skip: false,
+      fg: blend(fgLayer, white),
+      bg: blend(bgLayer, white)
+    };
   };
 
   const luminance = (c) => {
@@ -629,7 +737,7 @@ A11Y_AUDIT_JS: str = """() => {
           if (!decorative) {
             const frameTitle = (el.getAttribute('title') || '').trim();
             const frameAriaLabel = (el.getAttribute('aria-label') || '').trim();
-            const frameLabelledBy = resolveAriaLabelledBy(el, rootNode, doc);
+            const frameLabelledBy = resolveAriaLabelledBy(el, rootNode, doc, win);
             if (!frameTitle && !frameAriaLabel && !frameLabelledBy) {
               pushFinding(
                 'frame-title',
@@ -655,12 +763,14 @@ A11Y_AUDIT_JS: str = """() => {
           }
         }
 
-        // img-alt (WCAG 1.1.1 / 2.1-A)
-        if (tag === 'img' && !effectiveAriaHidden) {
+        const visible = isVisible(el, win, effectiveAriaHidden);
+
+        // img-alt (WCAG 1.1.1 / 2.1-A) — only check visible images
+        if (visible && tag === 'img' && !effectiveAriaHidden) {
           if (primaryRole !== 'presentation' && primaryRole !== 'none') {
             const hasAlt = el.hasAttribute('alt');
             const hasAria = Boolean(
-              (el.getAttribute('aria-label') || '').trim() || resolveAriaLabelledBy(el, rootNode, doc)
+              (el.getAttribute('aria-label') || '').trim() || resolveAriaLabelledBy(el, rootNode, doc, win)
             );
             if (!hasAlt && !hasAria) {
               pushFinding(
@@ -674,9 +784,9 @@ A11Y_AUDIT_JS: str = """() => {
               );
             }
           }
-        } else if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'image' && !effectiveAriaHidden) {
+        } else if (visible && tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'image' && !effectiveAriaHidden) {
           const alt = (el.getAttribute('alt') || '').trim();
-          const label = getAccessibleName(el, rootNode, doc);
+          const label = getAccessibleName(el, rootNode, doc, win);
           if (!alt && !label) {
             pushFinding(
               'img-alt',
@@ -690,15 +800,13 @@ A11Y_AUDIT_JS: str = """() => {
           }
         }
 
-        const visible = isVisible(el, win, effectiveAriaHidden);
-
         // form-label (WCAG 1.3.1 & 3.3.2 / 2.1-A)
         if (visible && (tag === 'select' || tag === 'textarea' || tag === 'input')) {
           const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
           const nonLabeledTypes = new Set(['hidden', 'submit', 'button', 'reset', 'image']);
           if (tag !== 'input' || !nonLabeledTypes.has(inputType)) {
             const ariaLabel = (el.getAttribute('aria-label') || '').trim();
-            const labelledBy = resolveAriaLabelledBy(el, rootNode, doc);
+            const labelledBy = resolveAriaLabelledBy(el, rootNode, doc, win);
             const title = (el.getAttribute('title') || '').trim();
             let hasForLabel = false;
             if (el.id) {
@@ -707,14 +815,14 @@ A11Y_AUDIT_JS: str = """() => {
                 const lbl =
                   (rootNode && rootNode.querySelector && rootNode.querySelector(selector)) ||
                   (doc && doc.querySelector && doc.querySelector(selector));
-                if (lbl && (lbl.innerText || lbl.textContent || '').trim()) {
+                if (lbl && getLabelOwnText(lbl, el, win)) {
                   hasForLabel = true;
                 }
               } catch (e) {}
             }
             let hasParentLabel = false;
             const parentLabel = el.closest ? el.closest('label') : null;
-            if (parentLabel && (parentLabel.innerText || parentLabel.textContent || '').trim()) {
+            if (parentLabel && getLabelOwnText(parentLabel, el, win)) {
               hasParentLabel = true;
             }
             if (!ariaLabel && !labelledBy && !title && !hasForLabel && !hasParentLabel) {
@@ -747,10 +855,10 @@ A11Y_AUDIT_JS: str = """() => {
                 name = inputType;
               }
               if (!name) {
-                name = getAccessibleName(el, rootNode, doc);
+                name = getAccessibleName(el, rootNode, doc, win);
               }
             } else {
-              name = getAccessibleName(el, rootNode, doc);
+              name = getAccessibleName(el, rootNode, doc, win);
             }
             if (!name) {
               pushFinding(
@@ -768,7 +876,7 @@ A11Y_AUDIT_JS: str = """() => {
 
         // link-name (WCAG 2.4.4 / 2.1-A)
         if (visible && ((tag === 'a' && el.hasAttribute('href')) || primaryRole === 'link')) {
-          if (!getAccessibleName(el, rootNode, doc)) {
+          if (!getAccessibleName(el, rootNode, doc, win)) {
             pushFinding(
               'link-name',
               '2.1-A',
@@ -820,26 +928,27 @@ A11Y_AUDIT_JS: str = """() => {
               const style = win.getComputedStyle(el);
               const rawFg = parseRgba(style.color);
               if (rawFg && rawFg.a > 0) {
-                const bg = getEffectiveBg(el, win);
-                const fg = rawFg.a < 1 ? blend(rawFg, bg) : rawFg;
-                const l1 = luminance(fg);
-                const l2 = luminance(bg);
-                const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-                const fontSize = parseFloat(style.fontSize || '16') || 16;
-                const fontWeightRaw = String(style.fontWeight || '400').toLowerCase();
-                const fontWeight = fontWeightRaw === 'bold' ? 700 : (parseInt(fontWeightRaw, 10) || 400);
-                const isLarge = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
-                const threshold = isLarge ? 3.0 : 4.5;
-                if (ratio < threshold) {
-                  pushFinding(
-                    'color-contrast',
-                    '2.1-AA',
-                    'serious',
-                    el,
-                    rootNode,
-                    prefix,
-                    `Insufficient color contrast ${ratio.toFixed(2)}:1 (minimum ${threshold.toFixed(1)}:1 required).`
-                  );
+                const resolved = resolveEffectiveColors(el, rawFg, win);
+                if (!resolved.skip) {
+                  const l1 = luminance(resolved.fg);
+                  const l2 = luminance(resolved.bg);
+                  const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+                  const fontSize = parseFloat(style.fontSize || '16') || 16;
+                  const fontWeightRaw = String(style.fontWeight || '400').toLowerCase();
+                  const fontWeight = fontWeightRaw === 'bold' ? 700 : (parseInt(fontWeightRaw, 10) || 400);
+                  const isLarge = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
+                  const threshold = isLarge ? 3.0 : 4.5;
+                  if (ratio < threshold) {
+                    pushFinding(
+                      'color-contrast',
+                      '2.1-AA',
+                      'serious',
+                      el,
+                      rootNode,
+                      prefix,
+                      `Insufficient color contrast ${ratio.toFixed(2)}:1 (minimum ${threshold.toFixed(1)}:1 required).`
+                    );
+                  }
                 }
               }
             } catch (e) {}
@@ -1235,10 +1344,16 @@ def _evaluate_single_snapshot(
                                 snippet,
                             )
 
-            # img-alt (WCAG 1.1.1 A)
-            if tag == "img" and not effective_aria_hidden and primary_role not in (
-                "presentation",
-                "none",
+            # img-alt (WCAG 1.1.1 A) — skip hidden images
+            if (
+                visible
+                and tag == "img"
+                and not effective_aria_hidden
+                and primary_role
+                not in (
+                    "presentation",
+                    "none",
+                )
             ):
                 has_alt = "alt" in attrs
                 has_aria = bool(
@@ -1254,7 +1369,7 @@ def _evaluate_single_snapshot(
                         snippet,
                     )
 
-            # button-name (WCAG 4.1.2 A)
+            # button-name (WCAG 4.1.2 A) — text content takes precedence over title
             if visible and not effective_aria_hidden:
                 input_type = attrs.get("type", "").strip().lower() if tag == "input" else ""
                 is_button = (
@@ -1265,11 +1380,11 @@ def _evaluate_single_snapshot(
                 if is_button:
                     acc_name = str(
                         el.get("accessible_name")
-                        or attrs.get("aria-label")
                         or el.get("aria_labelledby_text")
-                        or attrs.get("title")
+                        or attrs.get("aria-label")
                         or el.get("text")
                         or (attrs.get("value") if tag == "input" else "")
+                        or attrs.get("title")
                         or ""
                     ).strip()
                     if not acc_name and tag == "input" and input_type in ("submit", "reset") and "value" not in attrs:
@@ -1283,7 +1398,7 @@ def _evaluate_single_snapshot(
                             snippet,
                         )
 
-            # link-name (WCAG 2.4.4 A)
+            # link-name (WCAG 2.4.4 A) — text content takes precedence over title
             if (
                 visible
                 and not effective_aria_hidden
@@ -1291,10 +1406,10 @@ def _evaluate_single_snapshot(
             ):
                 acc_name = str(
                     el.get("accessible_name")
-                    or attrs.get("aria-label")
                     or el.get("aria_labelledby_text")
-                    or attrs.get("title")
+                    or attrs.get("aria-label")
                     or el.get("text")
+                    or attrs.get("title")
                     or ""
                 ).strip()
                 if not acc_name:

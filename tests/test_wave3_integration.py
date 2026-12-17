@@ -157,10 +157,14 @@ def test_cli_trends_formats_and_ci_gates(
     history_dir = tmp_path / "history"
     history_dir.mkdir()
 
+    from datetime import UTC, datetime, timedelta
+
+    t0 = datetime(2026, 12, 17, 10, 0, 0, tzinfo=UTC)
     run1 = [
         TestEvidence(
             test_name="tests/test_checkout.py::test_buy",
             status=TestStatus.PASSED,
+            started_at=t0,
             duration_ms=1000.0,
             token_usage=TokenUsage(prompt_tokens=100, completion_tokens=50, total_tokens=150, cost_usd=0.01),
         )
@@ -169,12 +173,23 @@ def test_cli_trends_formats_and_ci_gates(
         TestEvidence(
             test_name="tests/test_checkout.py::test_buy",
             status=TestStatus.FAILED,
+            started_at=t0 + timedelta(hours=1),
             duration_ms=1400.0,
+            token_usage=TokenUsage(prompt_tokens=150, completion_tokens=75, total_tokens=225, cost_usd=0.02),
+        )
+    ]
+    run3 = [
+        TestEvidence(
+            test_name="tests/test_checkout.py::test_buy",
+            status=TestStatus.PASSED,
+            started_at=t0 + timedelta(hours=2),
+            duration_ms=1300.0,
             token_usage=TokenUsage(prompt_tokens=200, completion_tokens=100, total_tokens=300, cost_usd=0.03),
         )
     ]
     save_evidence(run1, history_dir / "run_01.json")
     save_evidence(run2, history_dir / "run_02.json")
+    save_evidence(run3, history_dir / "run_03.json")
 
     # Markdown output, no gate -> exit 0
     rc = cli_main(["trends", "--history", str(history_dir), "--format", "markdown"])
@@ -187,7 +202,7 @@ def test_cli_trends_formats_and_ci_gates(
     rc_json = cli_main(["trends", "--history", str(history_dir), "--format", "json"])
     assert rc_json == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["run_count"] == 2
+    assert payload["run_count"] == 3
     assert payload["flaky_tests"] == ["tests/test_checkout.py::test_buy"]
 
     # HTML output to file

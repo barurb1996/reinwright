@@ -13,7 +13,7 @@ import contextlib
 import inspect
 import io
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,8 +26,7 @@ from reinwright.contracts.fuzzer import run_openapi_fuzz
 from reinwright.contracts.openapi import OpenAPIValidator
 from reinwright.contracts.realtime import RealtimeContractMatcher, RealtimeContractRule
 from reinwright.contracts.snapshot import compare_traffic_against_snapshot
-from reinwright.core.chaos import ChaosProfile, NetworkChaosController
-from reinwright.core.chaos import simulate_network as _simulate_network
+from reinwright.core.chaos import ChaosConfig, ChaosProfile, NetworkChaosController
 from reinwright.core.visual import compare_screenshots, default_mobile_mask_regions
 from reinwright.exceptions import (
     AccessibilityViolationError,
@@ -140,6 +139,39 @@ def _aggregate_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
     )
 
 
+class _HarnessChaosController(NetworkChaosController):
+    """NetworkChaosController bound to an AssertionHarness negative-probe scope."""
+
+    def __init__(
+        self,
+        target: Any,
+        config: ChaosConfig,
+        *,
+        harness: AssertionHarness,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> None:
+        super().__init__(target, config, sleep_fn=sleep_fn)
+        self._harness = harness
+        self._probe_active = False
+
+    def activate(self) -> NetworkChaosController:
+        result = super().activate()
+        if self.active and not self._probe_active:
+            self._harness._negative_probe_depth += 1
+            self._probe_active = True
+        return result
+
+    def deactivate(self) -> None:
+        try:
+            super().deactivate()
+        finally:
+            if self._probe_active:
+                self._harness._negative_probe_depth = max(
+                    0, self._harness._negative_probe_depth - 1
+                )
+                self._probe_active = False
+
+
 class AssertionHarness:
     """Deterministic human oracle and runtime observer for Reinwright tests.
 
@@ -166,8 +198,9 @@ class AssertionHarness:
         self._invariants_customized = invariants is not None
         self._update_visual_baselines = update_visual_baselines
         self._update_contract_baselines = update_contract_baselines
-        self._ignore_http_urls: list[str] = []
-        self._ignore_console_patterns: list[str] = []
+        self._ignore_http_urls: list[str] = list(self._invariants.ignore_http_urls)
+        self._ignore_console_patterns: list[str] = list(self._invariants.ignore_console_patterns)
+        self._negative_probe_depth: int = 0
 
         self._network_expectations: list[NetworkExpectation] = []
         self._network_rules: list[RegisteredNetworkRule] = []
@@ -297,6 +330,7 @@ class AssertionHarness:
         secure_cookies: bool | None = None,
         ignore_http_urls: Sequence[str] | None = None,
         ignore_console_patterns: Sequence[str] | None = None,
+        merge_ignores: bool = True,
         ignore_aborted_requests: bool | None = None,
         ignore_failure_patterns: Sequence[str] | None = None,
         no_app_crashes: bool | None = None,
@@ -367,15 +401,27 @@ class AssertionHarness:
         if no_anr is not None:
             updates["no_anr"] = no_anr
 
-        if updates:
-            self._invariants = self._invariants.model_copy(update=updates)
-            self._invariants_customized = True
-
         if ignore_http_urls is not None:
-            self._ignore_http_urls = list(ignore_http_urls)
+            if merge_ignores:
+                self._ignore_http_urls = list(
+                    dict.fromkeys([*self._ignore_http_urls, *ignore_http_urls])
+                )
+            else:
+                self._ignore_http_urls = list(ignore_http_urls)
+            updates["ignore_http_urls"] = list(self._ignore_http_urls)
             self._invariants_customized = True
         if ignore_console_patterns is not None:
-            self._ignore_console_patterns = list(ignore_console_patterns)
+            if merge_ignores:
+                self._ignore_console_patterns = list(
+                    dict.fromkeys([*self._ignore_console_patterns, *ignore_console_patterns])
+                )
+            else:
+                self._ignore_console_patterns = list(ignore_console_patterns)
+            updates["ignore_console_patterns"] = list(self._ignore_console_patterns)
+            self._invariants_customized = True
+
+        if updates:
+            self._invariants = self._invariants.model_copy(update=updates)
             self._invariants_customized = True
 
         return self
@@ -926,7 +972,8 @@ class AssertionHarness:
         name: str | None = None,
     ) -> AuthMatrixReport:
         """Run an OWASP API #1 BOLA/IDOR authorization matrix probe and record SARIF findings."""
-        report = run_auth_matrix(client, roles=roles, cases=cases)
+        with self._negative_probe_scope():
+            report = run_auth_matrix(client, roles=roles, cases=cases)
         self._auth_matrix_reports.append(report)
 
         label = name or f"auth_matrix ({len(cases)} case(s), {len(roles)} role(s))"
@@ -1043,17 +1090,19 @@ class AssertionHarness:
                     failed=True,
                     failure_text=f"{type(exc).__name__}: {exc}",
                     source="api",
+                    is_negative_probe=True,
                 )
 
-        report = run_openapi_fuzz(
-            _request_fn,
-            spec,
-            seed=seed,
-            max_cases_per_endpoint=max_cases_per_endpoint,
-            include_methods=include_methods,
-            fail_on_5xx=fail_on_5xx,
-            fail_on_secret_leak=fail_on_secret_leak,
-        )
+        with self._negative_probe_scope():
+            report = run_openapi_fuzz(
+                _request_fn,
+                spec,
+                seed=seed,
+                max_cases_per_endpoint=max_cases_per_endpoint,
+                include_methods=include_methods,
+                fail_on_5xx=fail_on_5xx,
+                fail_on_secret_leak=fail_on_secret_leak,
+            )
         self._fuzz_reports.append(report)
 
         label = name or f"openapi_fuzz (seed={seed}, {report.total_cases} case(s))"
@@ -1211,8 +1260,7 @@ class AssertionHarness:
     ) -> NetworkChaosController:
         """Return a deterministic network chaos context manager bound to the active browser."""
         driver = self._require_driver()
-        return _simulate_network(
-            driver,
+        config = ChaosConfig(
             profile=profile,
             url_pattern=url_pattern,
             seed=seed,
@@ -1223,6 +1271,11 @@ class AssertionHarness:
             latency_ms=latency_ms,
             download_kbps=download_kbps,
             upload_kbps=upload_kbps,
+        )
+        return _HarnessChaosController(
+            driver,
+            config,
+            harness=self,
             sleep_fn=sleep_fn,
         )
 
@@ -1575,8 +1628,19 @@ class AssertionHarness:
     # Runtime observer callbacks & HarnessHook implementation
     # ------------------------------------------------------------------
 
+    @contextlib.contextmanager
+    def _negative_probe_scope(self) -> Iterator[None]:
+        """Mark all network records captured within this scope as ``is_negative_probe=True``."""
+        self._negative_probe_depth += 1
+        try:
+            yield
+        finally:
+            self._negative_probe_depth = max(0, self._negative_probe_depth - 1)
+
     def record_network(self, record: NetworkRecord) -> None:
         """Record a captured HTTP request/response observed from browser or API client."""
+        if self._negative_probe_depth > 0 and not record.is_negative_probe:
+            record = record.model_copy(update={"is_negative_probe": True})
         self._network_records.append(record)
 
     def record_ws_message(self, message: WebSocketMessageRecord) -> None:
@@ -1687,6 +1751,7 @@ class AssertionHarness:
         if (
             self._invariants.no_a11y_violations
             and not self._a11y_reports
+            and not self._mobile_a11y_reports
             and self._driver is not None
         ):
             with contextlib.suppress(Exception):

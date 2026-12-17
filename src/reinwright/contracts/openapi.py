@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
-from collections.abc import Sequence
+import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from reinwright.exceptions import ContractSchemaError
 from reinwright.types import ContractViolation, NetworkRecord
@@ -17,6 +20,16 @@ from reinwright.types import ContractViolation, NetworkRecord
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "trace"})
 _MAX_VALIDATION_DEPTH = 128
 _EXTERNAL_SCHEME_PREFIXES = ("http:", "https:", "file:", "ftp:", "urn:", "data:")
+
+_EMAIL_FORMAT_RE = re.compile(r"^[^@\s]+@[^@\s@]+\.[^@\s@]+$")
+_UUID_FORMAT_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_DATETIME_FORMAT_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
+)
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_HIERARCHICAL_NET_SCHEMES = frozenset({"http", "https", "ftp", "ws", "wss"})
 
 
 @dataclass(frozen=True)
@@ -213,6 +226,135 @@ def _matches_json_type(value: Any, expected_type: str) -> bool:
     if expected_type == "object":
         return isinstance(value, dict)
     return True
+
+
+def _validate_string_format(value: str, fmt: str) -> bool:
+    """Validate common JSON Schema string formats (`email`, `uuid`, `date-time`, `uri`, `ipv4`)."""
+    norm = fmt.strip().lower()
+    if norm == "email":
+        if len(value) > 254 or _EMAIL_FORMAT_RE.match(value) is None:
+            return False
+        local, domain = value.rsplit("@", 1)
+        if not (1 <= len(local) <= 64):
+            return False
+        return not (domain.startswith(".") or domain.endswith(".") or ".." in domain)
+    if norm == "uuid":
+        if _UUID_FORMAT_RE.match(value) is None:
+            return False
+        try:
+            uuid.UUID(value)
+        except ValueError:
+            return False
+        return True
+    if norm == "date-time":
+        if _DATETIME_FORMAT_RE.match(value) is None:
+            return False
+        normalized = value.replace("z", "+00:00").replace("Z", "+00:00")
+        try:
+            datetime.fromisoformat(normalized)
+        except ValueError:
+            return False
+        return True
+    if norm == "uri":
+        if not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+            return False
+        if _URI_SCHEME_RE.match(value) is None:
+            return False
+        parsed = urlsplit(value)
+        scheme = parsed.scheme.lower()
+        if not scheme:
+            return False
+        if scheme in _HIERARCHICAL_NET_SCHEMES:
+            return bool(parsed.netloc and parsed.hostname)
+        return bool(parsed.netloc or parsed.path)
+    if norm == "ipv4":
+        try:
+            ipaddress.IPv4Address(value)
+        except ValueError:
+            return False
+        return True
+    return True
+
+
+def _get_header_ci(headers: Mapping[str, str] | None, target: str) -> str | None:
+    """Case-insensitive header lookup."""
+    if not headers:
+        return None
+    lower_target = target.lower()
+    for name, val in headers.items():
+        if name.lower() == lower_target:
+            return val
+    return None
+
+
+def _match_content_media_type(
+    content: Any,
+    content_type_header: str,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Match an observed HTTP ``Content-Type`` header against an OpenAPI ``content`` map.
+
+    Returns ``(matched, normalized_media_type, matched_schema_or_none)``.
+    """
+    media_type = content_type_header.split(";", 1)[0].strip().lower()
+    if not media_type or not isinstance(content, dict) or not content:
+        return True, media_type, _pick_json_content_schema(content)
+
+    normalized_map: dict[str, Any] = {
+        str(k).split(";", 1)[0].strip().lower(): v for k, v in content.items()
+    }
+
+    matched_obj: Any = None
+    matched = False
+    if media_type in normalized_map:
+        matched = True
+        matched_obj = normalized_map[media_type]
+    else:
+        main_type, sep, _ = media_type.partition("/")
+        wildcard = f"{main_type}/*" if sep else ""
+        if wildcard and wildcard in normalized_map:
+            matched = True
+            matched_obj = normalized_map[wildcard]
+        elif "*/*" in normalized_map:
+            matched = True
+            matched_obj = normalized_map["*/*"]
+
+    if not matched:
+        return False, media_type, None
+    if isinstance(matched_obj, dict):
+        schema = matched_obj.get("schema")
+        if isinstance(schema, dict):
+            return True, media_type, schema
+    return True, media_type, None
+
+
+def _coerce_param_value(raw_val: str, resolved_schema: dict[str, Any]) -> Any:
+    """Coerce a URL/header string parameter value according to its OpenAPI schema type."""
+    raw_type = resolved_schema.get("type")
+    if isinstance(raw_type, list):
+        candidates = [t for t in raw_type if isinstance(t, str) and t != "null"]
+        expected_type = candidates[0] if candidates else ""
+    elif isinstance(raw_type, str):
+        expected_type = raw_type
+    else:
+        expected_type = ""
+
+    if expected_type == "integer":
+        try:
+            return int(raw_val)
+        except ValueError:
+            return raw_val
+    if expected_type == "number":
+        try:
+            return float(raw_val)
+        except ValueError:
+            return raw_val
+    if expected_type == "boolean":
+        low = raw_val.lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return raw_val
 
 
 def _pick_json_content_schema(content: Any) -> dict[str, Any] | None:
@@ -555,6 +697,8 @@ class OpenAPIValidator:
             status=record.status,
             request_body=record.request_body,
             response_body=record.response_body,
+            request_headers=record.request_headers,
+            response_headers=record.response_headers,
         )
 
     def validate_interaction(
@@ -565,6 +709,8 @@ class OpenAPIValidator:
         status: int | None,
         request_body: Any = None,
         response_body: Any = None,
+        request_headers: Mapping[str, str] | None = None,
+        response_headers: Mapping[str, str] | None = None,
     ) -> list[ContractViolation]:
         """Validate a single HTTP interaction against the OpenAPI specification."""
         norm_method = method.upper()
@@ -634,14 +780,16 @@ class OpenAPIValidator:
 
         violations: list[ContractViolation] = []
 
-        # Validate path parameters when explicitly declared in OpenAPI parameters.
+        # Validate path, query, and header parameters declared in OpenAPI parameters.
         violations.extend(
-            self._validate_path_params(
+            self._validate_parameters(
                 template=template,
                 method=norm_method,
+                url_or_path=url_or_path,
                 path_item=path_item,
                 operation=operation,
                 path_params=path_params,
+                request_headers=request_headers,
                 path_doc=path_item_res.doc,
                 path_doc_dir=path_item_res.doc_dir,
                 op_doc=op_res.doc,
@@ -668,7 +816,10 @@ class OpenAPIValidator:
             elif isinstance(req_res.node, dict):
                 req_body_spec = req_res.node
                 is_required = bool(req_body_spec.get("required", False))
-                req_schema = _pick_json_content_schema(req_body_spec.get("content"))
+                req_content = req_body_spec.get("content")
+                req_ct_header = _get_header_ci(request_headers, "content-type")
+                req_schema: dict[str, Any] | None = None
+
                 if request_body is None:
                     if is_required:
                         violations.append(
@@ -682,20 +833,46 @@ class OpenAPIValidator:
                                 actual=None,
                             )
                         )
-                elif req_schema is not None:
-                    violations.extend(
-                        self._validate_schema(
-                            value=request_body,
-                            schema=req_schema,
-                            endpoint=template,
-                            method=norm_method,
-                            json_path="requestBody",
-                            seen_refs=frozenset(),
-                            doc=req_res.doc,
-                            doc_dir=req_res.doc_dir,
-                            depth=0,
+                else:
+                    if req_ct_header and isinstance(req_content, dict) and req_content:
+                        ct_ok, norm_ct, matched_schema = _match_content_media_type(
+                            req_content, req_ct_header
                         )
-                    )
+                        if not ct_ok:
+                            violations.append(
+                                ContractViolation(
+                                    kind="openapi_content_type_mismatch",
+                                    endpoint=template,
+                                    method=norm_method,
+                                    path="requestHeaders.content-type",
+                                    message=(
+                                        f"Request Content-Type {norm_ct!r} does not match "
+                                        f"OpenAPI spec media types {sorted(req_content.keys())} "
+                                        f"for {norm_method} {template}."
+                                    ),
+                                    expected=sorted(req_content.keys()),
+                                    actual=norm_ct,
+                                )
+                            )
+                        else:
+                            req_schema = matched_schema
+                    else:
+                        req_schema = _pick_json_content_schema(req_content)
+
+                    if req_schema is not None:
+                        violations.extend(
+                            self._validate_schema(
+                                value=request_body,
+                                schema=req_schema,
+                                endpoint=template,
+                                method=norm_method,
+                                json_path="requestBody",
+                                seen_refs=frozenset(),
+                                doc=req_res.doc,
+                                doc_dir=req_res.doc_dir,
+                                depth=0,
+                            )
+                        )
 
         # Validate response status & body when status is known.
         if status is not None:
@@ -734,7 +911,35 @@ class OpenAPIValidator:
                             )
                         )
                     elif isinstance(resp_res.node, dict):
-                        resp_schema = _pick_json_content_schema(resp_res.node.get("content"))
+                        resp_content = resp_res.node.get("content")
+                        resp_ct_header = _get_header_ci(response_headers, "content-type")
+                        resp_schema: dict[str, Any] | None = None
+
+                        if resp_ct_header and isinstance(resp_content, dict) and resp_content:
+                            ct_ok, norm_ct, matched_schema = _match_content_media_type(
+                                resp_content, resp_ct_header
+                            )
+                            if not ct_ok:
+                                violations.append(
+                                    ContractViolation(
+                                        kind="openapi_content_type_mismatch",
+                                        endpoint=template,
+                                        method=norm_method,
+                                        path="responseHeaders.content-type",
+                                        message=(
+                                            f"Response Content-Type {norm_ct!r} does not match "
+                                            f"OpenAPI spec media types {sorted(resp_content.keys())} "
+                                            f"for {norm_method} {template}."
+                                        ),
+                                        expected=sorted(resp_content.keys()),
+                                        actual=norm_ct,
+                                    )
+                                )
+                            else:
+                                resp_schema = matched_schema
+                        else:
+                            resp_schema = _pick_json_content_schema(resp_content)
+
                         if resp_schema is not None:
                             violations.extend(
                                 self._validate_schema(
@@ -752,21 +957,23 @@ class OpenAPIValidator:
 
         return violations
 
-    def _validate_path_params(
+    def _validate_parameters(
         self,
         *,
         template: str,
         method: str,
+        url_or_path: str,
         path_item: dict[str, Any],
         operation: dict[str, Any],
         path_params: dict[str, str],
+        request_headers: Mapping[str, str] | None = None,
         path_doc: Any = None,
         path_doc_dir: Path | None = None,
         op_doc: Any = None,
         op_doc_dir: Path | None = None,
     ) -> list[ContractViolation]:
         violations: list[ContractViolation] = []
-        combined_params: dict[str, tuple[dict[str, Any], Any, Path | None]] = {}
+        combined_params: dict[tuple[str, str], tuple[dict[str, Any], Any, Path | None]] = {}
         for source_list, src_doc, src_dir in (
             (path_item.get("parameters"), path_doc, path_doc_dir),
             (operation.get("parameters"), op_doc, op_doc_dir),
@@ -788,62 +995,196 @@ class OpenAPIValidator:
                 param = param_res.node
                 if (
                     isinstance(param, dict)
-                    and param.get("in") == "path"
+                    and param.get("in") in {"path", "query", "header"}
                     and isinstance(param.get("name"), str)
                 ):
-                    combined_params[param["name"]] = (param, param_res.doc, param_res.doc_dir)
+                    loc = str(param["in"])
+                    raw_name = param["name"]
+                    dedup_name = raw_name.lower() if loc == "header" else raw_name
+                    combined_params[(loc, dedup_name)] = (param, param_res.doc, param_res.doc_dir)
 
-        for name, (param_spec, param_doc, param_dir) in combined_params.items():
-            if name not in path_params:
-                continue
-            raw_val = path_params[name]
+        parsed_query = parse_qs(urlsplit(url_or_path).query, keep_blank_values=True)
+        lowered_headers = {k.lower(): v for k, v in (request_headers or {}).items()}
+
+        for (loc, _), (param_spec, param_doc, param_dir) in combined_params.items():
+            name = str(param_spec["name"])
+            is_required = param_spec.get("required") is True
+            json_path = f"{loc}.{name}"
             schema = param_spec.get("schema")
-            if not isinstance(schema, dict):
-                continue
-            schema_res = self._resolve_ref(schema, doc=param_doc, doc_dir=param_dir)
-            if schema_res.error is not None:
-                violations.append(
-                    self._unresolved_ref_violation(
+
+            if loc == "path":
+                if name not in path_params:
+                    continue
+                raw_val = path_params[name]
+                if not isinstance(schema, dict):
+                    continue
+                schema_res = self._resolve_ref(schema, doc=param_doc, doc_dir=param_dir)
+                if schema_res.error is not None:
+                    violations.append(
+                        self._unresolved_ref_violation(
+                            endpoint=template,
+                            method=method,
+                            json_path=json_path,
+                            res=schema_res,
+                        )
+                    )
+                    continue
+                resolved_schema = schema_res.node
+                if schema_res.cycle_detected or not isinstance(resolved_schema, dict):
+                    continue
+                coerced = _coerce_param_value(raw_val, resolved_schema)
+                violations.extend(
+                    self._validate_schema(
+                        value=coerced,
+                        schema=resolved_schema,
                         endpoint=template,
                         method=method,
-                        json_path=f"path.{name}",
-                        res=schema_res,
+                        json_path=json_path,
+                        seen_refs=schema_res.seen_refs,
+                        doc=schema_res.doc,
+                        doc_dir=schema_res.doc_dir,
+                        depth=0,
                     )
                 )
-                continue
-            resolved_schema = schema_res.node
-            if schema_res.cycle_detected or not isinstance(resolved_schema, dict):
-                continue
-            coerced: Any = raw_val
-            expected_type = resolved_schema.get("type")
-            if expected_type == "integer":
-                try:
-                    coerced = int(raw_val)
-                except ValueError:
-                    coerced = raw_val
-            elif expected_type == "number":
-                try:
-                    coerced = float(raw_val)
-                except ValueError:
-                    coerced = raw_val
-            elif expected_type == "boolean":
-                if raw_val.lower() == "true":
-                    coerced = True
-                elif raw_val.lower() == "false":
-                    coerced = False
-            violations.extend(
-                self._validate_schema(
-                    value=coerced,
-                    schema=resolved_schema,
-                    endpoint=template,
-                    method=method,
-                    json_path=f"path.{name}",
-                    seen_refs=schema_res.seen_refs,
-                    doc=schema_res.doc,
-                    doc_dir=schema_res.doc_dir,
-                    depth=0,
+            elif loc == "query":
+                if name not in parsed_query:
+                    if is_required:
+                        violations.append(
+                            ContractViolation(
+                                kind="openapi_missing_query_param",
+                                endpoint=template,
+                                method=method,
+                                path=json_path,
+                                message=(
+                                    f"Missing required query parameter {name!r} for "
+                                    f"{method} {template}."
+                                ),
+                                expected=name,
+                                actual=sorted(parsed_query.keys()),
+                            )
+                        )
+                    continue
+                if not isinstance(schema, dict):
+                    continue
+                schema_res = self._resolve_ref(schema, doc=param_doc, doc_dir=param_dir)
+                if schema_res.error is not None:
+                    violations.append(
+                        self._unresolved_ref_violation(
+                            endpoint=template,
+                            method=method,
+                            json_path=json_path,
+                            res=schema_res,
+                        )
+                    )
+                    continue
+                resolved_schema = schema_res.node
+                if schema_res.cycle_detected or not isinstance(resolved_schema, dict):
+                    continue
+
+                raw_values = parsed_query[name]
+                schema_type = resolved_schema.get("type")
+                is_array = schema_type == "array" or (
+                    isinstance(schema_type, list) and "array" in schema_type
                 )
-            )
+                if is_array:
+                    items_schema = resolved_schema.get("items")
+                    items_resolved: dict[str, Any] = {}
+                    if isinstance(items_schema, dict):
+                        item_res = self._resolve_ref(
+                            items_schema,
+                            seen_refs=schema_res.seen_refs,
+                            doc=schema_res.doc,
+                            doc_dir=schema_res.doc_dir,
+                        )
+                        if item_res.error is None and isinstance(item_res.node, dict):
+                            items_resolved = item_res.node
+                    if any(v == "[REDACTED]" for v in raw_values):
+                        continue
+                    coerced_list = [
+                        _coerce_param_value(v, items_resolved) if items_resolved else v
+                        for v in raw_values
+                    ]
+                    violations.extend(
+                        self._validate_schema(
+                            value=coerced_list,
+                            schema=resolved_schema,
+                            endpoint=template,
+                            method=method,
+                            json_path=json_path,
+                            seen_refs=schema_res.seen_refs,
+                            doc=schema_res.doc,
+                            doc_dir=schema_res.doc_dir,
+                            depth=0,
+                        )
+                    )
+                else:
+                    raw_val = raw_values[0]
+                    if raw_val == "[REDACTED]":
+                        continue
+                    coerced = _coerce_param_value(raw_val, resolved_schema)
+                    violations.extend(
+                        self._validate_schema(
+                            value=coerced,
+                            schema=resolved_schema,
+                            endpoint=template,
+                            method=method,
+                            json_path=json_path,
+                            seen_refs=schema_res.seen_refs,
+                            doc=schema_res.doc,
+                            doc_dir=schema_res.doc_dir,
+                            depth=0,
+                        )
+                    )
+            elif loc == "header":
+                lower_name = name.lower()
+                if lower_name not in lowered_headers:
+                    if is_required:
+                        violations.append(
+                            ContractViolation(
+                                kind="openapi_missing_header_param",
+                                endpoint=template,
+                                method=method,
+                                path=json_path,
+                                message=(
+                                    f"Missing required header parameter {name!r} for "
+                                    f"{method} {template}."
+                                ),
+                                expected=name,
+                                actual=sorted((request_headers or {}).keys()),
+                            )
+                        )
+                    continue
+                raw_val = lowered_headers[lower_name]
+                if raw_val == "[REDACTED]" or not isinstance(schema, dict):
+                    continue
+                schema_res = self._resolve_ref(schema, doc=param_doc, doc_dir=param_dir)
+                if schema_res.error is not None:
+                    violations.append(
+                        self._unresolved_ref_violation(
+                            endpoint=template,
+                            method=method,
+                            json_path=json_path,
+                            res=schema_res,
+                        )
+                    )
+                    continue
+                resolved_schema = schema_res.node
+                if schema_res.cycle_detected or not isinstance(resolved_schema, dict):
+                    continue
+                coerced = _coerce_param_value(raw_val, resolved_schema)
+                violations.extend(
+                    self._validate_schema(
+                        value=coerced,
+                        schema=resolved_schema,
+                        endpoint=template,
+                        method=method,
+                        json_path=json_path,
+                        seen_refs=schema_res.seen_refs,
+                        doc=schema_res.doc,
+                        doc_dir=schema_res.doc_dir,
+                        depth=0,
+                    )
+                )
         return violations
 
     def _validate_schema(
@@ -1171,6 +1512,21 @@ class OpenAPIValidator:
                             actual=value,
                         )
                     )
+            fmt = resolved.get("format")
+            if isinstance(fmt, str) and fmt.strip() and not _validate_string_format(value, fmt):
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_format_mismatch",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=(
+                            f"String at {json_path} ({value!r}) does not match format {fmt!r}."
+                        ),
+                        expected=fmt,
+                        actual=value,
+                    )
+                )
 
         # Numeric constraints
         if _is_number_like(value):

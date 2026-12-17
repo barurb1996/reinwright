@@ -9,7 +9,10 @@ Provides zero-LLM, zero-dependency deterministic state verifiers:
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
+import hashlib
+import hmac
 import json
 import math
 import re
@@ -21,9 +24,9 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError
 
 from reinwright.types import AssertionResult, utc_now
 
@@ -126,15 +129,83 @@ def _validate_polling_options(timeout_s: float, poll_interval_ms: int) -> None:
         raise ValueError("poll_interval_ms must be >= 1.")
 
 
+_TRANSIENT_SQL_MARKERS = (
+    "no such table",
+    "does not exist",
+    "doesn't exist",
+    "undefined table",
+    "unknown table",
+    "database is locked",
+    "table is locked",
+    "unable to open database file",
+    "busy",
+    "deadlock",
+    "lock wait timeout",
+    "serialization failure",
+)
+
+_NON_TRANSIENT_OPERATIONAL_MARKERS = (
+    "syntax error",
+    'near "',
+    "near '",
+    "unrecognized token",
+    "incomplete input",
+    "parse error",
+    "misuse",
+    "no such function",
+    "wrong number of arguments",
+    "readonly database",
+)
+
+_DEFAULT_MAX_WEBHOOK_BODY_BYTES = 10 * 1024 * 1024
+
+
+class _PayloadTooLargeError(Exception):
+    """Internal sentinel raised when an incoming webhook exceeds ``max_body_bytes``."""
+
+
+def _is_empty_params(params: Sequence[Any] | Mapping[str, Any] | None) -> bool:
+    """Return True when *params* is empty and should be omitted from ``cursor.execute``."""
+    if params is None:
+        return True
+    if isinstance(params, (Sequence, Mapping)) and not isinstance(params, (str, bytes, bytearray)):
+        return len(params) == 0
+    return False
+
+
+def _is_non_transient_sql_error(exc: Exception) -> bool:
+    """Return True for non-transient SQL errors that should fail fast during polling."""
+    if isinstance(exc, FileNotFoundError):
+        return False
+    if isinstance(exc, (ValueError, TypeError)):
+        return True
+
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _TRANSIENT_SQL_MARKERS):
+        return False
+
+    mro_names = {cls.__name__ for cls in type(exc).__mro__}
+    if "ProgrammingError" in mro_names:
+        return True
+    return "OperationalError" in mro_names and any(
+        marker in msg for marker in _NON_TRANSIENT_OPERATIONAL_MARKERS
+    )
+
+
 def _with_polling_metadata(
     result: AssertionResult,
     *,
     attempts: int,
     elapsed_s: float,
+    failed_fast: bool = False,
 ) -> AssertionResult:
     """Return a copy of *result* enriched with polling attempt count and elapsed time."""
     if result.passed:
         message = f"{result.message} (matched after {attempts} attempt(s) in {elapsed_s:.2f}s)"
+    elif failed_fast:
+        message = (
+            f"{result.message} (failed fast after {attempts} attempt(s) in {elapsed_s:.2f}s)"
+        )
     else:
         message = (
             f"{result.message} (timed out after {elapsed_s:.2f}s across {attempts} attempt(s))"
@@ -186,7 +257,8 @@ class SQLOracle:
             resolved = Path(connection_or_path).expanduser().resolve()
             if not resolved.exists():
                 raise FileNotFoundError(f"SQLite database file not found: {resolved}")
-            conn: Any = sqlite3.connect(f"file:{resolved.as_posix()}?mode=ro", uri=True)
+            quoted_path = quote(resolved.as_posix(), safe="/:")
+            conn: Any = sqlite3.connect(f"file:{quoted_path}?mode=ro", uri=True)
             owns_connection = True
         elif isinstance(connection_or_path, sqlite3.Connection) or callable(
             getattr(connection_or_path, "cursor", None)
@@ -202,7 +274,10 @@ class SQLOracle:
         cursor: Any = None
         try:
             cursor = conn.cursor()
-            cursor.execute(query, params)
+            if _is_empty_params(params):
+                cursor.execute(query)
+            else:
+                cursor.execute(query, params)
             description = getattr(cursor, "description", None)
             if not description:
                 return []
@@ -224,7 +299,7 @@ class SQLOracle:
                 conn.close()
 
     @classmethod
-    def _evaluate_expect_row(
+    def _evaluate_expect_row_attempt(
         cls,
         connection_or_path: Any,
         query: str,
@@ -236,18 +311,22 @@ class SQLOracle:
         min_rows: int,
         max_rows: int | None,
         predicate: Callable[[list[dict[str, Any]]], bool] | None,
-    ) -> AssertionResult:
-        """Perform a single immediate SQL expectation check."""
+    ) -> tuple[AssertionResult, bool]:
+        """Perform a single SQL expectation check and return ``(result, fail_fast)``."""
         try:
             rows = cls.query_rows(connection_or_path, query, params)
         except Exception as exc:  # noqa: BLE001
-            return AssertionResult(
-                name=label,
-                category="state",
-                passed=False,
-                message=f"SQL oracle query failed: {exc}",
-                expected=expected_summary,
-                actual=None,
+            fail_fast = _is_non_transient_sql_error(exc)
+            return (
+                AssertionResult(
+                    name=label,
+                    category="state",
+                    passed=False,
+                    message=f"SQL oracle query failed: {exc}",
+                    expected=expected_summary,
+                    actual=None,
+                ),
+                fail_fast,
             )
 
         if expected is not None:
@@ -312,14 +391,45 @@ class SQLOracle:
             "matched_count": matched_count,
             "rows": rows[:10],
         }
-        return AssertionResult(
-            name=label,
-            category="state",
-            passed=passed,
-            message=message,
-            expected=expected_summary,
-            actual=actual_summary,
+        return (
+            AssertionResult(
+                name=label,
+                category="state",
+                passed=passed,
+                message=message,
+                expected=expected_summary,
+                actual=actual_summary,
+            ),
+            False,
         )
+
+    @classmethod
+    def _evaluate_expect_row(
+        cls,
+        connection_or_path: Any,
+        query: str,
+        params: Sequence[Any] | Mapping[str, Any],
+        *,
+        label: str,
+        expected_summary: dict[str, Any],
+        expected: Mapping[str, Any] | None,
+        min_rows: int,
+        max_rows: int | None,
+        predicate: Callable[[list[dict[str, Any]]], bool] | None,
+    ) -> AssertionResult:
+        """Perform a single immediate SQL expectation check."""
+        result, _ = cls._evaluate_expect_row_attempt(
+            connection_or_path,
+            query,
+            params,
+            label=label,
+            expected_summary=expected_summary,
+            expected=expected,
+            min_rows=min_rows,
+            max_rows=max_rows,
+            predicate=predicate,
+        )
+        return result
 
     @classmethod
     def expect_row(
@@ -375,10 +485,11 @@ class SQLOracle:
         deadline = start + timeout_s
         interval_s = poll_interval_ms / 1000.0
         attempts = 0
+        is_external_dbapi = not isinstance(connection_or_path, (str, Path, sqlite3.Connection))
 
         while True:
             attempts += 1
-            result = cls._evaluate_expect_row(
+            result, fail_fast = cls._evaluate_expect_row_attempt(
                 connection_or_path,
                 query,
                 params,
@@ -393,6 +504,20 @@ class SQLOracle:
             elapsed = max(0.0, now - start)
             if result.passed:
                 return _with_polling_metadata(result, attempts=attempts, elapsed_s=elapsed)
+
+            if fail_fast:
+                return _with_polling_metadata(
+                    result,
+                    attempts=attempts,
+                    elapsed_s=elapsed,
+                    failed_fast=True,
+                )
+
+            if is_external_dbapi:
+                rollback_fn = getattr(connection_or_path, "rollback", None)
+                if callable(rollback_fn):
+                    with contextlib.suppress(Exception):
+                        rollback_fn()
 
             remaining = deadline - now
             if remaining <= 0.0:
@@ -442,6 +567,61 @@ class WebhookCall(BaseModel):
     raw_body: str = ""
     received_at: datetime = Field(default_factory=utc_now)
 
+    _raw_headers: dict[str, str] = PrivateAttr(default_factory=dict)
+    _raw_body_bytes: bytes | None = PrivateAttr(default=None)
+
+    def verify_hmac(
+        self,
+        secret: str | bytes,
+        *,
+        header: str = "x-hub-signature-256",
+        algorithm: str = "sha256",
+        prefix: str | None = None,
+    ) -> bool:
+        """Verify an HMAC signature header using constant-time comparison.
+
+        Uses the unredacted internal request signature header and raw payload
+        bytes so verification works even though ``self.headers`` remains
+        strictly redacted for persistence and reporting.
+        """
+        header_key = header.strip().lower()
+        provided = self._raw_headers.get(header_key)
+        if provided is None:
+            candidate = self.headers.get(header_key)
+            if candidate is not None and candidate != "[REDACTED]":
+                provided = candidate
+        if not provided or provided == "[REDACTED]":
+            return False
+
+        key_bytes = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+        payload_bytes = (
+            self._raw_body_bytes
+            if self._raw_body_bytes is not None
+            else self.raw_body.encode("utf-8")
+        )
+
+        alg_name = algorithm.strip().lower()
+        try:
+            digestmod = getattr(hashlib, alg_name)
+        except AttributeError as exc:
+            raise ValueError(f"Unsupported HMAC algorithm: {algorithm!r}") from exc
+
+        expected_hex = hmac.new(key_bytes, payload_bytes, digestmod).hexdigest().lower()
+        sig_value = provided.strip()
+
+        if prefix is not None:
+            if not sig_value.startswith(prefix):
+                return False
+            actual_hex = sig_value[len(prefix) :].strip().lower()
+            return hmac.compare_digest(actual_hex, expected_hex)
+
+        alg_prefix = f"{alg_name}="
+        if sig_value.lower().startswith(alg_prefix):
+            actual_hex = sig_value[len(alg_prefix) :].strip().lower()
+            return hmac.compare_digest(actual_hex, expected_hex)
+
+        return hmac.compare_digest(sig_value.lower(), expected_hex)
+
 
 def _redact_webhook_headers(headers: Mapping[str, str] | Any) -> dict[str, str]:
     """Lowercase header names and redact values for sensitive auth/secret headers."""
@@ -456,6 +636,55 @@ def _redact_webhook_headers(headers: Mapping[str, str] | Any) -> dict[str, str]:
         else:
             redacted[lower_key] = str(value)
     return redacted
+
+
+def _read_exact_bytes(rfile: Any, length: int) -> bytes:
+    """Read up to *length* bytes from *rfile*, handling short reads cleanly."""
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = rfile.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_chunked_body(rfile: Any, max_body_bytes: int) -> bytes:
+    """Decode an HTTP/1.1 ``Transfer-Encoding: chunked`` request body with a size cap."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        size_line = rfile.readline(65536)
+        if not size_line:
+            break
+        size_token = size_line.split(b";", 1)[0].strip()
+        if not size_token:
+            continue
+        try:
+            chunk_size = int(size_token, 16)
+        except ValueError as exc:
+            raise ValueError(f"Invalid chunk size line: {size_line!r}") from exc
+        if chunk_size < 0:
+            raise ValueError(f"Negative chunk size: {chunk_size}")
+        if chunk_size == 0:
+            # Consume optional trailer headers until blank terminator line
+            while True:
+                trailer = rfile.readline(65536)
+                if not trailer or trailer in (b"\r\n", b"\n"):
+                    break
+            break
+        if total + chunk_size > max_body_bytes:
+            raise _PayloadTooLargeError(
+                f"Chunked webhook body exceeds max_body_bytes={max_body_bytes}"
+            )
+        data = _read_exact_bytes(rfile, chunk_size)
+        chunks.append(data)
+        total += len(data)
+        # Consume trailing CRLF after each chunk
+        rfile.readline(65536)
+    return b"".join(chunks)
 
 
 class _SilentThreadingHTTPServer(ThreadingHTTPServer):
@@ -474,13 +703,17 @@ class WebhookCaptureServer:
         response_status: int = 200,
         response_body: dict[str, Any] | str = '{"ok": true}',
         on_assertion: Callable[[AssertionResult], None] | None = None,
+        max_body_bytes: int = _DEFAULT_MAX_WEBHOOK_BODY_BYTES,
     ) -> None:
+        if isinstance(max_body_bytes, bool) or max_body_bytes < 0:
+            raise ValueError("max_body_bytes must be a non-negative integer.")
         self._host = host
         self._requested_port = port
         self._bound_port: int | None = None
         self._response_status = response_status
         self._response_body = response_body
         self._on_assertion = on_assertion
+        self._max_body_bytes = max_body_bytes
 
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
@@ -555,14 +788,34 @@ class WebhookCaptureServer:
             def _handle_request(self) -> None:
                 parsed = urlsplit(self.path)
                 raw_bytes = b""
-                content_length_hdr = self.headers.get("Content-Length")
-                if content_length_hdr is not None:
-                    try:
-                        length = max(0, int(content_length_hdr))
-                    except ValueError:
-                        length = 0
-                    if length > 0:
-                        raw_bytes = self.rfile.read(length)
+                transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+                try:
+                    if "chunked" in transfer_encoding:
+                        raw_bytes = _read_chunked_body(self.rfile, owner._max_body_bytes)
+                    else:
+                        content_length_hdr = self.headers.get("Content-Length")
+                        if content_length_hdr is not None:
+                            try:
+                                length = max(0, int(content_length_hdr))
+                            except ValueError:
+                                length = 0
+                            if length > owner._max_body_bytes:
+                                raise _PayloadTooLargeError(
+                                    f"Webhook body ({length} bytes) exceeds "
+                                    f"max_body_bytes={owner._max_body_bytes}"
+                                )
+                            if length > 0:
+                                raw_bytes = _read_exact_bytes(self.rfile, length)
+                except _PayloadTooLargeError:
+                    err_bytes = b'{"error": "payload too large"}'
+                    self.send_response(413)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(err_bytes)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if self.command.upper() != "HEAD":
+                        self.wfile.write(err_bytes)
+                    return
 
                 raw_body = raw_bytes.decode("utf-8", errors="replace")
                 if raw_body:
@@ -581,6 +834,8 @@ class WebhookCaptureServer:
                     body=body,
                     raw_body=raw_body,
                 )
+                call._raw_headers = {str(k).lower(): str(v) for k, v in self.headers.items()}
+                call._raw_body_bytes = raw_bytes
                 owner._record_call(call)
 
                 payload_bytes, content_type = owner._encode_response()

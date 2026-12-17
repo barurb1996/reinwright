@@ -79,6 +79,7 @@ class APIResponse:
         text: str,
         body: Any,
         record: NetworkRecord,
+        content: bytes | None = None,
         on_assertion: Callable[[AssertionResult], None] | None = None,
     ) -> None:
         self.status_code = status_code
@@ -87,6 +88,9 @@ class APIResponse:
         self.method = method
         self.duration_ms = duration_ms
         self.text = text
+        self.content: bytes = (
+            bytes(content) if content is not None else text.encode("utf-8")
+        )
         self.body = body
         self.record = record
         self._on_assertion = on_assertion

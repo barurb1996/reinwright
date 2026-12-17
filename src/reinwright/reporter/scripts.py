@@ -53,12 +53,18 @@ REPORT_JS: str = """
     tab.addEventListener("click", function () {
       var wrap = tab.closest(".step-shot-wrap");
       if (!wrap) return;
+      var img = wrap.querySelector(".step-shot");
+      if (img && !img.__rwPrimarySrc) {
+        img.__rwPrimarySrc = img.getAttribute("src") || "";
+      }
       wrap.querySelectorAll(".shot-tab").forEach(function (t) {
         t.classList.remove("active");
       });
       tab.classList.add("active");
-      var img = wrap.querySelector(".step-shot");
       var src = tab.getAttribute("data-src");
+      if (!src && tab.getAttribute("data-primary") === "true" && img) {
+        src = img.__rwPrimarySrc;
+      }
       if (img && src) img.setAttribute("src", src);
     });
   });

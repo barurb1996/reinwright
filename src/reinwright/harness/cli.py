@@ -273,7 +273,11 @@ def _locate_default_evidence() -> Path | None:
 
 def _cmd_report(args: argparse.Namespace) -> int:
     from reinwright.reporter.html_report import generate_html_report
-    from reinwright.reporter.summary import format_terminal_summary, load_evidence
+    from reinwright.reporter.summary import (
+        _is_zero_trust_violation,
+        format_terminal_summary,
+        load_evidence,
+    )
 
     if args.evidence_path:
         target = Path(args.evidence_path)
@@ -312,7 +316,11 @@ def _cmd_report(args: argparse.Namespace) -> int:
                 print(f"SARIF Report: {sarif_written}")
             exit_code = (
                 0
-                if all(ev.status in (TestStatus.PASSED, TestStatus.SKIPPED) for ev in evidences)
+                if all(
+                    ev.status in (TestStatus.PASSED, TestStatus.SKIPPED)
+                    and not _is_zero_trust_violation(ev)
+                    for ev in evidences
+                )
                 else 1
             )
         print(f"HTML Report: {target.resolve()}")
@@ -320,12 +328,19 @@ def _cmd_report(args: argparse.Namespace) -> int:
             webbrowser.open(target.resolve().as_uri())
         return exit_code
 
-    if target.is_dir() and (
-        (target / "workers").is_dir() or (target.name == "workers" and any(target.glob("*.json")))
-    ):
-        from reinwright.reporter.merge import merge_evidences
+    if target.is_dir():
+        from reinwright.harness.xdist_merge import discover_worker_shards, merge_worker_shards
 
-        evidences = merge_evidences(target)
+        if discover_worker_shards(target):
+            evidences = merge_worker_shards(target)
+        elif target.name == "workers" and any(target.glob("*.json")):
+            from reinwright.reporter.merge import merge_evidences
+
+            evidences = merge_evidences(target)
+        elif (target / "evidence.json").is_file():
+            evidences = load_evidence(target / "evidence.json")
+        else:
+            evidences = load_evidence(target)
     else:
         evidences = load_evidence(target)
 
@@ -357,7 +372,10 @@ def _cmd_report(args: argparse.Namespace) -> int:
     if should_open:
         webbrowser.open(written.resolve().as_uri())
 
-    all_passed = all(ev.status in (TestStatus.PASSED, TestStatus.SKIPPED) for ev in evidences)
+    all_passed = all(
+        ev.status in (TestStatus.PASSED, TestStatus.SKIPPED) and not _is_zero_trust_violation(ev)
+        for ev in evidences
+    )
     return 0 if all_passed else 1
 
 
@@ -956,13 +974,18 @@ def _load_load_test_result(path: Path) -> LoadTestResult:
     if isinstance(data, list):
         if not data:
             raise ValueError(f"No records found in {path}")
-        first = data[0]
-        if isinstance(first, dict) and "load_results" in first:
-            ev = TestEvidence.model_validate(first)
-            if not ev.load_results:
-                raise ValueError(f"TestEvidence in {path} contains no load_results")
-            return ev.load_results[0]
-        return LoadTestResult.model_validate(first)
+        has_evidence_entries = any(
+            isinstance(item, dict) and ("load_results" in item or "test_name" in item)
+            for item in data
+        )
+        if has_evidence_entries:
+            for item in data:
+                if isinstance(item, dict) and ("load_results" in item or "test_name" in item):
+                    ev = TestEvidence.model_validate(item)
+                    if ev.load_results:
+                        return ev.load_results[0]
+            raise ValueError(f"TestEvidence in {path} contains no load_results")
+        return LoadTestResult.model_validate(data[0])
     if isinstance(data, dict):
         if "load_results" in data and isinstance(data["load_results"], list):
             ev = TestEvidence.model_validate(data)
@@ -1109,6 +1132,81 @@ def _check_appium_status(
     return False, f"unreachable (HTTP {resp.status_code} from {base}, optional)"
 
 
+_CHROMIUM_BINARY_NAMES = frozenset(
+    {
+        "chrome",
+        "chrome.exe",
+        "chrome-headless-shell",
+        "chrome-headless-shell.exe",
+        "headless_shell",
+        "headless_shell.exe",
+        "Chromium",
+        "Google Chrome for Testing",
+    }
+)
+
+
+def _default_playwright_browsers_dir() -> Path:
+    env_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_path and env_path != "0":
+        return Path(env_path).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "ms-playwright"
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / "ms-playwright"
+        return Path.home() / "AppData" / "Local" / "ms-playwright"
+    return Path.home() / ".cache" / "ms-playwright"
+
+
+def _check_chromium_status(
+    *,
+    browsers_dir: Path | None = None,
+    playwright_installed: bool | None = None,
+) -> tuple[bool, str]:
+    """Check whether a Playwright Chromium binary is installed (fast & 100% offline)."""
+    has_pw = (
+        playwright_installed
+        if playwright_installed is not None
+        else (importlib.util.find_spec("playwright") is not None)
+    )
+    if not has_pw:
+        return False, "unavailable (playwright package not installed)"
+
+    root = browsers_dir if browsers_dir is not None else _default_playwright_browsers_dir()
+    if root.is_dir():
+        for pattern in ("chromium-*", "chromium_headless_shell-*"):
+            for entry in sorted(root.glob(pattern), reverse=True):
+                if not entry.is_dir():
+                    continue
+                for candidate in entry.rglob("*"):
+                    if candidate.is_file() and candidate.name in _CHROMIUM_BINARY_NAMES:
+                        return True, f"installed ({candidate})"
+    return False, "not installed (run `playwright install chromium`)"
+
+
+def _check_dotenv_status(
+    *,
+    cwd: Path | None = None,
+    disabled: bool = False,
+    loaded_path: Path | None = None,
+) -> str:
+    """Return a concise status string for local `.env` auto-loading (never prints values)."""
+    from reinwright.harness.dotenv import is_dotenv_disabled, parse_dotenv
+
+    if disabled or is_dotenv_disabled():
+        return "disabled (--no-dotenv / REINWRIGHT_NO_DOTENV)"
+    candidate = loaded_path if loaded_path is not None else (cwd or Path.cwd()) / ".env"
+    if candidate.is_file():
+        try:
+            key_count = len(parse_dotenv(candidate.read_text(encoding="utf-8")))
+        except OSError:
+            return f"unreadable ({candidate.resolve()})"
+        return f"loaded ({candidate.resolve()}, {key_count} key(s))"
+    return "not found (optional)"
+
+
 def _cmd_doctor(
     args: argparse.Namespace,
     *,
@@ -1117,14 +1215,30 @@ def _cmd_doctor(
     print(f"Reinwright Doctor (v{__version__})")
     print(f"  Python     : {sys.version.split()[0]}")
     print("Packages:")
+    missing_required: list[str] = []
+    playwright_available = False
     for display_name, module_name, required in _DOCTOR_PACKAGES:
         available = importlib.util.find_spec(module_name) is not None
+        if display_name == "playwright":
+            playwright_available = available
+        if required and not available:
+            missing_required.append(display_name)
         status = (
             "installed"
             if available
             else ("MISSING (required)" if required else "not installed (optional)")
         )
         print(f"  {display_name:<12}: {status}")
+
+    _, chromium_msg = _check_chromium_status(playwright_installed=playwright_available)
+    dotenv_msg = _check_dotenv_status(
+        disabled=bool(getattr(args, "no_dotenv", False)),
+        loaded_path=getattr(args, "_loaded_dotenv", None),
+    )
+    print("Runtime:")
+    print(f"  {'Chromium':<12}: {chromium_msg}")
+    print(f"  {'.env':<12}: {dotenv_msg}")
+
     print("Environment Variables (presence only):")
     for var_name in _DOCTOR_ENV_VARS:
         is_set = bool(os.environ.get(var_name))
@@ -1142,7 +1256,7 @@ def _cmd_doctor(
     print(f"  {'adb':<12}: {adb_msg}")
     print(f"  {'xcrun simctl':<12}: {simctl_msg}")
     print(f"  {'Appium':<12}: {appium_msg}")
-    return 0
+    return 1 if missing_required else 0
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
@@ -1297,6 +1411,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--version",
         action="version",
         version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "--no-dotenv",
+        dest="no_dotenv",
+        action="store_true",
+        default=False,
+        help="Disable automatic loading of local .env file (env: REINWRIGHT_NO_DOTENV=1).",
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1572,13 +1693,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     trends_parser.set_defaults(handler=_cmd_trends)
 
+    for subparser in (
+        init_parser,
+        report_parser,
+        summary_parser,
+        verify_parser,
+        api_diff_parser,
+        perf_parser,
+        doctor_parser,
+        mcp_parser,
+        trends_parser,
+    ):
+        subparser.add_argument(
+            "--no-dotenv",
+            dest="no_dotenv",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Disable automatic loading of local .env file (env: REINWRIGHT_NO_DOTENV=1).",
+        )
+
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for the `reinwright` console script."""
+    from reinwright.harness.dotenv import auto_load_dotenv
+
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    loaded_dotenv = auto_load_dotenv(disabled=bool(getattr(args, "no_dotenv", False)))
+    args._loaded_dotenv = loaded_dotenv
     handler = args.handler
     return int(handler(args))
 

@@ -387,6 +387,9 @@ class NetworkRecord(BaseModel):
     graphql_operation: str | None = None
     source: str = "browser"
     started_offset_ms: float = 0.0
+    is_negative_probe: bool = False
+    source_service: str | None = None
+    trace_id: str | None = None
 
 
 class NetworkExpectation(BaseModel):
@@ -483,6 +486,7 @@ class APIExploreReport(BaseModel):
     endpoints_probed: list[str] = Field(default_factory=list)
     stopped_reason: str = ""
     records: list[NetworkRecord] = Field(default_factory=list)
+    token_usage: TokenUsage | None = None
 
 
 class ContractViolation(BaseModel):
@@ -620,6 +624,7 @@ class LoadTestResult(BaseModel):
     p95_ms: float = 0.0
     p99_ms: float = 0.0
     status_counts: dict[str, int] = Field(default_factory=dict)
+    error_buckets: dict[str, int] = Field(default_factory=dict)
     sla_passed: bool = True
     sla_violations: list[str] = Field(default_factory=list)
 
@@ -937,6 +942,8 @@ class InvariantConfig(BaseModel):
     secure_cookies: bool = False
     ignore_aborted_requests: bool = True
     ignore_failure_patterns: list[str] = Field(default_factory=list)
+    ignore_http_urls: list[str] = Field(default_factory=list)
+    ignore_console_patterns: list[str] = Field(default_factory=list)
     no_app_crashes: bool = True
     no_anr: bool = True
 

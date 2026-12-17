@@ -425,6 +425,7 @@ class ReinwrightAPIClient:
         base_url: str = "http://testserver",
         raise_app_exceptions: bool = True,
         root_path: str = "",
+        lifespan: bool = True,
         headers: dict[str, str] | None = None,
         auth_headers: dict[str, str] | None = None,
         timeout_s: float = 30.0,
@@ -436,6 +437,7 @@ class ReinwrightAPIClient:
             app=app,
             raise_app_exceptions=raise_app_exceptions,
             root_path=root_path,
+            lifespan=lifespan,
         )
         return cls(
             base_url=base_url,
@@ -478,6 +480,9 @@ class ReinwrightAPIClient:
         )
 
     def __enter__(self) -> ReinwrightAPIClient:
+        transport = getattr(self._client, "_transport", None)
+        if isinstance(transport, SyncASGITransport):
+            transport.__enter__()
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -643,6 +648,7 @@ class ReinwrightAPIClient:
             method=upper_method,
             duration_ms=duration_ms,
             text=response.text,
+            content=response.content,
             body=parsed_body,
             record=record,
             on_assertion=self._on_assertion,

@@ -22,6 +22,7 @@ from reinwright.audits.mobile_a11y import (
 from reinwright.audits.security import (
     REQUIRED_SECURITY_HEADERS,
     audit_cookies,
+    audit_cors_headers,
     audit_mixed_content,
     audit_security_headers,
     mask_secret_match,
@@ -42,6 +43,7 @@ __all__ = [
     "RULE_MISSING_LABEL",
     "RULE_TOUCH_TARGET_SIZE",
     "audit_cookies",
+    "audit_cors_headers",
     "audit_mixed_content",
     "audit_mobile_xml",
     "audit_security_headers",

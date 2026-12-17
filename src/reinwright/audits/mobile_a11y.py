@@ -54,6 +54,71 @@ _RULE_DEFAULT_IMPACT: dict[str, A11yImpact] = {
 
 _WRAPPER_TAGS: frozenset[str] = frozenset({"hierarchy", "AppiumAUT"})
 
+_ANDROID_NON_INTERACTIVE_FOCUSABLE_CONTAINERS: frozenset[str] = frozenset(
+    {
+        "ScrollView",
+        "HorizontalScrollView",
+        "NestedScrollView",
+        "RecyclerView",
+        "ListView",
+        "GridView",
+        "ExpandableListView",
+        "AbsListView",
+        "AdapterView",
+        "ViewPager",
+        "ViewPager2",
+        "WebView",
+        "FrameLayout",
+        "LinearLayout",
+        "RelativeLayout",
+        "ConstraintLayout",
+        "CoordinatorLayout",
+        "DrawerLayout",
+        "ViewGroup",
+    }
+)
+
+_ANDROID_LIST_CONTAINERS: frozenset[str] = frozenset(
+    {
+        "RecyclerView",
+        "ListView",
+        "GridView",
+        "ExpandableListView",
+        "AbsListView",
+        "AdapterView",
+    }
+)
+
+_ANDROID_SCROLL_CONTAINERS: frozenset[str] = frozenset(
+    {
+        "ScrollView",
+        "HorizontalScrollView",
+        "NestedScrollView",
+    }
+)
+
+_IOS_LIST_CONTAINERS: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypeTable",
+        "XCUIElementTypeCollectionView",
+        "XCUIElementTypeOutline",
+    }
+)
+
+_IOS_SCROLL_CONTAINERS: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypeScrollView",
+    }
+)
+
+_IOS_ROW_TYPES: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypeCell",
+        "XCUIElementTypeTableRow",
+        "XCUIElementTypeOutlineRow",
+    }
+)
+
 IOS_INTERACTIVE_TYPES: frozenset[str] = frozenset(
     {
         "XCUIElementTypeButton",
@@ -244,12 +309,93 @@ def _is_ios_visible(elem: ET.Element) -> bool:
     return not _is_zero_or_offscreen(bounds, size, has_bounds)
 
 
+def _android_simple_class(elem: ET.Element) -> str:
+    cls = _android_element_class(elem)
+    return cls.rsplit(".", 1)[-1] if "." in cls else cls
+
+
 def _is_android_interactive(elem: ET.Element) -> bool:
-    if not _attr_bool(elem, "clickable", default=False):
+    clickable = _attr_bool(elem, "clickable", default=False)
+    checkable = _attr_bool(elem, "checkable", default=False)
+    focusable = _attr_bool(elem, "focusable", default=False)
+    if not (clickable or checkable or focusable):
         return False
+    if not clickable and not checkable and focusable:
+        simple_cls = _android_simple_class(elem)
+        if simple_cls in _ANDROID_NON_INTERACTIVE_FOCUSABLE_CONTAINERS and len(elem) > 0:
+            return False
     if not _attr_bool(elem, "enabled", default=True):
         return False
     return _is_android_visible(elem)
+
+
+def _child_row_scopes(
+    parent: ET.Element,
+    *,
+    is_android: bool,
+    current_scope: tuple[Any, ...],
+) -> list[tuple[Any, ...]]:
+    """Compute per-child duplicate-ID scope keys so recycler/list rows do not false-positive.
+
+    * Direct children of known list/recycler containers (e.g. ``RecyclerView``,
+      ``ListView``, ``GridView``, ``XCUIElementTypeTable``, ``XCUIElementTypeCollectionView``)
+      each receive an isolated row scope.
+    * Direct iOS cell/row elements (``XCUIElementTypeCell``, ``XCUIElementTypeTableRow``,
+      ``XCUIElementTypeOutlineRow``) each receive an isolated cell scope.
+    * Repeated sibling container templates (``len(child) > 0`` sharing ``(class, id)``
+      across ``>= 2`` siblings) inside a scroll container, OR sharing a non-empty
+      ``resource-id`` / ``name`` template ID across ``>= 2`` container siblings, each
+      receive an isolated template-row scope.
+    * True duplicate IDs within the *same* row or across non-recycler screen elements
+      remain in the same scope and are still flagged.
+    """
+    children = list(parent)
+    if not children:
+        return []
+
+    if is_android:
+        parent_simple = _android_simple_class(parent)
+        is_list_parent = parent_simple in _ANDROID_LIST_CONTAINERS
+        is_scroll_parent = parent_simple in _ANDROID_SCROLL_CONTAINERS
+    else:
+        parent_cls = _ios_element_class(parent)
+        is_list_parent = parent_cls in _IOS_LIST_CONTAINERS
+        is_scroll_parent = parent_cls in _IOS_SCROLL_CONTAINERS
+
+    # Count repeated container sibling signatures
+    sig_counts: dict[tuple[str, str], int] = {}
+    child_sigs: list[tuple[str, str] | None] = []
+    for child in children:
+        if len(child) == 0:
+            child_sigs.append(None)
+            continue
+        if is_android:
+            c_cls = _android_element_class(child)
+            c_id = (child.attrib.get("resource-id") or "").strip()
+        else:
+            c_cls = _ios_element_class(child)
+            c_id = (child.attrib.get("name") or "").strip()
+        sig = (c_cls, c_id)
+        child_sigs.append(sig)
+        sig_counts[sig] = sig_counts.get(sig, 0) + 1
+
+    parent_token = id(parent)
+    scopes: list[tuple[Any, ...]] = []
+    for idx, child in enumerate(children):
+        if is_list_parent:
+            scopes.append((*current_scope, ("list-row", parent_token, idx)))
+            continue
+        if not is_android and _ios_element_class(child) in _IOS_ROW_TYPES:
+            scopes.append((*current_scope, ("ios-cell", parent_token, idx)))
+            continue
+        sig = child_sigs[idx]
+        if sig is not None and sig_counts.get(sig, 0) >= 2:
+            _, sig_id = sig
+            if is_scroll_parent or bool(sig_id):
+                scopes.append((*current_scope, ("template-row", parent_token, idx)))
+                continue
+        scopes.append(current_scope)
+    return scopes
 
 
 def _is_ios_interactive(elem: ET.Element) -> bool:
@@ -419,14 +565,19 @@ class MobileA11yAuditor:
         total_elements = 0
         checked_elements = 0
         raw_violations: list[MobileA11yViolation] = []
-        seen_ids: dict[str, int] = {}
+        seen_ids: dict[tuple[tuple[Any, ...], str], int] = {}
 
         is_android = resolved_platform == MobilePlatform.ANDROID
         effective_divisor = resolved_density if is_android else resolved_scale
         min_target = self.android_min_target_dp if is_android else self.ios_min_target_pt
         unit = "dp" if is_android else "pt"
 
-        def _visit(elem: ET.Element, *, ancestor_hidden: bool) -> None:
+        def _visit(
+            elem: ET.Element,
+            *,
+            ancestor_hidden: bool,
+            id_scope: tuple[Any, ...],
+        ) -> None:
             nonlocal total_elements, checked_elements
 
             tag = _strip_ns(elem.tag)
@@ -453,14 +604,16 @@ class MobileA11yAuditor:
                             effective_divisor=effective_divisor,
                             min_target=min_target,
                             unit=unit,
+                            id_scope=id_scope,
                             seen_ids=seen_ids,
                             raw_violations=raw_violations,
                         )
 
-            for child in elem:
-                _visit(child, ancestor_hidden=hidden)
+            child_scopes = _child_row_scopes(elem, is_android=is_android, current_scope=id_scope)
+            for child, child_scope in zip(elem, child_scopes, strict=True):
+                _visit(child, ancestor_hidden=hidden, id_scope=child_scope)
 
-        _visit(root, ancestor_hidden=False)
+        _visit(root, ancestor_hidden=False, id_scope=())
 
         filtered_violations = [
             v for v in raw_violations if _IMPACT_ORDER[v.impact] >= threshold_rank
@@ -486,7 +639,8 @@ class MobileA11yAuditor:
         effective_divisor: float,
         min_target: float,
         unit: str,
-        seen_ids: dict[str, int],
+        id_scope: tuple[Any, ...],
+        seen_ids: dict[tuple[tuple[Any, ...], str], int],
         raw_violations: list[MobileA11yViolation],
     ) -> None:
         if is_android:
@@ -569,10 +723,11 @@ class MobileA11yAuditor:
                     )
                 )
 
-        # 3. mobile-a11y/duplicate-id
+        # 3. mobile-a11y/duplicate-id (scoped per recycler/list row when applicable)
         if RULE_DUPLICATE_ID in active_rule_set and dedup_id:
-            count = seen_ids.get(dedup_id, 0) + 1
-            seen_ids[dedup_id] = count
+            scoped_key = (id_scope, dedup_id)
+            count = seen_ids.get(scoped_key, 0) + 1
+            seen_ids[scoped_key] = count
             if count >= 2:
                 id_kind = "resource-id" if is_android else "accessibility name"
                 suggestion = (

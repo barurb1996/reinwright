@@ -11,7 +11,9 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import tempfile
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -428,17 +430,33 @@ def _redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return redacted
 
 
+def _default_upload_roots() -> tuple[Path, ...]:
+    """Return default safe upload roots (`cwd` and tempdir) when no explicit allowlist is set."""
+    roots: list[Path] = []
+    for candidate in (Path.cwd(), Path(tempfile.gettempdir())):
+        with contextlib.suppress(Exception):
+            resolved = candidate.resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+    return tuple(roots)
+
+
 def _validate_upload_paths(
     file_paths: Sequence[str],
     allowed_upload_dirs: Sequence[Path] | None,
 ) -> list[str]:
-    """Validate file paths for `UPLOAD_FILE` against traversal and optional allowlist."""
+    """Validate file paths for `UPLOAD_FILE` against traversal, root containment, and file type."""
     validated: list[str] = []
-    if allowed_upload_dirs is not None and not allowed_upload_dirs:
+    explicit_allowlist = allowed_upload_dirs is not None
+    if explicit_allowlist and not allowed_upload_dirs:
         raise ValueError(
             "UPLOAD_FILE is disabled unless `allowed_upload_dirs` is explicitly configured"
         )
-    resolved_roots = [root.resolve() for root in (allowed_upload_dirs or ())]
+    resolved_roots = (
+        [root.resolve() for root in allowed_upload_dirs]
+        if explicit_allowlist and allowed_upload_dirs is not None
+        else list(_default_upload_roots())
+    )
 
     for raw in file_paths:
         if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
@@ -446,15 +464,26 @@ def _validate_upload_paths(
         p = Path(raw)
         if ".." in p.parts:
             raise ValueError(f"Path traversal ('..') is forbidden in UPLOAD_FILE: {raw!r}")
-        if allowed_upload_dirs is not None:
-            resolved = p.resolve()
-            if not any(resolved.is_relative_to(root) for root in resolved_roots):
+        resolved = p.resolve()
+        if not any(resolved.is_relative_to(root) for root in resolved_roots):
+            if explicit_allowlist:
                 raise ValueError(
                     f"UPLOAD_FILE path {raw!r} is outside configured allowed_upload_dirs"
                 )
+            raise ValueError(
+                f"UPLOAD_FILE path {raw!r} is outside default allowed upload directories "
+                "(configure `allowed_upload_dirs` explicitly to permit custom locations)"
+            )
+        if explicit_allowlist:
+            if not resolved.is_file():
+                raise ValueError(
+                    f"UPLOAD_FILE path {raw!r} does not exist or is not a regular file"
+                )
             validated.append(str(resolved))
         else:
-            validated.append(raw)
+            if (resolved.exists() or p.is_symlink()) and not resolved.is_file():
+                raise ValueError(f"UPLOAD_FILE path {raw!r} is not a regular file")
+            validated.append(str(resolved) if resolved.exists() else raw)
     return validated
 
 
@@ -469,6 +498,38 @@ def _safe_headers(obj: Any) -> dict[str, str]:
     except Exception:
         pass
     return {}
+
+
+class _WeakPageIdProxy:
+    """Backward-compatible set-like view over `PlaywrightDriver._observed_pages` by `id(page)`."""
+
+    def __init__(
+        self,
+        weak_pages: weakref.WeakSet[Any],
+        fallback_pages: dict[int, Any],
+    ) -> None:
+        self._weak_pages = weak_pages
+        self._fallback_pages = fallback_pages
+
+    def discard(self, page_id: int) -> None:
+        self._fallback_pages.pop(page_id, None)
+        for page in list(self._weak_pages):
+            if id(page) == page_id:
+                self._weak_pages.discard(page)
+
+    def clear(self) -> None:
+        self._weak_pages.clear()
+        self._fallback_pages.clear()
+
+    def __contains__(self, page_id: object) -> bool:
+        if isinstance(page_id, int):
+            if page_id in self._fallback_pages:
+                return True
+            return any(id(p) == page_id for p in list(self._weak_pages))
+        return False
+
+    def __len__(self) -> int:
+        return len(self._weak_pages) + len(self._fallback_pages)
 
 
 class PlaywrightDriver:
@@ -515,11 +576,21 @@ class PlaywrightDriver:
         self._page_error_callbacks: list[Callable[[str], None]] = []
         self._ws_callbacks: list[Callable[[WebSocketMessageRecord], None]] = []
         self._listeners_attached = False
-        self._observed_page_ids: set[int] = set()
-        self._observed_ws_ids: set[int] = set()
-        self._request_start_times: dict[int, float] = {}
-        self._mocked_request_ids: set[int] = set()
+        self._observed_pages: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._observed_pages_fallback: dict[int, Any] = {}
+        self._observed_page_ids = _WeakPageIdProxy(
+            self._observed_pages, self._observed_pages_fallback
+        )
+        self._observed_websockets: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._observed_websockets_fallback: dict[int, Any] = {}
+        self._request_start_times: weakref.WeakKeyDictionary[Any, float] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._request_start_times_fallback: dict[int, tuple[Any, float]] = {}
+        self._mocked_requests: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._mocked_requests_fallback: dict[int, Any] = {}
         self._registered_routes: list[tuple[Any, Any]] = []
+        self._registered_route_targets: list[tuple[Any, Any, Any]] = []
 
     @classmethod
     def launch(
@@ -536,6 +607,7 @@ class PlaywrightDriver:
         capture_action_screenshots: bool = True,
         pierce_shadow_dom: bool = True,
         pierce_iframes: bool = True,
+        allowed_upload_dirs: Sequence[str | Path] | None = None,
     ) -> PlaywrightDriver:
         """Launch a managed synchronous Playwright browser session."""
         profile = resolve_device_profile(device) if device is not None else None
@@ -566,6 +638,7 @@ class PlaywrightDriver:
             action_timeout_ms=timeout_ms,
             pierce_shadow_dom=pierce_shadow_dom,
             pierce_iframes=pierce_iframes,
+            allowed_upload_dirs=allowed_upload_dirs,
             device_profile=profile,
             _owned_context=context,
             _owned_browser=browser,
@@ -1159,9 +1232,7 @@ class PlaywrightDriver:
             resource_type = str(getattr(req, "resource_type", "") or "xhr")
             gql_op = _extract_graphql_operation(req_body, req_url)
             started_offset_ms = max(0.0, (time.perf_counter() - self._session_start) * 1000.0)
-            if len(self._mocked_request_ids) > 2000:
-                self._mocked_request_ids.clear()
-            self._mocked_request_ids.add(id(req))
+            self._mark_request_mocked(req)
 
             if config.abort:
                 route.abort()
@@ -1225,22 +1296,36 @@ class PlaywrightDriver:
 
         self._page.route(pattern, _handle_route)
         self._registered_routes.append((pattern, _handle_route))
+        self._registered_route_targets.append((self._page, pattern, _handle_route))
 
     def clear_routes(self) -> None:
-        """Remove all registered Playwright route mocks."""
-        unroute_all = getattr(self._page, "unroute_all", None)
-        if callable(unroute_all):
-            try:
-                unroute_all(behavior="ignoreErrors")
-            except TypeError:
-                unroute_all()
-        else:
-            unroute = getattr(self._page, "unroute", None)
+        """Remove registered mock routes without disturbing external (e.g. chaos) routes."""
+        fallback_pages: list[Any] = []
+        seen_fallback_ids: set[int] = set()
+        for target_page, pattern, handler in list(self._registered_route_targets):
+            unroute = getattr(target_page, "unroute", None)
             if callable(unroute):
-                for pattern, handler in self._registered_routes:
+                try:
+                    unroute(pattern, handler)
+                except TypeError:
                     with contextlib.suppress(Exception):
-                        unroute(pattern, handler)
+                        unroute(pattern)
+                except Exception:
+                    pass
+            elif id(target_page) not in seen_fallback_ids:
+                seen_fallback_ids.add(id(target_page))
+                fallback_pages.append(target_page)
+
+        for target_page in fallback_pages:
+            unroute_all = getattr(target_page, "unroute_all", None)
+            if callable(unroute_all):
+                try:
+                    unroute_all(behavior="ignoreErrors")
+                except TypeError:
+                    unroute_all()
+
         self._registered_routes.clear()
+        self._registered_route_targets.clear()
 
     def attach_observer(
         self,
@@ -1265,12 +1350,85 @@ class PlaywrightDriver:
         self._listeners_attached = True
         self._attach_page_listeners(self._page)
 
+    def _mark_observed(
+        self,
+        obj: Any,
+        weak_set: weakref.WeakSet[Any],
+        fallback: dict[int, Any],
+    ) -> bool:
+        """Return True if *obj* is newly registered as observed, False if already observed."""
+        try:
+            if obj in weak_set:
+                return False
+            weak_set.add(obj)
+            return True
+        except TypeError:
+            obj_id = id(obj)
+            if fallback.get(obj_id) is obj:
+                return False
+            if len(fallback) >= 2000:
+                oldest_key = next(iter(fallback))
+                fallback.pop(oldest_key, None)
+            fallback[obj_id] = obj
+            return True
+
+    def _record_request_start(self, request: Any, ts: float) -> None:
+        """Track request start timestamp via weak reference (avoiding `id()` GC reuse bugs)."""
+        if request is None:
+            return
+        try:
+            self._request_start_times[request] = ts
+        except TypeError:
+            if len(self._request_start_times_fallback) >= 2000:
+                oldest_key = next(iter(self._request_start_times_fallback))
+                self._request_start_times_fallback.pop(oldest_key, None)
+            self._request_start_times_fallback[id(request)] = (request, ts)
+
+    def _pop_request_start(self, request: Any) -> float | None:
+        """Retrieve and remove a tracked request start timestamp."""
+        if request is None:
+            return None
+        try:
+            return self._request_start_times.pop(request, None)
+        except TypeError:
+            entry = self._request_start_times_fallback.get(id(request))
+            if entry is not None and entry[0] is request:
+                self._request_start_times_fallback.pop(id(request), None)
+                return entry[1]
+            return None
+
+    def _mark_request_mocked(self, request: Any) -> None:
+        """Mark a request as fulfilled/aborted by `mock_route` to deduplicate browser events."""
+        if request is None:
+            return
+        try:
+            self._mocked_requests.add(request)
+        except TypeError:
+            if len(self._mocked_requests_fallback) >= 2000:
+                oldest_key = next(iter(self._mocked_requests_fallback))
+                self._mocked_requests_fallback.pop(oldest_key, None)
+            self._mocked_requests_fallback[id(request)] = request
+
+    def _consume_mocked_request(self, request: Any) -> bool:
+        """Return True and clear flag if *request* was handled by `mock_route`."""
+        if request is None:
+            return False
+        try:
+            if request in self._mocked_requests:
+                self._mocked_requests.discard(request)
+                return True
+            return False
+        except TypeError:
+            entry = self._mocked_requests_fallback.get(id(request))
+            if entry is request:
+                self._mocked_requests_fallback.pop(id(request), None)
+                return True
+            return False
+
     def _attach_page_listeners(self, page: Any) -> None:
         """Attach Playwright page event handlers once per page object."""
-        page_id = id(page)
-        if page_id in self._observed_page_ids:
+        if not self._mark_observed(page, self._observed_pages, self._observed_pages_fallback):
             return
-        self._observed_page_ids.add(page_id)
         page.on("request", self._handle_request)
         page.on("response", self._handle_response)
         page.on("requestfailed", self._handle_request_failed)
@@ -1279,9 +1437,7 @@ class PlaywrightDriver:
         page.on("websocket", self._handle_websocket)
 
     def _handle_request(self, request: Any) -> None:
-        if len(self._request_start_times) > 2000:
-            self._request_start_times.clear()
-        self._request_start_times[id(request)] = time.perf_counter()
+        self._record_request_start(request, time.perf_counter())
 
     def _emit_sse_frames(self, url: str, raw_text: str) -> None:
         """Parse an SSE stream body and forward each frame to realtime observers."""
@@ -1303,10 +1459,8 @@ class PlaywrightDriver:
             return
         try:
             request = getattr(response, "request", None)
-            req_id = id(request) if request is not None else None
-            if req_id is not None and req_id in self._mocked_request_ids:
-                self._mocked_request_ids.discard(req_id)
-                self._request_start_times.pop(req_id, None)
+            if request is not None and self._consume_mocked_request(request):
+                self._pop_request_start(request)
                 return
 
             resp_headers = _safe_headers(response)
@@ -1325,7 +1479,7 @@ class PlaywrightDriver:
                 return
 
             now = time.perf_counter()
-            start = self._request_start_times.pop(req_id, None) if req_id is not None else None
+            start = self._pop_request_start(request)
             duration_ms = (now - start) * 1000.0 if start is not None else 0.0
             started_offset_ms = max(
                 0.0, ((start if start is not None else now) - self._session_start) * 1000.0
@@ -1373,13 +1527,11 @@ class PlaywrightDriver:
         if not self._network_callbacks:
             return
         try:
-            req_id = id(request)
-            if req_id in self._mocked_request_ids:
-                self._mocked_request_ids.discard(req_id)
-                self._request_start_times.pop(req_id, None)
+            if self._consume_mocked_request(request):
+                self._pop_request_start(request)
                 return
             now = time.perf_counter()
-            start = self._request_start_times.pop(req_id, None)
+            start = self._pop_request_start(request)
             duration_ms = (now - start) * 1000.0 if start is not None else 0.0
             started_offset_ms = max(
                 0.0, ((start if start is not None else now) - self._session_start) * 1000.0
@@ -1437,10 +1589,8 @@ class PlaywrightDriver:
             cb(rendered)
 
     def _handle_websocket(self, ws: Any) -> None:
-        ws_id = id(ws)
-        if ws_id in self._observed_ws_ids:
+        if not self._mark_observed(ws, self._observed_websockets, self._observed_websockets_fallback):
             return
-        self._observed_ws_ids.add(ws_id)
         ws_url = str(getattr(ws, "url", "") or "")
 
         def _emit(direction: str, raw_frame: Any) -> None:

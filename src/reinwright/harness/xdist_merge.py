@@ -95,7 +95,7 @@ def save_worker_shard(
     report_dir: str | Path,
     worker_id: str,
     *,
-    also_write_legacy_workers_dir: bool = True,
+    also_write_legacy_workers_dir: bool = False,
     screenshot_mode: str = "all",
 ) -> Path:
     """Atomically write a worker's `TestEvidence` shard to ``evidence.<worker_id>.json``.
@@ -165,20 +165,24 @@ def merge_worker_shards(
     report_dir: str | Path,
     local_evidences: Sequence[TestEvidence] = (),
 ) -> list[TestEvidence]:
-    """Load all discovered shards + *local_evidences*, deduplicate, and sort deterministically.
+    """Load all discovered shards + *local_evidences*, deduplicate reruns, and sort deterministically.
 
-    Deduplicates by ``(ev.test_name, ev.started_at.isoformat())`` and sorts by
-    ``(ev.started_at, ev.test_name)``.
+    Deduplicates by ``ev.test_name``, keeping the final attempt (latest
+    ``(ev.finished_at, ev.started_at)``), and sorts by ``(ev.started_at, ev.test_name)``.
     """
     raw_items: list[TestEvidence] = []
     for shard_path in discover_worker_shards(report_dir):
         raw_items.extend(load_evidence(shard_path))
     raw_items.extend(local_evidences)
 
-    deduped: dict[tuple[str, str], TestEvidence] = {}
+    deduped: dict[str, TestEvidence] = {}
     for ev in raw_items:
-        key = (ev.test_name, ev.started_at.isoformat())
-        deduped[key] = ev
+        existing = deduped.get(ev.test_name)
+        if existing is None or (ev.finished_at, ev.started_at) >= (
+            existing.finished_at,
+            existing.started_at,
+        ):
+            deduped[ev.test_name] = ev
 
     return sorted(deduped.values(), key=lambda ev: (ev.started_at, ev.test_name))
 

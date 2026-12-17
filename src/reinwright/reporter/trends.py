@@ -8,7 +8,10 @@ zero new dependencies). All dynamic text rendered in HTML/SVG is strictly escape
 from __future__ import annotations
 
 import html
+import json
+import re
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -16,6 +19,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from reinwright.reporter.summary import load_evidence
 from reinwright.types import TestEvidence, TestStatus
+
+_WORKER_SHARD_RE = re.compile(r"^evidence\..+\.json$", re.IGNORECASE)
+DEFAULT_MIN_FLAKY_TRANSITIONS = 2
+DEFAULT_MIN_COST_DELTA_USD = 0.001
 
 
 class TestTrendSummary(BaseModel):
@@ -32,6 +39,7 @@ class TestTrendSummary(BaseModel):
     pass_rate: float
     flakiness_score: float
     is_flaky: bool
+    transitions: int = 0
     statuses: list[str]
     first_duration_ms: float
     latest_duration_ms: float
@@ -161,13 +169,100 @@ def _compute_pct_delta(first: float, latest: float) -> float:
     return 0.0
 
 
-def _compute_flakiness(statuses: Sequence[str]) -> float:
-    """Compute flakiness score in [0.0, 1.0] over non-skipped chronological statuses."""
+def _compute_cost_pct_delta(
+    first: float,
+    latest: float,
+    *,
+    min_cost_delta_usd: float = DEFAULT_MIN_COST_DELTA_USD,
+) -> float:
+    """Compute percentage cost delta while avoiding false 100% spikes from $0.00 baselines.
+
+    When `first <= 0.0` and the absolute increase is strictly below `min_cost_delta_usd`,
+    returns `0.0` instead of reporting a spurious `100.0%` spike.
+    """
+    if first > 0.0:
+        return ((latest - first) / first) * 100.0
+    delta = latest - first
+    if delta <= 0.0 or delta < min_cost_delta_usd:
+        return 0.0
+    return 100.0
+
+
+def _count_status_transitions(statuses: Sequence[str]) -> int:
+    """Count status transitions across non-skipped chronological statuses."""
+    effective = [s for s in statuses if s in ("passed", "failed")]
+    if len(effective) < 2:
+        return 0
+    return sum(1 for a, b in zip(effective, effective[1:], strict=False) if a != b)
+
+
+def _compute_flakiness(
+    statuses: Sequence[str],
+    *,
+    min_transitions: int = DEFAULT_MIN_FLAKY_TRANSITIONS,
+) -> float:
+    """Compute flakiness score in [0.0, 1.0] over non-skipped chronological statuses.
+
+    Requires at least ``min_transitions`` status flips (default 2: true oscillation
+    such as ``PASS -> FAIL -> PASS``) so a single bugfix (``FAIL -> PASS``) or clean
+    regression (``PASS -> FAIL``) is not misclassified as flaky.
+    """
     effective = [s for s in statuses if s in ("passed", "failed")]
     if len(effective) < 2:
         return 0.0
     transitions = sum(1 for a, b in zip(effective, effective[1:], strict=False) if a != b)
+    if transitions < min_transitions:
+        return 0.0
     return transitions / (len(effective) - 1)
+
+
+def _is_worker_shard_file(path: Path) -> bool:
+    """Return True if *path* is an xdist worker shard like ``evidence.gw0.json``."""
+    return bool(_WORKER_SHARD_RE.match(path.name))
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _extract_file_started_at(path: Path) -> datetime | None:
+    """Return the earliest ``started_at`` UTC timestamp found in an evidence JSON file."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+    records: list[Any]
+    if isinstance(data, list):
+        records = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("evidences"), list):
+            records = data["evidences"]
+        elif isinstance(data.get("tests"), list):
+            records = data["tests"]
+        else:
+            records = [data]
+    else:
+        return None
+
+    timestamps: list[datetime] = []
+    for item in records:
+        if isinstance(item, dict):
+            ts = _parse_iso_utc(item.get("started_at"))
+            if ts is not None:
+                timestamps.append(ts)
+    return min(timestamps) if timestamps else None
 
 
 def _build_run_labels(paths: Sequence[Path]) -> list[str]:
@@ -203,8 +298,10 @@ def discover_evidence_files(sources: Sequence[str | Path]) -> list[Path]:
     """Discover `.json` evidence files from explicit paths and/or directories.
 
     - Explicit file paths preserve their exact provided order.
-    - Directory paths are expanded recursively for `*.json` files, deterministically
-      sorted by relative POSIX path.
+    - Directory paths are expanded recursively for `*.json` files, excluding
+      xdist worker shard files (`evidence.<worker>.json`), and sorted chronologically
+      by each file's earliest `started_at` timestamp (falling back to mtime and
+      relative POSIX path for tie-breaking).
     - Raises `FileNotFoundError` if any source path does not exist.
     """
     normalized: Sequence[str | Path] = [sources] if isinstance(sources, (str, Path)) else sources
@@ -214,11 +311,22 @@ def discover_evidence_files(sources: Sequence[str | Path]) -> list[Path]:
         if not path.exists():
             raise FileNotFoundError(f"Evidence source does not exist: {path}")
         if path.is_dir():
-            json_files = sorted(
-                (p for p in path.rglob("*.json") if p.is_file()),
-                key=lambda p: p.relative_to(path).as_posix(),
-            )
-            discovered.extend(json_files)
+            candidates = [
+                p for p in path.rglob("*.json") if p.is_file() and not _is_worker_shard_file(p)
+            ]
+
+            def _sort_key(p: Path, base: Path = path) -> tuple[int, datetime, str]:
+                rel = p.relative_to(base).as_posix()
+                ts = _extract_file_started_at(p)
+                if ts is not None:
+                    return (0, ts, rel)
+                try:
+                    mtime = datetime.fromtimestamp(p.stat().st_mtime, tz=UTC)
+                except OSError:
+                    mtime = datetime.max.replace(tzinfo=UTC)
+                return (1, mtime, rel)
+
+            discovered.extend(sorted(candidates, key=_sort_key))
         else:
             discovered.append(path)
     return discovered
@@ -228,6 +336,8 @@ def compute_trends(
     evidence_files: Sequence[str | Path],
     *,
     title: str = "Reinwright Historical Trends",
+    min_transitions: int = DEFAULT_MIN_FLAKY_TRANSITIONS,
+    min_cost_delta_usd: float = DEFAULT_MIN_COST_DELTA_USD,
 ) -> TrendReport:
     """Compute multi-run reliability, flakiness, cost, and performance trends.
 
@@ -235,6 +345,11 @@ def compute_trends(
     `discover_evidence_files`). Loads each file via `load_evidence` and enforces
     Zero-Trust verification failures (`ev.verification.passed is False`).
     """
+    if min_transitions < 1:
+        raise ValueError(f"min_transitions must be >= 1, got {min_transitions}")
+    if min_cost_delta_usd < 0.0:
+        raise ValueError(f"min_cost_delta_usd must be >= 0.0, got {min_cost_delta_usd}")
+
     resolved_files = discover_evidence_files(evidence_files)
     if not resolved_files:
         return TrendReport(
@@ -333,7 +448,9 @@ def compute_trends(
         skipped_cnt = sum(1 for s in statuses if s == "skipped")
         effective_cnt = passed_cnt + failed_cnt
         pass_rate = (passed_cnt / effective_cnt) if effective_cnt > 0 else 1.0
-        flakiness = _compute_flakiness(statuses)
+        transitions = _count_status_transitions(statuses)
+        flakiness = _compute_flakiness(statuses, min_transitions=min_transitions)
+        is_flaky = transitions >= min_transitions
 
         first_dur = durations[0]
         latest_dur = durations[-1]
@@ -343,7 +460,11 @@ def compute_trends(
         first_cost = costs[0]
         latest_cost = costs[-1]
         cost_delta = latest_cost - first_cost
-        cost_delta_pct = _compute_pct_delta(first_cost, latest_cost)
+        cost_delta_pct = _compute_cost_pct_delta(
+            first_cost,
+            latest_cost,
+            min_cost_delta_usd=min_cost_delta_usd,
+        )
 
         first_p95 = p95s[0] if p95s else None
         latest_p95 = p95s[-1] if p95s else None
@@ -366,7 +487,8 @@ def compute_trends(
                 skipped=skipped_cnt,
                 pass_rate=pass_rate,
                 flakiness_score=flakiness,
-                is_flaky=flakiness > 0.0,
+                is_flaky=is_flaky,
+                transitions=transitions,
                 statuses=statuses,
                 first_duration_ms=first_dur,
                 latest_duration_ms=latest_dur,
@@ -400,7 +522,11 @@ def compute_trends(
     first_total_cost = run_snapshots[0].total_cost_usd
     latest_total_cost = run_snapshots[-1].total_cost_usd
     cost_delta_usd = latest_total_cost - first_total_cost
-    cost_increase_pct = _compute_pct_delta(first_total_cost, latest_total_cost)
+    cost_increase_pct = _compute_cost_pct_delta(
+        first_total_cost,
+        latest_total_cost,
+        min_cost_delta_usd=min_cost_delta_usd,
+    )
 
     return TrendReport(
         title=title,
@@ -421,6 +547,7 @@ def evaluate_trend_gates(
     *,
     fail_on_flaky: bool = False,
     max_cost_increase_pct: float | None = None,
+    min_cost_delta_usd: float = DEFAULT_MIN_COST_DELTA_USD,
 ) -> list[str]:
     """Evaluate CI quality gates against a `TrendReport`.
 
@@ -438,9 +565,13 @@ def evaluate_trend_gates(
             f"Flaky tests detected ({len(report.flaky_tests)}): {details}"
         )
 
+    below_zero_baseline_floor = (
+        report.first_total_cost_usd <= 0.0 and report.cost_delta_usd < min_cost_delta_usd
+    )
     if (
         max_cost_increase_pct is not None
         and report.cost_increase_pct is not None
+        and not below_zero_baseline_floor
         and report.cost_increase_pct > max_cost_increase_pct
     ):
         failures.append(
@@ -696,7 +827,7 @@ def _render_flakiness_svg(tests: Sequence[TestTrendSummary]) -> str:
     for idx, t in enumerate(ranked):
         y = top_pad + idx * row_h
         score = min(1.0, max(0.0, t.flakiness_score))
-        if score == 0.0:
+        if not t.is_flaky or score == 0.0:
             bar_color = "#16a34a"
             bar_w = 4.0
             val_label = "0% (stable)"

@@ -753,14 +753,15 @@ def test_plugin_xdist_worker_and_controller_merge_with_junit_sarif(
     pytest_configure(ctrl_cfg)  # type: ignore[arg-type]
     assert not stale.exists()
 
-    # 2. Worker gw0 sessionfinish saves only workers/gw0.json, not evidence.json
+    # 2. Worker gw0 sessionfinish saves canonical evidence.gw0.json shard, not evidence.json
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
     worker_cfg = _FakeConfig()
     setattr(
         worker_cfg, _EVIDENCES_KEY, [TestEvidence(test_name="test_w0", status=TestStatus.PASSED)]
     )
     pytest_sessionfinish(SimpleNamespace(config=worker_cfg), 0)  # type: ignore[arg-type]
-    assert (workers_dir / "gw0.json").exists()
+    assert (report_dir / "evidence.gw0.json").exists()
+    assert not (workers_dir / "gw0.json").exists()
     assert not (report_dir / "evidence.json").exists()
 
     # 3. Controller sessionfinish merges worker evidences and emits HTML, JUnit, SARIF

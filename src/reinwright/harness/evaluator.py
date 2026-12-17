@@ -180,6 +180,42 @@ def _is_ignored(text: str, ignore_patterns: Sequence[str]) -> bool:
     return any(matches_pattern(text, pat) for pat in ignore_patterns)
 
 
+def _merge_patterns(*groups: Sequence[str]) -> list[str]:
+    """Merge string pattern sequences deduplicating while preserving order."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for pat in group:
+            if pat not in seen:
+                seen.add(pat)
+                merged.append(pat)
+    return merged
+
+
+def _is_expected_error_status(
+    rec: NetworkRecord,
+    network_rules: Sequence[RegisteredNetworkRule],
+) -> bool:
+    """Return True if *rec* has a 4xx/5xx status explicitly expected by an ``expect_network`` rule."""
+    if rec.status is None or not (400 <= rec.status <= 599):
+        return False
+    for rule in network_rules:
+        exp = rule.expectation
+        if exp.method is not None and rec.method.upper() != exp.method.upper():
+            continue
+        if not matches_pattern(rec.url, exp.url_pattern):
+            continue
+        if exp.status is not None and rec.status == exp.status:
+            return True
+        if exp.status_range is not None:
+            low, high = exp.status_range
+            if low <= rec.status <= high:
+                return True
+        if rule.allowed_statuses is not None and rec.status in rule.allowed_statuses:
+            return True
+    return False
+
+
 _ABORTED_FAILURE_MARKERS = (
     "err_aborted",
     "ns_binding_aborted",
@@ -302,6 +338,7 @@ class ZeroTrustEvaluator:
         invariant_violations = self._evaluate_invariants(
             invariants=invariants,
             network_records=network_records,
+            network_rules=network_rules,
             console_errors=console_errors,
             page_errors=page_errors,
             steps=steps,
@@ -310,6 +347,7 @@ class ZeroTrustEvaluator:
             token_usage=token_usage,
             web_vitals=web_vitals,
             a11y_reports=a11y_reports,
+            mobile_a11y_reports=mobile_a11y_reports,
             security_reports=security_reports,
             cookies=cookies,
             current_url=current_url,
@@ -356,6 +394,7 @@ class ZeroTrustEvaluator:
         *,
         invariants: InvariantConfig,
         network_records: Sequence[NetworkRecord],
+        network_rules: Sequence[RegisteredNetworkRule] = (),
         console_errors: Sequence[str],
         page_errors: Sequence[str],
         steps: Sequence[StepRecord],
@@ -364,6 +403,7 @@ class ZeroTrustEvaluator:
         token_usage: TokenUsage | None = None,
         web_vitals: Sequence[WebVitalsReport] = (),
         a11y_reports: Sequence[A11yReport] = (),
+        mobile_a11y_reports: Sequence[MobileA11yReport] = (),
         security_reports: Sequence[SecurityReport] = (),
         cookies: Sequence[Mapping[str, Any]] = (),
         current_url: str = "",
@@ -372,10 +412,18 @@ class ZeroTrustEvaluator:
     ) -> list[InvariantViolation]:
         violations: list[InvariantViolation] = []
         redact_secrets = bool(invariants.no_secret_leaks)
+        effective_ignore_console = _merge_patterns(
+            invariants.ignore_console_patterns,
+            ignore_console_patterns,
+        )
+        effective_ignore_http = _merge_patterns(
+            invariants.ignore_http_urls,
+            ignore_http_urls,
+        )
 
         # 1. Console errors
         active_console_errors = [
-            msg for msg in console_errors if not _is_ignored(msg, ignore_console_patterns)
+            msg for msg in console_errors if not _is_ignored(msg, effective_ignore_console)
         ]
         if invariants.no_console_errors and active_console_errors:
             display_console_errors = [
@@ -421,7 +469,7 @@ class ZeroTrustEvaluator:
 
         # Filter HTTP records against ignore_http_urls for status/failure invariants
         checked_network = [
-            rec for rec in network_records if not _is_ignored(rec.url, ignore_http_urls)
+            rec for rec in network_records if not _is_ignored(rec.url, effective_ignore_http)
         ]
 
         # 3. HTTP 5xx responses
@@ -429,7 +477,10 @@ class ZeroTrustEvaluator:
             server_errors = [
                 rec
                 for rec in checked_network
-                if rec.status is not None and 500 <= rec.status <= 599
+                if rec.status is not None
+                and 500 <= rec.status <= 599
+                and not rec.is_negative_probe
+                and not _is_expected_error_status(rec, network_rules)
             ]
             if server_errors:
                 summary = ", ".join(
@@ -459,7 +510,10 @@ class ZeroTrustEvaluator:
             client_errors = [
                 rec
                 for rec in checked_network
-                if rec.status is not None and 400 <= rec.status <= 499
+                if rec.status is not None
+                and 400 <= rec.status <= 499
+                and not rec.is_negative_probe
+                and not _is_expected_error_status(rec, network_rules)
             ]
             if client_errors:
                 summary = ", ".join(
@@ -489,7 +543,9 @@ class ZeroTrustEvaluator:
             failed_requests = [
                 rec
                 for rec in checked_network
-                if rec.failed and not _is_ignored_failed_request(rec, invariants)
+                if rec.failed
+                and not rec.is_negative_probe
+                and not _is_ignored_failed_request(rec, invariants)
             ]
             if len(failed_requests) > invariants.max_failed_requests:
                 summary = ", ".join(
@@ -523,17 +579,26 @@ class ZeroTrustEvaluator:
                     )
                 )
 
-        # 6. Allowed domains across visited step URLs
+        # 6. Allowed domains across current URL, visited step URLs, and network records
         if invariants.allowed_domains is not None:
-            disallowed_urls: list[str] = []
+            domain_candidates: list[str] = []
+            if current_url:
+                domain_candidates.append(current_url)
             for step in steps:
                 for url in (step.url_before, step.url_after):
-                    if (
-                        url
-                        and not _is_domain_allowed(url, invariants.allowed_domains)
-                        and url not in disallowed_urls
-                    ):
-                        disallowed_urls.append(url)
+                    if url:
+                        domain_candidates.append(url)
+            for rec in checked_network:
+                if rec.url:
+                    domain_candidates.append(rec.url)
+
+            disallowed_urls: list[str] = []
+            for url in domain_candidates:
+                if (
+                    not _is_domain_allowed(url, invariants.allowed_domains)
+                    and url not in disallowed_urls
+                ):
+                    disallowed_urls.append(url)
             if disallowed_urls:
                 display_disallowed = [
                     _maybe_redact(u, redact=redact_secrets) for u in disallowed_urls
@@ -690,16 +755,27 @@ class ZeroTrustEvaluator:
         if web_vitals:
             self._check_web_vitals_invariants(invariants, web_vitals, violations)
 
-        # 12. Accessibility invariant
-        if invariants.no_a11y_violations and a11y_reports:
+        # 12. Accessibility invariant (web & mobile)
+        if invariants.no_a11y_violations and (a11y_reports or mobile_a11y_reports):
             min_rank = _A11Y_IMPACT_ORDER[invariants.a11y_min_impact]
-            matched_a11y = [
+            matched_web = [
                 v
                 for rep in a11y_reports
                 for v in rep.violations
                 if _A11Y_IMPACT_ORDER[v.impact] >= min_rank
             ]
-            failed_empty = [rep for rep in a11y_reports if not rep.passed and not rep.violations]
+            matched_mobile = [
+                v
+                for rep in mobile_a11y_reports
+                for v in rep.violations
+                if _A11Y_IMPACT_ORDER[v.impact] >= min_rank
+            ]
+            matched_a11y: list[Any] = [*matched_web, *matched_mobile]
+            failed_empty = [
+                rep for rep in a11y_reports if not rep.passed and not rep.violations
+            ] + [
+                rep for rep in mobile_a11y_reports if not rep.passed and not rep.violations
+            ]
             if matched_a11y or failed_empty:
                 preview = ", ".join(f"{v.rule_id} ({v.impact.value})" for v in matched_a11y[:3])
                 violations.append(

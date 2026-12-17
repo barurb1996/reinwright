@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -19,12 +20,15 @@ from reinwright.types import (
     SLABudget,
 )
 
+DEFAULT_EXPECTED_STATUSES: frozenset[int] = frozenset(range(200, 300))
+
 
 @dataclass(frozen=True, slots=True)
 class _RequestSample:
     latency_ms: float
     status_key: str
     success: bool
+    error_bucket: str | None = None
 
 
 def compute_percentile(sorted_values: Sequence[float], pct: float) -> float:
@@ -46,8 +50,46 @@ def compute_percentile(sorted_values: Sequence[float], pct: float) -> float:
     return float(sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight)
 
 
-def _execute_request(client: httpx.Client, target: LoadTarget) -> _RequestSample:
-    """Execute one HTTP request and record deterministic latency and outcome."""
+def _classify_status_error_bucket(status_code: int) -> str:
+    """Classify an unexpected HTTP status code into a deterministic error bucket."""
+    if 300 <= status_code < 400:
+        return "status_3xx"
+    if 400 <= status_code < 500:
+        return "status_4xx"
+    if 500 <= status_code < 600:
+        return "status_5xx"
+    if 100 <= status_code < 300:
+        return f"status_{status_code // 100}xx"
+    return "other_error"
+
+
+def _classify_exception_error_bucket(exc: httpx.HTTPError) -> str:
+    """Classify an `httpx.HTTPError` into a deterministic error bucket."""
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.ConnectError):
+        return "connect_error"
+    return "other_error"
+
+
+def _normalize_expected_statuses(
+    expected_statuses: Collection[int] | None,
+) -> frozenset[int]:
+    if expected_statuses is None:
+        return DEFAULT_EXPECTED_STATUSES
+    normalized = frozenset(int(code) for code in expected_statuses)
+    if not normalized:
+        raise ValueError("expected_statuses must not be empty")
+    return normalized
+
+
+def _execute_request(
+    client: httpx.Client,
+    target: LoadTarget,
+    *,
+    expected_statuses: frozenset[int] = DEFAULT_EXPECTED_STATUSES,
+) -> _RequestSample:
+    """Execute one HTTP request and record deterministic latency, status, and error bucket."""
     kwargs: dict[str, object] = {}
     if target.headers:
         kwargs["headers"] = target.headers
@@ -60,28 +102,39 @@ def _execute_request(client: httpx.Client, target: LoadTarget) -> _RequestSample
     try:
         response = client.request(target.method.upper(), target.url, **kwargs)  # type: ignore[arg-type]
         elapsed_ms = (time.perf_counter() - start) * 1000.0
-        ok = 200 <= response.status_code < 400
+        ok = response.status_code in expected_statuses
+        bucket = None if ok else _classify_status_error_bucket(response.status_code)
         return _RequestSample(
             latency_ms=elapsed_ms,
             status_key=str(response.status_code),
             success=ok,
+            error_bucket=bucket,
         )
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         return _RequestSample(
             latency_ms=elapsed_ms,
             status_key="error",
             success=False,
+            error_bucket=_classify_exception_error_bucket(exc),
         )
 
 
 class _NonClosingTransport(httpx.BaseTransport):
-    """Thin proxy preventing per-worker `httpx.Client.close()` from closing a shared transport."""
+    """Thread-safe proxy preventing per-worker `httpx.Client.close()` from closing a shared transport."""
 
-    def __init__(self, inner: httpx.BaseTransport) -> None:
+    def __init__(
+        self,
+        inner: httpx.BaseTransport,
+        lock: threading.Lock | None = None,
+    ) -> None:
         self._inner = inner
+        self._lock = lock
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if self._lock is not None:
+            with self._lock:
+                return self._inner.handle_request(request)
         return self._inner.handle_request(request)
 
     def close(self) -> None:
@@ -91,17 +144,32 @@ class _NonClosingTransport(httpx.BaseTransport):
 class LoadRunner:
     """Deterministic concurrent HTTP load generator backed by `httpx.Client`."""
 
-    def __init__(self, *, transport: httpx.BaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        expected_statuses: Collection[int] | None = None,
+        lock_shared_transport: bool = True,
+    ) -> None:
         self._transport = transport
+        self._expected_statuses = _normalize_expected_statuses(expected_statuses)
+        self._transport_lock: threading.Lock | None = (
+            threading.Lock() if (transport is not None and lock_shared_transport) else None
+        )
 
     def _build_client(self, timeout_s: float) -> httpx.Client:
-        transport = _NonClosingTransport(self._transport) if self._transport is not None else None
+        transport = (
+            _NonClosingTransport(self._transport, self._transport_lock)
+            if self._transport is not None
+            else None
+        )
         return httpx.Client(transport=transport, timeout=timeout_s)
 
     def _run_fixed_iterations(
         self,
         targets: Sequence[LoadTarget],
         cfg: LoadTestConfig,
+        expected_statuses: frozenset[int],
     ) -> list[_RequestSample]:
         total_iters = cfg.iterations if cfg.iterations is not None else cfg.vus
         base_count, remainder = divmod(total_iters, cfg.vus)
@@ -114,7 +182,13 @@ class LoadRunner:
             target_idx = worker_idx % len(targets)
             with self._build_client(cfg.timeout_s) as client:
                 for _ in range(iters):
-                    samples.append(_execute_request(client, targets[target_idx]))
+                    samples.append(
+                        _execute_request(
+                            client,
+                            targets[target_idx],
+                            expected_statuses=expected_statuses,
+                        )
+                    )
                     target_idx = (target_idx + 1) % len(targets)
             return samples
 
@@ -128,6 +202,7 @@ class LoadRunner:
         self,
         targets: Sequence[LoadTarget],
         cfg: LoadTestConfig,
+        expected_statuses: frozenset[int],
     ) -> list[_RequestSample]:
         deadline = time.perf_counter() + cfg.duration_s
 
@@ -136,7 +211,13 @@ class LoadRunner:
             target_idx = worker_idx % len(targets)
             with self._build_client(cfg.timeout_s) as client:
                 while True:
-                    samples.append(_execute_request(client, targets[target_idx]))
+                    samples.append(
+                        _execute_request(
+                            client,
+                            targets[target_idx],
+                            expected_statuses=expected_statuses,
+                        )
+                    )
                     target_idx = (target_idx + 1) % len(targets)
                     if time.perf_counter() >= deadline:
                         break
@@ -152,6 +233,7 @@ class LoadRunner:
         self,
         targets: Sequence[LoadTarget],
         cfg: LoadTestConfig,
+        expected_statuses: frozenset[int],
     ) -> list[_RequestSample]:
         start_time = time.perf_counter()
         deadline = start_time + cfg.duration_s
@@ -170,7 +252,13 @@ class LoadRunner:
             target_idx = worker_idx % len(targets)
             with self._build_client(cfg.timeout_s) as client:
                 while time.perf_counter() < deadline or (worker_idx == 0 and not samples):
-                    samples.append(_execute_request(client, targets[target_idx]))
+                    samples.append(
+                        _execute_request(
+                            client,
+                            targets[target_idx],
+                            expected_statuses=expected_statuses,
+                        )
+                    )
                     target_idx = (target_idx + 1) % len(targets)
                     if time.perf_counter() >= deadline:
                         break
@@ -186,6 +274,7 @@ class LoadRunner:
         self,
         targets: Sequence[LoadTarget],
         cfg: LoadTestConfig,
+        expected_statuses: frozenset[int],
     ) -> list[_RequestSample]:
         start_time = time.perf_counter()
         deadline = start_time + cfg.duration_s
@@ -209,7 +298,13 @@ class LoadRunner:
                 while time.perf_counter() < worker_deadline or (
                     (worker_idx == 0 or is_burst) and not samples
                 ):
-                    samples.append(_execute_request(client, targets[target_idx]))
+                    samples.append(
+                        _execute_request(
+                            client,
+                            targets[target_idx],
+                            expected_statuses=expected_statuses,
+                        )
+                    )
                     target_idx = (target_idx + 1) % len(targets)
                     if time.perf_counter() >= worker_deadline:
                         break
@@ -228,23 +323,29 @@ class LoadRunner:
         *,
         sla: SLABudget | None = None,
         name: str = "load_test",
+        expected_statuses: Collection[int] | None = None,
     ) -> LoadTestResult:
         """Run a load test across one or more targets and return aggregated percentiles."""
         target_list = [targets] if isinstance(targets, LoadTarget) else list(targets)
         if not target_list:
             raise ValueError("LoadRunner.run requires at least one LoadTarget")
 
+        resolved_expected = (
+            _normalize_expected_statuses(expected_statuses)
+            if expected_statuses is not None
+            else self._expected_statuses
+        )
         cfg = config or LoadTestConfig()
         wall_start = time.perf_counter()
 
         if cfg.profile == LoadProfile.FIXED_ITERATIONS:
-            samples = self._run_fixed_iterations(target_list, cfg)
+            samples = self._run_fixed_iterations(target_list, cfg, resolved_expected)
         elif cfg.profile == LoadProfile.RAMP_UP:
-            samples = self._run_ramp_up(target_list, cfg)
+            samples = self._run_ramp_up(target_list, cfg, resolved_expected)
         elif cfg.profile == LoadProfile.SPIKE:
-            samples = self._run_spike(target_list, cfg)
+            samples = self._run_spike(target_list, cfg, resolved_expected)
         else:
-            samples = self._run_constant_vus(target_list, cfg)
+            samples = self._run_constant_vus(target_list, cfg, resolved_expected)
 
         wall_s = max(time.perf_counter() - wall_start, 1e-9)
         wall_ms = wall_s * 1000.0
@@ -256,8 +357,11 @@ class LoadRunner:
         rps = (total_requests / wall_s) if total_requests > 0 else 0.0
 
         status_counts: dict[str, int] = {}
+        error_buckets: dict[str, int] = {}
         for sample in samples:
             status_counts[sample.status_key] = status_counts.get(sample.status_key, 0) + 1
+            if sample.error_bucket is not None:
+                error_buckets[sample.error_bucket] = error_buckets.get(sample.error_bucket, 0) + 1
 
         latencies = sorted(s.latency_ms for s in samples)
         if latencies:
@@ -288,6 +392,7 @@ class LoadRunner:
             p95_ms=p95_ms,
             p99_ms=p99_ms,
             status_counts=status_counts,
+            error_buckets=error_buckets,
         )
 
         if sla is not None:

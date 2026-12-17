@@ -21,6 +21,7 @@ exclusively for newline-delimited JSON-RPC 2.0 frames.
 from __future__ import annotations
 
 import contextlib
+import io
 import ipaddress
 import json
 import os
@@ -29,7 +30,7 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 from urllib.parse import urlparse
 
 from reinwright import __version__
@@ -1287,7 +1288,7 @@ class ReinwrightMCPServer:
         has_id = "id" in message
         msg_id = message.get("id")
 
-        if "jsonrpc" in message and message["jsonrpc"] != "2.0":
+        if message.get("jsonrpc") != "2.0":
             return _jsonrpc_error(
                 msg_id if has_id else None,
                 JSONRPC_INVALID_REQUEST,
@@ -1366,6 +1367,33 @@ class ReinwrightMCPServer:
         return _jsonrpc_error(msg_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method!r}")
 
 
+_FramingStyle = Literal["content-length", "ndjson"]
+
+
+def _resolve_io_stream(stream: Any) -> tuple[Any, bool]:
+    """Return ``(underlying_stream, is_binary)``, preferring ``.buffer`` when present."""
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        return buf, True
+    if isinstance(stream, (io.BufferedIOBase, io.RawIOBase)):
+        return stream, True
+    mode = getattr(stream, "mode", "")
+    if isinstance(mode, str) and "b" in mode:
+        return stream, True
+    return stream, False
+
+
+def _read_exact_bytes(stream: Any, byte_count: int) -> bytes:
+    """Read up to *byte_count* raw bytes from a binary stream without overshooting."""
+    buf = bytearray()
+    while len(buf) < byte_count:
+        chunk = stream.read(byte_count - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def _read_exact_utf8_bytes(stream: TextIO, byte_count: int) -> str:
     """Read *byte_count* UTF-8 bytes from a text stream without overshooting."""
     chunks: list[str] = []
@@ -1382,50 +1410,138 @@ def _read_exact_utf8_bytes(stream: TextIO, byte_count: int) -> str:
     return "".join(chunks)
 
 
-def _read_next_message(stream: TextIO) -> str | None:
+def _read_next_message_with_framing(
+    stream: Any,
+    *,
+    is_binary: bool,
+) -> tuple[str | None, _FramingStyle]:
+    """Read one NDJSON or ``Content-Length``-framed JSON-RPC message plus its framing style."""
+    if is_binary:
+        while True:
+            line = stream.readline()
+            if not line:
+                return None, "ndjson"
+            stripped = line.strip()
+            if not stripped:
+                continue
+
+            lower = stripped.lower()
+            if lower.startswith((b"content-length:", b"content-type:")):
+                headers: dict[bytes, bytes] = {}
+                cur_line = stripped
+                while True:
+                    if b":" in cur_line:
+                        h_name, h_val = cur_line.split(b":", 1)
+                        headers[h_name.strip().lower()] = h_val.strip()
+                    next_line = stream.readline()
+                    if not next_line or not next_line.strip():
+                        break
+                    cur_line = next_line.strip()
+
+                raw_len = headers.get(b"content-length")
+                if raw_len is None:
+                    continue
+                try:
+                    content_length = int(raw_len)
+                except ValueError:
+                    return stripped.decode("utf-8", errors="replace"), "content-length"
+                if content_length <= 0:
+                    continue
+                payload_bytes = _read_exact_bytes(stream, content_length)
+                return payload_bytes.decode("utf-8", errors="replace"), "content-length"
+
+            return stripped.decode("utf-8", errors="replace"), "ndjson"
+
+    # Text stream fallback (e.g., io.StringIO injected by unit tests)
+    while True:
+        line_str = stream.readline()
+        if line_str == "":
+            return None, "ndjson"
+        stripped_str = line_str.strip()
+        if not stripped_str:
+            continue
+
+        lower_str = stripped_str.lower()
+        if lower_str.startswith(("content-length:", "content-type:")):
+            str_headers: dict[str, str] = {}
+            cur_str = stripped_str
+            while True:
+                if ":" in cur_str:
+                    h_name_s, h_val_s = cur_str.split(":", 1)
+                    str_headers[h_name_s.strip().lower()] = h_val_s.strip()
+                next_str = stream.readline()
+                if next_str == "" or next_str.strip() == "":
+                    break
+                cur_str = next_str.strip()
+
+            raw_len_s = str_headers.get("content-length")
+            if raw_len_s is None:
+                continue
+            try:
+                content_length = int(raw_len_s)
+            except ValueError:
+                return stripped_str, "content-length"
+            if content_length <= 0:
+                continue
+            return _read_exact_utf8_bytes(stream, content_length), "content-length"
+
+        return stripped_str, "ndjson"
+
+
+def _read_next_message(stream: Any) -> str | None:
     """Read one newline-delimited or ``Content-Length``-framed JSON-RPC message.
 
     Returns ``None`` on EOF.
     """
-    while True:
-        line = stream.readline()
-        if line == "":
-            return None
-        stripped = line.strip()
-        if not stripped:
-            continue
+    resolved, is_binary = _resolve_io_stream(stream)
+    msg, _ = _read_next_message_with_framing(resolved, is_binary=is_binary)
+    return msg
 
-        if stripped.lower().startswith("content-length:"):
-            _, raw_len = stripped.split(":", 1)
-            try:
-                content_length = int(raw_len.strip())
-            except ValueError:
-                return stripped
-            # Consume remaining header lines until empty separator line
-            while True:
-                header_line = stream.readline()
-                if header_line == "" or header_line.strip() == "":
-                    break
-            if content_length <= 0:
-                continue
-            return _read_exact_utf8_bytes(stream, content_length)
 
-        return stripped
+def _write_framed_response(
+    out_stream: Any,
+    response: dict[str, Any],
+    *,
+    framing: _FramingStyle,
+    is_binary: bool,
+) -> None:
+    """Write a JSON-RPC response mirroring the incoming framing style."""
+    body_text = json.dumps(response, separators=(",", ":"), ensure_ascii=False)
+    body_bytes = body_text.encode("utf-8")
+    if framing == "content-length":
+        frame_bytes = f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii") + body_bytes
+        if is_binary:
+            out_stream.write(frame_bytes)
+        else:
+            out_stream.write(frame_bytes.decode("utf-8"))
+    else:
+        if is_binary:
+            out_stream.write(body_bytes + b"\n")
+        else:
+            out_stream.write(body_text + "\n")
+    out_stream.flush()
 
 
 def run_stdio_server(
-    stdin: TextIO | None = None,
-    stdout: TextIO | None = None,
+    stdin: Any | None = None,
+    stdout: Any | None = None,
     *,
     server: ReinwrightMCPServer | None = None,
 ) -> None:
-    """Run the Reinwright MCP server loop over stdio until EOF."""
-    in_stream = stdin if stdin is not None else sys.stdin
-    out_stream = stdout if stdout is not None else sys.stdout
+    """Run the Reinwright MCP server loop over stdio until EOF.
+
+    Uses binary ``sys.stdin.buffer`` / ``sys.stdout.buffer`` when available
+    (with a clean fallback for text ``StringIO`` streams in unit tests) and
+    mirrors each incoming message's framing style (``Content-Length`` vs NDJSON).
+    """
+    raw_in = stdin if stdin is not None else sys.stdin
+    raw_out = stdout if stdout is not None else sys.stdout
+    in_stream, in_binary = _resolve_io_stream(raw_in)
+    out_stream, out_binary = _resolve_io_stream(raw_out)
     mcp_server = server if server is not None else ReinwrightMCPServer()
 
     while True:
-        raw_message = _read_next_message(in_stream)
+        raw_message, framing = _read_next_message_with_framing(in_stream, is_binary=in_binary)
         if raw_message is None:
             break
 
@@ -1433,8 +1549,12 @@ def run_stdio_server(
         if response is None:
             continue
 
-        out_stream.write(json.dumps(response, separators=(",", ":")) + "\n")
-        out_stream.flush()
+        _write_framed_response(
+            out_stream,
+            response,
+            framing=framing,
+            is_binary=out_binary,
+        )
 
 
 __all__ = [

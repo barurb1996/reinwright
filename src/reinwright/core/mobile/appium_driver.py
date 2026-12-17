@@ -19,7 +19,12 @@ from urllib.parse import urlparse
 import httpx
 from PIL import Image
 
-from reinwright.core.grounding import draw_action_marker
+from reinwright.core.grounding import (
+    _DOM_EXTRACT_JS,
+    _append_dom_elements,
+    draw_action_marker,
+    draw_som_overlay,
+)
 from reinwright.core.mobile.grounding import MobileGrounding, extract_page_text_from_xml
 from reinwright.types import (
     ActionOutcome,
@@ -35,6 +40,23 @@ from reinwright.types import (
 )
 
 _W3C_ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
+_W3C_KEY_CONTROL = "\uE009"
+_W3C_KEY_META = "\uE03D"
+
+_WEBVIEW_DOM_EXTRACT_SCRIPT = f"return ({_DOM_EXTRACT_JS})(arguments[0]);"
+_WEBVIEW_PAGE_TEXT_SCRIPT = (
+    "return (document.body && document.body.innerText) ? document.body.innerText : '';"
+)
+_WEBVIEW_LOCAL_STORAGE_SCRIPT = (
+    "const out = {};"
+    "try {"
+    "  for (let i = 0; i < window.localStorage.length; i++) {"
+    "    const key = window.localStorage.key(i);"
+    "    if (key !== null) out[key] = String(window.localStorage.getItem(key) ?? '');"
+    "  }"
+    "} catch (e) {}"
+    "return out;"
+)
 
 _FORBIDDEN_DEEP_LINK_SCHEMES: frozenset[str] = frozenset(
     {"javascript", "data", "vbscript", "file"}
@@ -187,6 +209,8 @@ class AppiumW3CDriver:
         self._network_callbacks: list[Callable[[NetworkRecord], None]] = []
         self._console_callbacks: list[Callable[[str], None]] = []
         self._page_error_callbacks: list[Callable[[str], None]] = []
+        self._log_buffer: list[AppLogRecord] = []
+        self._seen_log_counts: dict[tuple[str, str, str, str], int] = {}
 
         if auto_start:
             self.start_session()
@@ -308,17 +332,132 @@ class AppiumW3CDriver:
             return None
         return base64.b64decode(value)
 
+    def _refresh_current_context(self) -> str:
+        """Query W3C `GET /session/{id}/context` when supported, keeping tracked state as fallback."""
+        if self._session_id is not None:
+            with contextlib.suppress(Exception):
+                resp = self._client.get(f"/session/{self._session_id}/context")
+                if resp.status_code == 200 and resp.content:
+                    body = resp.json()
+                    val = body.get("value") if isinstance(body, dict) else body
+                    if isinstance(val, str) and val.strip():
+                        self._current_context = val.strip()
+        return self._current_context
+
+    def _is_webview_context(self, *, refresh: bool = False) -> bool:
+        """Return True when the active Appium context is a `WEBVIEW_*` context."""
+        ctx = self._refresh_current_context() if refresh else self._current_context
+        return ctx.upper().startswith("WEBVIEW")
+
+    def _snapshot_webview(
+        self,
+        sid: str,
+        *,
+        include_screenshot: bool,
+        annotate_som: bool,
+    ) -> PageSnapshot:
+        """Extract a DOM-grounded `PageSnapshot` inside a `WEBVIEW_*` context via `/execute/sync`."""
+        dom_data: dict[str, Any] = {}
+        try:
+            evaluated = self._request_json(
+                "POST",
+                f"/session/{sid}/execute/sync",
+                json_body={
+                    "script": _WEBVIEW_DOM_EXTRACT_SCRIPT,
+                    "args": [
+                        {
+                            "maxElements": self._grounding.max_elements,
+                            "pierceShadowDom": True,
+                        }
+                    ],
+                },
+            )
+            if isinstance(evaluated, dict):
+                dom_data = evaluated
+        except Exception:
+            dom_data = {}
+
+        marks: list[ElementMark] = []
+        _append_dom_elements(
+            marks,
+            dom_data.get("elements") or [],
+            max_elements=self._grounding.max_elements,
+        )
+
+        text_excerpt = str(dom_data.get("textExcerpt") or "")
+        raw_offscreen = dom_data.get("offscreenSummary") or []
+        offscreen_summary: list[str] = (
+            [str(item) for item in raw_offscreen if isinstance(item, str) and item.strip()]
+            if isinstance(raw_offscreen, Sequence) and not isinstance(raw_offscreen, (str, bytes))
+            else []
+        )
+
+        screenshot_png = self._capture_raw_screenshot() if include_screenshot else None
+
+        raw_vw = int(dom_data.get("viewportWidth") or 0)
+        raw_vh = int(dom_data.get("viewportHeight") or 0)
+        vw = raw_vw if raw_vw > 0 else 0
+        vh = raw_vh if raw_vh > 0 else 0
+        if (vw <= 0 or vh <= 0) and screenshot_png:
+            with contextlib.suppress(Exception), Image.open(io.BytesIO(screenshot_png)) as img:
+                vw = vw or img.width
+                vh = vh or img.height
+        if vw <= 0:
+            vw = self._last_viewport[0]
+        if vh <= 0:
+            vh = self._last_viewport[1]
+
+        screenshot_b64 = PageSnapshot.encode_png(screenshot_png)
+        annotated_b64: str | None = None
+        if screenshot_png is not None:
+            if annotate_som and marks:
+                try:
+                    annotated_png = draw_som_overlay(
+                        screenshot_png,
+                        marks,
+                        viewport_width=vw,
+                        viewport_height=vh,
+                    )
+                    annotated_b64 = PageSnapshot.encode_png(annotated_png)
+                except Exception:
+                    annotated_b64 = screenshot_b64
+            else:
+                annotated_b64 = screenshot_b64
+
+        url = self.current_url() or str(dom_data.get("url") or "")
+        title = self.title() or str(dom_data.get("title") or "")
+        self._last_viewport = (vw, vh)
+        return PageSnapshot(
+            url=url,
+            title=title,
+            viewport_width=vw,
+            viewport_height=vh,
+            marks=marks,
+            offscreen_summary=offscreen_summary,
+            text_excerpt=text_excerpt,
+            screenshot_b64=screenshot_b64,
+            annotated_screenshot_b64=annotated_b64,
+        )
+
     def snapshot(
         self,
         *,
         include_screenshot: bool | None = None,
         annotate_som: bool | None = None,
     ) -> PageSnapshot:
-        """Capture XML hierarchy + screenshot and build a grounded Set-of-Mark `PageSnapshot`."""
+        """Capture native XML or WebView JS DOM + screenshot and build a grounded `PageSnapshot`."""
         resolved_screenshot = (
             self._include_screenshots if include_screenshot is None else include_screenshot
         )
         resolved_som = self._annotate_som if annotate_som is None else annotate_som
+
+        sid = self._ensure_session()
+        if self._is_webview_context(refresh=True):
+            return self._snapshot_webview(
+                sid,
+                include_screenshot=resolved_screenshot,
+                annotate_som=resolved_som,
+            )
 
         xml_source = self.page_source()
         screenshot_png = self._capture_raw_screenshot() if resolved_screenshot else None
@@ -456,6 +595,27 @@ class AppiumW3CDriver:
             ]
         )
 
+    def _w3c_clear_focused_input(self) -> None:
+        """Clear existing text in the focused input via W3C select-all + backspace key actions."""
+        modifier = _W3C_KEY_META if self._config.platform == MobilePlatform.IOS else _W3C_KEY_CONTROL
+        backspace = _W3C_KEY_CODES["backspace"]
+        self._perform_w3c_actions(
+            [
+                {
+                    "type": "key",
+                    "id": "keyboard",
+                    "actions": [
+                        {"type": "keyDown", "value": modifier},
+                        {"type": "keyDown", "value": "a"},
+                        {"type": "keyUp", "value": "a"},
+                        {"type": "keyUp", "value": modifier},
+                        {"type": "keyDown", "value": backspace},
+                        {"type": "keyUp", "value": backspace},
+                    ],
+                }
+            ]
+        )
+
     def _w3c_send_keys(self, text: str) -> None:
         if not text:
             return
@@ -468,9 +628,11 @@ class AppiumW3CDriver:
         )
 
     def _find_element(self, mark: ElementMark) -> str | None:
-        """Attempt W3C element lookup by accessibility id, resource id, or xpath."""
+        """Attempt W3C element lookup by CSS selector (WebView), accessibility id, resource id, or xpath."""
         sid = self._ensure_session()
         strategies: list[tuple[str, str]] = []
+        if self._is_webview_context() and mark.selector:
+            strategies.append(("css selector", mark.selector))
         if mark.accessibility_id:
             strategies.append(("accessibility id", mark.accessibility_id))
         if mark.resource_id:
@@ -571,7 +733,11 @@ class AppiumW3CDriver:
 
             if action.action in (ActionType.TAP, ActionType.CLICK):
                 clicked = False
-                if mark is not None and (mark.accessibility_id or mark.resource_id):
+                if mark is not None and (
+                    mark.accessibility_id
+                    or mark.resource_id
+                    or (self._is_webview_context() and mark.selector)
+                ):
                     eid = self._find_element(mark)
                     if eid is not None:
                         resp = self._client.post(f"/session/{sid}/element/{eid}/click", json={})
@@ -656,6 +822,8 @@ class AppiumW3CDriver:
                 else:
                     if target_x is not None and target_y is not None:
                         self._w3c_tap(target_x, target_y)
+                    if action.action == ActionType.FILL:
+                        self._w3c_clear_focused_input()
                     self._w3c_send_keys(text)
 
             elif action.action == ActionType.PRESS:
@@ -742,9 +910,9 @@ class AppiumW3CDriver:
         """Open a mobile deep link, universal link, or WebView URL."""
         validated_url = _validate_mobile_deep_link_url(url)
         sid = self._ensure_session()
-        self._last_url = validated_url
         if self._current_context.upper().startswith("WEBVIEW"):
             self._request_json("POST", f"/session/{sid}/url", json_body={"url": validated_url})
+            self._last_url = validated_url
             return
 
         if self._config.platform == MobilePlatform.ANDROID and self._config.app_package:
@@ -757,9 +925,11 @@ class AppiumW3CDriver:
             )
             if resp.status_code not in (404, 405, 501):
                 resp.raise_for_status()
+                self._last_url = validated_url
                 return
 
         self._request_json("POST", f"/session/{sid}/url", json_body={"url": validated_url})
+        self._last_url = validated_url
 
     def goto(self, url: str) -> None:
         """Navigate to `url` (delegates to `open_deep_link`)."""
@@ -810,24 +980,43 @@ class AppiumW3CDriver:
         )
 
     def device_logs(self, *, clear: bool = False) -> list[AppLogRecord]:
-        """Fetch Android `logcat` or iOS `syslog` entries via `POST /session/{id}/se/log`."""
-        _ = clear
+        """Fetch Android `logcat` or iOS `syslog` entries via `POST /session/{id}/se/log`.
+
+        Maintains an internal buffer so `clear=False` preserves accumulated logs across
+        calls and `clear=True` returns and flushes the buffer cleanly (filtering out
+        already-cleared entries even when the backend does not auto-drain `/se/log`).
+        """
         sid = self._ensure_session()
         log_type = "syslog" if self._config.platform == MobilePlatform.IOS else "logcat"
+        fetched: list[AppLogRecord] = []
         try:
             resp = self._client.post(f"/session/{sid}/se/log", json={"type": log_type})
-        except httpx.HTTPError:
-            return []
-        if resp.status_code in (404, 405, 501) or resp.status_code >= 400:
-            return []
-        try:
-            body = resp.json()
-        except ValueError:
-            return []
-        entries = body.get("value") if isinstance(body, dict) else body
-        if not isinstance(entries, list):
-            return []
-        return [_parse_log_entry(entry, self._config.platform) for entry in entries]
+            if resp.status_code not in (404, 405, 501) and resp.status_code < 400:
+                body = resp.json()
+                entries = body.get("value") if isinstance(body, dict) else body
+                if isinstance(entries, list):
+                    fetched = [_parse_log_entry(entry, self._config.platform) for entry in entries]
+        except (httpx.HTTPError, ValueError):
+            fetched = []
+
+        if fetched:
+            batch_seen: dict[tuple[str, str, str, str], int] = {}
+            for rec in fetched:
+                key = (rec.timestamp, rec.level, rec.tag, rec.message)
+                count_in_batch = batch_seen.get(key, 0) + 1
+                batch_seen[key] = count_in_batch
+                prev_seen = self._seen_log_counts.get(key, 0)
+                if count_in_batch > prev_seen:
+                    self._log_buffer.append(rec)
+                    self._seen_log_counts[key] = count_in_batch
+            while len(self._seen_log_counts) > 10_000:
+                oldest = next(iter(self._seen_log_counts))
+                self._seen_log_counts.pop(oldest, None)
+
+        out = list(self._log_buffer)
+        if clear:
+            self._log_buffer.clear()
+        return out
 
     def current_url(self) -> str:
         """Return the active WebView URL or synthetic native screen URI."""
@@ -848,7 +1037,17 @@ class AppiumW3CDriver:
         return self._config.app_activity or self._config.bundle_id or self._config.device_name or ""
 
     def page_text(self) -> str:
-        """Return deterministically extracted visible text from the current XML hierarchy."""
+        """Return visible screen text from WebView DOM or native XML hierarchy."""
+        if self._is_webview_context(refresh=True) and self._session_id:
+            with contextlib.suppress(Exception):
+                val = self._request_json(
+                    "POST",
+                    f"/session/{self._session_id}/execute/sync",
+                    json_body={"script": _WEBVIEW_PAGE_TEXT_SCRIPT, "args": []},
+                )
+                if isinstance(val, str):
+                    return val
+            return ""
         source = self.page_source()
         return extract_page_text_from_xml(source, platform=self._config.platform)
 
@@ -862,7 +1061,19 @@ class AppiumW3CDriver:
         return []
 
     def local_storage(self) -> dict[str, str]:
-        """Return an empty dict for native mobile sessions."""
+        """Return WebView `window.localStorage` key/value pairs, or `{}` in native contexts."""
+        if not self._is_webview_context(refresh=True) or not self._session_id:
+            return {}
+        try:
+            result = self._request_json(
+                "POST",
+                f"/session/{self._session_id}/execute/sync",
+                json_body={"script": _WEBVIEW_LOCAL_STORAGE_SCRIPT, "args": []},
+            )
+            if isinstance(result, dict):
+                return {str(k): str(v) for k, v in result.items()}
+        except Exception:
+            pass
         return {}
 
     def attach_observer(
@@ -1051,6 +1262,8 @@ class FakeMobileDriver:
         self._network_callbacks: list[Callable[[NetworkRecord], None]] = []
         self._console_callbacks: list[Callable[[str], None]] = []
         self._page_error_callbacks: list[Callable[[str], None]] = []
+        self._log_buffer: list[AppLogRecord] = []
+        self._seen_log_counts: dict[tuple[str, str, str, str], int] = {}
 
         self.executed_actions: list[AgentAction] = []
         self.visited_urls: list[str] = [self._url]

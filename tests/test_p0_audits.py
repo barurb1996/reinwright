@@ -16,7 +16,6 @@ from reinwright.audits.a11y import (
     run_a11y_audit,
 )
 from reinwright.audits.security import (
-    REQUIRED_SECURITY_HEADERS,
     run_security_audit,
     scan_secrets,
 )
@@ -156,7 +155,13 @@ class TestOpenAIKeyRegexTightening:
 class TestRunSecurityAuditAuthAndSurfaces:
     @staticmethod
     def _clean_headers() -> dict[str, str]:
-        return {h: "configured" for h in REQUIRED_SECURITY_HEADERS}
+        return {
+            "strict-transport-security": "max-age=63072000; includeSubDomains",
+            "content-security-policy": "default-src 'self'",
+            "x-content-type-options": "nosniff",
+            "x-frame-options": "DENY",
+            "referrer-policy": "strict-origin-when-cross-origin",
+        }
 
     @pytest.mark.parametrize(
         ("method", "path", "body"),

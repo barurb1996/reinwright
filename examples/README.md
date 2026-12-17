@@ -1,6 +1,6 @@
 # Reinwright Examples
 
-These examples showcase Reinwright v1.2.0's **"AI Drives & Probes, Human Judges"** Zero-Trust architecture across all 6 platform pillars:
+These examples showcase Reinwright v1.7.0's **"AI Drives & Probes, Human Judges"** Zero-Trust architecture across all 6 platform pillars:
 
 - `ai.achieve(...)` drives the browser via Set-of-Mark vision + DOM grounding (zero CSS/XPath selectors).
 - `ai.read(..., schema)` extracts typed data validated strictly by Pydantic v2.
@@ -28,13 +28,13 @@ uv pip install -e ".[dev,contracts]"
 playwright install chromium
 ```
 
-2. Export an API key for your preferred LLM provider (or run a local Ollama model with zero API keys):
+2. Export an API key for your preferred LLM provider (or place them in a local `.env` file, which Reinwright auto-loads via stdlib unless `--reinwright-no-dotenv` / `REINWRIGHT_NO_DOTENV=1` is set — or run local Ollama with zero API keys):
 
 ```bash
 # OpenAI (default: gpt-4o-mini)
 export OPENAI_API_KEY="sk-..."
 
-# Anthropic Claude (default: claude-3-5-sonnet-latest)
+# Anthropic Claude (default: claude-sonnet-4-6)
 export REINWRIGHT_PROVIDER="anthropic"
 export ANTHROPIC_API_KEY="sk-ant-..."
 
@@ -83,20 +83,32 @@ pytest examples/test_hybrid_ui_api_perf.py \
   --reinwright-api-base-url=https://shop.example.com \
   --reinwright-provider=openai \
   --reinwright-cache=record \
+  --reinwright-oracle-guard=strict \
   --reinwright-update-baselines \
+  --reinwright-update-contracts \
   --reinwright-no-screenshots \
   --reinwright-junit=.reinwright-report/junit.xml \
   --reinwright-sarif=.reinwright-report/results.sarif
 ```
 
-## CLI v2 Commands
+### Mobile Web Emulation & Native Android/iOS
 
 ```bash
-# Scaffold starter UI, API, or full Zero-Trust tests
+# Mobile Web emulation in Playwright (no Appium required)
+pytest examples/test_saucedemo.py --reinwright-platform=web --reinwright-device="iPhone 15"
+
+# Native Android / iOS via Appium W3C
+pytest tests/ --reinwright-platform=android --reinwright-app=./app-debug.apk --reinwright-udid=emulator-5554
+```
+
+## CLI Commands (v1.7.0)
+
+```bash
+# Scaffold starter UI, API, mobile, or full Zero-Trust tests
 reinwright init --template full
 
-# Render HTML5 v2, JUnit XML, and SARIF 2.1.0 from saved evidence JSON (or xdist workers/)
-reinwright report .reinwright-report/evidence.json \
+# Render HTML5 v2, JUnit XML, and SARIF 2.1.0 from saved evidence JSON or xdist shard dirs
+reinwright report .reinwright-report/ \
   --output .reinwright-report/report.html \
   --junit .reinwright-report/junit.xml \
   --sarif .reinwright-report/results.sarif
@@ -104,12 +116,21 @@ reinwright report .reinwright-report/evidence.json \
 # Format a PR-ready Markdown, text, or JSON summary (great for $GITHUB_STEP_SUMMARY)
 reinwright summary --evidence .reinwright-report/evidence.json --format markdown
 
+# Track multi-run flakiness, latency, Web Vitals, and LLM cost trends (+ CI gates)
+reinwright trends --history ci-history/ --format html -o .reinwright-report/trends.html --fail-on-flaky
+
 # Verify a recorded CDC contract or OpenAPI spec deterministically against a provider
 reinwright verify-contract web-to-orders.cdc.json --base-url https://api.example.com
+
+# Diff API traffic schema snapshots (or evidence.json) and fail CI on breaking changes
+reinwright api-diff baseline_snapshot.json .reinwright-report/evidence.json --fail-on-breaking
 
 # Check for p95 latency / RPS / error-rate regressions between runs
 reinwright perf-compare baseline.json current.json --max-p95-pct 20 --max-rps-drop-pct 20
 
-# Check Python environment, packages, and LLM env vars (values are never printed)
-reinwright doctor
+# Start the zero-dependency MCP server over stdio (JSON-RPC 2.0)
+reinwright mcp
+
+# Check Python, core deps, Chromium binary, .env, env vars, and mobile tools (values never printed)
+reinwright doctor [--no-dotenv]
 ```

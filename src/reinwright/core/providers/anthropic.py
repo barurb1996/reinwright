@@ -10,10 +10,9 @@ from typing import Any
 import httpx
 
 from reinwright.core.providers.base import (
-    ACTION_SYSTEM_PROMPT,
-    BATCH_ACTION_SYSTEM_PROMPT,
     EXTRACT_SYSTEM_PROMPT,
     BaseHTTPProvider,
+    build_action_system_prompt,
     build_action_user_prompt,
     build_batch_action_user_prompt,
     build_extract_user_prompt,
@@ -240,7 +239,7 @@ class AnthropicProvider(BaseHTTPProvider):
             context=context,
         )
         raw = self._messages_request(
-            system_prompt=ACTION_SYSTEM_PROMPT,
+            system_prompt=build_action_system_prompt(snapshot, batch=False),
             user_prompt=user_prompt,
             screenshot_b64=select_action_screenshot_b64(
                 snapshot,
@@ -276,7 +275,7 @@ class AnthropicProvider(BaseHTTPProvider):
             max_actions=max_actions,
         )
         raw = self._messages_request(
-            system_prompt=BATCH_ACTION_SYSTEM_PROMPT,
+            system_prompt=build_action_system_prompt(snapshot, batch=True),
             user_prompt=user_prompt,
             screenshot_b64=select_action_screenshot_b64(
                 snapshot,

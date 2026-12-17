@@ -247,10 +247,20 @@ class TestMCPJsonRpcProtocol:
         stdout = io.StringIO()
         run_stdio_server(stdin=stdin, stdout=stdout)
 
-        lines = [line for line in stdout.getvalue().splitlines() if line.strip()]
-        assert len(lines) == 2
-        assert json.loads(lines[0]) == {"jsonrpc": "2.0", "id": "utf8-✅", "result": {}}
-        assert json.loads(lines[1]) == {"jsonrpc": "2.0", "id": 99, "result": {}}
+        # Responses mirror Content-Length framing with exact UTF-8 byte lengths
+        raw_out = stdout.getvalue()
+        assert raw_out.startswith("Content-Length:")
+        reader = io.StringIO(raw_out)
+        parsed: list[dict[str, Any]] = []
+        while True:
+            payload = mcp_server._read_next_message(reader)
+            if payload is None:
+                break
+            parsed.append(json.loads(payload))
+        assert parsed == [
+            {"jsonrpc": "2.0", "id": "utf8-✅", "result": {}},
+            {"jsonrpc": "2.0", "id": 99, "result": {}},
+        ]
 
     def test_jsonrpc_error_codes(self) -> None:
         server = ReinwrightMCPServer()

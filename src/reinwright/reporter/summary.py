@@ -1063,11 +1063,20 @@ def format_terminal_summary(
         return "\n".join(lines)
 
     total = len(items)
-    passed = sum(1 for ev in items if ev.status == TestStatus.PASSED)
-    failed = sum(1 for ev in items if ev.status == TestStatus.FAILED)
-    errors = sum(1 for ev in items if ev.status == TestStatus.ERROR)
-    skipped = sum(1 for ev in items if ev.status == TestStatus.SKIPPED)
     zt_violations = sum(1 for ev in items if _is_zero_trust_violation(ev))
+    passed = sum(
+        1 for ev in items if ev.status == TestStatus.PASSED and not _is_zero_trust_violation(ev)
+    )
+    errors = sum(1 for ev in items if ev.status == TestStatus.ERROR)
+    skipped = sum(
+        1 for ev in items if ev.status == TestStatus.SKIPPED and not _is_zero_trust_violation(ev)
+    )
+    failed = sum(
+        1
+        for ev in items
+        if ev.status == TestStatus.FAILED
+        or (_is_zero_trust_violation(ev) and ev.status != TestStatus.ERROR)
+    )
     total_steps = sum(len(ev.steps) for ev in items)
     total_network = sum(len(ev.network) for ev in items)
     total_duration_ms = sum(ev.duration_ms for ev in items)

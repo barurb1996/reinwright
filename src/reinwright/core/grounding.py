@@ -27,8 +27,10 @@ _SOM_PALETTE: tuple[tuple[int, int, int], ...] = (
 
 _DOM_EXTRACT_JS = """(arg) => {
   const maxElements = typeof arg === 'number'
-    ? arg
-    : ((arg && typeof arg === 'object' && arg.maxElements) ? Number(arg.maxElements) : 120);
+    ? Math.max(0, arg)
+    : ((arg && typeof arg === 'object' && 'maxElements' in arg && arg.maxElements !== null && arg.maxElements !== undefined)
+      ? Math.max(0, Number(arg.maxElements))
+      : 120);
   const pierceShadowDom = (arg && typeof arg === 'object' && 'pierceShadowDom' in arg)
     ? Boolean(arg.pierceShadowDom)
     : true;
@@ -483,9 +485,32 @@ _DOM_EXTRACT_JS = """(arg) => {
     return line;
   });
 
-  const bodyText = document.body && document.body.innerText
+  const bodyTextParts = [];
+  const mainBodyText = document.body && document.body.innerText
     ? document.body.innerText.replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 4000)
     : '';
+  if (mainBodyText) {
+    bodyTextParts.push(mainBodyText);
+  }
+  try {
+    const iframes = document.querySelectorAll('iframe');
+    let iframeChars = 0;
+    for (const iframe of iframes) {
+      if (iframeChars >= 2000) break;
+      try {
+        const doc = iframe.contentDocument;
+        if (!doc || !doc.body || !doc.body.innerText) continue;
+        const ft = doc.body.innerText.replace(/\\n{3,}/g, '\\n\\n').trim();
+        if (!ft) continue;
+        if (mainBodyText && mainBodyText.includes(ft)) continue;
+        const remaining = 2000 - iframeChars;
+        const clipped = ft.slice(0, remaining);
+        bodyTextParts.push(clipped);
+        iframeChars += clipped.length;
+      } catch (e) {}
+    }
+  } catch (e) {}
+  const bodyText = bodyTextParts.join('\\n\\n').slice(0, 6000);
 
   return {
     viewportWidth: vw,
@@ -928,32 +953,33 @@ def extract_page_snapshot(
         max_elements=max_elements,
     )
 
-    if pierce_iframes and len(marks) < max_elements:
+    iframe_text_sections: list[str] = []
+    if pierce_iframes:
         frames = getattr(page, "frames", None)
         main_frame = getattr(page, "main_frame", None)
         if isinstance(frames, Sequence):
             for idx, frame in enumerate(frames):
-                if len(marks) >= max_elements:
-                    break
                 if frame is main_frame:
                     continue
                 if main_frame is None and getattr(frame, "parent_frame", None) is None:
                     continue
 
+                remaining_marks = max(0, max_elements - len(marks))
                 offset_x = 0.0
                 offset_y = 0.0
-                try:
-                    frame_el = frame.frame_element()
-                    if frame_el is not None:
-                        fbox = frame_el.bounding_box()
-                        if isinstance(fbox, dict):
-                            offset_x = float(fbox.get("x", 0.0) or 0.0)
-                            offset_y = float(fbox.get("y", 0.0) or 0.0)
-                except Exception:
-                    pass
+                if remaining_marks > 0:
+                    try:
+                        frame_el = frame.frame_element()
+                        if frame_el is not None:
+                            fbox = frame_el.bounding_box()
+                            if isinstance(fbox, dict):
+                                offset_x = float(fbox.get("x", 0.0) or 0.0)
+                                offset_y = float(fbox.get("y", 0.0) or 0.0)
+                    except Exception:
+                        pass
 
                 frame_eval_arg = {
-                    "maxElements": max_elements - len(marks),
+                    "maxElements": remaining_marks,
                     "pierceShadowDom": pierce_shadow_dom,
                 }
                 frame_dom: dict[str, Any] = {}
@@ -965,14 +991,28 @@ def extract_page_snapshot(
                     continue
 
                 frame_path = _compute_frame_path(frame, main_frame, idx)
-                _append_dom_elements(
-                    marks,
-                    frame_dom.get("elements") or [],
-                    max_elements=max_elements,
-                    offset_x=offset_x,
-                    offset_y=offset_y,
-                    frame_path=frame_path,
-                )
+                if remaining_marks > 0:
+                    _append_dom_elements(
+                        marks,
+                        frame_dom.get("elements") or [],
+                        max_elements=max_elements,
+                        offset_x=offset_x,
+                        offset_y=offset_y,
+                        frame_path=frame_path,
+                    )
+
+                frame_text = str(frame_dom.get("textExcerpt") or "").strip()
+                if frame_text and frame_text not in text_excerpt:
+                    frame_label = "/".join(frame_path)
+                    section = (
+                        f"[iframe: {frame_label}]\n{frame_text}" if frame_label else frame_text
+                    )
+                    if section not in iframe_text_sections:
+                        iframe_text_sections.append(section)
+
+    if iframe_text_sections:
+        iframe_block = "\n\n".join(iframe_text_sections)[:4000]
+        text_excerpt = f"{text_excerpt}\n\n{iframe_block}" if text_excerpt else iframe_block
 
     screenshot_b64: str | None = None
     annotated_b64: str | None = None

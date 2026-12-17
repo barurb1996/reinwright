@@ -30,6 +30,27 @@ def _is_zero_trust_failure(ev: TestEvidence) -> bool:
     return ev.verification is not None and not ev.verification.passed
 
 
+def _derive_classname(ev: TestEvidence, suite_name: str) -> str:
+    """Derive JUnit `classname` from `metadata['classname']` or a pytest nodeid."""
+    explicit = ev.metadata.get("classname")
+    if explicit:
+        return str(explicit)
+    raw_name = ev.test_name or ""
+    if "::" not in raw_name:
+        return suite_name
+    parts = raw_name.split("::")
+    file_part = parts[0].strip().replace("\\", "/")
+    if file_part.startswith("./"):
+        file_part = file_part[2:]
+    file_part = file_part.lstrip("/")
+    if file_part.endswith(".py"):
+        file_part = file_part[:-3]
+    segments = [seg for seg in file_part.split("/") if seg]
+    class_parts = [part.strip() for part in parts[1:-1] if part.strip()]
+    segments.extend(class_parts)
+    return ".".join(segments) if segments else suite_name
+
+
 def render_junit_xml(
     evidences: Sequence[TestEvidence] | TestEvidence,
     *,
@@ -48,7 +69,7 @@ def render_junit_xml(
     for ev in items:
         tc_time_s = max(0.0, ev.duration_ms) / 1000.0
         classname = _clean_xml_text(
-            _redact_inline_secrets(str(ev.metadata.get("classname") or suite_name))
+            _redact_inline_secrets(_derive_classname(ev, suite_name))
         )
         tc = ET.Element(
             "testcase",
@@ -119,7 +140,16 @@ def render_junit_xml(
         )
         testcases.append(tc)
 
-    testsuites = ET.Element("testsuites")
+    testsuites = ET.Element(
+        "testsuites",
+        attrib={
+            "tests": str(total_tests),
+            "failures": str(failures_count),
+            "errors": str(errors_count),
+            "skipped": str(skipped_count),
+            "time": f"{total_time_s:.3f}",
+        },
+    )
     testsuite = ET.SubElement(
         testsuites,
         "testsuite",

@@ -334,13 +334,15 @@ class TestXdistShardMerge:
         ev_pass, ev_fail = _make_rich_evidences()
         report_dir = tmp_path / "report"
 
-        # Save worker shards (gw0 writes ev_fail, gw1 writes ev_pass + duplicate of ev_fail)
+        # Save worker shards (default skips legacy workers/; opt-in writes legacy shard too)
         shard0 = save_worker_shard([ev_fail], report_dir, "gw0")
-        shard1 = save_worker_shard([ev_pass, ev_fail], report_dir, "gw1")
+        shard1 = save_worker_shard(
+            [ev_pass, ev_fail], report_dir, "gw1", also_write_legacy_workers_dir=True
+        )
 
         assert shard0 == (report_dir / "evidence.gw0.json").resolve()
         assert shard1 == (report_dir / "evidence.gw1.json").resolve()
-        assert (report_dir / "workers" / "gw0.json").exists()
+        assert not (report_dir / "workers" / "gw0.json").exists()
         assert (report_dir / "workers" / "gw1.json").exists()
 
         # Unified evidence.json must NEVER be treated as a worker shard
@@ -349,7 +351,7 @@ class TestXdistShardMerge:
         discovered_names = {p.name for p in discovered}
         assert "evidence.gw0.json" in discovered_names
         assert "evidence.gw1.json" in discovered_names
-        assert "gw0.json" in discovered_names
+        assert "gw0.json" not in discovered_names
         assert "gw1.json" in discovered_names
         assert "evidence.json" not in discovered_names
 
@@ -387,9 +389,9 @@ class TestXdistShardMerge:
         assert sarif_doc["version"] == "2.1.0"
         assert len(sarif_doc["runs"][0]["results"]) >= 2
 
-        # Cleanup removes shards (both evidence.*.json and workers/*.json) but keeps evidence.json
+        # Cleanup removes shards (both evidence.*.json and legacy workers/*.json) but keeps evidence.json
         removed = cleanup_stale_shards(report_dir)
-        assert removed == 4
+        assert removed == 3
         assert discover_worker_shards(report_dir) == []
         assert (report_dir / "evidence.json").exists()
 

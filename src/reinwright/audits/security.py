@@ -391,12 +391,211 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
     return findings
 
 
+_HSTS_MIN_MAX_AGE = 31_536_000
+
+
+def _normalize_origin(raw: str) -> str:
+    """Return normalized ``scheme://host[:port]`` origin string, or empty string."""
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    parsed = urlparse(val)
+    scheme = parsed.scheme.lower()
+    if not scheme or not parsed.hostname:
+        return ""
+    host = parsed.hostname.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return f"{scheme}://{parsed.netloc.lower()}"
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def _parse_csp_directives(raw_csp: str) -> dict[str, list[str]]:
+    """Parse a Content-Security-Policy header into ``{directive: [sources]}`` (first wins)."""
+    directives: dict[str, list[str]] = {}
+    for segment in raw_csp.split(";"):
+        part = segment.strip()
+        if not part:
+            continue
+        tokens = part.split()
+        if not tokens:
+            continue
+        name = tokens[0].lower()
+        sources = [tok.lower() for tok in tokens[1:]]
+        directives.setdefault(name, sources)
+    return directives
+
+
+def _audit_csp_policy(raw_csp: str) -> list[str]:
+    """Return deterministic weakness descriptions for a Content-Security-Policy value."""
+    directives = _parse_csp_directives(raw_csp)
+    issues: list[str] = []
+
+    default_sources = directives.get("default-src")
+    if default_sources is not None and "*" in default_sources:
+        issues.append("default-src allows wildcard '*'")
+
+    has_script_src = "script-src" in directives
+    has_default_src = "default-src" in directives
+    if not has_script_src and not has_default_src:
+        issues.append("missing script-src and default-src fallback directive")
+        script_targets: list[tuple[str, list[str]]] = []
+    elif has_script_src:
+        script_targets = [("script-src", directives["script-src"])]
+    else:
+        script_targets = [("default-src", directives["default-src"])]
+
+    if "script-src-elem" in directives:
+        script_targets.append(("script-src-elem", directives["script-src-elem"]))
+
+    for directive_name, sources in script_targets:
+        if directive_name != "default-src" and "*" in sources:
+            issues.append(f"{directive_name} allows wildcard '*'")
+        if "'unsafe-eval'" in sources:
+            issues.append(f"{directive_name} allows 'unsafe-eval'")
+        if "'unsafe-inline'" in sources:
+            issues.append(f"{directive_name} allows 'unsafe-inline'")
+
+    # Also catch 'unsafe-eval' in default-src when script-src was specified separately
+    if (
+        has_script_src
+        and default_sources is not None
+        and "'unsafe-eval'" in default_sources
+        and not any("'unsafe-eval'" in msg for msg in issues)
+    ):
+        issues.append("default-src allows 'unsafe-eval'")
+
+    return issues
+
+
+def audit_cors_headers(
+    response_headers: Mapping[str, str],
+    *,
+    url: str = "",
+    request_headers: Mapping[str, str] | None = None,
+    trusted_origins: Sequence[str] | None = None,
+) -> list[SecurityFinding]:
+    """Audit HTTP response headers for dangerous CORS misconfigurations.
+
+    Flags:
+    - ``Access-Control-Allow-Origin: *`` combined with ``Access-Control-Allow-Credentials: true``
+    - ``Access-Control-Allow-Origin: null`` combined with ``Access-Control-Allow-Credentials: true``
+    - Reflected or untrusted ``Access-Control-Allow-Origin`` combined with
+      ``Access-Control-Allow-Credentials: true``
+    """
+    resp_lower = {str(k).lower(): str(v).strip() for k, v in response_headers.items()}
+    acao = resp_lower.get("access-control-allow-origin", "").strip()
+    acac = resp_lower.get("access-control-allow-credentials", "").strip().lower()
+    if not acao or acac != "true":
+        return []
+
+    safe_url = _redact_inline_secrets(url) if url else ""
+    findings: list[SecurityFinding] = []
+
+    if acao == "*":
+        findings.append(
+            SecurityFinding(
+                rule_id="cors-wildcard-credentials",
+                category="cors",
+                severity=SecuritySeverity.CRITICAL,
+                location=safe_url,
+                message=(
+                    "CORS misconfiguration: Access-Control-Allow-Origin: * combined with "
+                    "Access-Control-Allow-Credentials: true."
+                ),
+                redacted_evidence=(
+                    "access-control-allow-origin=*; access-control-allow-credentials=true"
+                ),
+            )
+        )
+        return findings
+
+    if acao.lower() == "null":
+        findings.append(
+            SecurityFinding(
+                rule_id="cors-null-origin-credentials",
+                category="cors",
+                severity=SecuritySeverity.HIGH,
+                location=safe_url,
+                message=(
+                    "CORS misconfiguration: Access-Control-Allow-Origin: null combined with "
+                    "Access-Control-Allow-Credentials: true."
+                ),
+                redacted_evidence=(
+                    "access-control-allow-origin=null; access-control-allow-credentials=true"
+                ),
+            )
+        )
+        return findings
+
+    acao_origin = _normalize_origin(acao)
+    trusted_set: set[str] = set()
+    page_origin = _normalize_origin(url) if url else ""
+    if page_origin:
+        trusted_set.add(page_origin)
+    if trusted_origins:
+        for orig in trusted_origins:
+            norm = _normalize_origin(orig)
+            if norm:
+                trusted_set.add(norm)
+
+    req_origin = ""
+    if request_headers:
+        for k, v in request_headers.items():
+            if str(k).lower() == "origin":
+                req_origin = _normalize_origin(str(v))
+                break
+
+    if acao_origin and req_origin and acao_origin == req_origin and acao_origin not in trusted_set:
+        findings.append(
+            SecurityFinding(
+                rule_id="cors-reflected-origin-credentials",
+                category="cors",
+                severity=SecuritySeverity.HIGH,
+                location=safe_url,
+                message=(
+                    f"CORS misconfiguration: untrusted request Origin ({acao_origin}) is "
+                    "reflected in Access-Control-Allow-Origin with "
+                    "Access-Control-Allow-Credentials: true."
+                ),
+                redacted_evidence=(
+                    f"access-control-allow-origin={acao_origin}; "
+                    "access-control-allow-credentials=true"
+                ),
+            )
+        )
+    elif acao_origin and trusted_set and acao_origin not in trusted_set:
+        findings.append(
+            SecurityFinding(
+                rule_id="cors-untrusted-origin-credentials",
+                category="cors",
+                severity=SecuritySeverity.HIGH,
+                location=safe_url,
+                message=(
+                    f"CORS misconfiguration: untrusted origin ({acao_origin}) allowed in "
+                    "Access-Control-Allow-Origin with Access-Control-Allow-Credentials: true."
+                ),
+                redacted_evidence=(
+                    f"access-control-allow-origin={acao_origin}; "
+                    "access-control-allow-credentials=true"
+                ),
+            )
+        )
+
+    return findings
+
+
 def audit_security_headers(
     headers: Mapping[str, str],
     *,
     url: str = "",
+    request_headers: Mapping[str, str] | None = None,
+    trusted_origins: Sequence[str] | None = None,
 ) -> tuple[dict[str, bool], list[SecurityFinding]]:
-    """Verify presence of :data:`REQUIRED_SECURITY_HEADERS` in HTTP response headers."""
+    """Verify presence and strength of :data:`REQUIRED_SECURITY_HEADERS` and CORS policy."""
     lowered = {str(k).lower(): str(v) for k, v in headers.items()}
     checked: dict[str, bool] = {}
     findings: list[SecurityFinding] = []
@@ -409,9 +608,24 @@ def audit_security_headers(
         if present:
             val_lower = raw_val.lower()
             if header == "strict-transport-security":
-                m_age = re.search(r"max-age\s*=\s*(\d+)", val_lower)
-                if m_age is not None and int(m_age.group(1)) <= 0:
-                    weak_reason = f"Weak {header} value (max-age must be > 0): {raw_val}"
+                m_age = re.search(r"\bmax-age\s*=\s*(\d+)", val_lower)
+                if m_age is None:
+                    weak_reason = (
+                        f"Weak {header} value (missing valid max-age >= {_HSTS_MIN_MAX_AGE}): "
+                        f"{raw_val}"
+                    )
+                elif int(m_age.group(1)) < _HSTS_MIN_MAX_AGE:
+                    weak_reason = (
+                        f"Weak {header} value (max-age={m_age.group(1)} must be >= "
+                        f"{_HSTS_MIN_MAX_AGE} seconds): {raw_val}"
+                    )
+            elif header == "x-content-type-options":
+                if val_lower != "nosniff":
+                    weak_reason = f"Weak {header} value (expected 'nosniff'): {raw_val}"
+            elif header == "content-security-policy":
+                csp_issues = _audit_csp_policy(raw_val)
+                if csp_issues:
+                    weak_reason = f"Weak {header} policy ({'; '.join(csp_issues)}): {raw_val}"
             elif header == "x-frame-options" and val_lower == "allowall":
                 weak_reason = (
                     f"Insecure {header} value ('ALLOWALL' disables clickjacking protection)"
@@ -440,6 +654,15 @@ def audit_security_headers(
                     redacted_evidence=f"weak:{header}={raw_val[:80]}",
                 )
             )
+
+    findings.extend(
+        audit_cors_headers(
+            headers,
+            url=url,
+            request_headers=request_headers,
+            trusted_origins=trusted_origins,
+        )
+    )
 
     return checked, findings
 
@@ -538,21 +761,78 @@ def _strip_fragment(url: str) -> str:
     return url.split("#", 1)[0].rstrip("/")
 
 
+def _is_redirect_status(status: int | None) -> bool:
+    return status is not None and 300 <= status < 400
+
+
 def _select_header_record(
     url: str,
     network_records: Sequence[NetworkRecord],
 ) -> NetworkRecord | None:
+    """Select the final non-redirect document response matching ``url`` when available."""
     if not network_records:
         return None
     target_norm = _strip_fragment(url) if url else ""
-    for rec in network_records:
+    reversed_records = list(reversed(network_records))
+
+    # 1. Final non-redirect document response matching current URL
+    if target_norm:
+        for rec in reversed_records:
+            if (
+                rec.resource_type.lower() == "document"
+                and rec.status is not None
+                and not _is_redirect_status(rec.status)
+                and _strip_fragment(rec.url) == target_norm
+            ):
+                return rec
+
+    # 2. Final non-redirect document response
+    for rec in reversed_records:
+        if (
+            rec.resource_type.lower() == "document"
+            and rec.status is not None
+            and not _is_redirect_status(rec.status)
+        ):
+            return rec
+
+    # 3. Final non-redirect response matching current URL (e.g. API/fetch-only record set)
+    if target_norm:
+        for rec in reversed_records:
+            if (
+                rec.status is not None
+                and not _is_redirect_status(rec.status)
+                and _strip_fragment(rec.url) == target_norm
+            ):
+                return rec
+
+    # 4. Fallback: final document response matching current URL (including redirects)
+    if target_norm:
+        for rec in reversed_records:
+            if (
+                rec.resource_type.lower() == "document"
+                and rec.status is not None
+                and _strip_fragment(rec.url) == target_norm
+            ):
+                return rec
+
+    # 5. Fallback: final document response (any status)
+    for rec in reversed_records:
         if rec.resource_type.lower() == "document" and rec.status is not None:
             return rec
+
+    # 6. Fallback: final response matching current URL
     if target_norm:
-        for rec in network_records:
-            if _strip_fragment(rec.url) == target_norm and rec.status is not None:
+        for rec in reversed_records:
+            if rec.status is not None and _strip_fragment(rec.url) == target_norm:
                 return rec
-    for rec in network_records:
+
+    # 7. Fallback: final non-redirect response
+    for rec in reversed_records:
+        if rec.status is not None and not _is_redirect_status(rec.status):
+            return rec
+
+    # 8. Final fallback: any response with status
+    for rec in reversed_records:
         if rec.status is not None:
             return rec
     return None
@@ -572,6 +852,7 @@ def run_security_audit(
     check_cookies: bool = True,
     check_secrets: bool = True,
     check_https: bool = False,
+    trusted_origins: Sequence[str] | None = None,
 ) -> SecurityReport:
     """Run a deterministic security hygiene audit across headers, cookies, HTTPS, and secrets."""
     findings: list[SecurityFinding] = []
@@ -590,6 +871,12 @@ def run_security_audit(
     scheme = urlparse(resolved_url).scheme.lower() if resolved_url else ""
     is_https = scheme == "https" if scheme else True
 
+    effective_trusted_origins: list[str] = list(trusted_origins) if trusted_origins else []
+    if resolved_url:
+        page_origin = _normalize_origin(resolved_url)
+        if page_origin and page_origin not in effective_trusted_origins:
+            effective_trusted_origins.append(page_origin)
+
     if check_https and scheme == "http":
         findings.append(
             SecurityFinding(
@@ -605,14 +892,31 @@ def run_security_audit(
     if scheme == "https":
         findings.extend(audit_mixed_content(resolved_url, network_records))
 
+    audited_header_rec: NetworkRecord | None = None
     if check_headers:
         header_rec = _select_header_record(resolved_url, network_records)
         if header_rec is not None:
+            audited_header_rec = header_rec
             headers_checked, header_findings = audit_security_headers(
                 header_rec.response_headers,
                 url=header_rec.url or resolved_url,
+                request_headers=header_rec.request_headers,
+                trusted_origins=effective_trusted_origins,
             )
             findings.extend(header_findings)
+
+        # Also check CORS misconfigurations across all other network responses (e.g. XHR/fetch APIs)
+        for rec in network_records:
+            if rec is audited_header_rec or not rec.response_headers:
+                continue
+            findings.extend(
+                audit_cors_headers(
+                    rec.response_headers,
+                    url=rec.url or resolved_url,
+                    request_headers=rec.request_headers,
+                    trusted_origins=effective_trusted_origins,
+                )
+            )
 
     if check_cookies and cookies:
         findings.extend(audit_cookies(cookies, is_https=is_https))
@@ -700,6 +1004,7 @@ def run_security_audit(
 __all__ = [
     "REQUIRED_SECURITY_HEADERS",
     "audit_cookies",
+    "audit_cors_headers",
     "audit_mixed_content",
     "audit_security_headers",
     "mask_secret_match",

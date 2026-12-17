@@ -23,7 +23,10 @@ from reinwright.types import (
     A11yReport,
     ActionType,
     AppLogRecord,
+    AuthMatrixReport,
     ContractViolation,
+    FuzzReport,
+    IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
     LoadTestResult,
@@ -181,6 +184,11 @@ _MOBILE_ANR_MARKERS_LOWER: tuple[str, ...] = (
     "input dispatching timed out",
 )
 _REGEX_ONLY_TOKENS = (".*", ".+", "\\", "^", "$", "(", ")", "{", "}", "|", "+")
+_ABORTED_FAILURE_MARKERS: tuple[str, ...] = (
+    "err_aborted",
+    "ns_binding_aborted",
+    "cancelled",
+)
 _DEFAULT_MIN_COMPRESS_BYTES = 16_384
 _DEFAULT_JPEG_QUALITY = 72
 _DEFAULT_MAX_WIDTH = 960
@@ -663,12 +671,14 @@ def _matches_pattern(text: str, pattern: str) -> bool:
 
     has_glob = "*" in pattern or "?" in pattern
     has_regex_only = any(tok in pattern for tok in _REGEX_ONLY_TOKENS)
-    if (
-        has_glob
-        and not has_regex_only
-        and (fnmatch.fnmatchcase(text, pattern) or fnmatch.fnmatchcase(text, f"*{pattern}*"))
-    ):
-        return True
+    if has_glob and not has_regex_only:
+        candidates = [pattern, f"*{pattern}*"]
+        if pattern.startswith("**/"):
+            stripped = pattern[3:]
+            if stripped:
+                candidates.append(stripped)
+                candidates.append(f"*/{stripped}")
+        return any(fnmatch.fnmatchcase(text, cand) for cand in candidates)
 
     try:
         if re.search(pattern, text) is not None:
@@ -679,18 +689,29 @@ def _matches_pattern(text: str, pattern: str) -> bool:
     return False
 
 
+def _is_ignored_text(text: str, patterns: Sequence[str]) -> bool:
+    return bool(patterns) and any(_matches_pattern(text, pat) for pat in patterns)
+
+
 def _is_ignored_failed_request(rec: NetworkRecord, cfg: InvariantConfig) -> bool:
+    failure_text = rec.failure_text or ""
+    failure_lower = failure_text.lower()
     if (
         cfg.ignore_aborted_requests
         and rec.source != "mock"
-        and "err_aborted" in (rec.failure_text or "").lower()
+        and any(marker in failure_lower for marker in _ABORTED_FAILURE_MARKERS)
     ):
         return True
-    if cfg.ignore_failure_patterns:
-        failure_text = rec.failure_text or ""
-        if any(_matches_pattern(failure_text, pat) for pat in cfg.ignore_failure_patterns):
-            return True
-    return False
+    return bool(
+        cfg.ignore_failure_patterns and _is_ignored_text(failure_text, cfg.ignore_failure_patterns)
+    )
+
+
+def _is_ignored_network_error(rec: NetworkRecord, cfg: InvariantConfig) -> bool:
+    if _is_ignored_text(rec.url, cfg.ignore_http_urls):
+        return True
+    has_http_error = rec.status is not None and rec.status >= 400
+    return bool(rec.failed and not has_http_error and _is_ignored_failed_request(rec, cfg))
 
 
 def _format_duration(duration_ms: float) -> str:
@@ -769,14 +790,7 @@ def _match_network_contracts(
     for idx, exp in enumerate(expectations, start=1):
         if exp.method and exp.method.upper() != record.method.upper():
             continue
-        url_hit = False
-        try:
-            url_hit = bool(re.search(exp.url_pattern, record.url))
-        except re.error:
-            url_hit = exp.url_pattern in record.url
-        if not url_hit:
-            url_hit = exp.url_pattern in record.url
-        if url_hit:
+        if _matches_pattern(record.url, exp.url_pattern):
             label = exp.description or f"{exp.method or 'ANY'} {exp.url_pattern}"
             matched.append(f"#{idx} {label}")
     return matched
@@ -847,6 +861,21 @@ def _collect_mobile_a11y_reports(ev: TestEvidence) -> list[MobileA11yReport]:
 def _collect_security_reports(ev: TestEvidence) -> list[SecurityReport]:
     extra = ev.verification.security_reports if ev.verification is not None else ()
     return _dedup_models(ev.security_reports, extra)
+
+
+def _collect_auth_matrix_reports(ev: TestEvidence) -> list[AuthMatrixReport]:
+    extra = ev.verification.auth_matrix_reports if ev.verification is not None else ()
+    return _dedup_models(ev.auth_matrix_reports, extra)
+
+
+def _collect_fuzz_reports(ev: TestEvidence) -> list[FuzzReport]:
+    extra = ev.verification.fuzz_reports if ev.verification is not None else ()
+    return _dedup_models(ev.fuzz_reports, extra)
+
+
+def _collect_idempotency_reports(ev: TestEvidence) -> list[IdempotencyReport]:
+    extra = ev.verification.idempotency_reports if ev.verification is not None else ()
+    return _dedup_models(ev.idempotency_reports, extra)
 
 
 def _aggregate_token_usage(ev: TestEvidence) -> TokenUsage:
@@ -928,11 +957,20 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
                 }
             )
 
+    active_console_errors = [
+        err for err in ev.console_errors if not _is_ignored_text(err, cfg.ignore_console_patterns)
+    ]
+    ignored_console_count = len(ev.console_errors) - len(active_console_errors)
+    console_actual = (
+        f"{len(active_console_errors)} active ({ignored_console_count} ignored)"
+        if ignored_console_count > 0
+        else f"{len(active_console_errors)} console error(s)"
+    )
     _add_rule(
         "no_console_errors",
         cfg.no_console_errors,
         "0 console errors",
-        f"{len(ev.console_errors)} console error(s)",
+        console_actual,
     )
     _add_rule(
         "no_page_errors",
@@ -940,26 +978,58 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
         "0 uncaught page errors",
         f"{len(ev.page_errors)} page error(s)",
     )
-    status_5xx = sum(1 for n in ev.network if n.status is not None and 500 <= n.status <= 599)
+    checked_network = [n for n in ev.network if not _is_ignored_text(n.url, cfg.ignore_http_urls)]
+    ignored_url_network = [n for n in ev.network if _is_ignored_text(n.url, cfg.ignore_http_urls)]
+
+    status_5xx = sum(
+        1 for n in checked_network if n.status is not None and 500 <= n.status <= 599
+    )
+    ignored_5xx = sum(
+        1 for n in ignored_url_network if n.status is not None and 500 <= n.status <= 599
+    )
+    actual_5xx = (
+        f"{status_5xx} HTTP 5xx ({ignored_5xx} ignored)"
+        if ignored_5xx > 0
+        else f"{status_5xx} HTTP 5xx"
+    )
     _add_rule(
         "no_5xx",
         cfg.no_5xx,
         "0 HTTP 5xx responses",
-        f"{status_5xx} HTTP 5xx",
+        actual_5xx,
     )
-    status_4xx = sum(1 for n in ev.network if n.status is not None and 400 <= n.status <= 499)
+    status_4xx = sum(
+        1 for n in checked_network if n.status is not None and 400 <= n.status <= 499
+    )
+    ignored_4xx = sum(
+        1 for n in ignored_url_network if n.status is not None and 400 <= n.status <= 499
+    )
+    actual_4xx = (
+        f"{status_4xx} HTTP 4xx ({ignored_4xx} ignored)"
+        if ignored_4xx > 0
+        else f"{status_4xx} HTTP 4xx"
+    )
     _add_rule(
         "no_4xx",
         cfg.no_4xx,
         "0 HTTP 4xx responses",
-        f"{status_4xx} HTTP 4xx",
+        actual_4xx,
     )
-    failed_reqs = sum(1 for n in ev.network if n.failed and not _is_ignored_failed_request(n, cfg))
+    total_failed_reqs = sum(1 for n in ev.network if n.failed)
+    failed_reqs = sum(
+        1 for n in checked_network if n.failed and not _is_ignored_failed_request(n, cfg)
+    )
+    ignored_failed_reqs = total_failed_reqs - failed_reqs
+    actual_failed = (
+        f"{failed_reqs} failed request(s) ({ignored_failed_reqs} ignored)"
+        if ignored_failed_reqs > 0
+        else f"{failed_reqs} failed request(s)"
+    )
     _add_rule(
         "max_failed_requests",
         cfg.max_failed_requests is not None,
         f"<= {cfg.max_failed_requests} failed requests",
-        f"{failed_reqs} failed request(s)",
+        actual_failed,
     )
     _add_rule(
         "allowed_domains",
@@ -1191,16 +1261,34 @@ def _render_oracle_section(ev: TestEvidence) -> str:
 def _render_runtime_errors_section(ev: TestEvidence) -> str:
     if not ev.console_errors and not ev.page_errors:
         return ""
+    cfg = ev.invariants
+    active_console: list[str] = []
+    ignored_console: list[str] = []
+    for err in ev.console_errors:
+        if _is_ignored_text(err, cfg.ignore_console_patterns):
+            ignored_console.append(err)
+        else:
+            active_console.append(err)
+
     blocks: list[str] = []
     if ev.console_errors:
-        items = "".join(
-            f"<li class='mono'>{esc(_redact_inline_secrets(err))}</li>"
-            for err in ev.console_errors
+        item_parts: list[str] = [
+            f"<li class='mono'>{esc(_redact_inline_secrets(err))}</li>" for err in active_console
+        ]
+        item_parts.extend(
+            f"<li class='mono muted'><span class='badge badge-neutral'>IGNORED</span> "
+            f"{esc(_redact_inline_secrets(err))}</li>"
+            for err in ignored_console
+        )
+        console_heading = (
+            f"Console Errors ({len(active_console)} active, {len(ignored_console)} ignored)"
+            if ignored_console
+            else f"Console Errors ({len(active_console)})"
         )
         blocks.append(
             f'<div class="error-box">'
-            f"<strong>Console Errors ({len(ev.console_errors)})</strong>"
-            f"<ul>{items}</ul></div>"
+            f"<strong>{esc(console_heading)}</strong>"
+            f"<ul>{''.join(item_parts)}</ul></div>"
         )
     if ev.page_errors:
         items = "".join(
@@ -1211,12 +1299,19 @@ def _render_runtime_errors_section(ev: TestEvidence) -> str:
             f"<strong>Uncaught Page Errors ({len(ev.page_errors)})</strong>"
             f"<ul>{items}</ul></div>"
         )
+
+    active_total = len(active_console) + len(ev.page_errors)
+    badge_cls = "badge-fail" if active_total > 0 else "badge-neutral"
+    meta_text = (
+        f"{active_total} active error(s) · {len(ignored_console)} ignored"
+        if ignored_console
+        else f"{active_total} error(s)"
+    )
     return (
         '<section class="evidence-section">'
         '<div class="section-header">'
         "<h3>Runtime Console &amp; Page Errors</h3>"
-        f'<span class="section-meta badge badge-fail">'
-        f"{len(ev.console_errors) + len(ev.page_errors)} error(s)</span>"
+        f'<span class="section-meta badge {badge_cls}">{esc(meta_text)}</span>'
         "</div>"
         f"{''.join(blocks)}"
         "</section>"
@@ -1355,11 +1450,13 @@ def _render_step_card(
     metadata: dict[str, Any],
     test_idx: int,
     *,
+    step_seq: int | None = None,
     assets_dir: Path | None = None,
     compress_screenshots: CompressMode = "auto",
     jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
     max_width: int = _DEFAULT_MAX_WIDTH,
 ) -> str:
+    effective_seq = step_seq if step_seq is not None else step.step_index
     action_type = (
         step.action.action.value
         if isinstance(step.action.action, ActionType)
@@ -1506,45 +1603,50 @@ def _render_step_card(
         svg_overlay = _render_svg_overlay(target_x, target_y, svg_w, svg_h, overlay_label)
 
         view_srcs: list[tuple[str, str]] = []
+        seen_srcs: set[str] = set()
         for v_idx, (v_label, v_b64) in enumerate(views):
-            stem = f"test_{test_idx}_step_{step.step_index}_{v_idx}_{v_label.lower()}"
-            view_srcs.append(
-                (
-                    v_label,
-                    _resolve_image_src(
-                        v_b64,
-                        stem,
-                        assets_dir,
-                        compress_screenshots=compress_screenshots,
-                        jpeg_quality=jpeg_quality,
-                        max_width=max_width,
-                    ),
-                )
+            stem = f"test_{test_idx}_step_{effective_seq}_{v_idx}_{v_label.lower()}"
+            resolved_src = _resolve_image_src(
+                v_b64,
+                stem,
+                assets_dir,
+                compress_screenshots=compress_screenshots,
+                jpeg_quality=jpeg_quality,
+                max_width=max_width,
             )
+            if resolved_src in seen_srcs:
+                continue
+            seen_srcs.add(resolved_src)
+            view_srcs.append((v_label, resolved_src))
         primary_src = view_srcs[0][1]
 
         switcher_html = ""
         if len(view_srcs) > 1:
             buttons: list[str] = []
             for idx, (v_label, v_src) in enumerate(view_srcs):
-                active_cls = " active" if idx == 0 else ""
-                buttons.append(
-                    f'<button type="button" class="shot-tab{active_cls}" '
-                    f'data-src="{esc(v_src)}">{esc(v_label)}</button>'
-                )
+                if idx == 0:
+                    buttons.append(
+                        f'<button type="button" class="shot-tab active" '
+                        f'data-primary="true">{esc(v_label)}</button>'
+                    )
+                else:
+                    buttons.append(
+                        f'<button type="button" class="shot-tab" '
+                        f'data-src="{esc(v_src)}">{esc(v_label)}</button>'
+                    )
             switcher_html = f'<div class="shot-tabs">{"".join(buttons)}</div>'
 
         caption = (
-            f"Step #{step.step_index} — {action_upper}: "
+            f"Step #{effective_seq} — {action_upper}: "
             f"{step.outcome.target_description or step.goal}"
         )
-        step_dom_id = f"shot-{test_idx}-{step.step_index}"
+        step_dom_id = f"shot-{test_idx}-{effective_seq}"
         screenshot_html = (
             f'<div class="step-shot-wrap" id="{step_dom_id}">'
             f"{switcher_html}"
             f'<div class="shot-stage" data-zoom-caption="{esc(caption)}" title="Click to zoom">'
             f'<img class="step-shot" src="{esc(primary_src)}" '
-            f'alt="Screenshot for step {step.step_index} ({esc(primary_label)})" loading="lazy" />'
+            f'alt="Screenshot for step {effective_seq} ({esc(primary_label)})" loading="lazy" />'
             f"{svg_overlay}"
             f'<span class="zoom-hint">Click to zoom</span>'
             f"</div>"
@@ -1599,12 +1701,13 @@ def _render_timeline_section(
                 step,
                 ev.metadata,
                 test_idx,
+                step_seq=seq_idx,
                 assets_dir=assets_dir,
                 compress_screenshots=compress_screenshots,
                 jpeg_quality=jpeg_quality,
                 max_width=max_width,
             )
-            for step in ev.steps
+            for seq_idx, step in enumerate(ev.steps, start=1)
         ]
         body = f'<div class="timeline">{"".join(cards)}</div>'
 
@@ -1679,7 +1782,12 @@ def _render_network_section(ev: TestEvidence) -> str:
         rows: list[str] = []
         for rec in ev.network:
             status_val = rec.status
-            if rec.failed or (status_val is not None and status_val >= 500):
+            is_err_rec = rec.failed or (status_val is not None and status_val >= 400)
+            is_ignored_err = is_err_rec and _is_ignored_network_error(rec, ev.invariants)
+            if is_ignored_err:
+                status_cls = "badge-neutral"
+                row_cls = ""
+            elif rec.failed or (status_val is not None and status_val >= 500):
                 status_cls = "badge-fail"
                 row_cls = "row-fail"
             elif status_val is not None and status_val >= 400:
@@ -1706,6 +1814,8 @@ def _render_network_section(ev: TestEvidence) -> str:
                 f'<span class="contract-pill">{esc(_redact_inline_secrets(m))}</span>'
                 for m in matched
             ]
+            if is_ignored_err:
+                contract_pills.append('<span class="badge badge-neutral">IGNORED</span>')
             if rec.graphql_operation:
                 contract_pills.append(
                     f'<span class="cat-pill mono">gql:{esc(rec.graphql_operation)}</span>'
@@ -1801,8 +1911,19 @@ def _render_network_section(ev: TestEvidence) -> str:
             f"<tbody>{ws_rows}</tbody></table></div>"
         )
 
-    err_count = sum(1 for n in ev.network if n.failed or (n.status is not None and n.status >= 400))
-    meta_suffix = f" · {err_count} error(s)" if err_count else ""
+    err_records = [
+        n for n in ev.network if n.failed or (n.status is not None and n.status >= 400)
+    ]
+    ignored_err_count = sum(1 for n in err_records if _is_ignored_network_error(n, ev.invariants))
+    active_err_count = len(err_records) - ignored_err_count
+    if active_err_count and ignored_err_count:
+        meta_suffix = f" · {active_err_count} error(s) · {ignored_err_count} ignored"
+    elif active_err_count:
+        meta_suffix = f" · {active_err_count} error(s)"
+    elif ignored_err_count:
+        meta_suffix = f" · 0 active error(s) · {ignored_err_count} ignored"
+    else:
+        meta_suffix = ""
 
     return (
         '<section class="evidence-section">'
@@ -1945,7 +2066,17 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
     a11y_reports = _collect_a11y_reports(ev)
     mobile_a11y_reports = _collect_mobile_a11y_reports(ev)
     sec_reports = _collect_security_reports(ev)
-    if not a11y_reports and not mobile_a11y_reports and not sec_reports:
+    auth_matrix_reports = _collect_auth_matrix_reports(ev)
+    fuzz_reports = _collect_fuzz_reports(ev)
+    idempotency_reports = _collect_idempotency_reports(ev)
+    if (
+        not a11y_reports
+        and not mobile_a11y_reports
+        and not sec_reports
+        and not auth_matrix_reports
+        and not fuzz_reports
+        and not idempotency_reports
+    ):
         return (
             '<section class="evidence-section">'
             '<div class="section-header"><h3>Accessibility &amp; Security Audits</h3></div>'
@@ -2108,6 +2239,191 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
             f'<span class="section-meta">{len(sec_reports)} audit(s)</span>'
             "</div>"
             f"{''.join(sec_cards)}"
+        )
+
+    if auth_matrix_reports:
+        am_cards: list[str] = []
+        for rep in auth_matrix_reports:
+            badge = (
+                '<span class="badge badge-pass">AUTH MATRIX PASS</span>'
+                if rep.passed
+                else '<span class="badge badge-fail">AUTH MATRIX FAIL</span>'
+            )
+            findings = _dedup_models(rep.results, rep.violations)
+            if findings:
+                rows = "".join(
+                    f'<tr class="{"" if item.passed else "row-fail"}">'
+                    f'<td><span class="badge {"badge-pass" if item.passed else "badge-fail"}">'
+                    f'{"PASS" if item.passed else "FAIL"}</span></td>'
+                    f'<td class="mono">{esc(_redact_inline_secrets(item.role))}</td>'
+                    f'<td class="mono small">{esc(_redact_inline_secrets(item.case_name) if item.case_name else "—")}</td>'
+                    f'<td class="mono cell-wrap"><span class="method-pill">{esc(item.method.upper())}</span> '
+                    f"{esc(_redact_url(item.path))}</td>"
+                    f'<td class="mono">{esc(", ".join(str(s) for s in item.expected_statuses) or "—")}</td>'
+                    f'<td class="mono">{esc(str(item.actual_status) if item.actual_status is not None else "—")}</td>'
+                    f'<td class="cell-wrap">{esc(_redact_inline_secrets(item.message) if item.message else "—")}</td>'
+                    "</tr>"
+                    for item in findings
+                )
+                body = (
+                    '<div class="table-wrap"><table class="data-table">'
+                    "<thead><tr><th>Status</th><th>Role</th><th>Case</th><th>Endpoint</th>"
+                    "<th>Expected</th><th>Actual</th><th>Details</th></tr></thead>"
+                    f"<tbody>{rows}</tbody></table></div>"
+                )
+            else:
+                body = '<p class="empty-state">0 authorization matrix findings recorded.</p>'
+            am_cards.append(
+                '<div class="audit-card">'
+                '<div class="audit-header">'
+                f'<div><strong>OWASP API #1 BOLA / IDOR Matrix</strong></div>'
+                f'<div>{badge} <span class="chip mono">{rep.passed_checks}/{rep.total_checks} passed</span> '
+                f'<span class="chip mono">{rep.failed_checks} failed</span> '
+                f'<span class="chip mono">{_format_duration(rep.duration_ms)}</span></div>'
+                "</div>"
+                f"{body}"
+                "</div>"
+            )
+        margin_style = ' style="margin-top:16px;"' if parts else ""
+        parts.append(
+            f'<div class="section-header"{margin_style}>'
+            "<h3>Authorization Matrix Audits (BOLA / IDOR)</h3>"
+            f'<span class="section-meta">{len(auth_matrix_reports)} report(s)</span>'
+            "</div>"
+            f"{''.join(am_cards)}"
+        )
+
+    if fuzz_reports:
+        fuzz_cards: list[str] = []
+        for rep in fuzz_reports:
+            badge = (
+                '<span class="badge badge-pass">FUZZ PASS</span>'
+                if rep.passed
+                else '<span class="badge badge-fail">FUZZ FAIL</span>'
+            )
+            endpoints_html = ""
+            if rep.endpoints_tested:
+                ep_pills = "".join(
+                    f'<span class="chip mono">{esc(_redact_url(ep))}</span>'
+                    for ep in rep.endpoints_tested
+                )
+                endpoints_html = f'<div class="pill-row">{ep_pills}</div>'
+            if rep.findings:
+                rows_list: list[str] = []
+                for f in rep.findings:
+                    detail_parts: list[str] = []
+                    if f.message:
+                        detail_parts.append(esc(_redact_inline_secrets(f.message)))
+                    if f.redacted_payload is not None:
+                        safe_payload = _format_json_pretty(_redact_body(f.redacted_payload))
+                        detail_parts.append(
+                            f'<pre class="json-pre" style="margin-top:4px;">{esc(safe_payload)}</pre>'
+                        )
+                    if f.response_excerpt:
+                        safe_excerpt = _redact_inline_secrets(f.response_excerpt)
+                        detail_parts.append(
+                            f'<pre class="json-pre" style="margin-top:4px;">{esc(safe_excerpt)}</pre>'
+                        )
+                    detail_html = "".join(detail_parts) or "—"
+                    rows_list.append(
+                        '<tr class="row-fail">'
+                        f'<td><span class="badge badge-fail">{esc(f.severity.value.upper())}</span></td>'
+                        f'<td><span class="cat-pill mono">{esc(f.kind)}</span></td>'
+                        f'<td class="mono small">{esc(_redact_inline_secrets(f.case_id) if f.case_id else "—")}'
+                        + (
+                            f'<div class="muted">{esc(_redact_inline_secrets(f.mutation))}</div>'
+                            if f.mutation
+                            else ""
+                        )
+                        + "</td>"
+                        f'<td class="mono cell-wrap"><span class="method-pill">{esc(f.method.upper())}</span> '
+                        f"{esc(_redact_url(f.path))}</td>"
+                        f'<td class="mono">{esc(str(f.status) if f.status is not None else "—")}</td>'
+                        f'<td class="mono small">{esc(_redact_inline_secrets(f.field_path) if f.field_path else "—")}</td>'
+                        f'<td class="cell-wrap">{detail_html}</td>'
+                        "</tr>"
+                    )
+                body = (
+                    '<div class="table-wrap"><table class="data-table">'
+                    "<thead><tr><th>Severity</th><th>Kind</th><th>Case / Mutation</th>"
+                    "<th>Endpoint</th><th>Status</th><th>Field</th><th>Details</th></tr></thead>"
+                    f"<tbody>{''.join(rows_list)}</tbody></table></div>"
+                )
+            else:
+                body = '<p class="empty-state">0 OpenAPI fuzz findings detected.</p>'
+            fuzz_cards.append(
+                '<div class="audit-card">'
+                '<div class="audit-header">'
+                f'<div><strong>OpenAPI Fuzzer</strong> <span class="chip mono">seed={rep.seed}</span></div>'
+                f'<div>{badge} <span class="chip mono">{rep.total_cases} case(s)</span> '
+                f'<span class="chip mono">5xx: {rep.server_errors}</span> '
+                f'<span class="chip mono">traces: {rep.stack_trace_leaks}</span> '
+                f'<span class="chip mono">leaks: {rep.secret_leaks}</span> '
+                f'<span class="chip mono">{_format_duration(rep.duration_ms)}</span></div>'
+                "</div>"
+                f"{endpoints_html}"
+                f"{body}"
+                "</div>"
+            )
+        margin_style = ' style="margin-top:16px;"' if parts else ""
+        parts.append(
+            f'<div class="section-header"{margin_style}>'
+            "<h3>OpenAPI Fuzzing Audits</h3>"
+            f'<span class="section-meta">{len(fuzz_reports)} report(s)</span>'
+            "</div>"
+            f"{''.join(fuzz_cards)}"
+        )
+
+    if idempotency_reports:
+        idem_rows: list[str] = []
+        for rep in idempotency_reports:
+            badge = (
+                '<span class="badge badge-pass">PASS</span>'
+                if rep.passed
+                else '<span class="badge badge-fail">FAIL</span>'
+            )
+            row_cls = "" if rep.passed else "row-fail"
+            statuses_str = ", ".join(
+                str(s) if s is not None else "ERR" for s in rep.statuses
+            ) or "—"
+            unique_ids_str = ", ".join(
+                _redact_inline_secrets(uid) for uid in rep.unique_ids
+            ) or "—"
+            state_str = (
+                "—"
+                if rep.state_check_passed is None
+                else ("PASS" if rep.state_check_passed else "FAIL")
+            )
+            key_html = (
+                f'<div class="muted small">key: {esc(_redact_inline_secrets(rep.idempotency_key))}</div>'
+                if rep.idempotency_key
+                else ""
+            )
+            idem_rows.append(
+                f'<tr class="{row_cls}">'
+                f"<td>{badge}</td>"
+                f'<td class="mono cell-wrap"><span class="method-pill">{esc(rep.method.upper())}</span> '
+                f"{esc(_redact_url(rep.path))}{key_html}</td>"
+                f'<td class="mono">{rep.concurrency}</td>'
+                f'<td class="mono small">{esc(statuses_str)}</td>'
+                f'<td class="mono">{rep.success_count} ok / {rep.conflict_or_error_count} err</td>'
+                f'<td class="mono small cell-wrap">{esc(unique_ids_str)}'
+                + (' <span class="badge badge-fail">DUPLICATE</span>' if rep.duplicate_ids_detected else "")
+                + "</td>"
+                f'<td class="mono">{esc(state_str)}</td>'
+                f'<td class="cell-wrap">{esc(_redact_inline_secrets(rep.message) if rep.message else "—")}</td>'
+                "</tr>"
+            )
+        margin_style = ' style="margin-top:16px;"' if parts else ""
+        parts.append(
+            f'<div class="section-header"{margin_style}>'
+            "<h3>Concurrency &amp; Idempotency Audits</h3>"
+            f'<span class="section-meta">{len(idempotency_reports)} probe(s)</span>'
+            "</div>"
+            '<div class="table-wrap"><table class="data-table">'
+            "<thead><tr><th>Status</th><th>Endpoint</th><th>Concurrency</th>"
+            "<th>Statuses</th><th>Counts</th><th>Unique IDs</th><th>State</th><th>Details</th></tr></thead>"
+            f"<tbody>{''.join(idem_rows)}</tbody></table></div>"
         )
 
     return '<section class="evidence-section">' + "".join(parts) + "</section>"
@@ -2417,6 +2733,9 @@ def _render_test_card(
         sum(len(r.violations) for r in _collect_a11y_reports(ev))
         + sum(len(r.violations) for r in _collect_mobile_a11y_reports(ev))
         + sum(len(r.findings) for r in _collect_security_reports(ev))
+        + sum(r.failed_checks or len(r.violations) for r in _collect_auth_matrix_reports(ev))
+        + sum(len(r.findings) for r in _collect_fuzz_reports(ev))
+        + sum(0 if r.passed else 1 for r in _collect_idempotency_reports(ev))
     )
     visual_count = len(_collect_visual_diffs(ev))
     agg_tokens = _aggregate_token_usage(ev)

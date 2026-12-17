@@ -369,7 +369,13 @@ def test_audit_mixed_content() -> None:
 
 
 def test_run_security_audit_clean_and_leaked_secrets_never_appear_unmasked() -> None:
-    clean_headers = {h: "configured" for h in REQUIRED_SECURITY_HEADERS}
+    clean_headers = {
+        "strict-transport-security": "max-age=63072000; includeSubDomains",
+        "content-security-policy": "default-src 'self'",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "referrer-policy": "strict-origin-when-cross-origin",
+    }
     clean_records = [
         NetworkRecord(
             method="GET",

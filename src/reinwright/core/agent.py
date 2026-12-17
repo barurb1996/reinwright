@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 from pydantic import TypeAdapter, ValidationError
 
 from reinwright.core.grounding import draw_action_marker, encode_compressed_screenshot
-from reinwright.core.replay_cache import ReplayCacheStore
+from reinwright.core.replay_cache import ReplayCacheStore, find_matching_mark
 from reinwright.exceptions import (
     ActionExecutionError,
     GoalTimeoutError,
@@ -291,6 +291,20 @@ def _normalize_lines(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
+_CURRENCY_SYMBOLS = "$€£¥₹₩₽₺₴₫₿¢"
+_FLOAT_VALUE_PATTERN = (
+    r"(?<!\d)(-?(?:"
+    r"\d{1,3}(?:,\d{3})+(?:\.\d+)?"
+    r"|\d{1,3}(?:\.\d{3})+(?:,\d+)?"
+    r"|\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?"
+    r"|\d+(?:[.,]\d+)?"
+    r"))(?!\d)"
+)
+_SPACE_GROUPED_FLOAT_RE = re.compile(r"^\d{1,3}(?: \d{3})+(?:[.,]\d+)?$")
+_US_THOUSANDS_INT_RE = re.compile(r"^\d{1,3}(?:,\d{3})+$")
+_EU_THOUSANDS_INT_RE = re.compile(r"^\d{1,3}(?:\.\d{3})+$")
+
+
 def _scalar_kind_and_needles(value: Any) -> tuple[str, list[str]] | None:
     """Return `(kind, candidate_strings)` for a scalar value, or `None` if unsupported."""
     if isinstance(value, bool):
@@ -299,7 +313,31 @@ def _scalar_kind_and_needles(value: Any) -> tuple[str, list[str]] | None:
     if isinstance(value, int):
         return "int", [str(value), f"{value:,}"]
     if isinstance(value, float):
-        candidates = [f"{value:.2f}", str(value), f"{value:g}"]
+        base_strs = [f"{value:.2f}", str(value), f"{value:g}"]
+        grouped_us_2f = f"{value:,.2f}"
+        grouped_us_str = f"{value:,}"
+        candidates: list[str] = [
+            *base_strs,
+            grouped_us_2f,
+            grouped_us_str,
+            *(s.replace(".", ",") for s in base_strs),
+            grouped_us_2f.replace(",", "_").replace(".", ",").replace("_", "."),
+            grouped_us_str.replace(",", "_").replace(".", ",").replace("_", "."),
+            grouped_us_2f.replace(",", " "),
+            grouped_us_2f.replace(",", " ").replace(".", ","),
+            grouped_us_str.replace(",", " "),
+            grouped_us_str.replace(",", " ").replace(".", ","),
+        ]
+        if value.is_integer():
+            ival = int(value)
+            candidates.extend(
+                [
+                    str(ival),
+                    f"{ival:,}",
+                    f"{ival:,}".replace(",", "."),
+                    f"{ival:,}".replace(",", " "),
+                ]
+            )
         deduped = sorted(dict.fromkeys(candidates), key=len, reverse=True)
         return "float", deduped
     if isinstance(value, str):
@@ -319,12 +357,91 @@ def _value_regex_for_kind(kind: str, matched_needle: str, has_suffix: bool) -> s
             else r"(?<!\d)(?<!\d\.)(-?\d+)(?!\d|\.\d)"
         )
     if kind == "float":
-        return r"(-?\d+(?:[.,]\d+)?)"
+        return _FLOAT_VALUE_PATTERN
     if kind == "bool":
         return r"\b(true|false|yes|no)\b"
     if has_suffix:
         return r"([^\n]+?)"
     return r"([^\n]+)"
+
+
+def _coerce_float_string(raw_text: str) -> float:
+    """Parse US/EU/space-grouped floats and currency strings cleanly without corruption."""
+    cleaned = (
+        raw_text.replace("\u00a0", " ")
+        .replace("\u202f", " ")
+        .replace("\u2009", " ")
+        .strip()
+    )
+    if not cleaned:
+        raise ValueError(f"Cannot coerce {raw_text!r} to float")
+
+    sign = ""
+    if cleaned[0] in ("-", "+"):
+        sign = cleaned[0]
+        cleaned = cleaned[1:].strip()
+
+    cleaned = cleaned.strip(_CURRENCY_SYMBOLS + " \t")
+
+    if not sign and cleaned and cleaned[0] in ("-", "+"):
+        sign = cleaned[0]
+        cleaned = cleaned[1:].strip()
+
+    cleaned = cleaned.strip(_CURRENCY_SYMBOLS + " \t")
+    if not cleaned:
+        raise ValueError(f"Cannot coerce {raw_text!r} to float")
+
+    had_space_grouping = False
+    if " " in cleaned:
+        if not _SPACE_GROUPED_FLOAT_RE.fullmatch(cleaned):
+            raise ValueError(f"Cannot coerce {raw_text!r} to float")
+        had_space_grouping = True
+        cleaned = cleaned.replace(" ", "")
+
+    if had_space_grouping:
+        cleaned = cleaned.replace(",", ".")
+        return float(f"{sign}{cleaned}")
+
+    has_comma = "," in cleaned
+    has_dot = "." in cleaned
+
+    if has_comma and has_dot:
+        if cleaned.rfind(".") > cleaned.rfind(","):
+            # US format: 1,234.56 or 1,234,567.89
+            int_part, frac_part = cleaned.rsplit(".", 1)
+            if "." in int_part or not _US_THOUSANDS_INT_RE.fullmatch(int_part):
+                raise ValueError(f"Cannot coerce {raw_text!r} to float")
+            cleaned = f"{int_part.replace(',', '')}.{frac_part}"
+        else:
+            # EU format: 1.234,56 or 1.234.567,89
+            int_part, frac_part = cleaned.rsplit(",", 1)
+            if "," in int_part or not _EU_THOUSANDS_INT_RE.fullmatch(int_part):
+                raise ValueError(f"Cannot coerce {raw_text!r} to float")
+            cleaned = f"{int_part.replace('.', '')}.{frac_part}"
+    elif has_comma:
+        if cleaned.count(",") > 1:
+            if not _US_THOUSANDS_INT_RE.fullmatch(cleaned):
+                raise ValueError(f"Cannot coerce {raw_text!r} to float")
+            cleaned = cleaned.replace(",", "")
+        else:
+            int_part, frac_part = cleaned.split(",", 1)
+            if (
+                int_part.isdigit()
+                and frac_part.isdigit()
+                and len(frac_part) == 3
+                and 1 <= len(int_part) <= 3
+                and int_part != "0"
+            ):
+                # Grouped thousands integer such as "1,234"
+                cleaned = f"{int_part}{frac_part}"
+            else:
+                cleaned = f"{int_part}.{frac_part}"
+    elif has_dot and cleaned.count(".") > 1:
+        if not _EU_THOUSANDS_INT_RE.fullmatch(cleaned):
+            raise ValueError(f"Cannot coerce {raw_text!r} to float")
+        cleaned = cleaned.replace(".", "")
+
+    return float(f"{sign}{cleaned}")
 
 
 def _coerce_extracted_scalar(raw_text: str, kind: str) -> Any:
@@ -333,11 +450,7 @@ def _coerce_extracted_scalar(raw_text: str, kind: str) -> Any:
     if kind == "int":
         return int(cleaned.replace(",", ""))
     if kind == "float":
-        if "," in cleaned and "." in cleaned:
-            cleaned = cleaned.replace(",", "")
-        elif "," in cleaned:
-            cleaned = cleaned.replace(",", ".")
-        return float(cleaned)
+        return _coerce_float_string(cleaned)
     if kind == "bool":
         low = cleaned.lower()
         if low in ("true", "yes", "1"):
@@ -367,16 +480,13 @@ def _anchor_in_text(
             if kind in ("int", "float"):
                 prev_is_digit = idx > 0 and norm[idx - 1].isdigit()
                 next_is_digit = end < len(norm) and norm[end].isdigit()
-                prev_is_decimal = (
-                    kind == "int" and idx >= 2 and norm[idx - 1] == "." and norm[idx - 2].isdigit()
+                prev_is_sep_digit = (
+                    idx >= 2 and norm[idx - 1] in ".," and norm[idx - 2].isdigit()
                 )
-                next_is_decimal = (
-                    kind == "int"
-                    and end + 1 < len(norm)
-                    and norm[end] == "."
-                    and norm[end + 1].isdigit()
+                next_is_sep_digit = (
+                    end + 1 < len(norm) and norm[end] in ".," and norm[end + 1].isdigit()
                 )
-                if prev_is_digit or next_is_digit or prev_is_decimal or next_is_decimal:
+                if prev_is_digit or next_is_digit or prev_is_sep_digit or next_is_sep_digit:
                     start = idx + 1
                     continue
             elif kind == "bool":
@@ -1225,6 +1335,8 @@ class AIDriver:
                                 url=url_before,
                                 step_index=step_index,
                                 marks=snapshot.marks,
+                                context=context,
+                                data=data,
                             )
                             if cache_store is not None and cache_mode != CacheMode.OFF
                             else None
@@ -1267,6 +1379,8 @@ class AIDriver:
                         url=url_before,
                         step_index=step_index,
                         marks=snapshot.marks,
+                        context=context,
+                        data=data,
                     )
                     if cache_store is not None and cache_mode != CacheMode.OFF
                     else None
@@ -1342,6 +1456,18 @@ class AIDriver:
                     if cache_store is None or cache_key is None:
                         raise ReplayCacheError("Replay cache store is not configured")
                     cached_action = cache_store.get_action(self._test_name, cache_key)
+                    if cached_action is None:
+                        fuzzy_fn = getattr(cache_store, "find_fuzzy_action", None)
+                        if callable(fuzzy_fn):
+                            cached_action = fuzzy_fn(
+                                self._test_name,
+                                goal=goal,
+                                url=url_before,
+                                step_index=step_index,
+                                marks=snapshot.marks,
+                                context=context,
+                                data=data,
+                            )
                     if (
                         cached_action is None
                         and turbo_replay_active
@@ -1381,8 +1507,22 @@ class AIDriver:
                                 url=retry_url,
                                 step_index=step_index,
                                 marks=retry_snapshot.marks,
+                                context=context,
+                                data=data,
                             )
                             cached_action = cache_store.get_action(self._test_name, retry_key)
+                            if cached_action is None:
+                                fuzzy_fn = getattr(cache_store, "find_fuzzy_action", None)
+                                if callable(fuzzy_fn):
+                                    cached_action = fuzzy_fn(
+                                        self._test_name,
+                                        goal=goal,
+                                        url=retry_url,
+                                        step_index=step_index,
+                                        marks=retry_snapshot.marks,
+                                        context=context,
+                                        data=data,
+                                    )
                             if cached_action is not None:
                                 snapshot = retry_snapshot
                                 url_before = retry_url
@@ -1416,6 +1556,18 @@ class AIDriver:
                     and cache_key is not None
                 ):
                     cached_action = cache_store.get_action(self._test_name, cache_key)
+                    if cached_action is None:
+                        fuzzy_fn = getattr(cache_store, "find_fuzzy_action", None)
+                        if callable(fuzzy_fn):
+                            cached_action = fuzzy_fn(
+                                self._test_name,
+                                goal=goal,
+                                url=url_before,
+                                step_index=step_index,
+                                marks=snapshot.marks,
+                                context=context,
+                                data=data,
+                            )
                     if cached_action is not None and cached_action.action == ActionType.DONE:
                         action = cached_action
                         from_cache = True
@@ -1426,6 +1578,31 @@ class AIDriver:
                         candidate_outcome = self._execute_with_guardrails(
                             cached_action, snapshot, url_before
                         )
+                        if not candidate_outcome.success and cached_action.mark_id is not None:
+                            meta_fn = getattr(cache_store, "get_entry_meta", None)
+                            entry_meta = (
+                                meta_fn(self._test_name, cache_key) if callable(meta_fn) else None
+                            )
+                            target_fp = (
+                                entry_meta.get("target_fingerprint")
+                                if isinstance(entry_meta, Mapping)
+                                else None
+                            )
+                            if isinstance(target_fp, Mapping) and target_fp:
+                                matched_mark = find_matching_mark(target_fp, snapshot.marks)
+                                if (
+                                    matched_mark is not None
+                                    and matched_mark.mark_id != cached_action.mark_id
+                                ):
+                                    remapped = cached_action.model_copy(
+                                        update={"mark_id": matched_mark.mark_id}
+                                    )
+                                    remapped_outcome = self._execute_with_guardrails(
+                                        remapped, snapshot, url_before
+                                    )
+                                    if remapped_outcome.success:
+                                        cached_action = remapped
+                                        candidate_outcome = remapped_outcome
                         if candidate_outcome.success:
                             action = cached_action
                             pre_outcome = candidate_outcome
@@ -1499,7 +1676,17 @@ class AIDriver:
             if action.action == ActionType.DONE:
                 pending_batch.clear()
                 if should_cache and cache_store is not None and cache_key is not None:
-                    cache_store.put_action(self._test_name, cache_key, action)
+                    cache_store.put_action(
+                        self._test_name,
+                        cache_key,
+                        action,
+                        marks=snapshot.marks,
+                        goal=goal,
+                        url=url_before,
+                        step_index=step_index,
+                        context=context,
+                        data=data,
+                    )
                 step_duration_ms = (time.perf_counter() - step_start) * 1000.0
                 url_after = self.driver.current_url() or url_before
                 outcome = ActionOutcome(
@@ -1617,7 +1804,17 @@ class AIDriver:
                 and cache_store is not None
                 and cache_key is not None
             ):
-                cache_store.put_action(self._test_name, cache_key, action)
+                cache_store.put_action(
+                    self._test_name,
+                    cache_key,
+                    action,
+                    marks=snapshot.marks,
+                    goal=goal,
+                    url=url_before,
+                    step_index=step_index,
+                    context=context,
+                    data=data,
+                )
             step_duration_ms = (time.perf_counter() - step_start) * 1000.0
             url_after = outcome.url_after or self.driver.current_url() or url_before
             if (
