@@ -209,7 +209,7 @@ class RealtimeContractMatcher:
                 if rule.predicate is not None:
                     try:
                         passed = bool(rule.predicate(payload))
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:
                         passed = False
                         pred_err = f" (raised {type(exc).__name__}: {exc})"
                     else:

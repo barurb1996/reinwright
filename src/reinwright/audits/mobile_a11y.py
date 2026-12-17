@@ -14,6 +14,7 @@ and evaluates deterministic rules without any LLM oracle or external dependencie
 
 from __future__ import annotations
 
+import contextlib
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Collection
@@ -25,6 +26,7 @@ from reinwright.types import (
     MobileA11yViolation,
     MobilePlatform,
 )
+from reinwright.xml_safe import safe_parse_xml
 
 RULE_MISSING_LABEL = "mobile-a11y/missing-label"
 RULE_TOUCH_TARGET_SIZE = "mobile-a11y/touch-target-size"
@@ -388,9 +390,9 @@ def _child_row_scopes(
         if not is_android and _ios_element_class(child) in _IOS_ROW_TYPES:
             scopes.append((*current_scope, ("ios-cell", parent_token, idx)))
             continue
-        sig = child_sigs[idx]
-        if sig is not None and sig_counts.get(sig, 0) >= 2:
-            _, sig_id = sig
+        child_sig = child_sigs[idx]
+        if child_sig is not None and sig_counts.get(child_sig, 0) >= 2:
+            _, sig_id = child_sig
             if is_scroll_parent or bool(sig_id):
                 scopes.append((*current_scope, ("template-row", parent_token, idx)))
                 continue
@@ -554,7 +556,7 @@ class MobileA11yAuditor:
             )
 
         try:
-            root = ET.fromstring(stripped)
+            root = safe_parse_xml(stripped)
         except ET.ParseError as exc:
             raise ValueError(f"Malformed mobile view hierarchy XML: {exc}") from exc
 
@@ -774,12 +776,10 @@ class MobileA11yAuditor:
         if not resolved_screen:
             current_url_fn = getattr(driver, "current_url", None)
             if callable(current_url_fn):
-                try:
+                with contextlib.suppress(Exception):
                     val = current_url_fn()
                     if isinstance(val, str):
                         resolved_screen = val
-                except Exception:
-                    pass
         return self.audit_xml(
             xml_source,
             platform=driver_platform,

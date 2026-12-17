@@ -8,7 +8,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from reinwright.protocols import EvidenceSink
-from reinwright.reporter.sections import _redact_inline_secrets
+from reinwright.redaction import redact_inline_secrets as _redact_inline_secrets
+from reinwright.reporter.sections import _normalize_evidences
 from reinwright.types import TestEvidence, TestStatus
 
 _INVALID_XML_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -16,14 +17,6 @@ _INVALID_XML_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 def _clean_xml_text(value: str) -> str:
     return _INVALID_XML_CHAR_RE.sub("", value)
-
-
-def _normalize_evidences(
-    evidences: Sequence[TestEvidence] | TestEvidence,
-) -> list[TestEvidence]:
-    if isinstance(evidences, TestEvidence):
-        return [evidences]
-    return list(evidences)
 
 
 def _is_zero_trust_failure(ev: TestEvidence) -> bool:

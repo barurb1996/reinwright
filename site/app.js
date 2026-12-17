@@ -68,7 +68,20 @@ def test_self_healing_checkout(ai, harness):
 
     totals = ai.read("Extract subtotal, tax, and total", schema=CheckoutTotals)
     harness.require_url("checkout-step-two.html")
-    assert round(totals.subtotal + totals.tax, 2) == totals.total`,
+    assert round(totals.subtotal + totals.tax, 2) == totals.total
+    # AI Oracle Guard (strict by default) rejects LLM-as-Judge prompts like "verify checkout worked"!`,
+
+  mobile: `from reinwright import MobileDeviceConfig, MobilePlatform
+
+def test_native_android_checkout(mobile_ai, harness):
+    """Zero-Bloat W3C Appium (Android UIAutomator2 / iOS XCUITest) + Mobile A11y & Crash Invariants."""
+    # Auto-loads .env (APPIUM_URL, API keys) without overriding shell env vars!
+    harness.invariants(no_app_crashes=True, no_anr=True, no_secret_leaks=True)
+
+    mobile_ai.achieve("Tap Login, enter credentials, and open the Cart tab")
+    harness.audit_mobile_a11y(min_impact="moderate")   # XXE-hardened XML parser + touch target checks
+    harness.expect_visual_match("android_cart", mask_mobile_bars=True)
+    # Also supports Mobile Web emulation: pytest --reinwright-device="iPhone 15"`,
 
   ollama: `from reinwright import OllamaProvider, ProviderConfig, ProviderName
 

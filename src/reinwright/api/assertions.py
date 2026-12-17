@@ -80,7 +80,7 @@ class APIResponse:
         body: Any,
         record: NetworkRecord,
         content: bytes | None = None,
-        on_assertion: Callable[[AssertionResult], None] | None = None,
+        on_assertion: Callable[[AssertionResult], Any] | None = None,
     ) -> None:
         self.status_code = status_code
         self.headers = dict(headers)
@@ -135,6 +135,8 @@ class APIResponse:
         elif isinstance(expected, range):
             passed = self.status_code in expected
             expected_repr = f"{expected.start}..{expected.stop - 1}"
+        elif isinstance(expected, bool):
+            raise TypeError(f"Expected HTTP status code(s), got bool: {expected!r}")
         else:
             allowed = [int(code) for code in expected]
             passed = self.status_code in allowed

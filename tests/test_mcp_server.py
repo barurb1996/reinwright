@@ -745,7 +745,7 @@ class TestProbeUrlZeroTrustTool:
         )
 
         class _QuietHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Strict-Transport-Security", "max-age=31536000")
@@ -756,7 +756,7 @@ class TestProbeUrlZeroTrustTool:
                 self.end_headers()
                 self.wfile.write(html_body)
 
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: Any) -> None:
                 pass
 
         httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _QuietHandler)

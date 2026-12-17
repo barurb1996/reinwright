@@ -10,7 +10,6 @@ and optional SARIF 2.1.0 reports.
 from __future__ import annotations
 
 import os
-import re
 import tempfile
 import time
 from collections.abc import Sequence
@@ -19,19 +18,13 @@ from typing import Literal, cast
 
 from reinwright.reporter.html_report import generate_html_report
 from reinwright.reporter.junit import generate_junit_report
-from reinwright.reporter.merge import save_worker_evidence
+from reinwright.reporter.merge import _sanitize_worker_id, save_worker_evidence
 from reinwright.reporter.sarif import generate_sarif_report
 from reinwright.reporter.summary import _normalize_evidences, load_evidence, save_evidence
 from reinwright.types import TestEvidence
 
-_SAFE_WORKER_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _ScreenshotMode = Literal["all", "on-failure", "none", "off", "external"]
 _VALID_SCREENSHOT_MODES = frozenset({"all", "on-failure", "none", "off", "external"})
-
-
-def _sanitize_worker_id(worker_id: str) -> str:
-    cleaned = _SAFE_WORKER_RE.sub("_", worker_id.strip()).strip("._")
-    return cleaned or "worker"
 
 
 def _normalize_screenshot_mode(mode: str) -> _ScreenshotMode:

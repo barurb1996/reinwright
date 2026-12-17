@@ -529,7 +529,7 @@ class TestZeroTrustPageFixture:
 
 
 class _LocalTestHandler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: Any) -> None:
         return
 
     def do_GET(self) -> None:

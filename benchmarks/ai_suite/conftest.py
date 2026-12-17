@@ -10,9 +10,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
-from playwright.sync_api import Page, sync_playwright
-
 from benchmarks.common import load_benchmark_env
+from playwright.sync_api import Page, sync_playwright
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

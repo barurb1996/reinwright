@@ -32,10 +32,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from benchmarks.common import estimate_cost_usd, load_benchmark_env
 from PIL import Image
 from playwright.sync_api import Page
-
-from benchmarks.common import estimate_cost_usd, load_benchmark_env
 
 MODEL_ID = "claude-haiku-4-5-20251001"
 FULL_MODEL_NAME = f"anthropic/{MODEL_ID}"

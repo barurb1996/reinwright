@@ -5,10 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from playwright.sync_api import Page
-
 from benchmarks.ai_suite.agent import PureAIAgent
 from benchmarks.ai_suite.test_s1_checkout import run_s1_checkout
+from playwright.sync_api import Page
 
 DOM_MUTATION_JS = Path(__file__).resolve().parent.parent / "common" / "dom_mutation.js"
 

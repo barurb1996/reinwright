@@ -1,0 +1,167 @@
+"""Mobile device/app logs, crash/ANR classification, and mobile accessibility renderers."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from reinwright.reporter.sections.common import (
+    _dedup_models,
+    _redact_inline_secrets,
+    esc,
+)
+from reinwright.types import (
+    AppLogRecord,
+    MobileA11yReport,
+    TestEvidence,
+)
+
+_MOBILE_CRASH_MARKERS_LOWER: tuple[str, ...] = (
+    "fatal exception",
+    "sigsegv",
+    "sigabrt",
+    "abort message:",
+    "has died",
+    "native crash",
+    "exc_bad_access",
+    "exc_crash",
+    "terminating app due to uncaught exception",
+    "fatal error:",
+)
+_MOBILE_ANR_MARKERS_LOWER: tuple[str, ...] = (
+    "anr in",
+    "application not responding",
+    "input dispatching timed out",
+)
+
+
+def _classify_mobile_log(log: AppLogRecord) -> str | None:
+    haystack = f"{log.tag} {log.message}".lower()
+    if any(marker in haystack for marker in _MOBILE_CRASH_MARKERS_LOWER):
+        return "CRASH"
+    if any(marker in haystack for marker in _MOBILE_ANR_MARKERS_LOWER):
+        return "ANR"
+    return None
+
+
+def _collect_mobile_a11y_reports(ev: TestEvidence) -> list[MobileA11yReport]:
+    extra = ev.verification.mobile_a11y_reports if ev.verification is not None else ()
+    return _dedup_models(ev.mobile_a11y_reports, extra)
+
+
+def _render_mobile_logs_section(ev: TestEvidence) -> str:
+    if not ev.app_logs:
+        return ""
+    rows: list[str] = []
+    incident_count = 0
+    for log in ev.app_logs:
+        kind = _classify_mobile_log(log)
+        if kind is not None:
+            incident_count += 1
+            row_cls = "row-fail"
+            status_badge = f'<span class="badge badge-fail">{esc(kind)}</span>'
+        else:
+            row_cls = ""
+            status_badge = '<span class="badge badge-neutral">OK</span>'
+        safe_tag = _redact_inline_secrets(log.tag)
+        safe_msg = _redact_inline_secrets(log.message)
+        rows.append(
+            f'<tr class="{row_cls}">'
+            f"<td>{status_badge}</td>"
+            f'<td><span class="cat-pill">{esc(log.platform.value)}</span></td>'
+            f'<td class="mono">{esc(log.level)}</td>'
+            f'<td class="mono small">{esc(safe_tag or "—")}</td>'
+            f'<td class="mono cell-wrap">{esc(safe_msg)}</td>'
+            f'<td class="mono small">{esc(log.timestamp or "—")}</td>'
+            "</tr>"
+        )
+    meta_html = (
+        f'<span class="section-meta badge badge-fail">{incident_count} crash/ANR · '
+        f"{len(ev.app_logs)} log(s)</span>"
+        if incident_count
+        else f'<span class="section-meta">{len(ev.app_logs)} log(s)</span>'
+    )
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>Mobile Device &amp; App Logs (Crash / ANR Oracle)</h3>"
+        f"{meta_html}"
+        "</div>"
+        '<div class="table-wrap"><table class="data-table">'
+        "<thead><tr>"
+        "<th>Status</th><th>Platform</th><th>Level</th>"
+        "<th>Tag</th><th>Message</th><th>Timestamp</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody>"
+        "</table></div>"
+        "</section>"
+    )
+
+
+def _render_mobile_a11y_block(
+    mobile_a11y_reports: Sequence[MobileA11yReport],
+    *,
+    has_preceding: bool,
+) -> str:
+    """Render the Mobile Accessibility Audits block for the A11y & Security panel."""
+    if not mobile_a11y_reports:
+        return ""
+    mobile_cards: list[str] = []
+    for rep in mobile_a11y_reports:
+        badge = (
+            '<span class="badge badge-pass">MOBILE A11Y PASS</span>'
+            if rep.passed
+            else '<span class="badge badge-fail">MOBILE A11Y FAIL</span>'
+        )
+        if rep.violations:
+            rows = "".join(
+                '<tr class="row-fail">'
+                f'<td><span class="badge badge-fail">{esc(v.impact.value.upper())}</span></td>'
+                f'<td class="mono">{esc(v.rule_id)}</td>'
+                f'<td class="mono small cell-wrap">{esc(v.element_id or v.element_class or "—")}</td>'
+                f'<td class="mono small">{esc(str(v.bounds) if v.bounds is not None else "—")}</td>'
+                f'<td class="cell-wrap">{esc(v.message)}'
+                + (
+                    f'<div class="muted small" style="margin-top:4px;">{esc(v.suggestion)}</div>'
+                    if v.suggestion
+                    else ""
+                )
+                + "</td>"
+                "</tr>"
+                for v in rep.violations
+            )
+            body = (
+                '<div class="table-wrap"><table class="data-table">'
+                "<thead><tr><th>Impact</th><th>Rule</th><th>Element</th><th>Bounds</th><th>Details</th></tr></thead>"
+                f"<tbody>{rows}</tbody></table></div>"
+            )
+        else:
+            body = '<p class="empty-state">0 mobile accessibility violations detected.</p>'
+        mobile_cards.append(
+            '<div class="audit-card">'
+            '<div class="audit-header">'
+            f'<div><span class="cat-pill">{esc(rep.platform.value)}</span> '
+            f'<span class="mono small">{esc(rep.screen or "Mobile Screen")}</span></div>'
+            f'<div>{badge} <span class="chip">checked: {rep.checked_elements}/{rep.total_elements}</span> '
+            f'<span class="chip">min: {esc(rep.min_impact.value)}</span></div>'
+            "</div>"
+            f"{body}"
+            "</div>"
+        )
+    margin_style = ' style="margin-top:16px;"' if has_preceding else ""
+    return (
+        f'<div class="section-header"{margin_style}>'
+        "<h3>Mobile Accessibility Audits</h3>"
+        f'<span class="section-meta">{len(mobile_a11y_reports)} audit(s)</span>'
+        "</div>"
+        f"{''.join(mobile_cards)}"
+    )
+
+
+__all__ = [
+    "_MOBILE_ANR_MARKERS_LOWER",
+    "_MOBILE_CRASH_MARKERS_LOWER",
+    "_classify_mobile_log",
+    "_collect_mobile_a11y_reports",
+    "_render_mobile_a11y_block",
+    "_render_mobile_logs_section",
+]

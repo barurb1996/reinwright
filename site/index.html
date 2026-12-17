@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Reinwright v1.5.0 — Zero-Trust AI &amp; API Testing Platform for Python</title>
-  <meta name="description" content="Zero-Trust AI & API Testing Platform for Python: AI Drives & Probes, Human Judges. Live benchmarks vs REST Assured, Karate DSL, Playwright, Schemathesis, and browser-use." />
+  <title>Reinwright v1.8.0 — Zero-Trust AI, API &amp; Mobile Testing Platform for Python</title>
+  <meta name="description" content="Zero-Trust AI, API & Mobile Testing Platform for Python: AI Drives & Probes, Human Judges. AI Oracle Guard, Android/iOS Appium + Mobile Web, Unified Redaction, PEP 561 typing, and live benchmarks." />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
       <a class="brand" href="#">
         <span class="brand-mark">R</span>
         <span>Reinwright</span>
-        <span class="version-pill">v1.5.0</span>
+        <span class="version-pill">v1.8.0</span>
       </a>
       <nav class="nav-links">
         <a href="#api-benchmark">API Benchmarks</a>
@@ -29,10 +29,10 @@
   <main>
     <section class="hero" style="border-top:none">
       <div class="container">
-        <div class="eyebrow">Zero-Trust Testing · 4 Core Dependencies · $0.00 Backend &amp; CI Replay</div>
+        <div class="eyebrow">Zero-Trust Testing · AI Oracle Guard · Android/iOS &amp; Web · Unified Redaction · 4 Core Deps</div>
         <h1><span class="gradient-text">AI Drives &amp; Probes.</span><br />Human Code Judges.</h1>
         <p class="hero-sub">
-          Reinwright v1.5.0 unifies browserless Zero-Trust API testing (in-process ASGI/WSGI, OWASP BOLA/IDOR matrices, deterministic OpenAPI fuzzing, concurrency race probes, schema snapshots, upstream chaos &amp; SQL/Webhook polling) with self-healing UI E2E and native SARIF 2.1.0 reporting.
+          Reinwright v1.8.0 unifies browserless Zero-Trust API testing (in-process ASGI/WSGI, OWASP BOLA/IDOR matrices, deterministic OpenAPI fuzzing, concurrency race probes, schema snapshots, upstream chaos &amp; SQL/Webhook polling), self-healing Web &amp; Native Mobile E2E (Android UIAutomator2, iOS XCUITest &amp; Mobile Web), AI Oracle Guard, Unified Redaction with two-phase verification, zero-dep <code>.env</code> auto-loading, PEP 561 type safety, and native SARIF 2.1.0 reporting.
         </p>
 
         <div>
@@ -154,6 +154,7 @@
           <button type="button" class="tab-btn active" data-code-tab="backend">Zero-Trust API ($0.00)</button>
           <button type="button" class="tab-btn" data-code-tab="dropin">Drop-In Playwright</button>
           <button type="button" class="tab-btn" data-code-tab="e2e">Self-Healing E2E</button>
+          <button type="button" class="tab-btn" data-code-tab="mobile">Mobile (Android / iOS)</button>
           <button type="button" class="tab-btn" data-code-tab="ollama">Local Ollama Pro</button>
           <button type="button" class="tab-btn" data-code-tab="cli">CI &amp; CLI Gates</button>
         </div>
@@ -168,20 +169,20 @@
     <section id="pillars">
       <div class="container">
         <div class="section-head">
-          <h2>The 6 Acyclic Pillars of Reinwright v1.5.0</h2>
-          <p>Enforced by an AST Architecture Guard on every commit: zero circular imports across pillars, zero oracle methods inside AI/API actuators, and strictly 4 core dependencies.</p>
+          <h2>The 6 Acyclic Pillars of Reinwright v1.8.0</h2>
+          <p>Enforced by an AST Architecture Guard &amp; PEP 561 Mypy on every commit: zero circular imports across pillars, Foundation <code>reinwright.redaction</code> + hardened XML parsing, AI Oracle Guard blocking LLM-as-Judge anti-patterns, and strictly 4 core dependencies.</p>
         </div>
 
         <div class="cards-grid">
+          <div class="card featured">
+            <h3>1. UI Pro, Mobile (Android/iOS) &amp; AI Oracle Guard</h3>
+            <p>Set-of-Mark + Shadow DOM &amp; iframe piercing, native <strong>Android UIAutomator2 &amp; iOS XCUITest</strong> via zero-bloat W3C Appium + Mobile Web emulation, <strong>AI Oracle Guard</strong> (<code>strict</code>/<code>warn</code>/<code>off</code> blocking LLM-as-Judge prompts), Structured Outputs across OpenAI (with <code>cached_tokens</code> pricing), Anthropic, Gemini &amp; Ollama Pro, Turbo Replay (<code>$0.00</code>), Visual Diff, and browser Network Chaos.</p>
+          </div>
+          <div class="card featured">
+            <h3>2. Zero-Trust API, ASGI/WSGI &amp; Unified Redaction</h3>
+            <p>Browserless <code>(api, harness)</code> fixtures, in-process <code>from_asgi()</code> / <code>from_wsgi()</code>, <strong>OWASP API #1 BOLA/IDOR Auth Matrix</strong> (SARIF CRITICAL), <strong>Synchronized Barrier Idempotency Race Probe</strong>, <strong>Two-Phase Unified Redaction</strong> (full in-memory schema &amp; leak checks with zero raw secrets in <code>evidence.json</code>/HTML/JUnit/SARIF/MCP), GraphQL assertions &amp; bounded AI API explorer.</p>
+          </div>
           <div class="card">
-            <h3>1. UI Pro, Local LLM &amp; Chaos</h3>
-            <p>Set-of-Mark + Shadow DOM &amp; iframe piercing, off-screen CTA grounding, multi-action batching across OpenAI/Anthropic/Gemini/<strong>Ollama Pro</strong> (JSON Schema <code>format</code>, <code>num_ctx=8192</code>, Auto-JPEG), Turbo Replay (<code>$0.00</code>), Visual Diff, and browser Network Chaos.</p>
-          </div>
-          <div class="card featured">
-            <h3>2. Zero-Trust API, ASGI/WSGI &amp; OWASP</h3>
-            <p>Browserless <code>(api, harness)</code> fixtures, in-process <code>from_asgi()</code> / <code>from_wsgi()</code>, <strong>OWASP API #1 BOLA/IDOR Auth Matrix</strong> (SARIF CRITICAL), <strong>Synchronized Barrier Idempotency Race Probe</strong>, automatic token redaction, GraphQL assertions &amp; bounded AI API explorer.</p>
-          </div>
-          <div class="card featured">
             <h3>3. Contract Testing, Fuzzing &amp; Snapshots</h3>
             <p>Dependency-free OpenAPI 3.0/3.1 validator, <strong>$0.00 Deterministic OpenAPI Fuzzer</strong> (5xx, stack traces, secret leaks), <strong>Traffic Schema Snapshot Gate</strong> (<code>--reinwright-update-contracts</code>, <code>reinwright api-diff --fail-on-breaking</code>), CDC contracts, and WebSocket/SSE validation.</p>
           </div>
@@ -189,13 +190,13 @@
             <h3>4. Performance &amp; Load SLA</h3>
             <p>Core Web Vitals (<code>LCP</code>, <code>CLS</code>, <code>INP</code>, <code>FCP</code>, <code>TTFB</code>), native threaded HTTP <code>LoadRunner</code> (<code>constant_vus</code>, <code>ramp_up</code>, <code>spike</code>, <code>p50/p95/p99</code>), <code>SLAGate</code>, baseline diffs (<code>perf-compare</code>), and AI-to-Load journey bridging.</p>
           </div>
-          <div class="card">
-            <h3>5. Accessibility &amp; Security Audits</h3>
-            <p>Deterministic WCAG 2.1 A/AA checks, HTTP Security Headers (HSTS, CSP, X-Frame-Options), cookie flags (<code>Secure</code>, <code>HttpOnly</code>, <code>SameSite</code>), mixed-content checks, and redacted Secret &amp; Stack-Trace leak scanning.</p>
-          </div>
           <div class="card featured">
-            <h3>6. Reporting v2, Polling Oracles, Chaos &amp; MCP</h3>
-            <p>Single-file HTML5 v2 report (inline SVG charts, Playwright Trace links), JUnit XML, <strong>SARIF 2.1.0</strong>, eventual-consistency <strong>SQLite &amp; Webhook Polling Oracles</strong>, stdlib <strong>UpstreamMockServer</strong>, offline SVG Trends (<code>reinwright trends</code>), and Zero-Dependency MCP server (<code>reinwright mcp</code>).</p>
+            <h3>5. Web &amp; Mobile Accessibility + Security Hardening</h3>
+            <p>Deterministic WCAG 2.1 A/AA &amp; <strong>Mobile A11y</strong> (Android/iOS touch targets, labels, XXE-hardened XML parser), crash/ANR logcat &amp; syslog invariants, HTTP Security Headers (HSTS, CSP, CORS), cookie flags, mixed-content checks, and redacted Secret &amp; Stack-Trace leak scanning.</p>
+          </div>
+          <div class="card">
+            <h3>6. Reporting v2, .env Auto-Load, Polling Oracles &amp; Hardened MCP</h3>
+            <p>Single-file HTML5 v2 report (inline SVG charts, Playwright Trace links, Mobile &amp; Oracle Guard panels), JUnit XML, <strong>SARIF 2.1.0</strong>, zero-dep <code>.env</code> auto-loading (CLI &amp; pytest), <strong>SQLite &amp; Webhook Polling Oracles</strong>, <strong>UpstreamMockServer</strong>, offline SVG Trends, and DNS/redirect SSRF-hardened MCP server (<code>reinwright mcp</code>).</p>
           </div>
         </div>
       </div>
@@ -205,7 +206,7 @@
   <footer>
     <div class="container footer-inner">
       <div>
-        <strong>Reinwright v1.5.0</strong> · MIT License · "AI Drives &amp; Probes, Human Judges."
+        <strong>Reinwright v1.8.0</strong> · MIT License · "AI Drives &amp; Probes, Human Judges."
       </div>
       <div>
         <a href="https://github.com/barurb1996/reinwright" target="_blank" rel="noreferrer">GitHub</a> ·

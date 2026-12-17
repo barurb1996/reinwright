@@ -1,15 +1,15 @@
-"""AST Architecture Guard & Zero-Bloat / Zero-Trust Verification for Reinwright v1.0.0.
+"""AST Architecture Guard & Zero-Bloat / Zero-Trust Verification for Reinwright v1.8.0.
 
 Enforces:
 1. Foundation isolation (`__init__.py` top-level, `types.py`, `protocols.py`, `exceptions.py`,
-   `oracle_guard.py`).
+   `oracle_guard.py`, `redaction.py`, `xml_safe.py`).
 2. Strict acyclicity across the 6 independent pillars (`core`, `api`, `contracts`, `perf`,
    `audits`, `reporter`) — none may import each other or `harness` anywhere in the AST,
-   including nested subpackages (e.g. `core/mobile/`).
+   including nested subpackages (e.g. `core/mobile/`, `reporter/sections/`).
 3. Zero-Trust separation of powers — `core/` and `api/` (including `AIDriver` and
    `AIAPIExplorer`) MUST NOT define `assert_that`, `verify`, `ai_assert`, `judge`,
    `check_that`, `assert_page`, or `llm_judge`.
-4. Zero-Bloat packaging — `pyproject.toml` pins `version = "1.0.0"`, core dependencies
+4. Zero-Bloat packaging — `pyproject.toml` pins `version = "1.8.0"`, core dependencies
    contain ONLY `playwright`, `pydantic`, `httpx`, `pillow`, and `pyyaml` lives strictly
    in `[project.optional-dependencies]`.
 """
@@ -30,7 +30,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src" / "reinwright"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 
-FOUNDATION_MODULES = frozenset({"types", "protocols", "exceptions", "oracle_guard"})
+FOUNDATION_MODULES = frozenset(
+    {"types", "protocols", "exceptions", "oracle_guard", "redaction", "xml_safe"}
+)
 INDEPENDENT_PILLARS = frozenset({"core", "api", "contracts", "perf", "audits", "reporter"})
 FORBIDDEN_ZERO_TRUST_NAMES = frozenset(
     {
@@ -217,7 +219,7 @@ def test_zero_bloat_pyproject_dependencies_and_version() -> None:
     data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
     project = data["project"]
 
-    assert project["version"] == "1.7.0"
+    assert project["version"] == "1.8.0"
     assert reinwright.__version__ == project["version"]
 
     raw_deps: list[str] = project["dependencies"]

@@ -20,12 +20,12 @@ from typing import Any
 import httpx
 
 from reinwright.api.assertions import _MISSING, _resolve_json_path
-from reinwright.api.client import (
-    _SENSITIVE_HEADER_KEYWORDS,
-    SECRET_HEADER_NAMES,
-    ReinwrightAPIClient,
+from reinwright.api.client import ReinwrightAPIClient
+from reinwright.redaction import (
+    is_sensitive_header_name,
     redact_headers,
     redact_text,
+    scrub_secret_values,
 )
 from reinwright.types import (
     AuthMatrixCase,
@@ -72,25 +72,12 @@ def _merge_headers(
 
 
 def _is_sensitive_header_name(name: str, extra_secret_names: frozenset[str]) -> bool:
-    lower = name.lower()
-    normalized = lower.replace("_", "-")
-    if (
-        lower in SECRET_HEADER_NAMES
-        or normalized in SECRET_HEADER_NAMES
-        or lower in extra_secret_names
-        or normalized in extra_secret_names
-    ):
-        return True
-    return any(keyword in lower or keyword in normalized for keyword in _SENSITIVE_HEADER_KEYWORDS)
+    return is_sensitive_header_name(name, extra_secret_names=extra_secret_names)
 
 
 def _scrub_secret_values(text: str, secret_values: Sequence[str]) -> str:
     """Replace any non-empty secret values appearing in *text* with ``[REDACTED]``."""
-    sanitized = text
-    for secret in secret_values:
-        if secret and secret in sanitized:
-            sanitized = sanitized.replace(secret, "[REDACTED]")
-    return sanitized
+    return scrub_secret_values(text, secret_values)
 
 
 @contextmanager
@@ -222,7 +209,7 @@ def run_auth_matrix(
                 expected_sorted = sorted(expected_set)
                 merged_headers = _merge_headers(case.headers, role_headers)
 
-                if is_factory:
+                if is_factory and callable(client_factory_or_client):
                     if role not in role_clients:
                         created_client, role_aware = _invoke_client_factory(
                             client_factory_or_client,
@@ -236,6 +223,10 @@ def run_auth_matrix(
                     shared_factory_client = len(client_id_roles.get(id(client), set())) > 1
                     isolate_cookies = (not role_aware) or shared_factory_client
                 else:
+                    if not isinstance(client_factory_or_client, ReinwrightAPIClient):
+                        raise TypeError(
+                            "client_factory_or_client must be a ReinwrightAPIClient or callable factory."
+                        )
                     client = client_factory_or_client
                     role_aware = False
                     isolate_cookies = True
@@ -407,7 +398,7 @@ def run_idempotency_probe(
                     headers=dict(req_headers) if req_headers else None,
                     json=json_body,
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 return None, None, f"{type(exc).__name__}: {exc}"
 
             extracted_id: str | None = None

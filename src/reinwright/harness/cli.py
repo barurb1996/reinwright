@@ -954,7 +954,7 @@ def _cmd_verify_contract(args: argparse.Namespace) -> int:
             try:
                 resp = client.get(template)
                 violations.extend(validator.validate_record(resp.record))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 print(f"  [request_error] GET {template}: {exc}")
                 return 1
 

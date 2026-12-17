@@ -9,13 +9,12 @@ computes LOC & explicit selectors via `benchmarks.common`, and writes validated
 from __future__ import annotations
 
 import argparse
+import contextlib
 import platform
 import sys
 import time
 from pathlib import Path
 from typing import Any
-
-from playwright.sync_api import sync_playwright
 
 from benchmarks.ai_suite.agent import FULL_MODEL_NAME, PureAIAgent
 from benchmarks.ai_suite.test_s1_checkout import run_s1_checkout
@@ -37,6 +36,7 @@ from benchmarks.common import (
     load_benchmark_env,
     load_results,
 )
+from playwright.sync_api import sync_playwright
 
 SUITE_DIR = Path(__file__).resolve().parent
 
@@ -120,10 +120,8 @@ def execute_one(scenario: ScenarioId, run_idx: int) -> BenchmarkRunRecord:
         infra_error = True
         notes = f"Runtime error: {type(exc).__name__}: {exc}"
         details["exception"] = f"{type(exc).__name__}: {exc}"
-        try:
+        with contextlib.suppress(Exception):
             agent.save_transcript()
-        except Exception:
-            pass
 
     duration_s = round(time.perf_counter() - t0, 3)
     cost_usd = estimate_cost_usd(

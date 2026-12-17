@@ -420,12 +420,12 @@ def _ast_inspect_string_annotation(ann: str) -> str | None:
                     parts.append(n)
 
             _flatten_bitor(node)
-            non_none = [
+            non_none_parts: list[ast.AST] = [
                 p for p in parts if not (isinstance(p, ast.Constant) and p.value is None)
             ]
-            if len(non_none) > 1 and any(_ast_is_bare_bool(p) for p in non_none):
+            if len(non_none_parts) > 1 and any(_ast_is_bare_bool(p) for p in non_none_parts):
                 return "schema_bare_bool"
-            for p in non_none:
+            for p in non_none_parts:
                 res = _walk(p)
                 if res is not None:
                     return res
@@ -476,8 +476,8 @@ def _is_bare_bool_schema(tp: Any) -> bool:
         non_none_args = [arg for arg in get_args(tp) if arg is not type(None)]
         return bool(non_none_args) and any(_is_bare_bool_schema(arg) for arg in non_none_args)
     if origin in _BOOL_CONTAINER_ORIGINS:
-        args = [arg for arg in get_args(tp) if arg is not Ellipsis]
-        return bool(args) and all(_is_bare_bool_schema(arg) for arg in args)
+        container_args = [arg for arg in get_args(tp) if arg is not Ellipsis]
+        return bool(container_args) and all(_is_bare_bool_schema(arg) for arg in container_args)
     if _is_mapping_origin(origin):
         args = get_args(tp)
         return len(args) == 2 and _is_bare_bool_schema(args[1])
@@ -660,7 +660,7 @@ def _safe_get_type_hints(cls: type[Any]) -> dict[str, Any]:
     """Resolve type hints with extras, falling back to raw ``__annotations__`` if needed."""
     try:
         return get_type_hints(cls, include_extras=True)
-    except Exception:  # noqa: BLE001
+    except Exception:
         raw = getattr(cls, "__annotations__", None)
         return dict(raw) if isinstance(raw, Mapping) else {}
 

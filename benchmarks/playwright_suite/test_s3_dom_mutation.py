@@ -6,9 +6,8 @@ and runs the EXACT unmodified `run_saucedemo_checkout` function from S1.
 
 from __future__ import annotations
 
-from playwright.sync_api import Page
-
 from benchmarks.playwright_suite.test_s1_checkout import run_saucedemo_checkout
+from playwright.sync_api import Page
 
 
 def test_s3_dom_mutation_resilience(mutated_page: Page) -> None:

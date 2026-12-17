@@ -11,7 +11,6 @@ from __future__ import annotations
 import fnmatch
 import json
 import posixpath
-import re
 from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -19,15 +18,11 @@ from urllib.parse import unquote, urlparse
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from reinwright.api.client import (
-    ReinwrightAPIClient,
-    redact_body,
-    redact_text,
-    redact_url,
-)
+from reinwright.api.client import ReinwrightAPIClient
 from reinwright.exceptions import AIOracleForbiddenError, ProviderError
 from reinwright.oracle_guard import OracleGuardMode, validate_no_ai_oracle
 from reinwright.protocols import LLMProvider
+from reinwright.redaction import redact_body, redact_text, redact_url
 from reinwright.types import (
     APIExploreConfig,
     APIExploreReport,
@@ -35,19 +30,6 @@ from reinwright.types import (
     OracleGuardEvent,
     PageSnapshot,
     TokenUsage,
-)
-
-_PREVIEW_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
-        r"[\s\S]{0,8192}?-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
-    ),
-    re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"),
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\b(?:(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
 )
 
 
@@ -108,10 +90,7 @@ def _redact_preview_text(text: str) -> str:
     """Scrub sensitive fields, credentials, and secret token patterns before LLM preview."""
     if not text:
         return text
-    out = redact_text(text)
-    for pattern in _PREVIEW_SECRET_PATTERNS:
-        out = pattern.sub("[REDACTED]", out)
-    return out
+    return redact_text(text)
 
 
 def _build_redacted_body_preview(body: Any, text: str, *, max_chars: int = 200) -> str:

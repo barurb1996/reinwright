@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 
 def utc_now() -> datetime:
@@ -390,6 +390,88 @@ class NetworkRecord(BaseModel):
     is_negative_probe: bool = False
     source_service: str | None = None
     trace_id: str | None = None
+
+    _raw_snapshot: dict[str, Any] | None = PrivateAttr(default=None)
+
+    def with_raw_snapshot(
+        self,
+        *,
+        url: str | None = None,
+        request_headers: dict[str, str] | None = None,
+        response_headers: dict[str, str] | None = None,
+        request_body: Any = None,
+        response_body: Any = None,
+        failure_text: str | None = None,
+        has_request_body: bool = False,
+        has_response_body: bool = False,
+        has_failure_text: bool = False,
+    ) -> NetworkRecord:
+        """Attach an in-memory-only unredacted snapshot for deterministic verification.
+
+        Stored in a Pydantic ``PrivateAttr`` so it is NEVER serialized by
+        ``model_dump()``, ``model_dump_json()``, ``repr()``, or persisted reports.
+        """
+        snap: dict[str, Any] = {}
+        if url is not None:
+            snap["url"] = url
+        if request_headers is not None:
+            snap["request_headers"] = dict(request_headers)
+        if response_headers is not None:
+            snap["response_headers"] = dict(response_headers)
+        if has_request_body or request_body is not None:
+            snap["request_body"] = request_body
+        if has_response_body or response_body is not None:
+            snap["response_body"] = response_body
+        if has_failure_text or failure_text is not None:
+            snap["failure_text"] = failure_text
+        self._raw_snapshot = snap if snap else None
+        return self
+
+    def unredacted_record(self, *, keep_redacted_headers: bool = False) -> NetworkRecord:
+        """Return an in-memory view with unredacted payload data when captured.
+
+        Intended strictly for in-memory deterministic verification (schema validation,
+        OpenAPI conformance, secret-leak scanning). Never persist or export this view.
+        """
+        raw = self._raw_snapshot
+        if not raw:
+            return self
+        return NetworkRecord.model_construct(
+            method=self.method,
+            url=raw.get("url", self.url),
+            status=self.status,
+            resource_type=self.resource_type,
+            request_headers=(
+                self.request_headers
+                if keep_redacted_headers
+                else raw.get("request_headers", self.request_headers)
+            ),
+            response_headers=(
+                self.response_headers
+                if keep_redacted_headers
+                else raw.get("response_headers", self.response_headers)
+            ),
+            request_body=raw.get("request_body", self.request_body),
+            response_body=raw.get("response_body", self.response_body),
+            failed=self.failed,
+            failure_text=raw.get("failure_text", self.failure_text),
+            duration_ms=self.duration_ms,
+            timestamp=self.timestamp,
+            graphql_operation=self.graphql_operation,
+            source=self.source,
+            started_offset_ms=self.started_offset_ms,
+            is_negative_probe=self.is_negative_probe,
+            source_service=self.source_service,
+            trace_id=self.trace_id,
+        )
+
+    def without_raw_snapshot(self) -> NetworkRecord:
+        """Return a shallow copy guaranteed to have no in-memory raw snapshot attached."""
+        if self._raw_snapshot is None:
+            return self
+        copied = self.model_copy()
+        copied._raw_snapshot = None
+        return copied
 
 
 class NetworkExpectation(BaseModel):
@@ -1005,64 +1087,66 @@ class VerificationReport(BaseModel):
                 failures.append(f"[{r.category}:{r.name}] {r.message}")
         for c in self.contract_violations:
             failures.append(f"[contract:{c.kind}] {c.message}")
-        for v in self.visual_diffs:
-            if not v.passed:
-                msg = v.message or f"mismatch {v.mismatch_ratio:.2%}"
-                failures.append(f"[visual:{v.name}] {msg}")
+        for vis in self.visual_diffs:
+            if not vis.passed:
+                msg = vis.message or f"mismatch {vis.mismatch_ratio:.2%}"
+                failures.append(f"[visual:{vis.name}] {msg}")
         for s in self.sla_results:
             if not s.sla_passed:
                 failures.append(f"[sla:{s.name}] {'; '.join(s.sla_violations)}")
-        for r in self.a11y_reports:
-            if not r.passed:
-                for a in r.violations:
-                    failures.append(f"[a11y:{a.rule_id}] {a.message}")
-        for r in self.mobile_a11y_reports:
-            if not r.passed:
-                for a in r.violations:
-                    failures.append(f"[mobile_a11y:{a.rule_id}] {a.message}")
-        for r in self.security_reports:
-            if not r.passed:
-                for f in r.findings:
-                    failures.append(f"[security:{f.rule_id}] {f.message}")
-        for r in self.auth_matrix_reports:
-            if not r.passed:
-                failed_findings = r.violations or [res for res in r.results if not res.passed]
+        for a11y_rep in self.a11y_reports:
+            if not a11y_rep.passed:
+                for a11y_v in a11y_rep.violations:
+                    failures.append(f"[a11y:{a11y_v.rule_id}] {a11y_v.message}")
+        for mob_rep in self.mobile_a11y_reports:
+            if not mob_rep.passed:
+                for mob_v in mob_rep.violations:
+                    failures.append(f"[mobile_a11y:{mob_v.rule_id}] {mob_v.message}")
+        for sec_rep in self.security_reports:
+            if not sec_rep.passed:
+                for sec_f in sec_rep.findings:
+                    failures.append(f"[security:{sec_f.rule_id}] {sec_f.message}")
+        for auth_rep in self.auth_matrix_reports:
+            if not auth_rep.passed:
+                failed_findings = auth_rep.violations or [
+                    res for res in auth_rep.results if not res.passed
+                ]
                 if failed_findings:
-                    for finding in failed_findings:
-                        target = f"{finding.role}:{finding.method} {finding.path}"
+                    for auth_finding in failed_findings:
+                        target = f"{auth_finding.role}:{auth_finding.method} {auth_finding.path}"
                         msg = (
-                            finding.message
-                            or f"expected {finding.expected_statuses}, got {finding.actual_status}"
+                            auth_finding.message
+                            or f"expected {auth_finding.expected_statuses}, got {auth_finding.actual_status}"
                         )
                         failures.append(f"[auth_matrix:{target}] {msg}")
                 else:
                     failures.append(
-                        f"[auth_matrix] {r.failed_checks}/{r.total_checks} "
+                        f"[auth_matrix] {auth_rep.failed_checks}/{auth_rep.total_checks} "
                         "authorization check(s) failed"
                     )
-        for r in self.fuzz_reports:
-            if not r.passed:
-                if r.findings:
-                    for finding in r.findings:
-                        target = f"{finding.kind}:{finding.method} {finding.path}"
+        for fuzz_rep in self.fuzz_reports:
+            if not fuzz_rep.passed:
+                if fuzz_rep.findings:
+                    for fuzz_finding in fuzz_rep.findings:
+                        target = f"{fuzz_finding.kind}:{fuzz_finding.method} {fuzz_finding.path}"
                         msg = (
-                            finding.message
-                            or f"status={finding.status}, mutation={finding.mutation}"
+                            fuzz_finding.message
+                            or f"status={fuzz_finding.status}, mutation={fuzz_finding.mutation}"
                         )
                         failures.append(f"[fuzz:{target}] {msg}")
                 else:
                     failures.append(
-                        f"[fuzz:seed={r.seed}] 5xx={r.server_errors}, "
-                        f"stack_traces={r.stack_trace_leaks}, secret_leaks={r.secret_leaks}"
+                        f"[fuzz:seed={fuzz_rep.seed}] 5xx={fuzz_rep.server_errors}, "
+                        f"stack_traces={fuzz_rep.stack_trace_leaks}, secret_leaks={fuzz_rep.secret_leaks}"
                     )
-        for r in self.idempotency_reports:
-            if not r.passed:
-                msg = r.message or (
-                    f"duplicate_ids={r.duplicate_ids_detected}, "
-                    f"state_check_passed={r.state_check_passed}, "
-                    f"statuses={r.statuses}"
+        for idem_rep in self.idempotency_reports:
+            if not idem_rep.passed:
+                msg = idem_rep.message or (
+                    f"duplicate_ids={idem_rep.duplicate_ids_detected}, "
+                    f"state_check_passed={idem_rep.state_check_passed}, "
+                    f"statuses={idem_rep.statuses}"
                 )
-                failures.append(f"[idempotency:{r.method} {r.path}] {msg}")
+                failures.append(f"[idempotency:{idem_rep.method} {idem_rep.path}] {msg}")
         return failures
 
 

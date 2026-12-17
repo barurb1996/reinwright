@@ -19,6 +19,7 @@ from pydantic import ValidationError
 
 from reinwright.core.grounding import compress_vision_screenshot_b64, format_marks_for_prompt
 from reinwright.exceptions import ProviderError
+from reinwright.redaction import redact_secret
 from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepRecord, TokenUsage
 
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
@@ -102,6 +103,17 @@ _WARNED_UNKNOWN_MODELS: set[str] = set()
 _PROVIDER_PREFIXES = ("anthropic/", "openai/", "google/", "gemini/")
 
 
+def _default_cache_read_multiplier(normalized_model: str) -> float:
+    """Return cache-read input rate multiplier for *normalized_model*.
+
+    OpenAI GPT-4o / GPT-4.1 / o-series bill cached prompt tokens at 50% of input
+    cost, whereas Anthropic Claude and OpenAI GPT-5 bill cache reads at 10%.
+    """
+    if normalized_model.startswith(("gpt-4", "o1", "o3", "o4")):
+        return 0.50
+    return 0.10
+
+
 def estimate_cost_usd(
     model: str,
     prompt_tokens: int,
@@ -109,11 +121,14 @@ def estimate_cost_usd(
     *,
     cache_creation_tokens: int = 0,
     cache_read_tokens: int = 0,
+    cache_read_rate_multiplier: float | None = None,
 ) -> float:
     """Estimate USD cost for a single LLM call using `MODEL_PRICING_PER_1M`.
 
-    When prompt caching tokens are supplied, Anthropic-style multipliers are
-    applied: cache writes at `1.25 * in_rate` and cache reads at `0.10 * in_rate`.
+    Applies provider-aware prompt caching multipliers: cache writes at
+    ``1.25 * in_rate`` and cache reads at ``0.10 * in_rate`` (Anthropic / GPT-5)
+    or ``0.50 * in_rate`` (OpenAI GPT-4o / GPT-4.1 / o-series) unless overridden
+    via *cache_read_rate_multiplier*.
     """
     normalized = model.strip().lower()
     if not normalized or normalized == "mock" or normalized.startswith("ollama/"):
@@ -147,10 +162,15 @@ def estimate_cost_usd(
             )
         return 0.0
     in_rate, out_rate = rates
+    read_mult = (
+        float(cache_read_rate_multiplier)
+        if cache_read_rate_multiplier is not None
+        else _default_cache_read_multiplier(normalized)
+    )
     return (
         max(0, prompt_tokens) * in_rate
         + max(0, cache_creation_tokens) * in_rate * 1.25
-        + max(0, cache_read_tokens) * in_rate * 0.10
+        + max(0, cache_read_tokens) * in_rate * read_mult
         + max(0, completion_tokens) * out_rate
     ) / 1_000_000.0
 
@@ -302,13 +322,6 @@ def detect_image_media_type(b64_data: str) -> str:
     if prefix.startswith("iVBOR"):
         return "image/png"
     return "image/png"
-
-
-def redact_secret(text: str, secret: str | None) -> str:
-    """Scrub an API key from error strings so secrets are never leaked."""
-    if not secret:
-        return text
-    return text.replace(secret, "[REDACTED]")
 
 
 def _iter_balanced_json_candidates(text: str) -> Iterator[str]:
@@ -704,10 +717,16 @@ class BaseHTTPProvider:
             in_rate, out_rate = self.config.pricing_per_1m
             in_rate_f = float(in_rate)
             out_rate_f = float(out_rate)
+            norm_model = self._model.strip().lower()
+            for prefix in _PROVIDER_PREFIXES:
+                if norm_model.startswith(prefix):
+                    norm_model = norm_model[len(prefix) :]
+                    break
+            read_mult = _default_cache_read_multiplier(norm_model)
             cost = (
                 pt * in_rate_f
                 + cw * in_rate_f * 1.25
-                + cr * in_rate_f * 0.10
+                + cr * in_rate_f * read_mult
                 + ct * out_rate_f
             ) / 1_000_000.0
         else:
@@ -809,7 +828,11 @@ class BaseHTTPProvider:
                 )
             break
 
-        assert response is not None  # pragma: no cover
+        if response is None:  # pragma: no cover
+            raise ProviderError(
+                f"{self.provider_name} request did not produce an HTTP response.",
+                provider=self.provider_name,
+            )
 
         try:
             decoded = response.json()

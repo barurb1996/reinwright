@@ -1,6 +1,6 @@
 {
-  "version": "1.5.0",
-  "updated_at": "2026-12-15",
+  "version": "1.8.0",
+  "updated_at": "2026-12-17",
   "environment": "Linux WSL2 (x86_64) · Python 3.12.3 · OpenJDK 21 LTS · Maven 3.9.9 (-o) · N=3 · $0.00 LLM · 0 Browsers",
   "api_defects": [
     {
@@ -37,7 +37,7 @@
   "api_contenders": [
     {
       "id": "reinwright_asgi",
-      "name": "Reinwright v1.5.0 (In-Process ASGI)",
+      "name": "Reinwright v1.8.0 (In-Process ASGI)",
       "short": "Reinwright ASGI",
       "highlight": true,
       "runtime": "Python 3.12 · 4 core pkgs",
@@ -61,7 +61,7 @@
     },
     {
       "id": "reinwright_http",
-      "name": "Reinwright v1.5.0 (Live HTTP)",
+      "name": "Reinwright v1.8.0 (Live HTTP)",
       "short": "Reinwright HTTP",
       "highlight": true,
       "runtime": "Python 3.12 · 4 core pkgs",
@@ -206,7 +206,7 @@
   ],
   "e2e_contenders": [
     {
-      "name": "Reinwright v1.5.0 (Zero-Trust)",
+      "name": "Reinwright v1.8.0 (Zero-Trust)",
       "highlight": true,
       "gt_accuracy": 100.0,
       "silent_fp": 0.0,

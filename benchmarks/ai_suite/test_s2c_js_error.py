@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from playwright.sync_api import Page
-
 from benchmarks.ai_suite.agent import PureAIAgent
+from playwright.sync_api import Page
 
 TARGET_URL = "https://the-internet.herokuapp.com/javascript_error"
 JS_ERROR_ASSERTION = "Verify the page loaded cleanly and displays its content"

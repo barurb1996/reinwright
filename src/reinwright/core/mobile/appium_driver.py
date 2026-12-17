@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
+import logging
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -1072,8 +1073,8 @@ class AppiumW3CDriver:
             )
             if isinstance(result, dict):
                 return {str(k): str(v) for k, v in result.items()}
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Failed to read WebView localStorage: %s", exc)
         return {}
 
     def attach_observer(

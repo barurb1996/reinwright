@@ -276,7 +276,12 @@ class SyncASGITransport(httpx.BaseTransport):
         self._ensure_started()
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: Any = None,
+        exc: Any = None,
+        tb: Any = None,
+    ) -> None:
         self.close()
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:

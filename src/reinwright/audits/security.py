@@ -13,6 +13,51 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlparse
 
+from reinwright.redaction import (
+    ANTHROPIC_KEY_RE as _ANTHROPIC_KEY_RE,
+)
+from reinwright.redaction import (
+    AWS_KEY_RE as _AWS_KEY_RE,
+)
+from reinwright.redaction import (
+    BEARER_BASIC_SCAN_RE as _BEARER_BASIC_RE,
+)
+from reinwright.redaction import (
+    GITHUB_TOKEN_RE as _GITHUB_TOKEN_RE,
+)
+from reinwright.redaction import (
+    HARDCODED_PASSWORD_RE as _HARDCODED_PASSWORD_RE,
+)
+from reinwright.redaction import (
+    JWT_RE as _JWT_RE,
+)
+from reinwright.redaction import (
+    OPENAI_KEY_RE as _OPENAI_KEY_RE,
+)
+from reinwright.redaction import (
+    PEM_BLOCK_RE as _PEM_BLOCK_RE,
+)
+from reinwright.redaction import (
+    PEM_HEADER_RE as _PEM_HEADER_RE,
+)
+from reinwright.redaction import (
+    QUERY_SECRET_SCAN_RE as _QUERY_SECRET_RE,
+)
+from reinwright.redaction import (
+    URL_USERINFO_PAIR_RE as _URL_USERINFO_RE,
+)
+from reinwright.redaction import (
+    is_placeholder_value as _is_placeholder_value,
+)
+from reinwright.redaction import (
+    is_plain_english_basic_word as _is_plain_english_basic_word,
+)
+from reinwright.redaction import (
+    mask_inline_secrets as _redact_inline_secrets,
+)
+from reinwright.redaction import (
+    mask_secret_match,
+)
 from reinwright.types import NetworkRecord, SecurityFinding, SecurityReport, SecuritySeverity
 
 REQUIRED_SECURITY_HEADERS: tuple[str, ...] = (
@@ -31,44 +76,11 @@ _HEADER_SEVERITY: dict[str, SecuritySeverity] = {
     "referrer-policy": SecuritySeverity.LOW,
 }
 
-_AWS_KEY_RE = re.compile(r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b")
-_ANTHROPIC_KEY_RE = re.compile(r"\b(sk-ant-[A-Za-z0-9_-]{12,})\b")
-_OPENAI_KEY_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])"
-    r"(sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,}))"
-    r"(?![A-Za-z0-9_-])"
-)
-_GITHUB_TOKEN_RE = re.compile(
-    r"\b((?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,})\b"
-)
-_PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN (?:[A-Z0-9]{1,20}(?: [A-Z0-9]{1,20}){0,3} )?PRIVATE KEY-----"
-    r"[\s\S]{0,8192}?-----END (?:[A-Z0-9]{1,20}(?: [A-Z0-9]{1,20}){0,3} )?PRIVATE KEY-----"
-)
-_PEM_HEADER_RE = re.compile(
-    r"-----BEGIN (?:[A-Z0-9]{1,20}(?: [A-Z0-9]{1,20}){0,3} )?PRIVATE KEY-----"
-)
-_BEARER_BASIC_RE = re.compile(r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})")
-_JWT_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])"
-    r"(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
-    r"(?![A-Za-z0-9_-])"
-)
-_URL_USERINFO_RE = re.compile(r"(https?|wss?)://([^/@\s:]+):([^/@\s]+)@")
-_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:api[_-]?key|token|access_token|refresh_token|id_token|auth|"
-    r"secret|client_secret|password|passwd|pwd|key|openai|anthropic|gemini)=)"
-    r"([^&\s#\"')>}]+)"
-)
 _AUTH_REQUEST_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
 _AUTH_ENDPOINT_PATH_RE = re.compile(
     r"(?i)(?:^|/)(?:log[-_]?in|sign[-_]?in|sign[-_]?up|auth|authenticate|"
     r"token|oauth\d*|register|password|reset[-_]?password|change[-_]?password|"
     r"forgot[-_]?password)(?:/|$)"
-)
-_HARDCODED_PASSWORD_RE = re.compile(
-    r"""(?i)(?:["']?)\b(password|passwd|pwd|db_password|admin_password|secret_key|client_secret)\b"""
-    r"""(?:["']?)\s*[:=]\s*(?:(["'])([^\r\n"']{4,})\2|([^\s"',;&{}\[\]]{4,}))"""
 )
 _STACK_TRACE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"Traceback \(most recent call last\):[\s\S]{0,200}"),
@@ -81,59 +93,6 @@ _STACK_TRACE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _MAX_SCAN_CHARS = 512_000
 
-_PLACEHOLDER_SECRETS = frozenset(
-    {
-        "redacted",
-        "[redacted]",
-        "null",
-        "none",
-        "undefined",
-        "true",
-        "false",
-        "changeme",
-        "change_me",
-        "your_password",
-        "your-password",
-    }
-)
-
-
-def mask_secret_match(value: str) -> str:
-    """Return a masked representation that never contains the raw secret value."""
-    if not value:
-        return ""
-    if value.startswith("-----BEGIN"):
-        return "-----BEGIN...[REDACTED]...PRIVATE KEY-----"
-    if len(value) <= 10:
-        return "[REDACTED]"
-    masked = f"{value[:3]}***{value[-2:]}" if len(value) <= 20 else f"{value[:4]}***{value[-4:]}"
-    if value in masked:
-        return "[REDACTED]"
-    return masked
-
-
-def _is_placeholder_value(raw: str) -> bool:
-    stripped = raw.strip()
-    if not stripped:
-        return True
-    lower = stripped.lower()
-    if lower in _PLACEHOLDER_SECRETS:
-        return True
-    if set(stripped) <= {"*", ".", "-"}:
-        return True
-    if (stripped.startswith("${") and stripped.endswith("}")) or (
-        stripped.startswith("{{") and stripped.endswith("}}")
-    ):
-        return True
-    return bool(stripped.startswith("<") and stripped.endswith(">"))
-
-
-def _is_plain_english_basic_word(scheme: str, token: str) -> bool:
-    """Avoid false positives on prose such as 'Basic authentication required'."""
-    if scheme.lower() != "basic":
-        return False
-    return token.isalpha() and (token.islower() or (token[0].isupper() and token[1:].islower()))
-
 
 def _is_auth_request(rec: NetworkRecord) -> bool:
     """Return True if *rec* is a standard outbound authentication request."""
@@ -141,44 +100,6 @@ def _is_auth_request(rec: NetworkRecord) -> bool:
         return False
     path = urlparse(rec.url or "").path
     return bool(_AUTH_ENDPOINT_PATH_RE.search(path))
-
-
-def _redact_inline_secrets(snippet: str) -> str:
-    """Mask any known secret patterns inside an arbitrary snippet (e.g. stack trace or URL)."""
-    out = _PEM_BLOCK_RE.sub(lambda m: mask_secret_match(m.group(0)), snippet)
-    out = _PEM_HEADER_RE.sub(lambda m: mask_secret_match(m.group(0)), out)
-    out = _ANTHROPIC_KEY_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
-    out = _OPENAI_KEY_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
-    out = _AWS_KEY_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
-    out = _GITHUB_TOKEN_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
-    out = _JWT_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
-    out = _BEARER_BASIC_RE.sub(
-        lambda m: (
-            m.group(0)
-            if _is_placeholder_value(m.group(2))
-            or _is_plain_english_basic_word(m.group(1), m.group(2))
-            else f"{m.group(1)} {mask_secret_match(m.group(2))}"
-        ),
-        out,
-    )
-    out = _URL_USERINFO_RE.sub(r"\1://[REDACTED]:[REDACTED]@", out)
-    out = _QUERY_SECRET_RE.sub(
-        lambda m: (
-            m.group(0)
-            if _is_placeholder_value(m.group(2))
-            else f"{m.group(1)}{mask_secret_match(m.group(2))}"
-        ),
-        out,
-    )
-
-    def _mask_pw(match: re.Match[str]) -> str:
-        key = match.group(1)
-        val = match.group(3) if match.group(3) is not None else match.group(4)
-        if not val or _is_placeholder_value(val):
-            return match.group(0)
-        return f"{key}={mask_secret_match(val)}"
-
-    return _HARDCODED_PASSWORD_RE.sub(_mask_pw, out)
 
 
 def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
@@ -292,7 +213,7 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
         )
 
     for match in _URL_USERINFO_RE.finditer(text):
-        scheme = match.group(1)
+        scheme_prefix = match.group(1)
         password_val = match.group(3)
         if not password_val or _is_placeholder_value(password_val):
             continue
@@ -303,7 +224,7 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
                 severity=SecuritySeverity.HIGH,
                 location=safe_location,
                 message="Credentials embedded in URL userinfo component detected.",
-                redacted_evidence=f"{scheme}://[REDACTED]:[REDACTED]@",
+                redacted_evidence=f"{scheme_prefix}[REDACTED]:[REDACTED]@",
             )
         )
 
@@ -373,9 +294,9 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
         )
 
     for pattern in _STACK_TRACE_PATTERNS:
-        match = pattern.search(text)
-        if match is not None:
-            snippet = match.group(0).strip().splitlines()[0][:120]
+        trace_match = pattern.search(text)
+        if trace_match is not None:
+            snippet = trace_match.group(0).strip().splitlines()[0][:120]
             findings.append(
                 SecurityFinding(
                     rule_id="info-stack-trace",
@@ -927,19 +848,20 @@ def run_security_audit(
             findings.extend(scan_secrets(resolved_url, location="page:url"))
 
         for rec in network_records:
+            scan_rec = rec.unredacted_record(keep_redacted_headers=True)
             safe_rec_url = _redact_inline_secrets(rec.url)
             targets: list[tuple[str, str]] = [
                 (
                     f"network:response:{rec.method} {safe_rec_url}",
-                    _stringify_payload(rec.response_body),
+                    _stringify_payload(scan_rec.response_body),
                 ),
-                (f"network:url:{rec.method}", rec.url),
+                (f"network:url:{rec.method}", scan_rec.url),
             ]
-            if not _is_auth_request(rec):
+            if not _is_auth_request(scan_rec):
                 targets.append(
                     (
                         f"network:request:{rec.method} {safe_rec_url}",
-                        _stringify_payload(rec.request_body),
+                        _stringify_payload(scan_rec.request_body),
                     )
                 )
 
@@ -949,8 +871,8 @@ def run_security_audit(
                     findings.extend(scan_secrets(raw, location=label))
 
             for header_map_name, header_map in (
-                ("request_headers", rec.request_headers),
-                ("response_headers", rec.response_headers),
+                ("request_headers", scan_rec.request_headers),
+                ("response_headers", scan_rec.response_headers),
             ):
                 for h_key, h_val in header_map.items():
                     if not h_val or h_val == "[REDACTED]":

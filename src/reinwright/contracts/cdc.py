@@ -13,55 +13,21 @@ import httpx
 from pydantic import ValidationError
 
 from reinwright.exceptions import ContractSchemaError
+from reinwright.redaction import (
+    BEARER_BASIC_RE as _BEARER_RE,
+)
+from reinwright.redaction import (
+    INLINE_KEY_PATTERNS as _INLINE_KEY_PATTERNS,
+)
+from reinwright.redaction import (
+    is_sensitive_header_name,
+    is_sensitive_key,
+    is_sensitive_query_param,
+)
 from reinwright.types import CDCContract, CDCInteraction, ContractViolation, NetworkRecord
 
-_SENSITIVE_KEY_EXACT = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "x-api-key",
-        "api_key",
-        "apikey",
-        "token",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "secret",
-        "client_secret",
-        "password",
-        "passwd",
-        "pwd",
-        "cookie",
-        "set-cookie",
-        "session",
-        "session_id",
-        "private_key",
-        "ssn",
-        "credit_card",
-    }
-)
-
-_SENSITIVE_KEY_SUBSTRINGS = (
-    "secret",
-    "password",
-    "passwd",
-    "token",
-    "api_key",
-    "apikey",
-    "private_key",
-)
-
+_CDC_EXTRA_SENSITIVE_EXACT = frozenset({"ssn", "credit_card", "session", "session_id"})
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_BEARER_RE = re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
-_TOKEN_RE = re.compile(
-    r"\b(?:"
-    r"sk-ant-[A-Za-z0-9_-]{8,}"
-    r"|sk-[A-Za-z0-9_-]{12,}"
-    r"|AKIA[0-9A-Z]{16,}"
-    r"|gh[pousr]_[A-Za-z0-9_]{12,}"
-    r"|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}"
-    r")\b"
-)
 
 _HOP_BY_HOP_HEADERS = frozenset({"host", "content-length", "connection", "transfer-encoding"})
 
@@ -91,14 +57,19 @@ _NOT_FOUND: Any = object()
 
 def _is_sensitive_key(key: str) -> bool:
     lowered = key.strip().lower()
-    if lowered in _SENSITIVE_KEY_EXACT:
+    if lowered in _CDC_EXTRA_SENSITIVE_EXACT:
         return True
-    return any(sub in lowered for sub in _SENSITIVE_KEY_SUBSTRINGS)
+    return (
+        is_sensitive_key(key)
+        or is_sensitive_header_name(key)
+        or is_sensitive_query_param(key)
+    )
 
 
 def _anonymize_string(text: str) -> str:
     masked = _BEARER_RE.sub("[REDACTED]", text)
-    masked = _TOKEN_RE.sub("[REDACTED]", masked)
+    for pattern in _INLINE_KEY_PATTERNS:
+        masked = pattern.sub("[REDACTED]", masked)
     masked = _EMAIL_RE.sub("[REDACTED_EMAIL]", masked)
     return masked
 

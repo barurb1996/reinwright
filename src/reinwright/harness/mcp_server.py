@@ -26,15 +26,15 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, TextIO
 from urllib.parse import urlparse
 
 from reinwright import __version__
-from reinwright.audits.security import _redact_inline_secrets
 from reinwright.core.driver import PlaywrightDriver
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.harness.cli import (
@@ -43,11 +43,12 @@ from reinwright.harness.cli import (
     build_summary_payload,
     format_markdown_summary,
 )
+from reinwright.redaction import mask_inline_secrets as _redact_inline_secrets
+from reinwright.redaction import redact_headers as _shared_redact_headers
 from reinwright.reporter.summary import (
     _dedup_items,
     _ev_token_usage,
     _is_zero_trust_violation,
-    _redact_header_map,
     format_terminal_summary,
 )
 from reinwright.types import TestEvidence, TestStatus
@@ -134,6 +135,9 @@ _IPV6_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV6_V4COMPAT_NET = ipaddress.IPv6Network("::/96")
 _IPV6_UNSPECIFIED = ipaddress.IPv6Address("::")
 _IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
+_WILDCARD_DNS_BLOCKED_IP_RE = re.compile(
+    r"(?:^|[.-])(?:169[.-]254[.-]\d{1,3}[.-]\d{1,3}|100[.-]100[.-]100[.-]200)(?:[.-]|$)"
+)
 
 _SHELL_METACHARS_RE = re.compile(r"[;|&`$<>\\\r\n\x00]")
 _PATH_METACHARS_RE = re.compile(r"[;|&`$<>\r\n\x00]")
@@ -159,6 +163,10 @@ def _stderr_log(message: str) -> None:
     with contextlib.suppress(Exception):
         sys.stderr.write(f"[reinwright-mcp] {message}\n")
         sys.stderr.flush()
+
+
+def _redact_header_map(headers: Mapping[str, str]) -> dict[str, str]:
+    return _shared_redact_headers(headers, redact_values=True)
 
 
 def _redact_text(text: str) -> str:
@@ -308,6 +316,37 @@ def _is_blocked_ssrf_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     return any(ip in net for net in _BLOCKED_IPV4_NETWORKS)
 
 
+def _validate_resolved_dns(hostname: str, port: int) -> None:
+    """Resolve *hostname* via ``socket.getaddrinfo`` and reject blocked SSRF IPs."""
+    normalized = hostname.strip().lower().rstrip(".")
+    if not normalized or normalized == "localhost":
+        return
+
+    if _WILDCARD_DNS_BLOCKED_IP_RE.search(normalized) is not None:
+        raise ValueError(
+            f"Blocked hostname encoding restricted link-local/metadata IP {hostname!r} "
+            "(SSRF protection)."
+        )
+
+    try:
+        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError:
+        # Unresolvable hostnames (e.g. offline tests or unreachable domains) are handled
+        # downstream by the transport; literal IP & metadata host checks already ran.
+        return
+
+    for info in addr_infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0])
+        resolved_ip = _parse_ip_address(raw_ip)
+        if resolved_ip is not None and _is_blocked_ssrf_ip(resolved_ip):
+            raise ValueError(
+                f"Blocked DNS resolution for {hostname!r} -> {resolved_ip} (SSRF protection)."
+            )
+
+
 def _validate_http_url(url: str) -> str:
     """Validate that *url* uses http/https, has a host, and does not target cloud metadata."""
     if not isinstance(url, str) or not url.strip():
@@ -329,11 +368,66 @@ def _validate_http_url(url: str) -> str:
             f"Blocked cloud metadata hostname {hostname!r} (SSRF protection)."
         )
     parsed_ip = _parse_ip_address(hostname)
-    if parsed_ip is not None and _is_blocked_ssrf_ip(parsed_ip):
-        raise ValueError(
-            f"Blocked link-local or cloud metadata IP address {hostname!r} (SSRF protection)."
-        )
+    if parsed_ip is not None:
+        if _is_blocked_ssrf_ip(parsed_ip):
+            raise ValueError(
+                f"Blocked link-local or cloud metadata IP address {hostname!r} (SSRF protection)."
+            )
+    else:
+        default_port = 443 if scheme == "https" else 80
+        try:
+            port = parsed.port or default_port
+        except ValueError as exc:
+            raise ValueError(f"Invalid port in URL {cleaned!r}: {exc}") from exc
+        _validate_resolved_dns(hostname, port)
     return cleaned
+
+
+def _install_ssrf_route_guard(driver: Any) -> list[str]:
+    """Attach a Playwright route guard blocking redirects and subrequests to SSRF targets.
+
+    Returns a list that records any blocked URLs (redacted) intercepted during probing.
+    """
+    blocked_urls: list[str] = []
+    page = getattr(driver, "page", None) or getattr(driver, "_page", None)
+    route_fn = getattr(page, "route", None) if page is not None else None
+    if not callable(route_fn):
+        return blocked_urls
+
+    def _guard_route(route: Any, request: Any = None) -> None:
+        req = request if request is not None else getattr(route, "request", None)
+        req_url = str(getattr(req, "url", "") or "")
+        scheme = urlparse(req_url).scheme.lower()
+        if scheme in {"http", "https"}:
+            try:
+                _validate_http_url(req_url)
+            except ValueError as exc:
+                blocked_urls.append(_redact_text(req_url))
+                _stderr_log(f"SSRF route guard blocked {_redact_text(req_url)}: {exc}")
+                abort_fn = getattr(route, "abort", None)
+                if callable(abort_fn):
+                    try:
+                        abort_fn("blockedbyclient")
+                    except TypeError:
+                        abort_fn()
+                return
+        elif scheme and scheme not in {"data", "blob", "about"}:
+            blocked_urls.append(_redact_text(req_url))
+            _stderr_log(f"SSRF route guard blocked non-HTTP scheme {_redact_text(req_url)}")
+            abort_fn = getattr(route, "abort", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn("blockedbyclient")
+                except TypeError:
+                    abort_fn()
+            return
+
+        continue_fn = getattr(route, "continue_", None)
+        if callable(continue_fn):
+            continue_fn()
+
+    route_fn("**/*", _guard_route)
+    return blocked_urls
 
 
 def _validate_target(target: str) -> str:
@@ -590,7 +684,7 @@ def probe_url_zero_trust(
             timeout_ms=timeout_ms,
             include_screenshots=False,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise RuntimeError(
             "Unable to launch Playwright Chromium browser for Zero-Trust probing. "
             "Ensure Playwright and Chromium are installed (`playwright install chromium`). "
@@ -606,9 +700,13 @@ def probe_url_zero_trust(
             no_4xx=False,
         )
 
+        _install_ssrf_route_guard(driver)
         driver.goto(normalized_url)
 
-        final_url = _redact_text(driver.current_url() or normalized_url)
+        raw_final_url = driver.current_url() or normalized_url
+        if raw_final_url and not raw_final_url.lower().startswith("about:"):
+            _validate_http_url(raw_final_url)
+        final_url = _redact_text(raw_final_url)
         title = _redact_text(driver.title() or "")
 
         web_vitals_payload: dict[str, Any] | None = None
@@ -616,7 +714,7 @@ def probe_url_zero_trust(
             try:
                 vitals = harness.collect_web_vitals()
                 web_vitals_payload = _redact_nested(vitals.model_dump(mode="json"))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 _stderr_log(f"web_vitals collection skipped for {final_url}: {exc}")
                 web_vitals_payload = None
 
@@ -641,7 +739,7 @@ def probe_url_zero_trust(
                         for v in a11y_report.violations
                     ],
                 }
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 _stderr_log(f"a11y audit skipped for {final_url}: {exc}")
                 a11y_payload = None
 
@@ -668,7 +766,7 @@ def probe_url_zero_trust(
                         for f in sec_report.findings
                     ],
                 }
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 _stderr_log(f"security audit skipped for {final_url}: {exc}")
                 security_payload = None
 
@@ -796,7 +894,7 @@ def run_zero_trust_tests(
         try:
             evidences = _load_summary_evidences(evidence_path)
             summary_payload = _redact_nested(build_summary_payload(evidences))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _stderr_log(f"failed to parse summary from {evidence_path}: {exc}")
             summary_payload = None
 
@@ -1226,7 +1324,7 @@ class ReinwrightMCPServer:
 
     def __init__(self) -> None:
         self._initialized = False
-        self._tool_handlers = {
+        self._tool_handlers: dict[str, Callable[..., Any]] = {
             "probe_url_zero_trust": probe_url_zero_trust,
             "run_zero_trust_tests": run_zero_trust_tests,
             "inspect_evidence": inspect_evidence,
@@ -1253,7 +1351,7 @@ class ReinwrightMCPServer:
 
         try:
             output = handler(**validated_args)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _stderr_log(f"tool {name!r} failed: {exc}")
             error_text = json.dumps({"error": _redact_text(str(exc))}, indent=2)
             return {

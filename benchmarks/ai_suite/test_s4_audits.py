@@ -5,9 +5,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from playwright.sync_api import Browser, Page
-
 from benchmarks.ai_suite.agent import PureAIAgent
+from playwright.sync_api import Browser, Page
 
 TARGET_URL = "https://www.saucedemo.com/"
 

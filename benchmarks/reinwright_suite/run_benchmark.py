@@ -22,7 +22,6 @@ from typing import Any
 
 from benchmarks.common import (
     BenchmarkRunRecord,
-    RunMode,
     ScenarioId,
     append_result,
     compute_ground_truth_match,
@@ -31,6 +30,7 @@ from benchmarks.common import (
     load_benchmark_env,
     load_results,
 )
+
 from reinwright import __version__
 from reinwright.reporter.html_report import generate_html_report
 from reinwright.reporter.junit import generate_junit_report
@@ -67,9 +67,7 @@ def _extract_test_source(file_path: Path, func_name: str | None = None) -> str:
     lines = text.splitlines()
     selected: list[str] = []
     for node in tree.body:
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            selected.extend(lines[node.lineno - 1 : node.end_lineno])
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+        if isinstance(node, (ast.Import, ast.ImportFrom)) or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
             selected.extend(lines[node.lineno - 1 : node.end_lineno])
     return "\n".join(selected) + "\n"
 
@@ -444,7 +442,7 @@ def run_s2(n: int = 2) -> None:
                     f"page_errors={len(page_errors)}, http_5xx={len(http_5xx)}. "
                     f"{err_msg[:180]}"
                     if outcome == "FAIL"
-                    else f"SILENT FALSE POSITIVE (rc=0)! No invariant fired."
+                    else "SILENT FALSE POSITIVE (rc=0)! No invariant fired."
                 )
             )
             details: dict[str, Any] = {

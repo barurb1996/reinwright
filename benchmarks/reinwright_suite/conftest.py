@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from benchmarks.common import load_benchmark_env
+
 from reinwright.types import AgentConfig
 
 SUITE_DIR = Path(__file__).resolve().parent

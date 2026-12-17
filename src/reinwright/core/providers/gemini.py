@@ -248,7 +248,8 @@ def to_gemini_response_schema(json_schema: dict[str, Any]) -> dict[str, Any] | N
 def _build_gemini_action_schema() -> dict[str, Any]:
     raw = copy.deepcopy(AgentAction.model_json_schema())
     converted = to_gemini_response_schema(raw)
-    assert converted is not None
+    if converted is None:  # pragma: no cover
+        raise RuntimeError("Failed to convert AgentAction schema for Gemini responseSchema.")
     converted["properties"]["action"] = {
         "type": "string",
         "enum": [a.value for a in ActionType],

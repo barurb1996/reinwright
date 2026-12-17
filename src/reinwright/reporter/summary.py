@@ -10,16 +10,27 @@ from typing import Any, Literal
 
 from pydantic import TypeAdapter
 
+from reinwright.redaction import (
+    is_sensitive_key as _is_sensitive_key,
+)
+from reinwright.redaction import (
+    redact_body as _redact_body,
+)
+from reinwright.redaction import (
+    redact_headers as _shared_redact_headers,
+)
+from reinwright.redaction import (
+    redact_inline_secrets as _redact_inline_secrets,
+)
+from reinwright.redaction import (
+    redact_url as _redact_url,
+)
 from reinwright.reporter.sections import (
     _DEFAULT_JPEG_QUALITY,
     _DEFAULT_MAX_WIDTH,
     _apply_screenshot_mode,
-    _is_sensitive_key,
     _maybe_compress_b64,
-    _redact_body,
-    _redact_headers,
-    _redact_inline_secrets,
-    _redact_url,
+    _normalize_evidences,
 )
 from reinwright.types import (
     A11yReport,
@@ -39,14 +50,6 @@ from reinwright.types import (
 )
 
 _EVIDENCE_LIST_ADAPTER: TypeAdapter[list[TestEvidence]] = TypeAdapter(list[TestEvidence])
-_SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
-    "auth",
-    "token",
-    "secret",
-    "api-key",
-    "apikey",
-    "cookie",
-)
 _SENSITIVE_STEP_RE = re.compile(
     r"(password|passwd|secret|token|api[_-]?key|credit|card|cvv|ssn)",
     re.IGNORECASE,
@@ -59,7 +62,7 @@ def _redact_nested_strings(value: Any) -> Any:
 
 
 def _redact_header_map(headers: dict[str, str]) -> dict[str, str]:
-    return _redact_headers(headers)
+    return _shared_redact_headers(headers, redact_values=True)
 
 
 def _sanitize_security_findings(
@@ -917,14 +920,6 @@ def _sanitize_evidence_for_disk(
     return working.model_copy(update=ev_updates)
 
 
-def _normalize_evidences(
-    evidences: TestEvidence | Sequence[TestEvidence],
-) -> list[TestEvidence]:
-    if isinstance(evidences, TestEvidence):
-        return [evidences]
-    return list(evidences)
-
-
 def _format_duration(duration_ms: float) -> str:
     if duration_ms < 1000.0:
         return f"{duration_ms:.0f}ms"
@@ -961,10 +956,9 @@ def _ev_token_usage(ev: TestEvidence) -> TokenUsage:
     cost = 0.0
     cache_creation = 0
     cache_read = 0
-    for item in (*ev.steps, *ev.extractions):
-        tu = item.token_usage
-        if tu is None:
-            continue
+    usages: list[TokenUsage] = [s.token_usage for s in ev.steps if s.token_usage is not None]
+    usages.extend(e.token_usage for e in ev.extractions if e.token_usage is not None)
+    for tu in usages:
         prompt += tu.prompt_tokens
         completion += tu.completion_tokens
         total += tu.total_tokens or (tu.prompt_tokens + tu.completion_tokens)
@@ -1120,7 +1114,7 @@ def format_terminal_summary(
         )
 
     skipped_part = f" | {skipped} skipped" if skipped > 0 else ""
-    lines: list[str] = [
+    lines = [
         "=" * 72,
         "Reinwright Zero-Trust Evidence Summary (AI Drives, Human Judges)",
         "=" * 72,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 import tempfile
 import time
@@ -21,6 +22,9 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from reinwright.core.grounding import draw_action_marker, extract_page_snapshot
+from reinwright.redaction import (
+    redact_headers as _shared_redact_headers,
+)
 from reinwright.types import (
     ActionOutcome,
     ActionType,
@@ -387,47 +391,9 @@ def _read_response_text_safely(response: Any) -> str | None:
     return None
 
 
-_SECRET_HEADER_NAMES: frozenset[str] = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "x-auth-token",
-        "x-access-token",
-        "x-session-token",
-        "x-csrf-token",
-        "x-xsrf-token",
-        "x-goog-api-key",
-        "api-key",
-    }
-)
-
-_SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
-    "auth",
-    "token",
-    "secret",
-    "api-key",
-    "apikey",
-    "cookie",
-)
-
-
-def _is_secret_header_name(name: str) -> bool:
-    lower = name.lower()
-    if lower in _SECRET_HEADER_NAMES:
-        return True
-    return any(kw in lower for kw in _SENSITIVE_HEADER_KEYWORDS)
-
-
 def _redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """Return lowercased headers with sensitive auth/cookie/token values redacted."""
-    redacted: dict[str, str] = {}
-    for k, v in headers.items():
-        lk = str(k).lower()
-        redacted[lk] = "[REDACTED]" if _is_secret_header_name(lk) else str(v)
-    return redacted
+    return _shared_redact_headers(headers, lowercase_keys=True)
 
 
 def _default_upload_roots() -> tuple[Path, ...]:
@@ -487,6 +453,9 @@ def _validate_upload_paths(
     return validated
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
 def _safe_headers(obj: Any) -> dict[str, str]:
     """Return lowercased, secret-redacted HTTP headers dict without ever raising."""
     try:
@@ -495,8 +464,8 @@ def _safe_headers(obj: Any) -> dict[str, str]:
             raw = raw()
         if isinstance(raw, dict):
             return _redact_headers(raw)
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug("Failed to extract headers from %s: %s", type(obj).__name__, exc)
     return {}
 
 
@@ -742,8 +711,8 @@ class PlaywrightDriver:
                     viewport_width=viewport.get("width") if isinstance(viewport, dict) else None,
                     viewport_height=viewport.get("height") if isinstance(viewport, dict) else None,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("Failed to annotate action marker on screenshot: %s", exc)
         return PageSnapshot.encode_png(png_bytes)
 
     def execute_action(
@@ -1203,8 +1172,8 @@ class PlaywrightDriver:
             result = self._page.evaluate(_LOCAL_STORAGE_JS)
             if isinstance(result, dict):
                 return {str(k): str(v) for k, v in result.items()}
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("Failed to read browser localStorage: %s", exc)
         return {}
 
     def mock_route(self, config: MockRouteConfig) -> None:
@@ -1310,8 +1279,8 @@ class PlaywrightDriver:
                 except TypeError:
                     with contextlib.suppress(Exception):
                         unroute(pattern)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("Failed to unroute pattern %r: %s", pattern, exc)
             elif id(target_page) not in seen_fallback_ids:
                 seen_fallback_ids.add(id(target_page))
                 fallback_pages.append(target_page)

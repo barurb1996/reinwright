@@ -83,14 +83,14 @@ def _local_html_server(html_body: str) -> Iterator[str]:
     payload = html_body.encode("utf-8")
 
     class _Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
 
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: object) -> None:
             return
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -767,7 +767,7 @@ class TestRW03ReadReplayCache:
                     read_back = store.get_action("same_test", key)
                     if read_back != action:
                         raise AssertionError(f"Lost/mismatched action for {key}: {read_back!r}")
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 errors.append(exc)
 
         def _write_and_read_extractions(worker_id: int) -> None:
@@ -793,7 +793,7 @@ class TestRW03ReadReplayCache:
                     read_back = store.get_extraction("same_test", key)
                     if read_back != recipe:
                         raise AssertionError(f"Lost/mismatched recipe for {key}: {read_back!r}")
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 errors.append(exc)
 
         threads: list[threading.Thread] = []

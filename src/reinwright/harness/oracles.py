@@ -28,6 +28,9 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError
 
+from reinwright.redaction import (
+    redact_headers as _shared_redact_headers,
+)
 from reinwright.types import AssertionResult, utc_now
 
 __all__ = [
@@ -39,31 +42,6 @@ __all__ = [
 ]
 
 _REGEX_ONLY_TOKENS = (".*", ".+", "\\", "^", "$", "(", ")", "{", "}", "|", "+")
-
-_SENSITIVE_HEADER_NAMES = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "x-auth-token",
-        "x-webhook-secret",
-        "x-hub-signature",
-        "x-hub-signature-256",
-        "stripe-signature",
-    }
-)
-
-_SENSITIVE_HEADER_FRAGMENTS = (
-    "auth",
-    "token",
-    "secret",
-    "signature",
-    "api-key",
-    "apikey",
-    "cookie",
-)
 
 
 def _schema_name(schema: Any) -> str:
@@ -111,7 +89,7 @@ def _validate_schema(schema: Any, payload: Any) -> str | None:
             loc = ".".join(str(segment) for segment in err.get("loc", ())) or "<root>"
             parts.append(f"{loc}: {err.get('msg', 'validation failed')}")
         return "; ".join(parts)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return f"schema validation error: {exc}"
     return None
 
@@ -315,7 +293,7 @@ class SQLOracle:
         """Perform a single SQL expectation check and return ``(result, fail_fast)``."""
         try:
             rows = cls.query_rows(connection_or_path, query, params)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             fail_fast = _is_non_transient_sql_error(exc)
             return (
                 AssertionResult(
@@ -365,7 +343,7 @@ class SQLOracle:
         if predicate is not None:
             try:
                 predicate_ok = bool(predicate(matched_rows))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 errors.append(f"predicate raised {type(exc).__name__}: {exc}")
             else:
                 if not predicate_ok:
@@ -625,17 +603,10 @@ class WebhookCall(BaseModel):
 
 def _redact_webhook_headers(headers: Mapping[str, str] | Any) -> dict[str, str]:
     """Lowercase header names and redact values for sensitive auth/secret headers."""
-    items = headers.items() if hasattr(headers, "items") else list(headers)
-    redacted: dict[str, str] = {}
-    for key, value in items:
-        lower_key = str(key).lower()
-        if lower_key in _SENSITIVE_HEADER_NAMES or any(
-            fragment in lower_key for fragment in _SENSITIVE_HEADER_FRAGMENTS
-        ):
-            redacted[lower_key] = "[REDACTED]"
-        else:
-            redacted[lower_key] = str(value)
-    return redacted
+    if isinstance(headers, Mapping):
+        return _shared_redact_headers(headers, lowercase_keys=True)
+    raw_items: Any = headers.items() if hasattr(headers, "items") else headers
+    return _shared_redact_headers(list(raw_items), lowercase_keys=True)
 
 
 def _read_exact_bytes(rfile: Any, length: int) -> bytes:
@@ -702,7 +673,7 @@ class WebhookCaptureServer:
         port: int = 0,
         response_status: int = 200,
         response_body: dict[str, Any] | str = '{"ok": true}',
-        on_assertion: Callable[[AssertionResult], None] | None = None,
+        on_assertion: Callable[[AssertionResult], Any] | None = None,
         max_body_bytes: int = _DEFAULT_MAX_WEBHOOK_BODY_BYTES,
     ) -> None:
         if isinstance(max_body_bytes, bool) or max_body_bytes < 0:
@@ -847,28 +818,28 @@ class WebhookCaptureServer:
                 if self.command.upper() != "HEAD":
                     self.wfile.write(payload_bytes)
 
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 self._handle_request()
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 self._handle_request()
 
-            def do_PUT(self) -> None:  # noqa: N802
+            def do_PUT(self) -> None:
                 self._handle_request()
 
-            def do_PATCH(self) -> None:  # noqa: N802
+            def do_PATCH(self) -> None:
                 self._handle_request()
 
-            def do_DELETE(self) -> None:  # noqa: N802
+            def do_DELETE(self) -> None:
                 self._handle_request()
 
-            def do_HEAD(self) -> None:  # noqa: N802
+            def do_HEAD(self) -> None:
                 self._handle_request()
 
-            def do_OPTIONS(self) -> None:  # noqa: N802
+            def do_OPTIONS(self) -> None:
                 self._handle_request()
 
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: Any) -> None:
                 return None
 
         server = _SilentThreadingHTTPServer((self._host, self._requested_port), _WebhookHandler)
@@ -1049,7 +1020,7 @@ def expect_webhook(
         if predicate is not None:
             try:
                 ok = bool(predicate(call))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 call_valid = False
                 predicate_errors.append(f"{prefix}: predicate raised {type(exc).__name__}: {exc}")
             else:

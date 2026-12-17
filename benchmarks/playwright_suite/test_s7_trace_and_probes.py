@@ -50,7 +50,7 @@ class _TraceDemoServer:
 
     def start(self) -> _TraceDemoServer:
         class _Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 if self.path == "/ok":
                     body = b"<!DOCTYPE html><html><body><h1>Trace OK</h1></body></html>"
                     self.send_response(200)
@@ -62,7 +62,7 @@ class _TraceDemoServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: Any) -> None:
                 return None
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)

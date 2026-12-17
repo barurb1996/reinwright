@@ -16,13 +16,64 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlparse
 
 from pydantic import TypeAdapter, ValidationError
 
+from reinwright.core.extraction_recipes import (
+    _CURRENCY_SYMBOLS as _CURRENCY_SYMBOLS,
+)
+from reinwright.core.extraction_recipes import (
+    _EU_THOUSANDS_INT_RE as _EU_THOUSANDS_INT_RE,
+)
+from reinwright.core.extraction_recipes import (
+    _FLOAT_VALUE_PATTERN as _FLOAT_VALUE_PATTERN,
+)
+from reinwright.core.extraction_recipes import (
+    _SPACE_GROUPED_FLOAT_RE as _SPACE_GROUPED_FLOAT_RE,
+)
+from reinwright.core.extraction_recipes import (
+    _US_THOUSANDS_INT_RE as _US_THOUSANDS_INT_RE,
+)
+from reinwright.core.extraction_recipes import (
+    _anchor_in_text as _anchor_in_text,
+)
+from reinwright.core.extraction_recipes import (
+    _coerce_extracted_scalar as _coerce_extracted_scalar,
+)
+from reinwright.core.extraction_recipes import (
+    _coerce_float_string as _coerce_float_string,
+)
+from reinwright.core.extraction_recipes import (
+    _execute_extraction_recipe,
+    _synthesize_extraction_recipe,
+)
+from reinwright.core.extraction_recipes import (
+    _find_dom_locator_via_page as _find_dom_locator_via_page,
+)
+from reinwright.core.extraction_recipes import (
+    _match_anchored_text as _match_anchored_text,
+)
+from reinwright.core.extraction_recipes import (
+    _normalize_lines as _normalize_lines,
+)
+from reinwright.core.extraction_recipes import (
+    _query_dom_selector_via_page as _query_dom_selector_via_page,
+)
+from reinwright.core.extraction_recipes import (
+    _scalar_kind_and_needles as _scalar_kind_and_needles,
+)
+from reinwright.core.extraction_recipes import (
+    _value_regex_for_kind as _value_regex_for_kind,
+)
 from reinwright.core.grounding import draw_action_marker, encode_compressed_screenshot
+from reinwright.core.loop_guard import (
+    _step_repeat_signature as _step_repeat_signature,
+)
+from reinwright.core.loop_guard import apply_loop_guard
 from reinwright.core.replay_cache import ReplayCacheStore, find_matching_mark
 from reinwright.exceptions import (
     ActionExecutionError,
@@ -207,18 +258,6 @@ def _sum_token_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
     )
 
 
-def _step_repeat_signature(step: StepRecord) -> tuple[Any, ...]:
-    """Return a canonical signature used by the consecutive-repeat loop detector."""
-    return (
-        step.url_before,
-        step.action.action,
-        step.action.mark_id,
-        step.action.text,
-        step.action.x,
-        step.action.y,
-    )
-
-
 def _compress_b64_screenshot(b64_data: str | None, config: AgentConfig) -> str | None:
     """Compress a base64 PNG/image according to `AgentConfig` screenshot settings."""
     if not b64_data:
@@ -285,491 +324,6 @@ def _prepare_step_screenshots(
     return raw_b64, ann_b64, clean_outcome
 
 
-def _normalize_lines(text: str) -> str:
-    """Collapse horizontal whitespace per line while preserving line breaks."""
-    lines = [" ".join(line.split()) for line in text.splitlines()]
-    return "\n".join(line for line in lines if line)
-
-
-_CURRENCY_SYMBOLS = "$€£¥₹₩₽₺₴₫₿¢"
-_FLOAT_VALUE_PATTERN = (
-    r"(?<!\d)(-?(?:"
-    r"\d{1,3}(?:,\d{3})+(?:\.\d+)?"
-    r"|\d{1,3}(?:\.\d{3})+(?:,\d+)?"
-    r"|\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?"
-    r"|\d+(?:[.,]\d+)?"
-    r"))(?!\d)"
-)
-_SPACE_GROUPED_FLOAT_RE = re.compile(r"^\d{1,3}(?: \d{3})+(?:[.,]\d+)?$")
-_US_THOUSANDS_INT_RE = re.compile(r"^\d{1,3}(?:,\d{3})+$")
-_EU_THOUSANDS_INT_RE = re.compile(r"^\d{1,3}(?:\.\d{3})+$")
-
-
-def _scalar_kind_and_needles(value: Any) -> tuple[str, list[str]] | None:
-    """Return `(kind, candidate_strings)` for a scalar value, or `None` if unsupported."""
-    if isinstance(value, bool):
-        word = "true" if value else "false"
-        return "bool", [word, word.capitalize(), word.upper()]
-    if isinstance(value, int):
-        return "int", [str(value), f"{value:,}"]
-    if isinstance(value, float):
-        base_strs = [f"{value:.2f}", str(value), f"{value:g}"]
-        grouped_us_2f = f"{value:,.2f}"
-        grouped_us_str = f"{value:,}"
-        candidates: list[str] = [
-            *base_strs,
-            grouped_us_2f,
-            grouped_us_str,
-            *(s.replace(".", ",") for s in base_strs),
-            grouped_us_2f.replace(",", "_").replace(".", ",").replace("_", "."),
-            grouped_us_str.replace(",", "_").replace(".", ",").replace("_", "."),
-            grouped_us_2f.replace(",", " "),
-            grouped_us_2f.replace(",", " ").replace(".", ","),
-            grouped_us_str.replace(",", " "),
-            grouped_us_str.replace(",", " ").replace(".", ","),
-        ]
-        if value.is_integer():
-            ival = int(value)
-            candidates.extend(
-                [
-                    str(ival),
-                    f"{ival:,}",
-                    f"{ival:,}".replace(",", "."),
-                    f"{ival:,}".replace(",", " "),
-                ]
-            )
-        deduped = sorted(dict.fromkeys(candidates), key=len, reverse=True)
-        return "float", deduped
-    if isinstance(value, str):
-        stripped = " ".join(value.split())
-        if not stripped:
-            return None
-        return "str", [stripped]
-    return None
-
-
-def _value_regex_for_kind(kind: str, matched_needle: str, has_suffix: bool) -> str:
-    """Return an anchored capture regex for the extracted scalar kind."""
-    if kind == "int":
-        return (
-            r"(?<!\d)(?<!\d\.)(-?\d+(?:,\d{3})*)(?![\d,])(?!\.\d)"
-            if "," in matched_needle
-            else r"(?<!\d)(?<!\d\.)(-?\d+)(?!\d|\.\d)"
-        )
-    if kind == "float":
-        return _FLOAT_VALUE_PATTERN
-    if kind == "bool":
-        return r"\b(true|false|yes|no)\b"
-    if has_suffix:
-        return r"([^\n]+?)"
-    return r"([^\n]+)"
-
-
-def _coerce_float_string(raw_text: str) -> float:
-    """Parse US/EU/space-grouped floats and currency strings cleanly without corruption."""
-    cleaned = (
-        raw_text.replace("\u00a0", " ")
-        .replace("\u202f", " ")
-        .replace("\u2009", " ")
-        .strip()
-    )
-    if not cleaned:
-        raise ValueError(f"Cannot coerce {raw_text!r} to float")
-
-    sign = ""
-    if cleaned[0] in ("-", "+"):
-        sign = cleaned[0]
-        cleaned = cleaned[1:].strip()
-
-    cleaned = cleaned.strip(_CURRENCY_SYMBOLS + " \t")
-
-    if not sign and cleaned and cleaned[0] in ("-", "+"):
-        sign = cleaned[0]
-        cleaned = cleaned[1:].strip()
-
-    cleaned = cleaned.strip(_CURRENCY_SYMBOLS + " \t")
-    if not cleaned:
-        raise ValueError(f"Cannot coerce {raw_text!r} to float")
-
-    had_space_grouping = False
-    if " " in cleaned:
-        if not _SPACE_GROUPED_FLOAT_RE.fullmatch(cleaned):
-            raise ValueError(f"Cannot coerce {raw_text!r} to float")
-        had_space_grouping = True
-        cleaned = cleaned.replace(" ", "")
-
-    if had_space_grouping:
-        cleaned = cleaned.replace(",", ".")
-        return float(f"{sign}{cleaned}")
-
-    has_comma = "," in cleaned
-    has_dot = "." in cleaned
-
-    if has_comma and has_dot:
-        if cleaned.rfind(".") > cleaned.rfind(","):
-            # US format: 1,234.56 or 1,234,567.89
-            int_part, frac_part = cleaned.rsplit(".", 1)
-            if "." in int_part or not _US_THOUSANDS_INT_RE.fullmatch(int_part):
-                raise ValueError(f"Cannot coerce {raw_text!r} to float")
-            cleaned = f"{int_part.replace(',', '')}.{frac_part}"
-        else:
-            # EU format: 1.234,56 or 1.234.567,89
-            int_part, frac_part = cleaned.rsplit(",", 1)
-            if "," in int_part or not _EU_THOUSANDS_INT_RE.fullmatch(int_part):
-                raise ValueError(f"Cannot coerce {raw_text!r} to float")
-            cleaned = f"{int_part.replace('.', '')}.{frac_part}"
-    elif has_comma:
-        if cleaned.count(",") > 1:
-            if not _US_THOUSANDS_INT_RE.fullmatch(cleaned):
-                raise ValueError(f"Cannot coerce {raw_text!r} to float")
-            cleaned = cleaned.replace(",", "")
-        else:
-            int_part, frac_part = cleaned.split(",", 1)
-            if (
-                int_part.isdigit()
-                and frac_part.isdigit()
-                and len(frac_part) == 3
-                and 1 <= len(int_part) <= 3
-                and int_part != "0"
-            ):
-                # Grouped thousands integer such as "1,234"
-                cleaned = f"{int_part}{frac_part}"
-            else:
-                cleaned = f"{int_part}.{frac_part}"
-    elif has_dot and cleaned.count(".") > 1:
-        if not _EU_THOUSANDS_INT_RE.fullmatch(cleaned):
-            raise ValueError(f"Cannot coerce {raw_text!r} to float")
-        cleaned = cleaned.replace(".", "")
-
-    return float(f"{sign}{cleaned}")
-
-
-def _coerce_extracted_scalar(raw_text: str, kind: str) -> Any:
-    """Coerce a captured regex group string into the target scalar Python type."""
-    cleaned = raw_text.strip()
-    if kind == "int":
-        return int(cleaned.replace(",", ""))
-    if kind == "float":
-        return _coerce_float_string(cleaned)
-    if kind == "bool":
-        low = cleaned.lower()
-        if low in ("true", "yes", "1"):
-            return True
-        if low in ("false", "no", "0"):
-            return False
-        raise ValueError(f"Cannot coerce {raw_text!r} to bool")
-    return cleaned
-
-
-def _anchor_in_text(
-    text: str,
-    needles: list[str],
-    kind: str,
-) -> dict[str, str] | None:
-    """Build prefix/suffix line anchors and regex for `needles` inside `text`."""
-    norm = _normalize_lines(text)
-    if not norm:
-        return None
-    for needle in needles:
-        start = 0
-        while True:
-            idx = norm.find(needle, start)
-            if idx < 0:
-                break
-            end = idx + len(needle)
-            if kind in ("int", "float"):
-                prev_is_digit = idx > 0 and norm[idx - 1].isdigit()
-                next_is_digit = end < len(norm) and norm[end].isdigit()
-                prev_is_sep_digit = (
-                    idx >= 2 and norm[idx - 1] in ".," and norm[idx - 2].isdigit()
-                )
-                next_is_sep_digit = (
-                    end + 1 < len(norm) and norm[end] in ".," and norm[end + 1].isdigit()
-                )
-                if prev_is_digit or next_is_digit or prev_is_sep_digit or next_is_sep_digit:
-                    start = idx + 1
-                    continue
-            elif kind == "bool":
-                prev_is_alnum = idx > 0 and norm[idx - 1].isalnum()
-                next_is_alnum = end < len(norm) and norm[end].isalnum()
-                if prev_is_alnum or next_is_alnum:
-                    start = idx + 1
-                    continue
-            line_start = norm.rfind("\n", 0, idx) + 1
-            line_end = norm.find("\n", end)
-            if line_end < 0:
-                line_end = len(norm)
-            prefix = norm[max(line_start, idx - 24) : idx]
-            suffix = norm[end : min(line_end, end + 16)]
-            # Keep suffix compact when prefix is already informative.
-            if prefix and kind in ("int", "float", "bool"):
-                suffix = ""
-            pattern = _value_regex_for_kind(kind, needle, bool(suffix))
-            return {
-                "prefix": prefix,
-                "suffix": suffix,
-                "pattern": pattern,
-            }
-    return None
-
-
-def _match_anchored_text(text: str, spec: dict[str, Any]) -> str | None:
-    """Execute an anchored regex spec against `text` and return the captured value."""
-    norm = _normalize_lines(text)
-    if not norm:
-        return None
-    prefix = str(spec.get("prefix") or "")
-    suffix = str(spec.get("suffix") or "")
-    pattern = str(spec.get("pattern") or "")
-    if not pattern:
-        return None
-    kind = str(spec.get("kind") or "str")
-    flags = re.IGNORECASE if kind == "bool" else 0
-    full_regex = f"{re.escape(prefix)}{pattern}{re.escape(suffix)}"
-    match = re.search(full_regex, norm, flags)
-    if match is None:
-        return None
-    return match.group(1)
-
-
-def _find_dom_locator_via_page(page: Any, needles: list[str]) -> dict[str, Any] | None:
-    """Locate the deepest visible DOM element containing a needle via 1-arg `page.evaluate`."""
-    eval_fn = getattr(page, "evaluate", None)
-    if not callable(eval_fn):
-        return None
-    params_json = json.dumps({"needles": needles})
-    script = f"""(() => {{
-  const params = {params_json};
-  const needles = Array.isArray(params.needles) ? params.needles : [];
-  if (!document || !document.body || needles.length === 0) return null;
-
-  const escapeCss = (val) => {{
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {{
-      return CSS.escape(val);
-    }}
-    return String(val).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
-  }};
-
-  const buildSelector = (el) => {{
-    if (el.id) {{
-      const sel = '#' + escapeCss(el.id);
-      try {{ if (document.querySelectorAll(sel).length === 1) return sel; }} catch (e) {{}}
-    }}
-    for (const attr of ['data-testid', 'data-test', 'data-ui-v2']) {{
-      const v = el.getAttribute(attr);
-      if (v) {{
-        const sel = `[${{attr}}="${{escapeCss(v)}}"]`;
-        try {{ if (document.querySelectorAll(sel).length === 1) return sel; }} catch (e) {{}}
-      }}
-    }}
-    const parts = [];
-    let cur = el;
-    let depth = 0;
-    while (cur && cur.nodeType === 1 && cur !== document.body && depth < 6) {{
-      const tag = cur.tagName.toLowerCase();
-      if (cur.id) {{
-        parts.unshift('#' + escapeCss(cur.id));
-        break;
-      }}
-      let idx = 1;
-      let sib = cur.previousElementSibling;
-      while (sib) {{
-        if (sib.tagName === cur.tagName) idx += 1;
-        sib = sib.previousElementSibling;
-      }}
-      parts.unshift(`${{tag}}:nth-of-type(${{idx}})`);
-      cur = cur.parentElement;
-      depth += 1;
-    }}
-    const sel = parts.join(' > ');
-    try {{
-      if (sel && document.querySelectorAll(sel).length === 1) return sel;
-    }} catch (e) {{}}
-    return null;
-  }};
-
-  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META', 'LINK']);
-  const normText = (el) => (el.innerText || el.textContent || '').replace(/[ \\t]+/g, ' ').trim();
-
-  let best = null;
-  const all = document.body.querySelectorAll('*');
-  for (const el of all) {{
-    if (SKIP.has(el.tagName)) continue;
-    const style = window.getComputedStyle(el);
-    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {{
-      continue;
-    }}
-    const txt = normText(el);
-    if (!txt || txt.length > 500) continue;
-    let matchedNeedle = null;
-    for (const n of needles) {{
-      if (n && txt.includes(n)) {{
-        matchedNeedle = n;
-        break;
-      }}
-    }}
-    if (!matchedNeedle) continue;
-    let childHas = false;
-    for (const child of el.children) {{
-      if (SKIP.has(child.tagName)) continue;
-      if (normText(child).includes(matchedNeedle)) {{
-        childHas = true;
-        break;
-      }}
-    }}
-    if (childHas) continue;
-    if (!best || txt.length < best.txt.length) {{
-      const sel = buildSelector(el);
-      if (sel) {{
-        best = {{ selector: sel, txt, needle: matchedNeedle }};
-      }}
-    }}
-  }}
-  return best;
-}})()"""
-    try:
-        res = eval_fn(script)
-    except Exception:
-        return None
-    if isinstance(res, dict) and isinstance(res.get("selector"), str) and res.get("selector"):
-        return res
-    return None
-
-
-def _query_dom_selector_via_page(page: Any, selector: str) -> tuple[bool, bool, str]:
-    """Query `selector` on `page` via 1-arg `evaluate`.
-
-    Returns `(dom_supported, found, text)`.
-    """
-    eval_fn = getattr(page, "evaluate", None)
-    if not callable(eval_fn):
-        return False, False, ""
-    selector_json = json.dumps(selector)
-    script = f"""(() => {{
-  const sel = {selector_json};
-  if (!document || typeof document.querySelector !== 'function') return {{ found: false, text: '' }};
-  const el = document.querySelector(sel);
-  if (!el) return {{ found: false, text: '' }};
-  const txt = (el.innerText || el.textContent || '');
-  return {{ found: true, text: txt }};
-}})()"""
-    try:
-        res = eval_fn(script)
-    except Exception:
-        return False, False, ""
-    if not isinstance(res, dict) or "found" not in res:
-        return False, False, ""
-    return True, bool(res["found"]), str(res.get("text") or "")
-
-
-def _synthesize_extraction_recipe(
-    *,
-    validated_serializable: Any,
-    wrapped: bool,
-    page: Any,
-    snapshot: PageSnapshot,
-) -> dict[str, Any] | None:
-    """Synthesize a deterministic Live-DOM Extraction Recipe for `ai.read()`."""
-    if wrapped:
-        target_fields: dict[str, Any] = {"value": validated_serializable}
-    elif isinstance(validated_serializable, dict):
-        target_fields = validated_serializable
-    else:
-        return None
-
-    if not target_fields:
-        return None
-
-    fields_recipe: dict[str, dict[str, Any]] = {}
-    for field_name, field_val in target_fields.items():
-        scalar_info = _scalar_kind_and_needles(field_val)
-        if scalar_info is None:
-            return None
-        kind, needles = scalar_info
-
-        dom_spec: dict[str, Any] | None = None
-        dom_hit = _find_dom_locator_via_page(page, needles) if page is not None else None
-        if dom_hit is not None:
-            dom_anchor = _anchor_in_text(str(dom_hit.get("txt") or ""), needles, kind)
-            if dom_anchor is not None:
-                dom_spec = {
-                    "selector": dom_hit["selector"],
-                    "prefix": dom_anchor["prefix"],
-                    "suffix": dom_anchor["suffix"],
-                    "pattern": dom_anchor["pattern"],
-                }
-
-        text_anchor = _anchor_in_text(snapshot.text_excerpt, needles, kind)
-        if dom_spec is None and text_anchor is None:
-            return None
-
-        field_entry: dict[str, Any] = {"kind": kind}
-        if dom_spec is not None:
-            field_entry["dom"] = dom_spec
-        if text_anchor is not None:
-            field_entry["text"] = text_anchor
-        fields_recipe[field_name] = field_entry
-
-    return {
-        "version": 1,
-        "wrapped": wrapped,
-        "fields": fields_recipe,
-    }
-
-
-def _execute_extraction_recipe(
-    recipe: dict[str, Any],
-    *,
-    page: Any,
-    snapshot: PageSnapshot,
-) -> Any:
-    """Execute a Live-DOM Extraction Recipe strictly against the live page/snapshot."""
-    fields = recipe.get("fields")
-    if not isinstance(fields, dict) or not fields:
-        raise ValueError("Extraction recipe contains no fields")
-
-    extracted: dict[str, Any] = {}
-    for field_name, field_spec in fields.items():
-        if not isinstance(field_spec, dict):
-            raise ValueError(f"Invalid recipe spec for field {field_name!r}")
-        kind = str(field_spec.get("kind") or "str")
-        dom_spec = field_spec.get("dom")
-        text_spec = field_spec.get("text")
-
-        captured: str | None = None
-        used_dom = False
-        if isinstance(dom_spec, dict) and dom_spec.get("selector") and page is not None:
-            dom_supported, found, dom_text = _query_dom_selector_via_page(
-                page, str(dom_spec["selector"])
-            )
-            if dom_supported:
-                used_dom = True
-                if not found:
-                    raise ValueError(
-                        f"Cached DOM selector {dom_spec['selector']!r} not found for field {field_name!r}"
-                    )
-                captured = _match_anchored_text(dom_text, {**dom_spec, "kind": kind})
-                if captured is None:
-                    raise ValueError(
-                        f"Cached DOM element text did not match expected pattern for field {field_name!r}"
-                    )
-
-        if not used_dom:
-            if not isinstance(text_spec, dict):
-                raise ValueError(f"No live text fallback anchor available for field {field_name!r}")
-            captured = _match_anchored_text(snapshot.text_excerpt, {**text_spec, "kind": kind})
-            if captured is None:
-                raise ValueError(
-                    f"Live page text did not match anchored pattern for field {field_name!r}"
-                )
-
-        extracted[field_name] = _coerce_extracted_scalar(captured, kind)
-
-    if recipe.get("wrapped"):
-        return extracted.get("value")
-    return extracted
-
-
 def _aggregate_token_usage(steps: Sequence[StepRecord]) -> TokenUsage | None:
     """Aggregate per-step `TokenUsage` into a single `GoalResult.token_usage` summary."""
     usages = [s.token_usage for s in steps if s.token_usage is not None]
@@ -795,6 +349,54 @@ def _aggregate_token_usage(steps: Sequence[StepRecord]) -> TokenUsage | None:
         cache_creation_tokens=cache_creation_tokens,
         cache_read_tokens=cache_read_tokens,
     )
+
+
+@dataclass
+class _AchieveState:
+    """Mutable per-invocation state carried across steps of `AIDriver.achieve()`."""
+
+    goal: str
+    context: str | None
+    data: dict[str, Any] | None
+    effective_context: str | None
+    until_url: str | None
+    effective_max_steps: int
+    effective_timeout_s: float
+    cache_mode: CacheMode
+    cache_store: ReplayCacheStore | None
+    turbo_replay_active: bool
+    goal_start: float
+    steps: list[StepRecord] = field(default_factory=list)
+    cache_hits: int = 0
+    healed_steps: int = 0
+    pending_batch: deque[AgentAction] = field(default_factory=deque)
+    batch_snapshot: PageSnapshot | None = None
+    batch_url_before: str = ""
+    batch_healed: bool = False
+
+
+@dataclass
+class _StepPlan:
+    """Resolved action and metadata for a single step in `AIDriver.achieve()`."""
+
+    action: AgentAction
+    snapshot: PageSnapshot
+    url_before: str
+    cache_key: str | None
+    from_cache: bool = False
+    healed: bool = False
+    should_cache: bool = False
+    pre_outcome: ActionOutcome | None = None
+    token_usage: TokenUsage | None = None
+
+
+@dataclass
+class _ReplayStepResult:
+    """Result of attempting to resolve a step from the replay or heal cache."""
+
+    plan: _StepPlan | None = None
+    early_result: GoalResult | None = None
+    is_heal_llm: bool = False
 
 
 class AIDriver:
@@ -907,7 +509,7 @@ class AIDriver:
             kwargs = {}
 
         if kwargs:
-            return self.driver.snapshot(**kwargs)  # type: ignore[call-arg]
+            return self.driver.snapshot(**kwargs)
         return self.driver.snapshot()
 
     def _wait_for_browser_paint(self) -> None:
@@ -943,7 +545,7 @@ class AIDriver:
                     url_after=self.driver.current_url() or url_before,
                     duration_ms=0.0,
                 )
-            for raw_path in action.file_paths:
+            for raw_path in action.file_paths or ():
                 if not raw_path or "\x00" in raw_path or ".." in Path(raw_path).parts:
                     return ActionOutcome(
                         success=False,
@@ -1206,6 +808,645 @@ class AIDriver:
         else:
             self.driver.goto(url)
 
+    def _init_achieve_state(
+        self,
+        *,
+        goal: str,
+        max_steps: int | None,
+        timeout_s: float | None,
+        context: str | None,
+        data: dict[str, Any] | None,
+        until_url: str | None,
+    ) -> _AchieveState:
+        """Initialize mutable run state for a single `achieve()` invocation."""
+        effective_max_steps = max_steps if max_steps is not None else self.config.max_steps
+        effective_timeout_s = timeout_s if timeout_s is not None else self.config.timeout_s
+        effective_context = _merge_context(context, data)
+        if until_url is not None:
+            stop_hint = (
+                f"STOP CONDITION: As soon as the current page URL matches {until_url!r}, "
+                "IMMEDIATELY return action='done' and do NOT perform any further clicks."
+            )
+            effective_context = (
+                f"{effective_context}\n\n{stop_hint}" if effective_context else stop_hint
+            )
+        cache_mode = self.config.cache_mode
+        return _AchieveState(
+            goal=goal,
+            context=context,
+            data=data,
+            effective_context=effective_context,
+            until_url=until_url,
+            effective_max_steps=effective_max_steps,
+            effective_timeout_s=effective_timeout_s,
+            cache_mode=cache_mode,
+            cache_store=self._cache_store,
+            turbo_replay_active=cache_mode == CacheMode.REPLAY and self.config.turbo_replay,
+            goal_start=time.perf_counter(),
+        )
+
+    def _capture_step_snapshot(
+        self,
+        state: _AchieveState,
+        refreshed_snapshot: PageSnapshot | None,
+    ) -> PageSnapshot:
+        """Return an already-refreshed snapshot or capture a fresh snapshot for this step."""
+        if refreshed_snapshot is not None:
+            return refreshed_snapshot
+        if state.turbo_replay_active:
+            return self._take_snapshot(include_screenshot=False, annotate_som=False)
+        return self._take_snapshot()
+
+    def _compute_step_cache_key(
+        self,
+        state: _AchieveState,
+        *,
+        url: str,
+        step_index: int,
+        marks: Sequence[Any],
+    ) -> str | None:
+        """Compute the deterministic replay cache key for a step, if caching is enabled."""
+        if state.cache_store is None or state.cache_mode == CacheMode.OFF:
+            return None
+        return state.cache_store.compute_key(
+            goal=state.goal,
+            url=url,
+            step_index=step_index,
+            marks=marks,
+            context=state.context,
+            data=state.data,
+        )
+
+    def _cache_action_if_needed(
+        self,
+        state: _AchieveState,
+        plan: _StepPlan,
+        *,
+        step_index: int,
+    ) -> None:
+        """Persist a resolved action into the replay cache when recording or healing."""
+        if plan.should_cache and state.cache_store is not None and plan.cache_key is not None:
+            state.cache_store.put_action(
+                self._test_name,
+                plan.cache_key,
+                plan.action,
+                marks=plan.snapshot.marks,
+                goal=state.goal,
+                url=plan.url_before,
+                step_index=step_index,
+                context=state.context,
+                data=state.data,
+            )
+
+    def _lookup_cached_action(
+        self,
+        state: _AchieveState,
+        *,
+        cache_key: str,
+        url: str,
+        step_index: int,
+        marks: Sequence[Any],
+    ) -> AgentAction | None:
+        """Look up an action by exact cache key, falling back to fuzzy mark matching."""
+        if state.cache_store is None:
+            return None
+        cached_action = state.cache_store.get_action(self._test_name, cache_key)
+        if cached_action is None:
+            fuzzy_fn = getattr(state.cache_store, "find_fuzzy_action", None)
+            if callable(fuzzy_fn):
+                cached_action = fuzzy_fn(
+                    self._test_name,
+                    goal=state.goal,
+                    url=url,
+                    step_index=step_index,
+                    marks=marks,
+                    context=state.context,
+                    data=state.data,
+                )
+        return cached_action
+
+    def _check_stop_conditions(
+        self,
+        state: _AchieveState,
+        *,
+        check_timeout: bool = True,
+        candidate_url: str | None = None,
+        check_driver_url: bool = False,
+        wait_for_paint: bool = False,
+    ) -> GoalResult | None:
+        """Enforce wall-clock timeout and `until_url` early-stop conditions."""
+        if check_timeout and (time.perf_counter() - state.goal_start) >= state.effective_timeout_s:
+            self._notify_goal_end(
+                goal=state.goal,
+                completed=False,
+                steps=state.steps,
+                goal_start=state.goal_start,
+                final_reason=f"Timed out after {state.effective_timeout_s:.1f}s",
+                cache_hits=state.cache_hits,
+                healed_steps=state.healed_steps,
+            )
+            raise GoalTimeoutError(state.goal, state.effective_timeout_s)
+
+        if state.until_url is not None:
+            target_url = self.driver.current_url() if check_driver_url else candidate_url
+            if target_url and _url_matches(target_url, state.until_url):
+                state.pending_batch.clear()
+                if wait_for_paint:
+                    self._wait_for_browser_paint()
+                return self._notify_goal_end(
+                    goal=state.goal,
+                    completed=True,
+                    steps=state.steps,
+                    goal_start=state.goal_start,
+                    final_reason=f"Reached target URL matching {state.until_url!r}",
+                    cache_hits=state.cache_hits,
+                    healed_steps=state.healed_steps,
+                )
+        return None
+
+    def _execute_batch(
+        self,
+        state: _AchieveState,
+        *,
+        step_index: int,
+    ) -> tuple[_StepPlan | None, PageSnapshot | None]:
+        """Validate and dequeue the next action from `state.pending_batch`, if available."""
+        if not state.pending_batch:
+            return None, None
+
+        refreshed_snapshot: PageSnapshot | None = None
+        if state.cache_mode in (CacheMode.RECORD, CacheMode.HEAL):
+            snapshot = self._take_snapshot()
+            refreshed_snapshot = snapshot
+            url_before = snapshot.url
+        else:
+            snapshot = (
+                state.batch_snapshot if state.batch_snapshot is not None else self._take_snapshot()
+            )
+            url_before = self.driver.current_url() or state.batch_url_before
+
+        if url_before != state.batch_url_before:
+            state.pending_batch.clear()
+            return None, refreshed_snapshot
+
+        candidate = state.pending_batch[0]
+        if (
+            refreshed_snapshot is not None
+            and candidate.mark_id is not None
+            and state.batch_snapshot is not None
+        ):
+            orig_mark = next(
+                (m for m in state.batch_snapshot.marks if m.mark_id == candidate.mark_id),
+                None,
+            )
+            cur_mark = next(
+                (m for m in refreshed_snapshot.marks if m.mark_id == candidate.mark_id),
+                None,
+            )
+            if (
+                orig_mark is None
+                or cur_mark is None
+                or (cur_mark.tag, cur_mark.selector) != (orig_mark.tag, orig_mark.selector)
+            ):
+                state.pending_batch.clear()
+                return None, refreshed_snapshot
+
+        action = state.pending_batch.popleft()
+        cache_key = self._compute_step_cache_key(
+            state,
+            url=url_before,
+            step_index=step_index,
+            marks=snapshot.marks,
+        )
+        healed = state.batch_healed
+        if healed:
+            state.healed_steps += 1
+        should_cache = (
+            state.cache_mode in (CacheMode.RECORD, CacheMode.HEAL)
+            and state.cache_store is not None
+            and cache_key is not None
+            and action.action != ActionType.FAIL
+        )
+        return (
+            _StepPlan(
+                action=action,
+                snapshot=snapshot,
+                url_before=url_before,
+                cache_key=cache_key,
+                from_cache=False,
+                healed=healed,
+                should_cache=should_cache,
+                token_usage=None,
+            ),
+            refreshed_snapshot,
+        )
+
+    def _try_replay_step(
+        self,
+        state: _AchieveState,
+        *,
+        step_index: int,
+        snapshot: PageSnapshot,
+        url_before: str,
+        cache_key: str | None,
+    ) -> _ReplayStepResult:
+        """Resolve a step via `CacheMode.REPLAY` or `CacheMode.HEAL` before invoking the LLM."""
+        if state.cache_mode == CacheMode.REPLAY:
+            if state.cache_store is None or cache_key is None:
+                raise ReplayCacheError("Replay cache store is not configured")
+            cached_action = self._lookup_cached_action(
+                state,
+                cache_key=cache_key,
+                url=url_before,
+                step_index=step_index,
+                marks=snapshot.marks,
+            )
+            if (
+                cached_action is None
+                and state.turbo_replay_active
+                and step_index > 1
+                and state.cache_store.path_for(self._test_name).exists()
+            ):
+                # Turbo replay skips post-action screenshots and step_delay_ms, so
+                # fast SPA transitions may briefly expose stale DOM marks on a new URL.
+                # Poll briefly for DOM stabilization before treating it as a cache miss.
+                for delay_s in (0.05, 0.10, 0.15, 0.25, 0.35):
+                    remaining_s = state.effective_timeout_s - (
+                        time.perf_counter() - state.goal_start
+                    )
+                    if remaining_s <= 0:
+                        break
+                    time.sleep(min(delay_s, remaining_s))
+                    retry_snapshot = self._take_snapshot(
+                        include_screenshot=False,
+                        annotate_som=False,
+                    )
+                    retry_url = retry_snapshot.url
+                    early = self._check_stop_conditions(
+                        state,
+                        check_timeout=False,
+                        candidate_url=retry_url,
+                    )
+                    if early is not None:
+                        return _ReplayStepResult(early_result=early)
+                    retry_key = state.cache_store.compute_key(
+                        goal=state.goal,
+                        url=retry_url,
+                        step_index=step_index,
+                        marks=retry_snapshot.marks,
+                        context=state.context,
+                        data=state.data,
+                    )
+                    cached_action = self._lookup_cached_action(
+                        state,
+                        cache_key=retry_key,
+                        url=retry_url,
+                        step_index=step_index,
+                        marks=retry_snapshot.marks,
+                    )
+                    if cached_action is not None:
+                        snapshot = retry_snapshot
+                        url_before = retry_url
+                        cache_key = retry_key
+                        break
+
+            if cached_action is None:
+                if state.turbo_replay_active and self.config.include_screenshots:
+                    self._take_snapshot(include_screenshot=True, annotate_som=False)
+                self._notify_goal_end(
+                    goal=state.goal,
+                    completed=False,
+                    steps=state.steps,
+                    goal_start=state.goal_start,
+                    final_reason=f"Replay cache miss at step {step_index}",
+                    cache_hits=state.cache_hits,
+                    healed_steps=state.healed_steps,
+                )
+                raise ReplayCacheError(
+                    f"Replay cache miss for test={self._test_name!r}, "
+                    f"step={step_index}, url={url_before!r}"
+                )
+
+            state.cache_hits += 1
+            step_token_usage = TokenUsage(cached=True)
+            self._emit_token_usage(step_token_usage)
+            return _ReplayStepResult(
+                plan=_StepPlan(
+                    action=cached_action,
+                    snapshot=snapshot,
+                    url_before=url_before,
+                    cache_key=cache_key,
+                    from_cache=True,
+                    token_usage=step_token_usage,
+                )
+            )
+
+        if (
+            state.cache_mode == CacheMode.HEAL
+            and state.cache_store is not None
+            and cache_key is not None
+        ):
+            cached_action = self._lookup_cached_action(
+                state,
+                cache_key=cache_key,
+                url=url_before,
+                step_index=step_index,
+                marks=snapshot.marks,
+            )
+            if cached_action is not None and cached_action.action == ActionType.DONE:
+                state.cache_hits += 1
+                step_token_usage = TokenUsage(cached=True)
+                self._emit_token_usage(step_token_usage)
+                return _ReplayStepResult(
+                    plan=_StepPlan(
+                        action=cached_action,
+                        snapshot=snapshot,
+                        url_before=url_before,
+                        cache_key=cache_key,
+                        from_cache=True,
+                        token_usage=step_token_usage,
+                    )
+                )
+            if cached_action is not None and cached_action.action != ActionType.FAIL:
+                candidate_outcome = self._execute_with_guardrails(
+                    cached_action, snapshot, url_before
+                )
+                if not candidate_outcome.success and cached_action.mark_id is not None:
+                    meta_fn = getattr(state.cache_store, "get_entry_meta", None)
+                    entry_meta = (
+                        meta_fn(self._test_name, cache_key) if callable(meta_fn) else None
+                    )
+                    target_fp = (
+                        entry_meta.get("target_fingerprint")
+                        if isinstance(entry_meta, Mapping)
+                        else None
+                    )
+                    if isinstance(target_fp, Mapping) and target_fp:
+                        matched_mark = find_matching_mark(target_fp, snapshot.marks)
+                        if (
+                            matched_mark is not None
+                            and matched_mark.mark_id != cached_action.mark_id
+                        ):
+                            remapped = cached_action.model_copy(
+                                update={"mark_id": matched_mark.mark_id}
+                            )
+                            remapped_outcome = self._execute_with_guardrails(
+                                remapped, snapshot, url_before
+                            )
+                            if remapped_outcome.success:
+                                cached_action = remapped
+                                candidate_outcome = remapped_outcome
+                if candidate_outcome.success:
+                    state.cache_hits += 1
+                    step_token_usage = TokenUsage(cached=True)
+                    self._emit_token_usage(step_token_usage)
+                    return _ReplayStepResult(
+                        plan=_StepPlan(
+                            action=cached_action,
+                            snapshot=snapshot,
+                            url_before=url_before,
+                            cache_key=cache_key,
+                            from_cache=True,
+                            pre_outcome=candidate_outcome,
+                            token_usage=step_token_usage,
+                        )
+                    )
+            return _ReplayStepResult(is_heal_llm=True)
+
+        return _ReplayStepResult(is_heal_llm=False)
+
+    def _plan_llm_step(
+        self,
+        state: _AchieveState,
+        *,
+        snapshot: PageSnapshot,
+        url_before: str,
+        cache_key: str | None,
+        is_heal_llm: bool,
+    ) -> _StepPlan:
+        """Query the LLM provider (with loop guard and optional multi-action batching)."""
+        step_context, step_history = apply_loop_guard(
+            state.steps,
+            url_before=url_before,
+            context=state.effective_context,
+        )
+        can_batch = (
+            self.config.batching_enabled
+            and state.cache_mode != CacheMode.REPLAY
+            and callable(getattr(self.provider, "decide_actions", None))
+        )
+
+        chosen_action: AgentAction | None = None
+        step_token_usage: TokenUsage | None = None
+        if can_batch:
+            batched, batch_usage = self._decide_actions_with_retry(
+                goal=state.goal,
+                snapshot=snapshot,
+                history=tuple(step_history),
+                context=step_context,
+                max_actions=self.config.max_batch_size,
+            )
+            if batched:
+                chosen_action = batched[0]
+                step_token_usage = batch_usage
+                if (
+                    len(batched) > 1
+                    and chosen_action.action in _BATCHABLE_ACTIONS
+                    and chosen_action.action
+                    not in (ActionType.DONE, ActionType.FAIL, ActionType.SELECT)
+                ):
+                    safe_tail: list[AgentAction] = []
+                    for next_act in batched[1:]:
+                        if next_act.action not in _BATCHABLE_ACTIONS:
+                            break
+                        safe_tail.append(next_act)
+                        if next_act.action == ActionType.DONE:
+                            break
+                    if safe_tail:
+                        state.pending_batch = deque(safe_tail)
+                        state.batch_snapshot = snapshot
+                        state.batch_url_before = url_before
+                        state.batch_healed = is_heal_llm
+
+        if chosen_action is None:
+            chosen_action, single_usage = self._decide_action_with_retry(
+                goal=state.goal,
+                snapshot=snapshot,
+                history=tuple(step_history),
+                context=step_context,
+            )
+            step_token_usage = single_usage
+
+        if is_heal_llm:
+            healed = True
+            state.healed_steps += 1
+            should_cache = chosen_action.action != ActionType.FAIL
+        else:
+            healed = False
+            should_cache = (
+                state.cache_mode == CacheMode.RECORD
+                and state.cache_store is not None
+                and cache_key is not None
+                and chosen_action.action != ActionType.FAIL
+            )
+
+        return _StepPlan(
+            action=chosen_action,
+            snapshot=snapshot,
+            url_before=url_before,
+            cache_key=cache_key,
+            from_cache=False,
+            healed=healed,
+            should_cache=should_cache,
+            token_usage=step_token_usage,
+        )
+
+    def _record_step(
+        self,
+        state: _AchieveState,
+        *,
+        step_index: int,
+        plan: _StepPlan,
+        outcome: ActionOutcome,
+        url_after: str,
+        duration_ms: float,
+        annotate_action: bool,
+        strip_turbo_screenshots: bool,
+    ) -> StepRecord:
+        """Prepare screenshots, append `StepRecord`, and notify `on_step_complete` hooks."""
+        action_for_overlay = plan.action if annotate_action else None
+        if strip_turbo_screenshots and state.turbo_replay_active and plan.from_cache:
+            if outcome.success:
+                raw_b64: str | None = None
+                annotated_b64: str | None = None
+                clean_outcome = (
+                    outcome.model_copy(update={"screenshot_b64": None})
+                    if outcome.screenshot_b64 is not None
+                    else outcome
+                )
+            else:
+                failure_snapshot = plan.snapshot
+                if self.config.include_screenshots:
+                    failure_snapshot = self._take_snapshot(
+                        include_screenshot=True,
+                        annotate_som=False,
+                    )
+                raw_b64, annotated_b64, clean_outcome = _prepare_step_screenshots(
+                    failure_snapshot, action_for_overlay, outcome, self.config
+                )
+        else:
+            raw_b64, annotated_b64, clean_outcome = _prepare_step_screenshots(
+                plan.snapshot, action_for_overlay, outcome, self.config
+            )
+
+        step = StepRecord(
+            step_index=step_index,
+            goal=state.goal,
+            url_before=plan.url_before,
+            url_after=url_after,
+            action=plan.action,
+            outcome=clean_outcome,
+            duration_ms=duration_ms,
+            screenshot_b64=raw_b64,
+            annotated_screenshot_b64=annotated_b64,
+            token_usage=plan.token_usage,
+            from_cache=plan.from_cache,
+            healed=plan.healed,
+        )
+        state.steps.append(step)
+        for hook in self._hooks:
+            hook.on_step_complete(step)
+        return step
+
+    def _handle_terminal_action(
+        self,
+        state: _AchieveState,
+        *,
+        step_index: int,
+        step_start: float,
+        plan: _StepPlan,
+    ) -> GoalResult:
+        """Finalize `ActionType.DONE` or raise `ActionExecutionError` for `ActionType.FAIL`."""
+        state.pending_batch.clear()
+        if plan.action.action == ActionType.DONE:
+            self._cache_action_if_needed(state, plan, step_index=step_index)
+            step_duration_ms = (time.perf_counter() - step_start) * 1000.0
+            url_after = self.driver.current_url() or plan.url_before
+            outcome = ActionOutcome(
+                success=True,
+                target_description="done",
+                url_after=url_after,
+                duration_ms=step_duration_ms,
+            )
+            self._record_step(
+                state,
+                step_index=step_index,
+                plan=plan,
+                outcome=outcome,
+                url_after=url_after,
+                duration_ms=step_duration_ms,
+                annotate_action=False,
+                strip_turbo_screenshots=True,
+            )
+            return self._notify_goal_end(
+                goal=state.goal,
+                completed=True,
+                steps=state.steps,
+                goal_start=state.goal_start,
+                final_reason=plan.action.reason,
+                cache_hits=state.cache_hits,
+                healed_steps=state.healed_steps,
+            )
+
+        step_duration_ms = (time.perf_counter() - step_start) * 1000.0
+        reason = plan.action.reason or "AI reported failure"
+        url_after = self.driver.current_url() or plan.url_before
+        outcome = ActionOutcome(
+            success=False,
+            error=reason,
+            target_description="fail",
+            url_after=url_after,
+            duration_ms=step_duration_ms,
+        )
+        self._record_step(
+            state,
+            step_index=step_index,
+            plan=plan,
+            outcome=outcome,
+            url_after=url_after,
+            duration_ms=step_duration_ms,
+            annotate_action=False,
+            strip_turbo_screenshots=False,
+        )
+        self._notify_goal_end(
+            goal=state.goal,
+            completed=False,
+            steps=state.steps,
+            goal_start=state.goal_start,
+            final_reason=reason,
+            cache_hits=state.cache_hits,
+            healed_steps=state.healed_steps,
+        )
+        raise ActionExecutionError(reason)
+
+    def _sleep_between_steps(
+        self,
+        state: _AchieveState,
+        *,
+        step_index: int,
+        plan: _StepPlan,
+        outcome: ActionOutcome,
+    ) -> None:
+        """Apply optional inter-step pacing delay within the remaining timeout budget."""
+        if (
+            self.config.step_delay_ms > 0
+            and step_index < state.effective_max_steps
+            and not (state.turbo_replay_active and plan.from_cache and outcome.success)
+        ):
+            remaining_s = state.effective_timeout_s - (time.perf_counter() - state.goal_start)
+            if remaining_s > 0:
+                time.sleep(min(self.config.step_delay_ms / 1000.0, remaining_s))
+
     def achieve(
         self,
         goal: str,
@@ -1223,689 +1464,141 @@ class AIDriver:
         """
         self._enforce_achieve_oracle_guard(goal=goal, context=context, data=data)
 
-        effective_max_steps = max_steps if max_steps is not None else self.config.max_steps
-        effective_timeout_s = timeout_s if timeout_s is not None else self.config.timeout_s
-        effective_context = _merge_context(context, data)
-        if until_url is not None:
-            stop_hint = (
-                f"STOP CONDITION: As soon as the current page URL matches {until_url!r}, "
-                "IMMEDIATELY return action='done' and do NOT perform any further clicks."
-            )
-            effective_context = (
-                f"{effective_context}\n\n{stop_hint}" if effective_context else stop_hint
-            )
-        cache_mode = self.config.cache_mode
-        cache_store = self._cache_store
-        turbo_replay_active = cache_mode == CacheMode.REPLAY and self.config.turbo_replay
-
         for hook in self._hooks:
             hook.on_goal_start(goal)
 
-        goal_start = time.perf_counter()
-        steps: list[StepRecord] = []
-        cache_hits = 0
-        healed_steps = 0
-        pending_batch: deque[AgentAction] = deque()
-        batch_snapshot: PageSnapshot | None = None
-        batch_url_before = ""
-        batch_healed = False
+        state = self._init_achieve_state(
+            goal=goal,
+            max_steps=max_steps,
+            timeout_s=timeout_s,
+            context=context,
+            data=data,
+            until_url=until_url,
+        )
 
-        for step_index in range(1, effective_max_steps + 1):
-            elapsed_s = time.perf_counter() - goal_start
-            if elapsed_s >= effective_timeout_s:
-                self._notify_goal_end(
-                    goal=goal,
-                    completed=False,
-                    steps=steps,
-                    goal_start=goal_start,
-                    final_reason=f"Timed out after {effective_timeout_s:.1f}s",
-                    cache_hits=cache_hits,
-                    healed_steps=healed_steps,
-                )
-                raise GoalTimeoutError(goal, effective_timeout_s)
-
-            if until_url is not None:
-                cur_url = self.driver.current_url()
-                if cur_url and _url_matches(cur_url, until_url):
-                    pending_batch.clear()
-                    return self._notify_goal_end(
-                        goal=goal,
-                        completed=True,
-                        steps=steps,
-                        goal_start=goal_start,
-                        final_reason=f"Reached target URL matching {until_url!r}",
-                        cache_hits=cache_hits,
-                        healed_steps=healed_steps,
-                    )
+        for step_index in range(1, state.effective_max_steps + 1):
+            stopped = self._check_stop_conditions(
+                state,
+                check_timeout=True,
+                check_driver_url=True,
+            )
+            if stopped is not None:
+                return stopped
 
             step_start = time.perf_counter()
-            from_cache = False
-            healed = False
-            should_cache = False
-            pre_outcome: ActionOutcome | None = None
-            step_token_usage: TokenUsage | None = None
-            queued_action: AgentAction | None = None
-            refreshed_snapshot: PageSnapshot | None = None
+            plan, refreshed_snapshot = self._execute_batch(state, step_index=step_index)
 
-            if pending_batch:
-                if cache_mode in (CacheMode.RECORD, CacheMode.HEAL):
-                    snapshot = self._take_snapshot()
-                    refreshed_snapshot = snapshot
-                    url_before = snapshot.url
-                else:
-                    snapshot = (
-                        batch_snapshot if batch_snapshot is not None else self._take_snapshot()
-                    )
-                    url_before = self.driver.current_url() or batch_url_before
-
-                if url_before != batch_url_before:
-                    pending_batch.clear()
-                else:
-                    candidate = pending_batch[0]
-                    mark_valid = True
-                    if (
-                        refreshed_snapshot is not None
-                        and candidate.mark_id is not None
-                        and batch_snapshot is not None
-                    ):
-                        orig_mark = next(
-                            (m for m in batch_snapshot.marks if m.mark_id == candidate.mark_id),
-                            None,
-                        )
-                        cur_mark = next(
-                            (m for m in refreshed_snapshot.marks if m.mark_id == candidate.mark_id),
-                            None,
-                        )
-                        if (
-                            orig_mark is None
-                            or cur_mark is None
-                            or (cur_mark.tag, cur_mark.selector)
-                            != (orig_mark.tag, orig_mark.selector)
-                        ):
-                            mark_valid = False
-
-                    if not mark_valid:
-                        pending_batch.clear()
-                    else:
-                        queued_action = pending_batch.popleft()
-                        action = queued_action
-                        cache_key = (
-                            cache_store.compute_key(
-                                goal=goal,
-                                url=url_before,
-                                step_index=step_index,
-                                marks=snapshot.marks,
-                                context=context,
-                                data=data,
-                            )
-                            if cache_store is not None and cache_mode != CacheMode.OFF
-                            else None
-                        )
-                        healed = batch_healed
-                        if healed:
-                            healed_steps += 1
-                        should_cache = (
-                            cache_mode in (CacheMode.RECORD, CacheMode.HEAL)
-                            and cache_store is not None
-                            and cache_key is not None
-                            and action.action != ActionType.FAIL
-                        )
-                        step_token_usage = None
-
-            if queued_action is None:
-                if refreshed_snapshot is not None:
-                    snapshot = refreshed_snapshot
-                elif turbo_replay_active:
-                    snapshot = self._take_snapshot(include_screenshot=False, annotate_som=False)
-                else:
-                    snapshot = self._take_snapshot()
+            if plan is None:
+                snapshot = self._capture_step_snapshot(state, refreshed_snapshot)
                 url_before = snapshot.url
-
-                if until_url is not None and url_before and _url_matches(url_before, until_url):
-                    pending_batch.clear()
-                    return self._notify_goal_end(
-                        goal=goal,
-                        completed=True,
-                        steps=steps,
-                        goal_start=goal_start,
-                        final_reason=f"Reached target URL matching {until_url!r}",
-                        cache_hits=cache_hits,
-                        healed_steps=healed_steps,
-                    )
-
-                cache_key = (
-                    cache_store.compute_key(
-                        goal=goal,
-                        url=url_before,
-                        step_index=step_index,
-                        marks=snapshot.marks,
-                        context=context,
-                        data=data,
-                    )
-                    if cache_store is not None and cache_mode != CacheMode.OFF
-                    else None
+                stopped = self._check_stop_conditions(
+                    state,
+                    check_timeout=False,
+                    candidate_url=url_before,
                 )
+                if stopped is not None:
+                    return stopped
 
-                step_context = effective_context
-                step_history: list[StepRecord] = list(steps)
-                if len(steps) >= 2:
-                    last_step = steps[-1]
-                    last_sig = _step_repeat_signature(last_step)
-                    repeat_count = 0
-                    for prev_step in reversed(steps):
-                        if (
-                            prev_step.url_before == url_before
-                            and (
-                                not prev_step.url_after
-                                or prev_step.url_after == prev_step.url_before
-                            )
-                            and _step_repeat_signature(prev_step) == last_sig
-                        ):
-                            repeat_count += 1
-                        else:
-                            break
-                    if repeat_count >= 3:
-                        loop_warning = (
-                            f"CRITICAL LOOP WARNING ({repeat_count} repeats): The last "
-                            f"{repeat_count} consecutive steps repeated the identical action "
-                            f"({last_step.action.action.value}, mark_id={last_step.action.mark_id}, "
-                            f"text={last_step.action.text!r}) on {url_before!r} without changing "
-                            "the URL. CORRECTIVE STRATEGY REQUIRED: DO NOT repeat this action or "
-                            f"target mark_id={last_step.action.mark_id} again. Choose a different "
-                            "element/mark_id, scroll to reveal hidden controls, use "
-                            "action='select' for <select> dropdowns, or return action='done' if "
-                            "the goal is already satisfied."
-                        )
-                        step_context = (
-                            f"{step_context}\n\n{loop_warning}" if step_context else loop_warning
-                        )
-                        last_reason = last_step.action.reason or ""
-                        hint_suffix = (
-                            f" [LOOP DETECTED x{repeat_count}: DO NOT repeat "
-                            f"{last_step.action.action.value} on "
-                            f"mark_id={last_step.action.mark_id}; try a different control/"
-                            "strategy or return done]"
-                        )
-                        annotated_action = last_step.action.model_copy(
-                            update={"reason": f"{last_reason}{hint_suffix}".strip()}
-                        )
-                        step_history[-1] = last_step.model_copy(update={"action": annotated_action})
-                    elif repeat_count == 2:
-                        loop_warning = (
-                            f"LOOP WARNING: The last 2 consecutive steps repeated the identical action "
-                            f"({last_step.action.action.value}, mark_id={last_step.action.mark_id}, "
-                            f"text={last_step.action.text!r}) on {url_before!r} without changing the URL. "
-                            "Switch strategy immediately (e.g., use action='select' with mark_id and "
-                            "an option label/value on <select> elements instead of 'click', or return "
-                            "action='done' if the goal is already complete)."
-                        )
-                        step_context = (
-                            f"{step_context}\n\n{loop_warning}" if step_context else loop_warning
-                        )
-
-                can_batch = (
-                    self.config.batching_enabled
-                    and cache_mode != CacheMode.REPLAY
-                    and callable(getattr(self.provider, "decide_actions", None))
-                )
-
-                need_llm = False
-                is_heal_llm = False
-
-                if cache_mode == CacheMode.REPLAY:
-                    if cache_store is None or cache_key is None:
-                        raise ReplayCacheError("Replay cache store is not configured")
-                    cached_action = cache_store.get_action(self._test_name, cache_key)
-                    if cached_action is None:
-                        fuzzy_fn = getattr(cache_store, "find_fuzzy_action", None)
-                        if callable(fuzzy_fn):
-                            cached_action = fuzzy_fn(
-                                self._test_name,
-                                goal=goal,
-                                url=url_before,
-                                step_index=step_index,
-                                marks=snapshot.marks,
-                                context=context,
-                                data=data,
-                            )
-                    if (
-                        cached_action is None
-                        and turbo_replay_active
-                        and step_index > 1
-                        and cache_store.path_for(self._test_name).exists()
-                    ):
-                        # Turbo replay skips post-action screenshots and step_delay_ms, so
-                        # fast SPA transitions may briefly expose stale DOM marks on a new URL.
-                        # Poll briefly for DOM stabilization before treating it as a cache miss.
-                        for delay_s in (0.05, 0.10, 0.15, 0.25, 0.35):
-                            remaining_s = effective_timeout_s - (time.perf_counter() - goal_start)
-                            if remaining_s <= 0:
-                                break
-                            time.sleep(min(delay_s, remaining_s))
-                            retry_snapshot = self._take_snapshot(
-                                include_screenshot=False,
-                                annotate_som=False,
-                            )
-                            retry_url = retry_snapshot.url
-                            if (
-                                until_url is not None
-                                and retry_url
-                                and _url_matches(retry_url, until_url)
-                            ):
-                                pending_batch.clear()
-                                return self._notify_goal_end(
-                                    goal=goal,
-                                    completed=True,
-                                    steps=steps,
-                                    goal_start=goal_start,
-                                    final_reason=f"Reached target URL matching {until_url!r}",
-                                    cache_hits=cache_hits,
-                                    healed_steps=healed_steps,
-                                )
-                            retry_key = cache_store.compute_key(
-                                goal=goal,
-                                url=retry_url,
-                                step_index=step_index,
-                                marks=retry_snapshot.marks,
-                                context=context,
-                                data=data,
-                            )
-                            cached_action = cache_store.get_action(self._test_name, retry_key)
-                            if cached_action is None:
-                                fuzzy_fn = getattr(cache_store, "find_fuzzy_action", None)
-                                if callable(fuzzy_fn):
-                                    cached_action = fuzzy_fn(
-                                        self._test_name,
-                                        goal=goal,
-                                        url=retry_url,
-                                        step_index=step_index,
-                                        marks=retry_snapshot.marks,
-                                        context=context,
-                                        data=data,
-                                    )
-                            if cached_action is not None:
-                                snapshot = retry_snapshot
-                                url_before = retry_url
-                                cache_key = retry_key
-                                break
-                    if cached_action is None:
-                        if turbo_replay_active and self.config.include_screenshots:
-                            self._take_snapshot(include_screenshot=True, annotate_som=False)
-                        self._notify_goal_end(
-                            goal=goal,
-                            completed=False,
-                            steps=steps,
-                            goal_start=goal_start,
-                            final_reason=f"Replay cache miss at step {step_index}",
-                            cache_hits=cache_hits,
-                            healed_steps=healed_steps,
-                        )
-                        raise ReplayCacheError(
-                            f"Replay cache miss for test={self._test_name!r}, "
-                            f"step={step_index}, url={url_before!r}"
-                        )
-                    action = cached_action
-                    from_cache = True
-                    cache_hits += 1
-                    step_token_usage = TokenUsage(cached=True)
-                    self._emit_token_usage(step_token_usage)
-
-                elif (
-                    cache_mode == CacheMode.HEAL
-                    and cache_store is not None
-                    and cache_key is not None
-                ):
-                    cached_action = cache_store.get_action(self._test_name, cache_key)
-                    if cached_action is None:
-                        fuzzy_fn = getattr(cache_store, "find_fuzzy_action", None)
-                        if callable(fuzzy_fn):
-                            cached_action = fuzzy_fn(
-                                self._test_name,
-                                goal=goal,
-                                url=url_before,
-                                step_index=step_index,
-                                marks=snapshot.marks,
-                                context=context,
-                                data=data,
-                            )
-                    if cached_action is not None and cached_action.action == ActionType.DONE:
-                        action = cached_action
-                        from_cache = True
-                        cache_hits += 1
-                        step_token_usage = TokenUsage(cached=True)
-                        self._emit_token_usage(step_token_usage)
-                    elif cached_action is not None and cached_action.action != ActionType.FAIL:
-                        candidate_outcome = self._execute_with_guardrails(
-                            cached_action, snapshot, url_before
-                        )
-                        if not candidate_outcome.success and cached_action.mark_id is not None:
-                            meta_fn = getattr(cache_store, "get_entry_meta", None)
-                            entry_meta = (
-                                meta_fn(self._test_name, cache_key) if callable(meta_fn) else None
-                            )
-                            target_fp = (
-                                entry_meta.get("target_fingerprint")
-                                if isinstance(entry_meta, Mapping)
-                                else None
-                            )
-                            if isinstance(target_fp, Mapping) and target_fp:
-                                matched_mark = find_matching_mark(target_fp, snapshot.marks)
-                                if (
-                                    matched_mark is not None
-                                    and matched_mark.mark_id != cached_action.mark_id
-                                ):
-                                    remapped = cached_action.model_copy(
-                                        update={"mark_id": matched_mark.mark_id}
-                                    )
-                                    remapped_outcome = self._execute_with_guardrails(
-                                        remapped, snapshot, url_before
-                                    )
-                                    if remapped_outcome.success:
-                                        cached_action = remapped
-                                        candidate_outcome = remapped_outcome
-                        if candidate_outcome.success:
-                            action = cached_action
-                            pre_outcome = candidate_outcome
-                            from_cache = True
-                            cache_hits += 1
-                            step_token_usage = TokenUsage(cached=True)
-                            self._emit_token_usage(step_token_usage)
-                        else:
-                            need_llm = True
-                            is_heal_llm = True
-                    else:
-                        need_llm = True
-                        is_heal_llm = True
-                else:
-                    need_llm = True
-
-                if need_llm:
-                    chosen_action: AgentAction | None = None
-                    if can_batch:
-                        batched, batch_usage = self._decide_actions_with_retry(
-                            goal=goal,
-                            snapshot=snapshot,
-                            history=tuple(step_history),
-                            context=step_context,
-                            max_actions=self.config.max_batch_size,
-                        )
-                        if batched:
-                            chosen_action = batched[0]
-                            step_token_usage = batch_usage
-                            if (
-                                len(batched) > 1
-                                and chosen_action.action in _BATCHABLE_ACTIONS
-                                and chosen_action.action
-                                not in (ActionType.DONE, ActionType.FAIL, ActionType.SELECT)
-                            ):
-                                safe_tail: list[AgentAction] = []
-                                for next_act in batched[1:]:
-                                    if next_act.action not in _BATCHABLE_ACTIONS:
-                                        break
-                                    safe_tail.append(next_act)
-                                    if next_act.action == ActionType.DONE:
-                                        break
-                                if safe_tail:
-                                    pending_batch = deque(safe_tail)
-                                    batch_snapshot = snapshot
-                                    batch_url_before = url_before
-                                    batch_healed = is_heal_llm
-
-                    if chosen_action is None:
-                        chosen_action, single_usage = self._decide_action_with_retry(
-                            goal=goal,
-                            snapshot=snapshot,
-                            history=tuple(step_history),
-                            context=step_context,
-                        )
-                        step_token_usage = single_usage
-
-                    action = chosen_action
-                    if is_heal_llm:
-                        healed = True
-                        healed_steps += 1
-                        should_cache = action.action != ActionType.FAIL
-                    else:
-                        should_cache = (
-                            cache_mode == CacheMode.RECORD
-                            and cache_store is not None
-                            and cache_key is not None
-                            and action.action != ActionType.FAIL
-                        )
-
-            if action.action == ActionType.DONE:
-                pending_batch.clear()
-                if should_cache and cache_store is not None and cache_key is not None:
-                    cache_store.put_action(
-                        self._test_name,
-                        cache_key,
-                        action,
-                        marks=snapshot.marks,
-                        goal=goal,
-                        url=url_before,
-                        step_index=step_index,
-                        context=context,
-                        data=data,
-                    )
-                step_duration_ms = (time.perf_counter() - step_start) * 1000.0
-                url_after = self.driver.current_url() or url_before
-                outcome = ActionOutcome(
-                    success=True,
-                    target_description="done",
-                    url_after=url_after,
-                    duration_ms=step_duration_ms,
-                )
-                if turbo_replay_active and from_cache:
-                    raw_b64, annotated_b64, clean_outcome = None, None, outcome
-                else:
-                    raw_b64, annotated_b64, clean_outcome = _prepare_step_screenshots(
-                        snapshot, None, outcome, self.config
-                    )
-                step = StepRecord(
+                cache_key = self._compute_step_cache_key(
+                    state,
+                    url=url_before,
                     step_index=step_index,
-                    goal=goal,
-                    url_before=url_before,
-                    url_after=url_after,
-                    action=action,
-                    outcome=clean_outcome,
-                    duration_ms=step_duration_ms,
-                    screenshot_b64=raw_b64,
-                    annotated_screenshot_b64=annotated_b64,
-                    token_usage=step_token_usage,
-                    from_cache=from_cache,
-                    healed=healed,
+                    marks=snapshot.marks,
                 )
-                steps.append(step)
-                for hook in self._hooks:
-                    hook.on_step_complete(step)
-
-                result = self._notify_goal_end(
-                    goal=goal,
-                    completed=True,
-                    steps=steps,
-                    goal_start=goal_start,
-                    final_reason=action.reason,
-                    cache_hits=cache_hits,
-                    healed_steps=healed_steps,
-                )
-                return result
-
-            if action.action == ActionType.FAIL:
-                pending_batch.clear()
-                step_duration_ms = (time.perf_counter() - step_start) * 1000.0
-                reason = action.reason or "AI reported failure"
-                url_after = self.driver.current_url() or url_before
-                outcome = ActionOutcome(
-                    success=False,
-                    error=reason,
-                    target_description="fail",
-                    url_after=url_after,
-                    duration_ms=step_duration_ms,
-                )
-                raw_b64, annotated_b64, clean_outcome = _prepare_step_screenshots(
-                    snapshot, None, outcome, self.config
-                )
-                step = StepRecord(
+                replay = self._try_replay_step(
+                    state,
                     step_index=step_index,
-                    goal=goal,
+                    snapshot=snapshot,
                     url_before=url_before,
-                    url_after=url_after,
-                    action=action,
-                    outcome=clean_outcome,
-                    duration_ms=step_duration_ms,
-                    screenshot_b64=raw_b64,
-                    annotated_screenshot_b64=annotated_b64,
-                    token_usage=step_token_usage,
-                    from_cache=from_cache,
-                    healed=healed,
+                    cache_key=cache_key,
                 )
-                steps.append(step)
-                for hook in self._hooks:
-                    hook.on_step_complete(step)
+                if replay.early_result is not None:
+                    return replay.early_result
+                plan = replay.plan or self._plan_llm_step(
+                    state,
+                    snapshot=snapshot,
+                    url_before=url_before,
+                    cache_key=cache_key,
+                    is_heal_llm=replay.is_heal_llm,
+                )
 
-                self._notify_goal_end(
-                    goal=goal,
-                    completed=False,
-                    steps=steps,
-                    goal_start=goal_start,
-                    final_reason=reason,
-                    cache_hits=cache_hits,
-                    healed_steps=healed_steps,
+            if plan.action.action in (ActionType.DONE, ActionType.FAIL):
+                return self._handle_terminal_action(
+                    state,
+                    step_index=step_index,
+                    step_start=step_start,
+                    plan=plan,
                 )
-                raise ActionExecutionError(reason)
 
             # Enforce wall-clock timeout if LLM inference itself exceeded the budget.
-            if (time.perf_counter() - goal_start) >= effective_timeout_s:
-                self._notify_goal_end(
-                    goal=goal,
-                    completed=False,
-                    steps=steps,
-                    goal_start=goal_start,
-                    final_reason=f"Timed out after {effective_timeout_s:.1f}s",
-                    cache_hits=cache_hits,
-                    healed_steps=healed_steps,
-                )
-                raise GoalTimeoutError(goal, effective_timeout_s)
+            self._check_stop_conditions(state, check_timeout=True)
 
-            capture_action_shot = False if (turbo_replay_active and from_cache) else None
+            capture_action_shot = (
+                False if (state.turbo_replay_active and plan.from_cache) else None
+            )
             outcome = (
-                pre_outcome
-                if pre_outcome is not None
+                plan.pre_outcome
+                if plan.pre_outcome is not None
                 else self._execute_with_guardrails(
-                    action,
-                    snapshot,
-                    url_before,
+                    plan.action,
+                    plan.snapshot,
+                    plan.url_before,
                     capture_screenshot=capture_action_shot,
                 )
             )
-            if (
-                outcome.success
-                and should_cache
-                and cache_store is not None
-                and cache_key is not None
-            ):
-                cache_store.put_action(
-                    self._test_name,
-                    cache_key,
-                    action,
-                    marks=snapshot.marks,
-                    goal=goal,
-                    url=url_before,
-                    step_index=step_index,
-                    context=context,
-                    data=data,
-                )
+            if outcome.success:
+                self._cache_action_if_needed(state, plan, step_index=step_index)
+
             step_duration_ms = (time.perf_counter() - step_start) * 1000.0
-            url_after = outcome.url_after or self.driver.current_url() or url_before
+            url_after = outcome.url_after or self.driver.current_url() or plan.url_before
             if (
                 not outcome.success
-                or url_after != url_before
-                or action.action == ActionType.SELECT
+                or url_after != plan.url_before
+                or plan.action.action == ActionType.SELECT
             ):
-                pending_batch.clear()
+                state.pending_batch.clear()
 
-            if turbo_replay_active and from_cache:
-                if outcome.success:
-                    raw_b64 = None
-                    annotated_b64 = None
-                    clean_outcome = (
-                        outcome.model_copy(update={"screenshot_b64": None})
-                        if outcome.screenshot_b64 is not None
-                        else outcome
-                    )
-                else:
-                    failure_snapshot = snapshot
-                    if self.config.include_screenshots:
-                        failure_snapshot = self._take_snapshot(
-                            include_screenshot=True,
-                            annotate_som=False,
-                        )
-                    raw_b64, annotated_b64, clean_outcome = _prepare_step_screenshots(
-                        failure_snapshot, action, outcome, self.config
-                    )
-            else:
-                raw_b64, annotated_b64, clean_outcome = _prepare_step_screenshots(
-                    snapshot, action, outcome, self.config
-                )
-
-            step = StepRecord(
+            self._record_step(
+                state,
                 step_index=step_index,
-                goal=goal,
-                url_before=url_before,
+                plan=plan,
+                outcome=outcome,
                 url_after=url_after,
-                action=action,
-                outcome=clean_outcome,
                 duration_ms=step_duration_ms,
-                screenshot_b64=raw_b64,
-                annotated_screenshot_b64=annotated_b64,
-                token_usage=step_token_usage,
-                from_cache=from_cache,
-                healed=healed,
+                annotate_action=True,
+                strip_turbo_screenshots=True,
             )
-            steps.append(step)
-            for hook in self._hooks:
-                hook.on_step_complete(step)
 
-            if until_url is not None and outcome.success and _url_matches(url_after, until_url):
-                pending_batch.clear()
-                self._wait_for_browser_paint()
-                return self._notify_goal_end(
-                    goal=goal,
-                    completed=True,
-                    steps=steps,
-                    goal_start=goal_start,
-                    final_reason=f"Reached target URL matching {until_url!r}",
-                    cache_hits=cache_hits,
-                    healed_steps=healed_steps,
+            if outcome.success:
+                stopped = self._check_stop_conditions(
+                    state,
+                    check_timeout=False,
+                    candidate_url=url_after,
+                    wait_for_paint=True,
                 )
+                if stopped is not None:
+                    return stopped
 
             if (
-                turbo_replay_active
-                and from_cache
+                state.turbo_replay_active
+                and plan.from_cache
                 and outcome.success
-                and url_after != url_before
+                and url_after != plan.url_before
             ):
                 self._wait_for_browser_paint()
 
-            if (
-                self.config.step_delay_ms > 0
-                and step_index < effective_max_steps
-                and not (turbo_replay_active and from_cache and outcome.success)
-            ):
-                remaining_s = effective_timeout_s - (time.perf_counter() - goal_start)
-                if remaining_s > 0:
-                    time.sleep(min(self.config.step_delay_ms / 1000.0, remaining_s))
+            self._sleep_between_steps(state, step_index=step_index, plan=plan, outcome=outcome)
 
         self._notify_goal_end(
-            goal=goal,
+            goal=state.goal,
             completed=False,
-            steps=steps,
-            goal_start=goal_start,
-            final_reason=f"Exceeded max_steps={effective_max_steps}",
-            cache_hits=cache_hits,
-            healed_steps=healed_steps,
+            steps=state.steps,
+            goal_start=state.goal_start,
+            final_reason=f"Exceeded max_steps={state.effective_max_steps}",
+            cache_hits=state.cache_hits,
+            healed_steps=state.healed_steps,
         )
-        raise MaxStepsExceededError(goal, effective_max_steps)
+        raise MaxStepsExceededError(state.goal, state.effective_max_steps)
 
     def _notify_goal_end(
         self,

@@ -37,7 +37,10 @@ jobs:
           pip install -e ".[dev,contracts]"
 
       - name: Lint with Ruff
-        run: ruff check src tests examples
+        run: ruff check src tests examples benchmarks
+
+      - name: Type-check with Mypy
+        run: mypy src/reinwright
 
       - name: Run offline test suite
         run: pytest

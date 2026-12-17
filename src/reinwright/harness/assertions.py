@@ -460,6 +460,8 @@ class AssertionHarness:
                 resolved_range = (status.start, status.stop - 1)
             else:
                 allowed_statuses = tuple(status)
+        elif isinstance(status, bool):
+            raise TypeError(f"Expected HTTP status code(s), got bool: {status!r}")
         elif status is not None:
             allowed_statuses = tuple(int(code) for code in status)
 
@@ -1082,7 +1084,7 @@ class AssertionHarness:
                     json=json_body,
                 )
                 return resp.record
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 return NetworkRecord(
                     method=method.upper(),
                     url=f"{getattr(client, 'base_url', '')}{path}",
@@ -1492,7 +1494,7 @@ class AssertionHarness:
                 rules=rules,
             )
         else:
-            target = driver_or_xml if driver_or_xml is not None else self._require_driver()
+            target: Any = driver_or_xml if driver_or_xml is not None else self._require_driver()
             if platform is not None:
                 xml_source = target.page_source()
                 resolved_screen = screen
@@ -1761,9 +1763,9 @@ class AssertionHarness:
         current_url = ""
         local_storage: dict[str, str] = {}
         if self._driver is not None:
-            if callable(getattr(self._driver, "device_logs", None)):
+            device_logs_fn = getattr(self._driver, "device_logs", None)
+            if callable(device_logs_fn):
                 with contextlib.suppress(Exception):
-                    device_logs_fn = self._driver.device_logs
                     try:
                         drained_raw = device_logs_fn(clear=True)
                     except TypeError:
@@ -1960,7 +1962,7 @@ class AssertionHarness:
             goals=list(self._goals),
             steps=list(self._steps),
             extractions=list(self._extractions),
-            network=list(self._network_records),
+            network=[rec.without_raw_snapshot() for rec in self._network_records],
             console_errors=list(self._console_errors),
             page_errors=list(self._page_errors),
             invariants=self._invariants.model_copy(deep=True),

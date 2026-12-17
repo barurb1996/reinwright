@@ -15,11 +15,16 @@ from typing import Any
 from urllib.parse import unquote
 
 from reinwright.protocols import EvidenceSink
-from reinwright.reporter.sections import (
-    _redact_body,
-    _redact_inline_secrets,
-    _redact_url,
+from reinwright.redaction import (
+    redact_body as _redact_body,
 )
+from reinwright.redaction import (
+    redact_inline_secrets as _redact_inline_secrets,
+)
+from reinwright.redaction import (
+    redact_url as _redact_url,
+)
+from reinwright.reporter.sections import _normalize_evidences
 from reinwright.types import (
     A11yImpact,
     A11yReport,
@@ -32,7 +37,7 @@ from reinwright.types import (
 
 SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION = "2.1.0"
-_FALLBACK_TOOL_VERSION = "1.7.0"
+_FALLBACK_TOOL_VERSION = "1.8.0"
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
 _URL_SCHEME_RE = re.compile(r"^(?:https?|wss?)://", re.IGNORECASE)
 _RUNTIME_LOCATOR_PREFIXES = ("network:", "localstorage:", "sessionstorage:", "console:", "cookie:")
@@ -194,14 +199,6 @@ def _compute_partial_fingerprints(
     return {"primaryLocationLineHash": digest}
 
 
-def _normalize_evidences(
-    evidences: Sequence[TestEvidence] | TestEvidence,
-) -> list[TestEvidence]:
-    if isinstance(evidences, TestEvidence):
-        return [evidences]
-    return list(evidences)
-
-
 def _dedup_models(primary: Sequence[Any], secondary: Sequence[Any]) -> list[Any]:
     seen: set[str] = set()
     merged: list[Any] = []
@@ -347,8 +344,8 @@ def render_sarif_report(
             ev.verification.security_reports if ev.verification is not None else (),
         )
         covered_sec_categories: set[str] = set()
-        for rep in sec_reports:
-            for f in rep.findings:
+        for sec_rep in sec_reports:
+            for f in sec_rep.findings:
                 if f.category in ("secret", "information-disclosure") or f.rule_id.startswith(
                     "secret-"
                 ):
@@ -372,9 +369,9 @@ def render_sarif_report(
                     level=level,
                     tags=["security", f.category],
                 )
-                raw_location = _redact_artifact_uri(f.location or rep.url or ev.test_name)
+                raw_location = _redact_artifact_uri(f.location or sec_rep.url or ev.test_name)
                 artifact_uri = _normalize_artifact_uri(
-                    f.location or rep.url or ev.test_name,
+                    f.location or sec_rep.url or ev.test_name,
                     fallback_file=test_file_uri,
                     repo_root=resolved_root,
                 )
@@ -517,53 +514,55 @@ def render_sarif_report(
             ev.mobile_a11y_reports,
             ev.verification.mobile_a11y_reports if ev.verification is not None else (),
         )
-        for rep in mobile_a11y_reports:
-            for v in rep.violations:
+        for mob_rep in mobile_a11y_reports:
+            for mob_v in mob_rep.violations:
                 sarif_rule_id = (
-                    v.rule_id
-                    if v.rule_id.startswith("mobile-a11y/")
-                    else f"mobile-a11y/{v.rule_id}"
+                    mob_v.rule_id
+                    if mob_v.rule_id.startswith("mobile-a11y/")
+                    else f"mobile-a11y/{mob_v.rule_id}"
                 )
-                level = _a11y_level(v.impact)
+                level = _a11y_level(mob_v.impact)
                 r_idx = _ensure_rule(
                     sarif_rule_id,
-                    name=v.rule_id,
-                    short_desc=f"Mobile accessibility rule ({rep.platform.value}): {v.rule_id}",
+                    name=mob_v.rule_id,
+                    short_desc=f"Mobile accessibility rule ({mob_rep.platform.value}): {mob_v.rule_id}",
                     level=level,
-                    tags=["accessibility", "mobile", rep.platform.value],
+                    tags=["accessibility", "mobile", mob_rep.platform.value],
                 )
-                raw_screen = _redact_artifact_uri(rep.screen or ev.test_name)
+                raw_screen = _redact_artifact_uri(mob_rep.screen or ev.test_name)
                 artifact_uri = _normalize_artifact_uri(
-                    rep.screen or ev.test_name,
+                    mob_rep.screen or ev.test_name,
                     fallback_file=test_file_uri,
                     repo_root=resolved_root,
                 )
-                safe_msg = _redact_inline_secrets(v.message)
-                safe_suggestion = _redact_inline_secrets(v.suggestion)
-                loc = {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
-                logical_name = v.element_id or v.element_class
+                safe_msg = _redact_inline_secrets(mob_v.message)
+                safe_suggestion = _redact_inline_secrets(mob_v.suggestion)
+                mob_loc: dict[str, Any] = {
+                    "physicalLocation": {"artifactLocation": {"uri": artifact_uri}}
+                }
+                logical_name = mob_v.element_id or mob_v.element_class
                 if logical_name:
-                    loc["logicalLocations"] = [{"name": logical_name, "kind": "element"}]
+                    mob_loc["logicalLocations"] = [{"name": logical_name, "kind": "element"}]
                 results.append(
                     {
                         "ruleId": sarif_rule_id,
                         "ruleIndex": r_idx,
                         "level": level,
                         "message": {"text": f"[{safe_test_name}] {safe_msg}"},
-                        "locations": [loc],
+                        "locations": [mob_loc],
                         "partialFingerprints": _compute_partial_fingerprints(
                             rule_id=sarif_rule_id,
                             artifact_uri=artifact_uri,
                             test_name=safe_test_name,
-                            discriminator=f"{rep.platform.value}|{raw_screen}|{logical_name or safe_msg}",
+                            discriminator=f"{mob_rep.platform.value}|{raw_screen}|{logical_name or safe_msg}",
                         ),
                         "properties": {
                             "category": "mobile-accessibility",
-                            "platform": rep.platform.value,
-                            "impact": v.impact.value,
-                            "element_id": v.element_id,
-                            "element_class": v.element_class,
-                            "bounds": list(v.bounds) if v.bounds is not None else None,
+                            "platform": mob_rep.platform.value,
+                            "impact": mob_v.impact.value,
+                            "element_id": mob_v.element_id,
+                            "element_class": mob_v.element_class,
+                            "bounds": list(mob_v.bounds) if mob_v.bounds is not None else None,
                             "suggestion": safe_suggestion,
                             "test_name": safe_test_name,
                         },

@@ -22,6 +22,9 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from reinwright.redaction import (
+    redact_headers as _shared_redact_headers,
+)
 from reinwright.types import utc_now
 
 __all__ = [
@@ -59,31 +62,6 @@ _DEFAULT_FAILURE_RATES: dict[str, float] = {
     "rate_limit_429": 1.0,
 }
 
-_SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "x-auth-token",
-        "x-webhook-secret",
-        "x-hub-signature",
-        "x-hub-signature-256",
-        "stripe-signature",
-    }
-)
-
-_SENSITIVE_HEADER_FRAGMENTS: tuple[str, ...] = (
-    "auth",
-    "token",
-    "secret",
-    "signature",
-    "api-key",
-    "apikey",
-    "cookie",
-)
-
 _MALFORMED_JSON_PAYLOAD: bytes = b'{"broken": [1, 2'
 
 
@@ -116,17 +94,10 @@ class _MockRoute:
 
 def _redact_headers(headers: Mapping[str, str] | Any) -> dict[str, str]:
     """Lowercase header names and redact values for sensitive auth/secret headers."""
-    items = headers.items() if hasattr(headers, "items") else list(headers)
-    redacted: dict[str, str] = {}
-    for key, value in items:
-        lower_key = str(key).lower()
-        if lower_key in _SENSITIVE_HEADER_NAMES or any(
-            fragment in lower_key for fragment in _SENSITIVE_HEADER_FRAGMENTS
-        ):
-            redacted[lower_key] = "[REDACTED]"
-        else:
-            redacted[lower_key] = str(value)
-    return redacted
+    if isinstance(headers, Mapping):
+        return _shared_redact_headers(headers, lowercase_keys=True)
+    raw_items: Any = headers.items() if hasattr(headers, "items") else headers
+    return _shared_redact_headers(list(raw_items), lowercase_keys=True)
 
 
 class _SilentThreadingHTTPServer(ThreadingHTTPServer):
@@ -517,28 +488,28 @@ class UpstreamMockServer:
                 except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
                     return None
 
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 self._handle_request()
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 self._handle_request()
 
-            def do_PUT(self) -> None:  # noqa: N802
+            def do_PUT(self) -> None:
                 self._handle_request()
 
-            def do_PATCH(self) -> None:  # noqa: N802
+            def do_PATCH(self) -> None:
                 self._handle_request()
 
-            def do_DELETE(self) -> None:  # noqa: N802
+            def do_DELETE(self) -> None:
                 self._handle_request()
 
-            def do_HEAD(self) -> None:  # noqa: N802
+            def do_HEAD(self) -> None:
                 self._handle_request()
 
-            def do_OPTIONS(self) -> None:  # noqa: N802
+            def do_OPTIONS(self) -> None:
                 self._handle_request()
 
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: Any) -> None:
                 return None
 
         server = _SilentThreadingHTTPServer((self._host, self._requested_port), _UpstreamHandler)

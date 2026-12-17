@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import random
 import re
 import time
@@ -319,8 +320,12 @@ class NetworkChaosController:
                 except TypeError:
                     with contextlib.suppress(Exception):
                         unroute(self._pattern)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logging.getLogger(__name__).debug(
+                        "Ignoring error while unrouting chaos handler for %r: %s",
+                        self._pattern,
+                        exc,
+                    )
 
         self._detach_cdp()
 

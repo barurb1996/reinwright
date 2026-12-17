@@ -9,6 +9,8 @@ deterministic Python evaluation over collected DOM metadata snapshots via
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -1650,24 +1652,23 @@ def merge_frame_a11y_results(
     )
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
 def _extract_url(page_or_driver: Any, target: Any) -> str:
     current_url = getattr(page_or_driver, "current_url", None)
     if callable(current_url):
-        try:
+        with contextlib.suppress(Exception):
             val = current_url()
             if isinstance(val, str):
                 return val
-        except Exception:
-            pass
     for obj in (target, page_or_driver):
         url_attr = getattr(obj, "url", None)
         if callable(url_attr):
-            try:
+            with contextlib.suppress(Exception):
                 val = url_attr()
                 if isinstance(val, str):
                     return val
-            except Exception:
-                pass
         elif isinstance(url_attr, str):
             return url_attr
     return ""
@@ -1689,7 +1690,8 @@ def _collect_playwright_child_frames(target: Any) -> list[dict[str, Any]]:
             continue
         try:
             raw_frame_result = frame.evaluate(A11Y_AUDIT_JS)
-        except Exception:
+        except Exception as exc:
+            _LOGGER.debug("Skipping child frame #%d during a11y audit: %s", idx, exc)
             continue
 
         frame_name = ""

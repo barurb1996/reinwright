@@ -20,6 +20,18 @@ from urllib.parse import urlencode, urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 
 from reinwright.contracts.openapi import load_openapi_spec
+from reinwright.redaction import (
+    ANTHROPIC_KEY_RE,
+    AWS_KEY_RE,
+    GITHUB_TOKEN_RE,
+    JWT_RE,
+    OPENAI_KEY_RE,
+    PEM_BLOCK_RE,
+    PEM_HEADER_RE,
+    is_sensitive_header_name,
+    is_sensitive_key,
+    redact_inline_secrets,
+)
 from reinwright.types import (
     FuzzFinding,
     FuzzReport,
@@ -31,45 +43,14 @@ from reinwright.types import (
 _SUPPORTED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 _PATH_PARAM_RE = re.compile(r"\{([^}/]+)\}")
 
-_SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
-    "password",
-    "passwd",
-    "pwd",
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "authorization",
-    "cookie",
-    "private_key",
-    "access_key",
-    "credential",
-)
-
-# Local stdlib secret detection patterns (never import sibling pillar `audits`).
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "private_key",
-        re.compile(
-            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
-            r"[\s\S]{0,8192}?-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
-        ),
-    ),
-    (
-        "private_key",
-        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"),
-    ),
-    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("anthropic_api_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}\b")),
-    ("openai_api_key", re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b")),
-    (
-        "github_token",
-        re.compile(r"\b(?:(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
-    ),
-    (
-        "jwt_token",
-        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-    ),
+    ("private_key", PEM_BLOCK_RE),
+    ("private_key", PEM_HEADER_RE),
+    ("aws_access_key", AWS_KEY_RE),
+    ("anthropic_api_key", ANTHROPIC_KEY_RE),
+    ("openai_api_key", OPENAI_KEY_RE),
+    ("github_token", GITHUB_TOKEN_RE),
+    ("jwt_token", JWT_RE),
 )
 
 _STACK_TRACE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -953,14 +934,14 @@ def _response_body_to_text(body: Any) -> str:
     if isinstance(body, (dict, list)):
         try:
             return json.dumps(body, default=str)[:_MAX_SCAN_CHARS]
-        except Exception:  # noqa: BLE001
+        except Exception:
             return str(body)[:_MAX_SCAN_CHARS]
     return str(body)[:_MAX_SCAN_CHARS]
 
 
 def _redact_secrets_in_text(text: str) -> str:
     """Replace any matched secret token/key with `[REDACTED]`."""
-    out = text
+    out = redact_inline_secrets(text)
     for _, pattern in _SECRET_PATTERNS:
         out = pattern.sub("[REDACTED]", out)
     return out
@@ -995,7 +976,12 @@ def _detect_stack_trace(text: str) -> tuple[str, str] | None:
 
 def _is_sensitive_key(key: str) -> bool:
     lower = key.lower()
-    return any(tok in lower for tok in _SENSITIVE_KEY_TOKENS)
+    return (
+        is_sensitive_key(key)
+        or is_sensitive_header_name(key)
+        or "access_key" in lower
+        or "pwd" in lower
+    )
 
 
 def _redact_and_truncate_payload(value: Any, *, depth: int = 0) -> Any:
@@ -1075,7 +1061,7 @@ def run_openapi_fuzz(
         safe_payload = _redact_and_truncate_payload(case.json_body)
         try:
             record = request_fn(case.method, case.path, dict(case.headers), case.json_body)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             request_errors += 1
             safe_err = _make_safe_excerpt(f"{type(exc).__name__}: {exc}")
             msg = (
@@ -1099,7 +1085,8 @@ def run_openapi_fuzz(
             )
             continue
 
-        response_text = _response_body_to_text(record.response_body)
+        scan_record = record.unredacted_record(keep_redacted_headers=True)
+        response_text = _response_body_to_text(scan_record.response_body)
         safe_excerpt = _make_safe_excerpt(response_text)
 
         # 1. HTTP 5xx detection

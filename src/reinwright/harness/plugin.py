@@ -565,7 +565,7 @@ def _finalize_trace_recording(
 ) -> str | None:
     """Stop active tracing, saving to ``traces/<sanitized>.zip`` when retained."""
     stopper = getattr(request.node, "_reinwright_trace_stopper", None)
-    request.node._reinwright_trace_stopper = None  # type: ignore[attr-defined]
+    request.node._reinwright_trace_stopper = None
     if not callable(stopper):
         return None
 
@@ -722,7 +722,7 @@ def _build_mobile_device_config(
 
 
 @pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
+def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
     """Automatically run Zero-Trust verification at the end of passing test calls."""
     outcome = yield
     if outcome.excinfo is not None:
@@ -746,7 +746,7 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
 def pytest_runtest_makereport(
     item: pytest.Item,
     call: pytest.CallInfo[Any],
-) -> Generator[None, None, None]:
+) -> Generator[None, Any, None]:
     """Record phase outcomes on the pytest item so fixture teardown sees call status."""
     outcome = yield
     rep = outcome.get_result()
@@ -962,8 +962,8 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
         update_visual_baselines=update_baselines,
         update_contract_baselines=update_contracts,
     )
-    request.node._reinwright_trace_stopper = None  # type: ignore[attr-defined]
-    request.node._reinwright_trace_rel_path = None  # type: ignore[attr-defined]
+    request.node._reinwright_trace_stopper = None
+    request.node._reinwright_trace_rel_path = None
 
     if "reinwright_driver" in request.fixturenames or "ai" in request.fixturenames:
         driver: BrowserDriver = request.getfixturevalue("reinwright_driver")
@@ -976,16 +976,16 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
                 with contextlib.suppress(Exception):
                     started = bool(start_tracing_fn())
                 if started:
-                    request.node._reinwright_trace_stopper = stop_tracing_fn  # type: ignore[attr-defined]
+                    request.node._reinwright_trace_stopper = stop_tracing_fn
     elif "mobile_driver" in request.fixturenames:
         mobile_drv: BrowserDriver = request.getfixturevalue("mobile_driver")
         active_harness.attach_driver(mobile_drv)
 
-    request.node._reinwright_harness = active_harness  # type: ignore[attr-defined]
-    request.node._reinwright_verified_in_call = False  # type: ignore[attr-defined]
-    request.node._reinwright_call_error = None  # type: ignore[attr-defined]
+    request.node._reinwright_harness = active_harness
+    request.node._reinwright_verified_in_call = False
+    request.node._reinwright_call_error = None
     post_cleanups: list[Callable[[], None]] = []
-    request.node._reinwright_post_evidence_cleanups = post_cleanups  # type: ignore[attr-defined]
+    request.node._reinwright_post_evidence_cleanups = post_cleanups
 
     yield active_harness
 
@@ -1121,7 +1121,7 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
     finally:
         leftover_stopper = getattr(request.node, "_reinwright_trace_stopper", None)
         if callable(leftover_stopper):
-            request.node._reinwright_trace_stopper = None  # type: ignore[attr-defined]
+            request.node._reinwright_trace_stopper = None
             with contextlib.suppress(Exception):
                 leftover_stopper(None)
         for cleanup in reversed(post_cleanups):
@@ -1220,13 +1220,13 @@ def zero_trust_page(
             owned_page = context.new_page()
             page = owned_page
 
-        request.node._reinwright_dropin_mode = True  # type: ignore[attr-defined]
+        request.node._reinwright_dropin_mode = True
         harness.attach(page)
         bridge = harness.playwright_bridge
         if trace_mode in ("on-failure", "all"):
             page_trace_stopper = _start_page_tracing(page)
             if page_trace_stopper is not None:
-                request.node._reinwright_trace_stopper = page_trace_stopper  # type: ignore[attr-defined]
+                request.node._reinwright_trace_stopper = page_trace_stopper
         yielded = True
         yield page
     finally:
@@ -1259,7 +1259,7 @@ def zero_trust_page(
                 test_failed=setup_failed or call_failed or zt_failed,
             )
             if rel_trace:
-                request.node._reinwright_trace_rel_path = rel_trace  # type: ignore[attr-defined]
+                request.node._reinwright_trace_rel_path = rel_trace
         if owned_page is not None or context is not None or browser is not None or pw is not None:
             deferred = False
             if yielded:
@@ -1269,7 +1269,7 @@ def zero_trust_page(
                     deferred = True
             if not deferred:
                 if page_trace_stopper is not None:
-                    request.node._reinwright_trace_stopper = None  # type: ignore[attr-defined]
+                    request.node._reinwright_trace_stopper = None
                     with contextlib.suppress(Exception):
                         page_trace_stopper(None)
                 _close_standalone()
@@ -1456,7 +1456,7 @@ def pytest_terminal_summary(
         from reinwright.reporter.summary import format_terminal_summary
 
         summary_text = format_terminal_summary(evidences)
-    except Exception:  # noqa: BLE001
+    except Exception:
         passed = sum(1 for item in evidences if item.status == TestStatus.PASSED)
         skipped = sum(1 for item in evidences if item.status == TestStatus.SKIPPED)
         failed = len(evidences) - passed - skipped

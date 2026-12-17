@@ -991,8 +991,8 @@ class TestCLIHardening:
         assert "Chromium" in out_missing
         assert ".env" in out_missing
 
-    def test_cli_version_is_1_7_0(self, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_cli_version_is_1_8_0(self, capsys: pytest.CaptureFixture[str]) -> None:
         with pytest.raises(SystemExit) as exc_info:
             cli_main(["--version"])
         assert exc_info.value.code == 0
-        assert "1.7.0" in capsys.readouterr().out
+        assert "1.8.0" in capsys.readouterr().out

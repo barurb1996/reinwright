@@ -852,7 +852,7 @@ def test_cli_perf_compare(tmp_path: Path) -> None:
 
 def test_cli_verify_contract_against_local_http_server(tmp_path: Path) -> None:
     class _Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             body = json.dumps({"id": 42, "status": "ok"}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

@@ -6,7 +6,6 @@ import time
 from typing import Any
 
 import httpx
-
 from benchmarks.ai_suite.agent import PureAIAgent
 
 BASE_URL = "https://jsonplaceholder.typicode.com"

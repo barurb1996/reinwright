@@ -126,9 +126,12 @@ def _extract_cost_usd(ev: TestEvidence) -> float:
     if ev.token_usage is not None:
         return float(ev.token_usage.cost_usd)
     total = 0.0
-    for item in (*ev.steps, *ev.extractions):
-        if item.token_usage is not None:
-            total += float(item.token_usage.cost_usd)
+    for step in ev.steps:
+        if step.token_usage is not None:
+            total += float(step.token_usage.cost_usd)
+    for ext in ev.extractions:
+        if ext.token_usage is not None:
+            total += float(ext.token_usage.cost_usd)
     return total
 
 

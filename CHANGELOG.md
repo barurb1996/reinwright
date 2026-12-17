@@ -5,6 +5,40 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-17
+
+### Security & P0 Fixes
+- **Unified Foundation Redaction (`reinwright.redaction`)**:
+  - Created stdlib-only Foundation module `src/reinwright/redaction.py` (enforced by `tests/test_architecture_imports.py` `FOUNDATION_MODULES`) consolidating canonical header, URL, query/fragment, recursive JSON/form body, inline secret pattern (AWS, OpenAI, Anthropic, GitHub, Stripe, Google, Slack, JWT, Bearer/Basic, PEM, passwords), and `mask_secret_match` logic across ~16 modules (`api/`, `core/`, `contracts/`, `audits/`, `harness/`, `reporter/`) with 100% backward-compatible aliases.
+- **Two-Phase Verification Model for `ReinwrightAPIClient` + `AssertionHarness` (Fixes P0 Silent False Positive & False Failure)**:
+  - Fixed a P0 defect where eager redaction in `ReinwrightAPIClient.request()` simultaneously silenced `harness.invariants(no_secret_leaks=True)` on real secrets returned under sensitive JSON keys (`{"password": "...", "api_key": "AKIA..."}`) or query params (`?api_key=AKIA...`) AND caused false failures in `harness.expect_network(..., response_schema=...)` and `OpenAPIValidator` (e.g. `min_length=20` or numeric fields replaced by 10-char `"[REDACTED]"`).
+  - Implemented non-serialized Pydantic `PrivateAttr` in-memory snapshots on `NetworkRecord` (`with_raw_snapshot()` / `unredacted_record()` / `without_raw_snapshot()`): in-memory schema validation (`expect_network`, `OpenAPIValidator`), `fuzz_openapi`, and `scan_secrets()` / `no_secret_leaks=True` inspect full payloads in memory while public `NetworkRecord` fields, `build_evidence()`, `evidence.json`, HTML5 v2, JUnit XML, SARIF 2.1.0, terminal summary, and MCP outputs NEVER contain raw secrets.
+- **MCP SSRF DNS Rebinding & Redirect Guard (`reinwright.harness.mcp_server`)**:
+  - Extended `_validate_http_url()` with `socket.getaddrinfo` DNS resolution checks against `_is_blocked_ssrf_ip()` plus wildcard metadata DNS hostname blocking (e.g. `169.254.169.254.nip.io`, `169-254-169-254.sslip.io`) while preserving `localhost`/`127.0.0.1`/`::1` for local dev.
+  - Added Playwright route/redirect SSRF guard (`_install_ssrf_route_guard`) and post-navigation final-URL validation inside `probe_url_zero_trust()` to abort 3xx redirects and subrequests targeting restricted metadata/link-local hosts or non-HTTP schemes (`file://`).
+- **Stdlib Hardened Mobile XML Parser (`reinwright.xml_safe`)**:
+  - Added Foundation `safe_parse_xml()` rejecting `<!DOCTYPE`, `<!ENTITY`, null bytes, and payloads >10 MiB before calling `ET.fromstring`, wired into `core/mobile/grounding.py` and `audits/mobile_a11y.py` to block XXE and Billion Laughs attacks without adding third-party dependencies.
+
+### Added
+- **OpenAI Structured Outputs & Prompt Cache Pricing (`reinwright.core.providers.openai`, `base.py`)**:
+  - Added strict `response_format: {"type": "json_schema", "json_schema": {..., "strict": True}}` support (`to_openai_json_schema()`) with automatic fallback to `{"type": "json_object"}` on HTTP 400/422 for older or OpenAI-compatible endpoints.
+  - Parsed `usage.prompt_tokens_details.cached_tokens` into `TokenUsage.cache_read_tokens` and applied OpenAI's discounted cache-read rate in `estimate_cost_usd()` and `BaseHTTPProvider._record_usage()`.
+- **PEP 561 Typing, Mypy & Expanded CI/Ruff Gates**:
+  - Added `src/reinwright/py.typed` marker and `mypy>=1.11.0` in `[project.optional-dependencies].dev` with `[tool.mypy]` achieving **0 errors across all 89 source files**.
+  - Added `mypy src/reinwright` and `benchmarks` Ruff linting to `.github/workflows/ci.yml` and `.github/workflows/release.yml`, and expanded Ruff rules in `pyproject.toml` with `RUF100`, `S101`, and `S314` for `src/`.
+  - Added `.env.example` at repository root and updated GitHub Pages (`site/index.html`, `site/app.js`, `site/data/benchmarks.json`) to `v1.8.0`.
+
+### Changed & Refactored
+- **Modular Monolith Decomposition (100% backward-compatible facades & re-exports)**:
+  - Split `src/reinwright/reporter/sections.py` (2,817 LOC) into `src/reinwright/reporter/sections/` (`common.py`, `invariants.py`, `timeline.py`, `api_waterfall.py`, `contracts.py`, `security_a11y.py`, `mobile.py`, `card.py`, `__init__.py`) and deduplicated `_normalize_evidences` across `reporter/`.
+  - Extracted `src/reinwright/core/extraction_recipes.py` and `src/reinwright/core/loop_guard.py` from `core/agent.py` and decomposed `AIDriver.achieve()` (700 LOC → 152 LOC) into `_try_replay_step`, `_execute_batch`, `_plan_llm_step`, `_record_step`, `_check_stop_conditions`, and `_handle_terminal_action`.
+  - Split `src/reinwright/harness/evaluator.py` invariant logic into `src/reinwright/harness/invariants/` (`network.py`, `web_vitals.py`, `mobile.py`, `security_a11y.py`, `llm_budget.py`, `_common.py`) and deduplicated `_sanitize_worker_id` between `harness/xdist_merge.py` and `reporter/merge.py`.
+  - Split `src/reinwright/contracts/openapi.py` (1,731 LOC) into `openapi_loader.py`, `openapi_params.py`, `openapi_schema.py`, and facade `openapi.py`.
+- **Production Reliability Cleanup**:
+  - Replaced production `assert` statements in `core/providers/base.py` and `core/providers/gemini.py` with explicit `ProviderError`/`RuntimeError`.
+  - Replaced all 17 silent `except Exception: pass/continue` blocks (`S110`/`S112`) in `src/` with `logging.getLogger(__name__).debug(...)` or explicit `contextlib.suppress(...)`.
+  - Cleaned all unused `# noqa` directives (`RUF100`) across `src/`, `tests/`, `examples/`, and `benchmarks/` and fixed all 18 Ruff errors in `benchmarks/`.
+
 ## [1.7.0] - 2026-12-17
 
 ### Added

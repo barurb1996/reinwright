@@ -7,6 +7,7 @@ to produce deterministic `ElementMark` and `PageSnapshot` objects.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import re
 import xml.etree.ElementTree as ET
@@ -16,6 +17,7 @@ from PIL import Image
 
 from reinwright.core.grounding import draw_som_overlay
 from reinwright.types import BoundingBox, ElementMark, MobilePlatform, PageSnapshot
+from reinwright.xml_safe import safe_parse_xml
 
 _ANDROID_BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
@@ -433,7 +435,7 @@ def parse_mobile_xml(
     if not xml_source or not xml_source.strip():
         return []
     try:
-        root = ET.fromstring(xml_source)
+        root = safe_parse_xml(xml_source)
     except ET.ParseError as exc:
         raise ValueError(f"Invalid mobile XML view hierarchy: {exc}") from exc
 
@@ -452,7 +454,7 @@ def extract_page_text_from_xml(
     if not xml_source or not xml_source.strip():
         return ""
     try:
-        root = ET.fromstring(xml_source)
+        root = safe_parse_xml(xml_source)
     except ET.ParseError:
         return ""
 
@@ -532,7 +534,7 @@ def _infer_viewport_from_xml(
     if not xml_source or not xml_source.strip():
         return None
     try:
-        root = ET.fromstring(xml_source)
+        root = safe_parse_xml(xml_source)
     except ET.ParseError:
         return None
 
@@ -630,12 +632,9 @@ class MobileGrounding:
                 vh = vh if vh is not None else inferred[1]
 
         if (vw is None or vh is None) and screenshot_png:
-            try:
-                with Image.open(io.BytesIO(screenshot_png)) as img:
-                    vw = vw if vw is not None else img.width
-                    vh = vh if vh is not None else img.height
-            except Exception:
-                pass
+            with contextlib.suppress(Exception), Image.open(io.BytesIO(screenshot_png)) as img:
+                vw = vw if vw is not None else img.width
+                vh = vh if vh is not None else img.height
 
         if vw is None or vh is None:
             default_w, default_h = (390, 844) if resolved_platform == MobilePlatform.IOS else (1080, 1920)

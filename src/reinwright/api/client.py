@@ -11,109 +11,32 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
-from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 import httpx
 
 from reinwright.api.assertions import APIResponse
 from reinwright.api.transports import SyncASGITransport, build_wsgi_transport
+from reinwright.redaction import (
+    SECRET_HEADER_NAMES,
+    SENSITIVE_BODY_KEY_SUBSTRINGS,
+    SENSITIVE_HEADER_KEYWORDS,
+    SENSITIVE_QUERY_EXACT,
+    SENSITIVE_QUERY_SUBSTRINGS,
+    is_sensitive_key,
+    is_sensitive_query_param,
+    redact_body,
+    redact_headers,
+    redact_text,
+    redact_url,
+)
 from reinwright.types import AssertionResult, NetworkRecord
 
-SECRET_HEADER_NAMES: frozenset[str] = frozenset(
-    {
-        "authorization",
-        "x-api-key",
-        "cookie",
-        "set-cookie",
-        "proxy-authorization",
-        "x-auth-token",
-        "x-access-token",
-        "x-session-token",
-        "x-goog-api-key",
-        "api-key",
-    }
-)
-
-_SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
-    "auth",
-    "token",
-    "secret",
-    "api-key",
-    "apikey",
-    "cookie",
-    "password",
-    "credential",
-    "signature",
-    "session",
-    "private-key",
-)
-
-_SENSITIVE_QUERY_EXACT: frozenset[str] = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "token",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "secret",
-        "client_secret",
-        "password",
-        "passwd",
-        "pwd",
-        "key",
-        "auth",
-        "sig",
-        "signature",
-        "private_key",
-        "authorization",
-    }
-)
-
-_SENSITIVE_QUERY_SUBSTRINGS: tuple[str, ...] = (
-    "api_key",
-    "apikey",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "private_key",
-    "privatekey",
-    "signature",
-    "credential",
-)
-
-_SENSITIVE_BODY_KEY_SUBSTRINGS: tuple[str, ...] = (
-    "password",
-    "passwd",
-    "secret",
-    "api_key",
-    "apikey",
-    "private_key",
-    "privatekey",
-    "token",
-    "authorization",
-)
-
-_URL_USERINFO_PAIR_RE = re.compile(r"((?:https?|wss?|ftp)://)([^/@\s:]+):([^/@\s]+)@")
-_URL_USERINFO_USER_RE = re.compile(r"((?:https?|wss?|ftp)://)([^/@\s:]+)@")
-_TEXT_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&])("
-    r"[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|token|secret|password|passwd|private[_-]?key|signature|credential)[A-Za-z0-9_.-]*"
-    r"|key|auth|sig|pwd"
-    r")(=)([^&\s#'\"<>)\]]+)"
-)
-_BEARER_BASIC_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{4,})")
-_JSON_SECRET_KV_RE = re.compile(
-    r"(?i)(([\"'])[A-Za-z0-9_.-]*"
-    r"(?:password|passwd|secret|api[_-]?key|apikey|private[_-]?key|privatekey|token|authorization)"
-    r"[A-Za-z0-9_.-]*\2\s*:\s*)([\"'])(?:\\.|[^\\\"'])*\3"
-)
-_EQ_SECRET_KV_RE = re.compile(
-    r"(?i)(\b[A-Za-z0-9_-]*"
-    r"(?:password|passwd|secret|api[_-]?key|apikey|private[_-]?key|privatekey|token|authorization)"
-    r"[A-Za-z0-9_-]*=)([^\s\"',;&{}\[\]()<>]+)"
-)
+_SENSITIVE_HEADER_KEYWORDS = SENSITIVE_HEADER_KEYWORDS
+_SENSITIVE_QUERY_EXACT = SENSITIVE_QUERY_EXACT
+_SENSITIVE_QUERY_SUBSTRINGS = SENSITIVE_QUERY_SUBSTRINGS
+_SENSITIVE_BODY_KEY_SUBSTRINGS = SENSITIVE_BODY_KEY_SUBSTRINGS
+_is_sensitive_query_param = is_sensitive_query_param
+_is_sensitive_body_key = is_sensitive_key
 
 _GQL_NAMED_OP_RE = re.compile(
     r"^\s*(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)",
@@ -136,154 +59,6 @@ def basic_auth(username: str, password: str) -> dict[str, str]:
 def api_key_auth(key: str, *, header: str = "X-API-Key") -> dict[str, str]:
     """Return an API key header dictionary using *header* (default ``X-API-Key``)."""
     return {header: key}
-
-
-def redact_headers(
-    headers: Mapping[str, str],
-    *,
-    extra_secret_names: frozenset[str] | set[str] | None = None,
-) -> dict[str, str]:
-    """Return a copy of *headers* with sensitive auth/cookie/token values masked."""
-    secret_set = (
-        SECRET_HEADER_NAMES | {k.lower() for k in extra_secret_names}
-        if extra_secret_names
-        else SECRET_HEADER_NAMES
-    )
-    redacted: dict[str, str] = {}
-    for name, value in headers.items():
-        lower = name.lower()
-        normalized = lower.replace("_", "-")
-        if (
-            lower in secret_set
-            or normalized in secret_set
-            or any(kw in lower or kw in normalized for kw in _SENSITIVE_HEADER_KEYWORDS)
-        ):
-            redacted[name] = "[REDACTED]"
-        else:
-            redacted[name] = value
-    return redacted
-
-
-def _is_sensitive_query_param(name: str) -> bool:
-    norm = name.lower().replace("-", "_")
-    if norm in _SENSITIVE_QUERY_EXACT:
-        return True
-    return any(sub in norm for sub in _SENSITIVE_QUERY_SUBSTRINGS)
-
-
-def _is_sensitive_body_key(name: str) -> bool:
-    norm = name.lower().replace("-", "_")
-    return any(sub in norm for sub in _SENSITIVE_BODY_KEY_SUBSTRINGS)
-
-
-def _redact_query_pairs(query: str, *, use_body_keys: bool = False) -> str:
-    if not query:
-        return query
-    parts: list[str] = []
-    changed = False
-    for pair in query.split("&"):
-        if "=" in pair:
-            raw_key, _raw_val = pair.split("=", 1)
-            decoded_key = unquote_plus(raw_key)
-            is_sensitive = _is_sensitive_query_param(decoded_key) or (
-                use_body_keys and _is_sensitive_body_key(decoded_key)
-            )
-            if is_sensitive:
-                parts.append(f"{raw_key}=[REDACTED]")
-                changed = True
-                continue
-        parts.append(pair)
-    return "&".join(parts) if changed else query
-
-
-def redact_url(url: str) -> str:
-    """Redact credentials in URL userinfo and sensitive query/fragment parameters."""
-    if not url:
-        return url
-    parsed = urlsplit(url)
-    netloc = parsed.netloc
-    if "@" in netloc:
-        userinfo, hostport = netloc.rsplit("@", 1)
-        redacted_userinfo = "[REDACTED]:[REDACTED]" if ":" in userinfo else "[REDACTED]"
-        netloc = f"{redacted_userinfo}@{hostport}"
-
-    query = _redact_query_pairs(parsed.query)
-    fragment = _redact_query_pairs(parsed.fragment) if "=" in parsed.fragment else parsed.fragment
-    return urlunsplit((parsed.scheme, netloc, parsed.path, query, fragment))
-
-
-def redact_text(text: str) -> str:
-    """Scrub URL userinfo, sensitive query params, auth tokens, and inline secrets from *text*."""
-    if not text:
-        return text
-    out = _URL_USERINFO_PAIR_RE.sub(r"\1[REDACTED]:[REDACTED]@", text)
-    out = _URL_USERINFO_USER_RE.sub(r"\1[REDACTED]@", out)
-    out = _TEXT_QUERY_SECRET_RE.sub(r"\1\2\3[REDACTED]", out)
-    out = _BEARER_BASIC_RE.sub(r"\1 [REDACTED]", out)
-    out = _JSON_SECRET_KV_RE.sub(r"\1\3[REDACTED]\3", out)
-    out = _EQ_SECRET_KV_RE.sub(r"\1[REDACTED]", out)
-    return out
-
-
-def redact_body(body: Any) -> Any:
-    """Return a redacted copy of *body* without mutating the original payload."""
-    if body is None or isinstance(body, (bool, int, float)):
-        return body
-
-    if isinstance(body, Mapping):
-        redacted_map: dict[Any, Any] = {}
-        for key, value in body.items():
-            if isinstance(key, str) and _is_sensitive_body_key(key):
-                redacted_map[key] = "[REDACTED]"
-            else:
-                redacted_map[key] = redact_body(value)
-        return redacted_map
-
-    if isinstance(body, list):
-        redacted_list: list[Any] = []
-        for item in body:
-            if (
-                isinstance(item, tuple)
-                and len(item) == 2
-                and isinstance(item[0], str)
-                and _is_sensitive_body_key(item[0])
-            ):
-                redacted_list.append((item[0], "[REDACTED]"))
-            else:
-                redacted_list.append(redact_body(item))
-        return redacted_list
-
-    if isinstance(body, tuple):
-        if len(body) == 2 and isinstance(body[0], str) and _is_sensitive_body_key(body[0]):
-            return (body[0], "[REDACTED]")
-        return tuple(redact_body(item) for item in body)
-
-    if isinstance(body, (bytes, bytearray)):
-        decoded = bytes(body).decode("utf-8", errors="replace")
-        return redact_body(decoded)
-
-    if isinstance(body, str):
-        stripped = body.lstrip()
-        if stripped.startswith(("{", "[")):
-            try:
-                parsed = json.loads(body)
-            except (json.JSONDecodeError, ValueError):
-                return redact_text(body)
-            return json.dumps(redact_body(parsed))
-
-        if (
-            "\n" not in body
-            and "\r" not in body
-            and "=" in body
-            and not stripped.startswith("<")
-        ):
-            form_redacted = _redact_query_pairs(body, use_body_keys=True)
-            if form_redacted != body:
-                return form_redacted
-
-        return redact_text(body)
-
-    return body
 
 
 def _extract_headers(headers: httpx.Headers) -> dict[str, str]:
@@ -390,7 +165,7 @@ class ReinwrightAPIClient:
         timeout_s: float = 30.0,
         transport: httpx.BaseTransport | None = None,
         on_record: Callable[[NetworkRecord], None] | None = None,
-        on_assertion: Callable[[AssertionResult], None] | None = None,
+        on_assertion: Callable[[AssertionResult], Any] | None = None,
     ) -> None:
         self.base_url = base_url
         merged_headers: dict[str, str] = {}
@@ -430,7 +205,7 @@ class ReinwrightAPIClient:
         auth_headers: dict[str, str] | None = None,
         timeout_s: float = 30.0,
         on_record: Callable[[NetworkRecord], None] | None = None,
-        on_assertion: Callable[[AssertionResult], None] | None = None,
+        on_assertion: Callable[[AssertionResult], Any] | None = None,
     ) -> ReinwrightAPIClient:
         """Create an in-process client bound directly to an ASGI 3.0 application."""
         transport = SyncASGITransport(
@@ -461,7 +236,7 @@ class ReinwrightAPIClient:
         auth_headers: dict[str, str] | None = None,
         timeout_s: float = 30.0,
         on_record: Callable[[NetworkRecord], None] | None = None,
-        on_assertion: Callable[[AssertionResult], None] | None = None,
+        on_assertion: Callable[[AssertionResult], Any] | None = None,
     ) -> ReinwrightAPIClient:
         """Create an in-process client bound directly to a WSGI application."""
         transport = build_wsgi_transport(
@@ -527,7 +302,8 @@ class ReinwrightAPIClient:
         worker._client.headers = httpx.Headers(header_items)
         worker._client.timeout = timeout
         worker._client.follow_redirects = follow_redirects
-        worker._client.auth = auth
+        if auth is not None:
+            worker._client.auth = auth
         if mounts:
             worker._client._mounts = {
                 pattern: (_NonClosingTransport(tr) if tr is not None else None)
@@ -608,6 +384,16 @@ class ReinwrightAPIClient:
                 graphql_operation=graphql_operation,
                 source="api",
                 started_offset_ms=started_offset_ms,
+            ).with_raw_snapshot(
+                url=raw_failed_url,
+                request_headers=merged_req_headers,
+                response_headers={},
+                request_body=copy.deepcopy(req_body) if req_body is not None else None,
+                response_body=None,
+                failure_text=str(exc),
+                has_request_body=True,
+                has_response_body=True,
+                has_failure_text=True,
             )
             self._emit_record(failed_record)
             raise
@@ -618,10 +404,11 @@ class ReinwrightAPIClient:
         raw_req_headers = _extract_headers(response.request.headers)
         raw_resp_headers = _extract_headers(response.headers)
         parsed_body = _parse_response_body(response)
+        raw_url = str(response.url)
 
         record = NetworkRecord(
             method=upper_method,
-            url=redact_url(str(response.url)),
+            url=redact_url(raw_url),
             status=response.status_code,
             resource_type="fetch",
             request_headers=redact_headers(
@@ -638,6 +425,14 @@ class ReinwrightAPIClient:
             graphql_operation=graphql_operation,
             source="api",
             started_offset_ms=started_offset_ms,
+        ).with_raw_snapshot(
+            url=raw_url,
+            request_headers=raw_req_headers,
+            response_headers=raw_resp_headers,
+            request_body=copy.deepcopy(req_body) if req_body is not None else None,
+            response_body=copy.deepcopy(parsed_body) if parsed_body is not None else None,
+            has_request_body=True,
+            has_response_body=True,
         )
         self._emit_record(record)
 

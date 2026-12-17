@@ -7,7 +7,9 @@ so the live page DOM is never mutated and click targets remain unobstructed.
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
+import logging
 from collections.abc import Sequence
 from typing import Any
 
@@ -653,9 +655,9 @@ def draw_action_marker(
         pill_w = text_w + pad_x * 2
         pill_h = text_h + pad_y * 2
 
-        lx = px + outer_r + 6
+        lx = float(px + outer_r + 6)
         if lx + pill_w > img_w:
-            lx = max(0, px - outer_r - 6 - pill_w)
+            lx = max(0.0, px - outer_r - 6 - pill_w)
         ly = max(0, min(img_h - pill_h, py - pill_h // 2))
 
         draw.rounded_rectangle(
@@ -872,7 +874,8 @@ def _append_dom_elements(
                     context=str(item.get("context") or "")[:80],
                 )
             )
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Skipping malformed DOM element mark: %s", exc)
             continue
 
 
@@ -968,15 +971,13 @@ def extract_page_snapshot(
                 offset_x = 0.0
                 offset_y = 0.0
                 if remaining_marks > 0:
-                    try:
+                    with contextlib.suppress(Exception):
                         frame_el = frame.frame_element()
                         if frame_el is not None:
                             fbox = frame_el.bounding_box()
                             if isinstance(fbox, dict):
                                 offset_x = float(fbox.get("x", 0.0) or 0.0)
                                 offset_y = float(fbox.get("y", 0.0) or 0.0)
-                    except Exception:
-                        pass
 
                 frame_eval_arg = {
                     "maxElements": remaining_marks,
@@ -987,7 +988,10 @@ def extract_page_snapshot(
                     frame_res = frame.evaluate(_DOM_EXTRACT_JS, frame_eval_arg)
                     if isinstance(frame_res, dict):
                         frame_dom = frame_res
-                except Exception:
+                except Exception as exc:
+                    logging.getLogger(__name__).debug(
+                        "Skipping inaccessible child frame #%d during grounding: %s", idx, exc
+                    )
                     continue
 
                 frame_path = _compute_frame_path(frame, main_frame, idx)

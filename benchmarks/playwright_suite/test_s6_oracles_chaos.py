@@ -116,7 +116,7 @@ class _CheckoutServer:
         owner = self
 
         class _Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 if self.path in ("/", "/checkout"):
                     body = _checkout_html().encode("utf-8")
                     self.send_response(200)
@@ -128,7 +128,7 @@ class _CheckoutServer:
                 self.send_response(404)
                 self.end_headers()
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 if self.path != "/api/orders":
                     self.send_response(404)
                     self.end_headers()
@@ -182,7 +182,7 @@ class _CheckoutServer:
                 self.end_headers()
                 self.wfile.write(resp_bytes)
 
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: Any) -> None:
                 return None
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -311,7 +311,7 @@ class _ManualWebhookCaptureServer:
         owner = self
 
         class _HookHandler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b""
                 try:
@@ -336,7 +336,7 @@ class _ManualWebhookCaptureServer:
                 self.end_headers()
                 self.wfile.write(resp)
 
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: Any) -> None:
                 return None
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _HookHandler)

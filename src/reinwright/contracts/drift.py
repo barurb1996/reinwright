@@ -142,8 +142,10 @@ def _merge_schemas(first: dict[str, Any], second: dict[str, Any]) -> dict[str, A
         merged["type"] = formatted_type
 
     if "object" in t1 and "object" in t2:
-        props1 = first.get("properties") if isinstance(first.get("properties"), dict) else {}
-        props2 = second.get("properties") if isinstance(second.get("properties"), dict) else {}
+        raw_p1 = first.get("properties")
+        raw_p2 = second.get("properties")
+        props1: dict[str, Any] = raw_p1 if isinstance(raw_p1, dict) else {}
+        props2: dict[str, Any] = raw_p2 if isinstance(raw_p2, dict) else {}
         all_keys = sorted(set(props1.keys()) | set(props2.keys()))
         merged_props: dict[str, Any] = {}
         for key in all_keys:
@@ -166,8 +168,10 @@ def _merge_schemas(first: dict[str, Any], second: dict[str, Any]) -> dict[str, A
             merged["required"] = list(obj_source["required"])
 
     if "array" in t1 and "array" in t2:
-        items1 = first.get("items") if isinstance(first.get("items"), dict) else {}
-        items2 = second.get("items") if isinstance(second.get("items"), dict) else {}
+        raw_i1 = first.get("items")
+        raw_i2 = second.get("items")
+        items1: dict[str, Any] = raw_i1 if isinstance(raw_i1, dict) else {}
+        items2: dict[str, Any] = raw_i2 if isinstance(raw_i2, dict) else {}
         merged["items"] = _merge_schemas(items1, items2)
     elif "array" in combined_types:
         arr_source = first if "array" in t1 else second
@@ -305,8 +309,10 @@ def _diff_schemas(
         if is_breaking and ("object" not in base_types or "object" not in curr_types):
             return items
 
-    base_props = baseline.get("properties") if isinstance(baseline.get("properties"), dict) else {}
-    curr_props = current.get("properties") if isinstance(current.get("properties"), dict) else {}
+    raw_bp = baseline.get("properties")
+    raw_cp = current.get("properties")
+    base_props: dict[str, Any] = raw_bp if isinstance(raw_bp, dict) else {}
+    curr_props: dict[str, Any] = raw_cp if isinstance(raw_cp, dict) else {}
     base_req = (
         set(baseline.get("required", [])) if isinstance(baseline.get("required"), list) else set()
     )
