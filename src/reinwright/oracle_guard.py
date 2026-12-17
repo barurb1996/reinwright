@@ -316,6 +316,17 @@ def _is_namedtuple_type(tp: Any) -> bool:
     )
 
 
+def _is_typeddict(tp: Any) -> bool:
+    """Return True for both ``typing.TypedDict`` and ``typing_extensions.TypedDict``."""
+    return is_typeddict(tp) or (
+        isinstance(tp, type)
+        and issubclass(tp, dict)
+        and isinstance(getattr(tp, "__required_keys__", None), frozenset)
+        and isinstance(getattr(tp, "__optional_keys__", None), frozenset)
+        and isinstance(getattr(tp, "__total__", None), bool)
+    )
+
+
 def _is_verdict_enum(tp: Any) -> bool:
     """Return True if *tp* is an ``Enum`` containing any verdict member name or value."""
     if not (isinstance(tp, type) and issubclass(tp, enum.Enum)):
@@ -747,8 +758,8 @@ def _inspect_schema(
                 return nested
         return None
 
-    # TypedDict
-    if is_typeddict(tp):
+    # TypedDict (both typing.TypedDict and typing_extensions.TypedDict)
+    if _is_typeddict(tp):
         obj_id = id(tp)
         if obj_id in visited:
             return None

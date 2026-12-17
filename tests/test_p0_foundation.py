@@ -21,6 +21,7 @@ from typing import (
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
+from typing_extensions import TypedDict as ExtTypedDict
 
 from reinwright.core.agent import AIDriver
 from reinwright.core.providers import MockProvider
@@ -60,6 +61,26 @@ class RequiredVerdictTD(TypedDict):
 
 
 class SafeProductTD(TypedDict):
+    sku: str
+    price: float
+    in_stock: bool
+
+
+class ExtVerdictTD(ExtTypedDict):
+    order_id: str
+    passed: bool
+
+
+class ExtOptionalVerdictTD(ExtTypedDict):
+    order_id: str
+    success: NotRequired[bool]
+
+
+class ExtRequiredVerdictTD(ExtTypedDict):
+    is_ok: Required[bool]
+
+
+class ExtSafeProductTD(ExtTypedDict):
     sku: str
     price: float
     in_stock: bool
@@ -128,7 +149,7 @@ class SafeOrderStatus(enum.StrEnum):
 
 class NestedTypedDictWrapper(BaseModel):
     label: str
-    payload: VerdictTD
+    payload: ExtVerdictTD
 
 
 class NestedDataclassWrapper(BaseModel):
@@ -221,7 +242,7 @@ class SafeOrderSummary(BaseModel):
     quantities: Mapping[str, int] = Field(default_factory=dict)
     item: SafeItemNT | None = None
     meta: SafeOrderDC | None = None
-    product: SafeProductTD | None = None
+    product: ExtSafeProductTD | None = None
     button_note: str = Field(description='Text shown on button "Verify email"')
 
 
@@ -458,12 +479,16 @@ def test_expanded_verdict_bool_field_names_blocked(field_name: str) -> None:
 @pytest.mark.parametrize(
     ("schema", "expected_rule_prefix"),
     [
-        # TypedDict
+        # TypedDict (typing.TypedDict & typing_extensions.TypedDict)
         (VerdictTD, "schema_verdict_field:passed"),
         (OptionalVerdictTD, "schema_verdict_field:success"),
         (RequiredVerdictTD, "schema_verdict_field:is_ok"),
-        (NestedTypedDictWrapper, "schema_verdict_field:passed"),
         (list[VerdictTD], "schema_verdict_field:passed"),
+        (ExtVerdictTD, "schema_verdict_field:passed"),
+        (ExtOptionalVerdictTD, "schema_verdict_field:success"),
+        (ExtRequiredVerdictTD, "schema_verdict_field:is_ok"),
+        (NestedTypedDictWrapper, "schema_verdict_field:passed"),
+        (list[ExtVerdictTD], "schema_verdict_field:passed"),
         # @dataclass
         (VerdictDC, "schema_verdict_field:is_correct"),
         (MetaVerdictDC, "schema_verdict_description:"),
@@ -587,6 +612,10 @@ def test_local_pep563_typeddict_and_dataclass_with_unresolved_sibling_caught() -
         passed: bool
         extra: _UnresolvedLocal
 
+    class _LocalExtTD(ExtTypedDict):
+        passed: bool
+        extra: _UnresolvedLocal
+
     @dataclasses.dataclass
     class _LocalDC:
         is_ok: bool
@@ -595,6 +624,10 @@ def test_local_pep563_typeddict_and_dataclass_with_unresolved_sibling_caught() -
     with pytest.raises(AIOracleForbiddenError) as td_exc:
         validate_no_ai_oracle("Read state", entrypoint="ai.read", schema=_LocalTD)
     assert td_exc.value.matched_rule == "schema_verdict_field:passed"
+
+    with pytest.raises(AIOracleForbiddenError) as ext_td_exc:
+        validate_no_ai_oracle("Read state", entrypoint="ai.read", schema=_LocalExtTD)
+    assert ext_td_exc.value.matched_rule == "schema_verdict_field:passed"
 
     with pytest.raises(AIOracleForbiddenError) as dc_exc:
         validate_no_ai_oracle("Read state", entrypoint="ai.read", schema=_LocalDC)
@@ -615,6 +648,7 @@ def test_local_pep563_typeddict_and_dataclass_with_unresolved_sibling_caught() -
         Literal["pending", "shipped", "delivered"],
         SafeOrderStatus,
         SafeProductTD,
+        ExtSafeProductTD,
         SafeOrderDC,
         SafeItemNT,
         SafeOrderSummary,
