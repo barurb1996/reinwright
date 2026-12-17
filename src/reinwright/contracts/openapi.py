@@ -6,14 +6,30 @@ import json
 import math
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from reinwright.exceptions import ContractSchemaError
 from reinwright.types import ContractViolation, NetworkRecord
 
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "trace"})
+_MAX_VALIDATION_DEPTH = 128
+_EXTERNAL_SCHEME_PREFIXES = ("http:", "https:", "file:", "ftp:", "urn:", "data:")
+
+
+@dataclass(frozen=True)
+class _RefResolution:
+    """Result of resolving an OpenAPI `$ref` chain."""
+
+    node: Any
+    seen_refs: frozenset[str]
+    cycle_detected: bool
+    doc: Any
+    doc_dir: Path | None
+    error: str | None = None
+    failed_ref: str | None = None
 
 
 def load_openapi_spec(source: str | Path | dict[str, Any]) -> dict[str, Any]:
@@ -72,7 +88,26 @@ def load_openapi_spec(source: str | Path | dict[str, Any]) -> dict[str, Any]:
 
 
 def _unescape_json_pointer(token: str) -> str:
-    return token.replace("~1", "/").replace("~0", "~")
+    """Decode an RFC 6901 URI-fragment JSON Pointer token (percent-decode first, then ~1 / ~0)."""
+    return unquote(token).replace("~1", "/").replace("~0", "~")
+
+
+def _resolve_json_pointer(doc: Any, pointer: str, raw_ref: str) -> tuple[Any, str | None]:
+    """Traverse an RFC 6901 JSON Pointer (starting with `/`) within *doc*."""
+    target: Any = doc
+    for raw_part in pointer[1:].split("/"):
+        part = _unescape_json_pointer(raw_part)
+        if isinstance(target, dict) and part in target:
+            target = target[part]
+        elif isinstance(target, list) and part.isdigit():
+            idx = int(part)
+            if 0 <= idx < len(target):
+                target = target[idx]
+            else:
+                return None, f"Unresolvable OpenAPI $ref {raw_ref!r}: index {idx} out of range."
+        else:
+            return None, f"Unresolvable OpenAPI $ref {raw_ref!r}: segment {part!r} not found."
+    return target, None
 
 
 def _extract_path_prefixes(spec: dict[str, Any]) -> list[str]:
@@ -207,9 +242,19 @@ class OpenAPIValidator:
         spec: str | Path | dict[str, Any],
         *,
         strict_paths: bool = False,
+        spec_base_dir: str | Path | None = None,
     ) -> None:
         self.spec: dict[str, Any] = load_openapi_spec(spec)
         self.strict_paths = strict_paths
+        if spec_base_dir is not None:
+            self._spec_base_dir: Path | None = Path(spec_base_dir).resolve()
+        elif isinstance(spec, Path):
+            self._spec_base_dir = spec.resolve().parent
+        elif isinstance(spec, str) and not spec.lstrip().startswith("{"):
+            self._spec_base_dir = Path(spec).resolve().parent
+        else:
+            self._spec_base_dir = None
+        self._external_doc_cache: dict[Path, Any] = {}
         raw_paths = self.spec.get("paths")
         if raw_paths is None:
             raw_paths = {}
@@ -224,37 +269,228 @@ class OpenAPIValidator:
         # Prefer exact/more literal paths before parameterized ones.
         self._compiled_paths.sort(key=lambda item: (item[3], -item[2], -len(item[0])))
 
+    @staticmethod
+    def _unresolved_ref_violation(
+        *,
+        endpoint: str,
+        method: str,
+        json_path: str,
+        res: _RefResolution,
+    ) -> ContractViolation:
+        return ContractViolation(
+            kind="openapi_unresolved_ref",
+            endpoint=endpoint,
+            method=method,
+            path=json_path,
+            message=res.error or f"Unresolvable OpenAPI $ref at {json_path}: {res.failed_ref!r}.",
+            expected="resolvable $ref",
+            actual=res.failed_ref,
+        )
+
+    def _load_external_doc(
+        self,
+        file_part: str,
+        current_doc_dir: Path | None,
+    ) -> tuple[Any, Path | None, str | None]:
+        """Safely load a local relative external JSON/YAML `$ref` confined to `spec_base_dir`."""
+        lower_file = file_part.lower()
+        if "://" in file_part or lower_file.startswith(_EXTERNAL_SCHEME_PREFIXES):
+            return (
+                None,
+                None,
+                f"Remote or URI-scheme external OpenAPI $ref is not resolvable offline: {file_part!r}.",
+            )
+        if self._spec_base_dir is None or current_doc_dir is None:
+            return (
+                None,
+                None,
+                f"External OpenAPI $ref {file_part!r} cannot be resolved without spec_base_dir.",
+            )
+
+        decoded_file = unquote(file_part)
+        if Path(decoded_file).is_absolute() or (
+            len(decoded_file) >= 2 and decoded_file[1] == ":" and decoded_file[0].isalpha()
+        ):
+            return (
+                None,
+                None,
+                f"Absolute external OpenAPI $ref path is not permitted: {file_part!r}.",
+            )
+
+        try:
+            candidate = (current_doc_dir / decoded_file).resolve()
+            candidate.relative_to(self._spec_base_dir)
+        except (OSError, ValueError):
+            return (
+                None,
+                None,
+                f"External OpenAPI $ref {file_part!r} escapes spec_base_dir.",
+            )
+
+        if candidate in self._external_doc_cache:
+            return self._external_doc_cache[candidate], candidate.parent, None
+
+        if not candidate.exists() or not candidate.is_file():
+            return (
+                None,
+                None,
+                f"External OpenAPI $ref file not found: {file_part!r}.",
+            )
+
+        try:
+            raw_text = candidate.read_text(encoding="utf-8")
+        except OSError as exc:
+            return None, None, f"Failed to read external OpenAPI $ref {file_part!r}: {exc}"
+
+        suffix = candidate.suffix.lower()
+        if suffix in {".yaml", ".yml"}:
+            try:
+                import yaml
+            except ImportError:
+                return (
+                    None,
+                    None,
+                    f"PyYAML is required to resolve YAML external OpenAPI $ref {file_part!r}.",
+                )
+            try:
+                loaded = yaml.safe_load(raw_text)
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    None,
+                    None,
+                    f"Failed to parse YAML external OpenAPI $ref {file_part!r}: {exc}",
+                )
+        else:
+            try:
+                loaded = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                return (
+                    None,
+                    None,
+                    f"Failed to parse JSON external OpenAPI $ref {file_part!r}: {exc}",
+                )
+
+        if not isinstance(loaded, (dict, list)):
+            return (
+                None,
+                None,
+                f"External OpenAPI $ref document {file_part!r} must be a JSON/YAML object or array.",
+            )
+
+        self._external_doc_cache[candidate] = loaded
+        return loaded, candidate.parent, None
+
     def _resolve_ref(
         self,
         node: Any,
         seen_refs: frozenset[str] = frozenset(),
-    ) -> tuple[Any, frozenset[str], bool]:
-        """Resolve local JSON pointer `$ref` chains with cycle protection.
-
-        Returns `(resolved_node, updated_seen_refs, cycle_detected)`.
-        """
+        *,
+        doc: Any = None,
+        doc_dir: Path | None = None,
+    ) -> _RefResolution:
+        """Resolve internal and local relative external `$ref` chains with cycle protection."""
+        active_doc: Any = self.spec if doc is None else doc
+        active_dir: Path | None = self._spec_base_dir if doc is None and doc_dir is None else doc_dir
         current = node
         refs = seen_refs
+
         while isinstance(current, dict) and isinstance(current.get("$ref"), str):
             ref = current["$ref"]
-            if ref in refs:
-                return current, refs, True
-            if not ref.startswith("#/"):
-                return current, refs, False
-            target: Any = self.spec
-            for raw_part in ref[2:].split("/"):
-                part = _unescape_json_pointer(raw_part)
-                if isinstance(target, dict) and part in target:
-                    target = target[part]
-                elif isinstance(target, list) and part.isdigit():
-                    idx = int(part)
-                    if 0 <= idx < len(target):
-                        target = target[idx]
-                    else:
-                        raise ContractSchemaError(f"Unresolvable OpenAPI $ref: {ref}")
+            file_part, hash_sep, frag = ref.partition("#")
+
+            if file_part == "":
+                # Internal reference within the active document.
+                if not hash_sep or not frag.startswith("/"):
+                    return _RefResolution(
+                        node=current,
+                        seen_refs=refs,
+                        cycle_detected=False,
+                        doc=active_doc,
+                        doc_dir=active_dir,
+                        error=f"Invalid or unresolvable OpenAPI $ref pointer: {ref!r}.",
+                        failed_ref=ref,
+                    )
+                canonical = f"{id(active_doc)}#{frag}"
+                if canonical in refs:
+                    return _RefResolution(
+                        node=current,
+                        seen_refs=refs,
+                        cycle_detected=True,
+                        doc=active_doc,
+                        doc_dir=active_dir,
+                    )
+                target, err = _resolve_json_pointer(active_doc, frag, ref)
+                if err is not None:
+                    return _RefResolution(
+                        node=current,
+                        seen_refs=refs,
+                        cycle_detected=False,
+                        doc=active_doc,
+                        doc_dir=active_dir,
+                        error=err,
+                        failed_ref=ref,
+                    )
+                refs = refs | {canonical}
+                target_doc = active_doc
+                target_dir = active_dir
+            else:
+                ext_doc, ext_dir, load_err = self._load_external_doc(file_part, active_dir)
+                if load_err is not None:
+                    return _RefResolution(
+                        node=current,
+                        seen_refs=refs,
+                        cycle_detected=False,
+                        doc=active_doc,
+                        doc_dir=active_dir,
+                        error=load_err,
+                        failed_ref=ref,
+                    )
+                if frag == "":
+                    canonical = f"{id(ext_doc)}#"
+                    if canonical in refs:
+                        return _RefResolution(
+                            node=current,
+                            seen_refs=refs,
+                            cycle_detected=True,
+                            doc=ext_doc,
+                            doc_dir=ext_dir,
+                        )
+                    target = ext_doc
+                elif frag.startswith("/"):
+                    canonical = f"{id(ext_doc)}#{frag}"
+                    if canonical in refs:
+                        return _RefResolution(
+                            node=current,
+                            seen_refs=refs,
+                            cycle_detected=True,
+                            doc=ext_doc,
+                            doc_dir=ext_dir,
+                        )
+                    target, err = _resolve_json_pointer(ext_doc, frag, ref)
+                    if err is not None:
+                        return _RefResolution(
+                            node=current,
+                            seen_refs=refs,
+                            cycle_detected=False,
+                            doc=ext_doc,
+                            doc_dir=ext_dir,
+                            error=err,
+                            failed_ref=ref,
+                        )
                 else:
-                    raise ContractSchemaError(f"Unresolvable OpenAPI $ref: {ref}")
-            refs = refs | {ref}
+                    return _RefResolution(
+                        node=current,
+                        seen_refs=refs,
+                        cycle_detected=False,
+                        doc=active_doc,
+                        doc_dir=active_dir,
+                        error=f"Invalid JSON Pointer fragment in external OpenAPI $ref: {ref!r}.",
+                        failed_ref=ref,
+                    )
+                refs = refs | {canonical}
+                target_doc = ext_doc
+                target_dir = ext_dir
+
             if isinstance(target, dict):
                 # OpenAPI 3.1 allows sibling keywords alongside $ref.
                 siblings = {k: v for k, v in current.items() if k != "$ref"}
@@ -266,7 +502,16 @@ class OpenAPIValidator:
                     current = target
             else:
                 current = target
-        return current, refs, False
+            active_doc = target_doc
+            active_dir = target_dir
+
+        return _RefResolution(
+            node=current,
+            seen_refs=refs,
+            cycle_detected=False,
+            doc=active_doc,
+            doc_dir=active_dir,
+        )
 
     def _match_path(self, url_or_path: str) -> tuple[str, dict[str, str]] | None:
         raw_path = _normalize_url_path(url_or_path)
@@ -341,7 +586,17 @@ class OpenAPIValidator:
 
         template, path_params = matched
         raw_path_item = self.spec.get("paths", {}).get(template, {})
-        path_item, _, _ = self._resolve_ref(raw_path_item)
+        path_item_res = self._resolve_ref(raw_path_item)
+        if path_item_res.error is not None:
+            return [
+                self._unresolved_ref_violation(
+                    endpoint=template,
+                    method=norm_method,
+                    json_path="$",
+                    res=path_item_res,
+                )
+            ]
+        path_item = path_item_res.node
         if not isinstance(path_item, dict):
             return []
 
@@ -359,7 +614,21 @@ class OpenAPIValidator:
                 )
             ]
 
-        operation, _, _ = self._resolve_ref(path_item[op_key])
+        op_res = self._resolve_ref(
+            path_item[op_key],
+            doc=path_item_res.doc,
+            doc_dir=path_item_res.doc_dir,
+        )
+        if op_res.error is not None:
+            return [
+                self._unresolved_ref_violation(
+                    endpoint=template,
+                    method=norm_method,
+                    json_path="$",
+                    res=op_res,
+                )
+            ]
+        operation = op_res.node
         if not isinstance(operation, dict):
             return []
 
@@ -373,13 +642,31 @@ class OpenAPIValidator:
                 path_item=path_item,
                 operation=operation,
                 path_params=path_params,
+                path_doc=path_item_res.doc,
+                path_doc_dir=path_item_res.doc_dir,
+                op_doc=op_res.doc,
+                op_doc_dir=op_res.doc_dir,
             )
         )
 
         # Validate requestBody if defined.
         if "requestBody" in operation:
-            req_body_spec, _, _ = self._resolve_ref(operation["requestBody"])
-            if isinstance(req_body_spec, dict):
+            req_res = self._resolve_ref(
+                operation["requestBody"],
+                doc=op_res.doc,
+                doc_dir=op_res.doc_dir,
+            )
+            if req_res.error is not None:
+                violations.append(
+                    self._unresolved_ref_violation(
+                        endpoint=template,
+                        method=norm_method,
+                        json_path="requestBody",
+                        res=req_res,
+                    )
+                )
+            elif isinstance(req_res.node, dict):
+                req_body_spec = req_res.node
                 is_required = bool(req_body_spec.get("required", False))
                 req_schema = _pick_json_content_schema(req_body_spec.get("content"))
                 if request_body is None:
@@ -404,6 +691,9 @@ class OpenAPIValidator:
                             method=norm_method,
                             json_path="requestBody",
                             seen_refs=frozenset(),
+                            doc=req_res.doc,
+                            doc_dir=req_res.doc_dir,
+                            depth=0,
                         )
                     )
 
@@ -429,9 +719,22 @@ class OpenAPIValidator:
                     )
                 else:
                     _, resp_spec_raw = selected
-                    resp_spec, _, _ = self._resolve_ref(resp_spec_raw)
-                    if isinstance(resp_spec, dict):
-                        resp_schema = _pick_json_content_schema(resp_spec.get("content"))
+                    resp_res = self._resolve_ref(
+                        resp_spec_raw,
+                        doc=op_res.doc,
+                        doc_dir=op_res.doc_dir,
+                    )
+                    if resp_res.error is not None:
+                        violations.append(
+                            self._unresolved_ref_violation(
+                                endpoint=template,
+                                method=norm_method,
+                                json_path="responseBody",
+                                res=resp_res,
+                            )
+                        )
+                    elif isinstance(resp_res.node, dict):
+                        resp_schema = _pick_json_content_schema(resp_res.node.get("content"))
                         if resp_schema is not None:
                             violations.extend(
                                 self._validate_schema(
@@ -441,6 +744,9 @@ class OpenAPIValidator:
                                     method=norm_method,
                                     json_path="responseBody",
                                     seen_refs=frozenset(),
+                                    doc=resp_res.doc,
+                                    doc_dir=resp_res.doc_dir,
+                                    depth=0,
                                 )
                             )
 
@@ -454,30 +760,59 @@ class OpenAPIValidator:
         path_item: dict[str, Any],
         operation: dict[str, Any],
         path_params: dict[str, str],
+        path_doc: Any = None,
+        path_doc_dir: Path | None = None,
+        op_doc: Any = None,
+        op_doc_dir: Path | None = None,
     ) -> list[ContractViolation]:
-        combined_params: dict[str, dict[str, Any]] = {}
-        for source_list in (path_item.get("parameters"), operation.get("parameters")):
+        violations: list[ContractViolation] = []
+        combined_params: dict[str, tuple[dict[str, Any], Any, Path | None]] = {}
+        for source_list, src_doc, src_dir in (
+            (path_item.get("parameters"), path_doc, path_doc_dir),
+            (operation.get("parameters"), op_doc, op_doc_dir),
+        ):
             if not isinstance(source_list, list):
                 continue
             for raw_param in source_list:
-                param, _, _ = self._resolve_ref(raw_param)
+                param_res = self._resolve_ref(raw_param, doc=src_doc, doc_dir=src_dir)
+                if param_res.error is not None:
+                    violations.append(
+                        self._unresolved_ref_violation(
+                            endpoint=template,
+                            method=method,
+                            json_path="parameters",
+                            res=param_res,
+                        )
+                    )
+                    continue
+                param = param_res.node
                 if (
                     isinstance(param, dict)
                     and param.get("in") == "path"
                     and isinstance(param.get("name"), str)
                 ):
-                    combined_params[param["name"]] = param
+                    combined_params[param["name"]] = (param, param_res.doc, param_res.doc_dir)
 
-        violations: list[ContractViolation] = []
-        for name, param_spec in combined_params.items():
+        for name, (param_spec, param_doc, param_dir) in combined_params.items():
             if name not in path_params:
                 continue
             raw_val = path_params[name]
             schema = param_spec.get("schema")
             if not isinstance(schema, dict):
                 continue
-            resolved_schema, seen, cyclic = self._resolve_ref(schema)
-            if cyclic or not isinstance(resolved_schema, dict):
+            schema_res = self._resolve_ref(schema, doc=param_doc, doc_dir=param_dir)
+            if schema_res.error is not None:
+                violations.append(
+                    self._unresolved_ref_violation(
+                        endpoint=template,
+                        method=method,
+                        json_path=f"path.{name}",
+                        res=schema_res,
+                    )
+                )
+                continue
+            resolved_schema = schema_res.node
+            if schema_res.cycle_detected or not isinstance(resolved_schema, dict):
                 continue
             coerced: Any = raw_val
             expected_type = resolved_schema.get("type")
@@ -503,7 +838,10 @@ class OpenAPIValidator:
                     endpoint=template,
                     method=method,
                     json_path=f"path.{name}",
-                    seen_refs=seen,
+                    seen_refs=schema_res.seen_refs,
+                    doc=schema_res.doc,
+                    doc_dir=schema_res.doc_dir,
+                    depth=0,
                 )
             )
         return violations
@@ -517,7 +855,26 @@ class OpenAPIValidator:
         method: str,
         json_path: str,
         seen_refs: frozenset[str],
+        doc: Any = None,
+        doc_dir: Path | None = None,
+        depth: int = 0,
     ) -> list[ContractViolation]:
+        if depth > _MAX_VALIDATION_DEPTH:
+            return [
+                ContractViolation(
+                    kind="openapi_max_depth_exceeded",
+                    endpoint=endpoint,
+                    method=method,
+                    path=json_path,
+                    message=(
+                        f"Maximum OpenAPI validation recursion depth ({_MAX_VALIDATION_DEPTH}) "
+                        f"exceeded at {json_path}."
+                    ),
+                    expected=f"depth <= {_MAX_VALIDATION_DEPTH}",
+                    actual=depth,
+                )
+            ]
+
         if isinstance(schema, bool):
             if schema:
                 return []
@@ -536,13 +893,26 @@ class OpenAPIValidator:
         if not isinstance(schema, dict):
             return []
 
-        resolved, next_seen, cycle_detected = self._resolve_ref(schema, seen_refs)
-        if cycle_detected or not isinstance(resolved, dict):
+        res = self._resolve_ref(schema, seen_refs, doc=doc, doc_dir=doc_dir)
+        if res.error is not None:
+            return [
+                self._unresolved_ref_violation(
+                    endpoint=endpoint,
+                    method=method,
+                    json_path=json_path,
+                    res=res,
+                )
+            ]
+        resolved = res.node
+        next_seen = res.seen_refs
+        next_doc = res.doc
+        next_doc_dir = res.doc_dir
+        if res.cycle_detected or not isinstance(resolved, dict):
             return []
 
         violations: list[ContractViolation] = []
 
-        # Composition keywords: allOf / anyOf / oneOf / not
+        # Composition keywords: allOf / anyOf / oneOf / not (same value node -> preserve seen_refs)
         if isinstance(resolved.get("allOf"), list):
             for subschema in resolved["allOf"]:
                 violations.extend(
@@ -553,11 +923,15 @@ class OpenAPIValidator:
                         method=method,
                         json_path=json_path,
                         seen_refs=next_seen,
+                        doc=next_doc,
+                        doc_dir=next_doc_dir,
+                        depth=depth + 1,
                     )
                 )
 
         if isinstance(resolved.get("anyOf"), list):
             any_matched = False
+            unresolved_in_any: list[ContractViolation] = []
             for subschema in resolved["anyOf"]:
                 sub_errors = self._validate_schema(
                     value=value,
@@ -566,11 +940,18 @@ class OpenAPIValidator:
                     method=method,
                     json_path=json_path,
                     seen_refs=next_seen,
+                    doc=next_doc,
+                    doc_dir=next_doc_dir,
+                    depth=depth + 1,
+                )
+                unresolved_in_any.extend(
+                    err for err in sub_errors if err.kind == "openapi_unresolved_ref"
                 )
                 if not sub_errors:
                     any_matched = True
                     break
             if not any_matched:
+                violations.extend(unresolved_in_any)
                 violations.append(
                     ContractViolation(
                         kind="openapi_schema_violation",
@@ -585,6 +966,7 @@ class OpenAPIValidator:
 
         if isinstance(resolved.get("oneOf"), list):
             match_count = 0
+            unresolved_in_one: list[ContractViolation] = []
             for subschema in resolved["oneOf"]:
                 sub_errors = self._validate_schema(
                     value=value,
@@ -593,9 +975,17 @@ class OpenAPIValidator:
                     method=method,
                     json_path=json_path,
                     seen_refs=next_seen,
+                    doc=next_doc,
+                    doc_dir=next_doc_dir,
+                    depth=depth + 1,
+                )
+                unresolved_in_one.extend(
+                    err for err in sub_errors if err.kind == "openapi_unresolved_ref"
                 )
                 if not sub_errors:
                     match_count += 1
+            if unresolved_in_one:
+                violations.extend(unresolved_in_one)
             if match_count != 1:
                 violations.append(
                     ContractViolation(
@@ -620,8 +1010,14 @@ class OpenAPIValidator:
                 method=method,
                 json_path=json_path,
                 seen_refs=next_seen,
+                doc=next_doc,
+                doc_dir=next_doc_dir,
+                depth=depth + 1,
             )
-            if not not_errors:
+            unresolved_in_not = [err for err in not_errors if err.kind == "openapi_unresolved_ref"]
+            if unresolved_in_not:
+                violations.extend(unresolved_in_not)
+            elif not not_errors:
                 violations.append(
                     ContractViolation(
                         kind="openapi_schema_violation",
@@ -889,6 +1285,7 @@ class OpenAPIValidator:
             items_schema = resolved.get("items")
             if items_schema is not None:
                 for idx, item in enumerate(value):
+                    # Value descent into array element: reset seen_refs for the child value node.
                     violations.extend(
                         self._validate_schema(
                             value=item,
@@ -896,7 +1293,10 @@ class OpenAPIValidator:
                             endpoint=endpoint,
                             method=method,
                             json_path=f"{json_path}[{idx}]",
-                            seen_refs=next_seen,
+                            seen_refs=frozenset(),
+                            doc=next_doc,
+                            doc_dir=next_doc_dir,
+                            depth=depth + 1,
                         )
                     )
 
@@ -922,6 +1322,7 @@ class OpenAPIValidator:
             prop_dict = properties if isinstance(properties, dict) else {}
             for prop_name, prop_schema in prop_dict.items():
                 if prop_name in value:
+                    # Value descent into property value: reset seen_refs for the child value node.
                     violations.extend(
                         self._validate_schema(
                             value=value[prop_name],
@@ -929,7 +1330,10 @@ class OpenAPIValidator:
                             endpoint=endpoint,
                             method=method,
                             json_path=f"{json_path}.{prop_name}",
-                            seen_refs=next_seen,
+                            seen_refs=frozenset(),
+                            doc=next_doc,
+                            doc_dir=next_doc_dir,
+                            depth=depth + 1,
                         )
                     )
 
@@ -953,6 +1357,7 @@ class OpenAPIValidator:
                         )
                 elif isinstance(additional, dict):
                     for extra_key in extra_keys:
+                        # Value descent into additional property value: reset seen_refs.
                         violations.extend(
                             self._validate_schema(
                                 value=value[extra_key],
@@ -960,7 +1365,10 @@ class OpenAPIValidator:
                                 endpoint=endpoint,
                                 method=method,
                                 json_path=f"{json_path}.{extra_key}",
-                                seen_refs=next_seen,
+                                seen_refs=frozenset(),
+                                doc=next_doc,
+                                doc_dir=next_doc_dir,
+                                depth=depth + 1,
                             )
                         )
 

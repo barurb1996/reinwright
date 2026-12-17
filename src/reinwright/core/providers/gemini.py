@@ -40,6 +40,8 @@ class GeminiProvider(BaseHTTPProvider):
         config: ProviderConfig,
         *,
         transport: httpx.BaseTransport | None = None,
+        max_retries: int | None = None,
+        sleep_fn: Any = None,
     ) -> None:
         api_key = config.api_key or os.environ.get("GEMINI_API_KEY")
         if not api_key:
@@ -55,6 +57,8 @@ class GeminiProvider(BaseHTTPProvider):
             model=model,
             base_url=base_url,
             transport=transport,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
         )
 
     def _generate_json(

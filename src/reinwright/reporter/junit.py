@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from reinwright.protocols import EvidenceSink
+from reinwright.reporter.sections import _redact_inline_secrets
 from reinwright.types import TestEvidence, TestStatus
 
 _INVALID_XML_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -46,12 +47,14 @@ def render_junit_xml(
     testcases: list[ET.Element] = []
     for ev in items:
         tc_time_s = max(0.0, ev.duration_ms) / 1000.0
-        classname = _clean_xml_text(str(ev.metadata.get("classname") or suite_name))
+        classname = _clean_xml_text(
+            _redact_inline_secrets(str(ev.metadata.get("classname") or suite_name))
+        )
         tc = ET.Element(
             "testcase",
             attrib={
                 "classname": classname,
-                "name": _clean_xml_text(ev.test_name),
+                "name": _clean_xml_text(_redact_inline_secrets(ev.test_name)),
                 "time": f"{tc_time_s:.3f}",
             },
         )
@@ -59,13 +62,19 @@ def render_junit_xml(
         zt_failed = _is_zero_trust_failure(ev)
         failure_details: list[str] = []
         if ev.verification is not None:
-            failure_details.extend(ev.verification.all_failures)
-        if ev.error_message and ev.error_message not in failure_details:
-            failure_details.append(ev.error_message)
+            failure_details.extend(
+                _redact_inline_secrets(detail) for detail in ev.verification.all_failures
+            )
+        if ev.error_message:
+            red_err_msg = _redact_inline_secrets(ev.error_message)
+            if red_err_msg not in failure_details:
+                failure_details.append(red_err_msg)
+        else:
+            red_err_msg = ""
 
         if ev.status == TestStatus.ERROR:
             errors_count += 1
-            msg = ev.error_message or (failure_details[0] if failure_details else "Test error")
+            msg = red_err_msg or (failure_details[0] if failure_details else "Test error")
             err_el = ET.SubElement(
                 tc,
                 "error",
@@ -80,7 +89,7 @@ def render_junit_xml(
             msg = (
                 failure_details[0]
                 if failure_details
-                else (ev.error_message or "Zero-Trust verification failed")
+                else (red_err_msg or "Zero-Trust verification failed")
             )
             fail_type = "ZeroTrustViolationError" if zt_failed else "AssertionError"
             fail_el = ET.SubElement(
@@ -96,7 +105,7 @@ def render_junit_xml(
             skipped_count += 1
             skip_reason = ev.metadata.get("skip_reason")
             skip_attrib = (
-                {"message": _clean_xml_text(str(skip_reason))}
+                {"message": _clean_xml_text(_redact_inline_secrets(str(skip_reason)))}
                 if skip_reason
                 else {}
             )
@@ -104,7 +113,9 @@ def render_junit_xml(
 
         sys_out = ET.SubElement(tc, "system-out")
         sys_out.text = _clean_xml_text(
-            f"status={ev.status.value} steps={len(ev.steps)} network={len(ev.network)}"
+            _redact_inline_secrets(
+                f"status={ev.status.value} steps={len(ev.steps)} network={len(ev.network)}"
+            )
         )
         testcases.append(tc)
 

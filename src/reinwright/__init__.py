@@ -206,7 +206,7 @@ if TYPE_CHECKING:
         render_trends_html,
     )
 
-__version__ = "1.6.0"
+__version__ = "1.6.1"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AIDriver": ("reinwright.core.agent", "AIDriver"),

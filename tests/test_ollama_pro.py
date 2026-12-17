@@ -183,20 +183,26 @@ class TestOllamaStructuredOutputsAndOptions:
         self, sample_snapshot: PageSnapshot
     ) -> None:
         calls_500 = 0
+        formats_500: list[Any] = []
 
         def handler_500(request: httpx.Request) -> httpx.Response:
             nonlocal calls_500
             calls_500 += 1
+            body = json.loads(request.content.decode("utf-8"))
+            formats_500.append(body.get("format"))
             return httpx.Response(500, json={"error": "internal error"})
 
         provider_500 = OllamaProvider(
             ProviderConfig(provider=ProviderName.OLLAMA),
             transport=httpx.MockTransport(handler_500),
+            max_retries=0,
         )
         with pytest.raises(ProviderError) as exc_500:
             provider_500.decide_action(goal="Login", snapshot=sample_snapshot, history=[])
         assert exc_500.value.status_code == 500
+        assert exc_500.value.retryable is True
         assert calls_500 == 1
+        assert all(isinstance(fmt, dict) for fmt in formats_500)
 
         calls_400_twice = 0
 

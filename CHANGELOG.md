@@ -5,6 +5,38 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2026-12-17
+
+### Security
+- **MCP Server SSRF & Workspace Root Confinement (`reinwright.harness.mcp_server`)**:
+  - Hardened `_validate_http_url()` against cloud metadata SSRF targets (`169.254.0.0/16`, `169.254.169.254`, `169.254.170.2`, `100.100.100.200`, `fd00:ec2::254`, `fe80::/10`, IPv4-mapped IPv6, integer/octal/hex IP encodings, `metadata.google.internal`, `metadata.goog`, and `metadata` host variants) while preserving `localhost` / `127.0.0.1` / `::1` for local dev targets.
+  - Added configurable `REINWRIGHT_MCP_ROOT` workspace root confinement (defaulting to `Path.cwd().resolve()`) across `_validate_target` (preserving pytest `::nodeid` syntax), `_validate_report_dir`, `_validate_evidence_path`, and path-valued pytest flags — blocking `..` traversal, out-of-root absolute paths, and escaping symlinks.
+- **End-to-End Secret Redaction Across API Client & All Reporters (`reinwright.api.client`, `reinwright.reporter`)**:
+  - Added `redact_url()`, `redact_body()`, and `redact_text()` plus expanded header keywords and multi-`Set-Cookie` preservation in `ReinwrightAPIClient` without mutating live `APIResponse` payloads.
+  - Closed all disk/report secret-redaction gaps across `reporter/summary.py` (`evidence.json` & terminal summary), `reporter/sections.py` (HTML5 sections & SVG charts), `reporter/sarif.py` (SARIF 2.1.0), and `reporter/junit.py` (JUnit XML) covering URL userinfo, sensitive query/fragment params, recursive JSON/form keys, Bearer/Basic tokens, JWTs, PEM keys, and provider API key prefixes without mutating caller `TestEvidence` instances.
+- **Secret Leak Scanner Upgrades (`reinwright.audits.security`)**:
+  - Wired JWT (`secret-jwt`), Bearer/Basic (`secret-bearer-token` / `secret-basic-auth`), URL userinfo (`secret-url-userinfo`), and query-param (`secret-query-param`) detectors into `scan_secrets()`, tightened OpenAI key matching to eliminate hyphenated-slug false positives, and added outbound auth-endpoint request-body filtering plus `sessionStorage`/URL/DOM scanning.
+
+### Fixed
+- **Active Zero-Trust AI Oracle Guard Hardening (`reinwright.oracle_guard`, `reinwright.core.agent`)**:
+  - Restricted `_sanitize_prompt()` quote stripping to short UI labels preceded by explicit UI verbs/nouns, expanded recursive schema inspection (`TypedDict`, `@dataclass`, `NamedTuple`, `Literal`, `Enum`, `Union`/`Optional`, `Annotated`, JSON Schema dicts) and EN/PL verdict patterns, made `validate_no_ai_oracle()` single-pass, and added recursive `AIDriver.achieve(..., data=...)` validation before any LLM call.
+- **v1.5 Probe Failures & Evidence Persistence (`reinwright.types`, `reinwright.harness.assertions`)**:
+  - Wired failed `auth_matrix_reports`, `fuzz_reports`, and `idempotency_reports` into `VerificationReport.all_failures` and persisted all three report collections into `TestEvidence` inside `AssertionHarness.build_evidence()`.
+- **LLM Provider Modernization & Transient Retries (`reinwright.core.providers`)**:
+  - Updated `DEFAULT_ANTHROPIC_MODEL` to `"claude-sonnet-4-6"`, added `o1*`/`o3*`/`o4*`/`gpt-5*` handling in `OpenAIProvider` (`max_completion_tokens`, omitting `temperature`), expanded `MODEL_PRICING_PER_1M`, and implemented bounded exponential backoff retries with `Retry-After` support in `BaseHTTPProvider._post_json()` for HTTP 429/5xx and transient network errors.
+- **API Concurrency & Role Isolation (`reinwright.api.client`, `reinwright.api.security_probes`)**:
+  - Added `threading.RLock` protection and per-thread isolated client clones (`_clone_isolated_client()`), isolated per-role cookies and guaranteed `client_factory` cleanup in `run_auth_matrix()`, and isolated concurrent workers in `run_idempotency_probe()`.
+- **Schema Drift, OpenAPI `$ref` & RFC 8895 SSE Parity (`reinwright.contracts`, `reinwright.core.driver`)**:
+  - Fixed response vs. request breaking-change polarity (`direction="response"|"request"`), deterministic endpoint path parameterization (`normalize_endpoint_path()`), and empty array `[]` diffing in `contracts/drift.py` & `contracts/snapshot.py`.
+  - Fixed recursive OpenAPI `$ref` validation, confined local JSON/YAML external `$ref` resolution with explicit `openapi_unresolved_ref` violations, and RFC 6901 percent-decoding in `contracts/openapi.py`.
+  - Added RFC 8895 `text/event-stream` SSE capture in `PlaywrightDriver` and `parse_sse_stream()` + `RealtimeContractMatcher.evaluate_sse()` in `contracts/realtime.py`.
+- **MCP Trace Flag Parity & v1.5/v1.6 Flag Allowlist (`reinwright.harness.mcp_server`)**:
+  - Aligned `_ALLOWED_TRACE_MODES` with `plugin.py` (`{"off", "on-failure", "all"}`) and added missing v1.5/v1.6 flags (`--reinwright-oracle-guard`, `--reinwright-platform`, `--reinwright-device`, `--reinwright-api-base-url`, `--reinwright-cache-dir`, `--reinwright-junit`, `--reinwright-sarif`, `--reinwright-provider`, `--reinwright-model`, `-n`) to `_VALUE_PYTEST_FLAGS`.
+- **SARIF Dynamic Tool Version (`reinwright.reporter.sarif`)**:
+  - Replaced hardcoded `"1.0.1"` `semanticVersion` default with dynamic package version resolution (`1.6.1`) while preserving strict acyclic pillar boundaries.
+- **WCAG 2.1 A/AA Auditor Expansion (`reinwright.audits.a11y`)**:
+  - Upgraded `A11Y_AUDIT_JS` for recursive open Shadow DOM and accessible same-origin `<iframe>` traversal, added 5 new WCAG rules (`document-title`, `frame-title`, `meta-viewport`, `aria-hidden-focus`, `aria-valid-attr-value`; 13 rules total), and added multi-frame merging (`merge_frame_a11y_results()`).
+
 ## [1.6.0] - 2026-12-17
 
 ### Added

@@ -27,7 +27,7 @@ from reinwright.core.providers.base import (
 from reinwright.exceptions import ProviderError
 from reinwright.types import ActionType, AgentAction, PageSnapshot, ProviderConfig, StepRecord
 
-DEFAULT_ANTHROPIC_MODEL = "claude-3-5-sonnet-latest"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6"
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 ANTHROPIC_API_VERSION = "2023-06-01"
 
@@ -106,6 +106,8 @@ class AnthropicProvider(BaseHTTPProvider):
         config: ProviderConfig,
         *,
         transport: httpx.BaseTransport | None = None,
+        max_retries: int | None = None,
+        sleep_fn: Any = None,
     ) -> None:
         api_key = config.api_key or os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
@@ -121,6 +123,8 @@ class AnthropicProvider(BaseHTTPProvider):
             model=model,
             base_url=base_url,
             transport=transport,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
         )
 
     def _messages_request(

@@ -30,6 +30,14 @@ DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 
+def _is_reasoning_or_gpt5_model(model: str) -> bool:
+    """Return True for OpenAI reasoning (`o1*`, `o3*`, `o4*`) and `gpt-5*` models."""
+    normalized = model.strip().lower()
+    if "/" in normalized:
+        normalized = normalized.rsplit("/", 1)[-1]
+    return normalized.startswith(("o1", "o3", "o4", "gpt-5"))
+
+
 class OpenAIProvider(BaseHTTPProvider):
     """Native OpenAI REST adapter implementing `LLMProvider`."""
 
@@ -40,6 +48,8 @@ class OpenAIProvider(BaseHTTPProvider):
         config: ProviderConfig,
         *,
         transport: httpx.BaseTransport | None = None,
+        max_retries: int | None = None,
+        sleep_fn: Any = None,
     ) -> None:
         api_key = config.api_key or os.environ.get("OPENAI_API_KEY")
         if not api_key:
@@ -55,6 +65,8 @@ class OpenAIProvider(BaseHTTPProvider):
             model=model,
             base_url=base_url,
             transport=transport,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
         )
 
     def _chat_json(
@@ -76,14 +88,17 @@ class OpenAIProvider(BaseHTTPProvider):
 
         payload: dict[str, Any] = {
             "model": self._model,
-            "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
         }
+        if _is_reasoning_or_gpt5_model(self._model):
+            payload["max_completion_tokens"] = self.config.max_tokens
+        else:
+            payload["temperature"] = self.config.temperature
+            payload["max_tokens"] = self.config.max_tokens
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",

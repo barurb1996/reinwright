@@ -62,6 +62,8 @@ class OllamaProvider(BaseHTTPProvider):
         config: ProviderConfig,
         *,
         transport: httpx.BaseTransport | None = None,
+        max_retries: int | None = None,
+        sleep_fn: Any = None,
     ) -> None:
         model = config.model or DEFAULT_OLLAMA_MODEL
         raw_base = (
@@ -76,6 +78,8 @@ class OllamaProvider(BaseHTTPProvider):
             model=model,
             base_url=base_url,
             transport=transport,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
         )
 
     def _chat_json(

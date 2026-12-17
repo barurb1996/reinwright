@@ -1017,6 +1017,45 @@ class VerificationReport(BaseModel):
             if not r.passed:
                 for f in r.findings:
                     failures.append(f"[security:{f.rule_id}] {f.message}")
+        for r in self.auth_matrix_reports:
+            if not r.passed:
+                failed_findings = r.violations or [res for res in r.results if not res.passed]
+                if failed_findings:
+                    for finding in failed_findings:
+                        target = f"{finding.role}:{finding.method} {finding.path}"
+                        msg = (
+                            finding.message
+                            or f"expected {finding.expected_statuses}, got {finding.actual_status}"
+                        )
+                        failures.append(f"[auth_matrix:{target}] {msg}")
+                else:
+                    failures.append(
+                        f"[auth_matrix] {r.failed_checks}/{r.total_checks} "
+                        "authorization check(s) failed"
+                    )
+        for r in self.fuzz_reports:
+            if not r.passed:
+                if r.findings:
+                    for finding in r.findings:
+                        target = f"{finding.kind}:{finding.method} {finding.path}"
+                        msg = (
+                            finding.message
+                            or f"status={finding.status}, mutation={finding.mutation}"
+                        )
+                        failures.append(f"[fuzz:{target}] {msg}")
+                else:
+                    failures.append(
+                        f"[fuzz:seed={r.seed}] 5xx={r.server_errors}, "
+                        f"stack_traces={r.stack_trace_leaks}, secret_leaks={r.secret_leaks}"
+                    )
+        for r in self.idempotency_reports:
+            if not r.passed:
+                msg = r.message or (
+                    f"duplicate_ids={r.duplicate_ids_detected}, "
+                    f"state_check_passed={r.state_check_passed}, "
+                    f"statuses={r.statuses}"
+                )
+                failures.append(f"[idempotency:{r.method} {r.path}] {msg}")
         return failures
 
 

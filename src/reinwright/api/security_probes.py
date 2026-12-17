@@ -7,13 +7,14 @@ with Reinwright's SARIF 2.1.0 security reporting pipeline.
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from typing import Any
 
 import httpx
@@ -24,6 +25,7 @@ from reinwright.api.client import (
     SECRET_HEADER_NAMES,
     ReinwrightAPIClient,
     redact_headers,
+    redact_text,
 )
 from reinwright.types import (
     AuthMatrixCase,
@@ -71,9 +73,15 @@ def _merge_headers(
 
 def _is_sensitive_header_name(name: str, extra_secret_names: frozenset[str]) -> bool:
     lower = name.lower()
-    if lower in SECRET_HEADER_NAMES or lower in extra_secret_names:
+    normalized = lower.replace("_", "-")
+    if (
+        lower in SECRET_HEADER_NAMES
+        or normalized in SECRET_HEADER_NAMES
+        or lower in extra_secret_names
+        or normalized in extra_secret_names
+    ):
         return True
-    return any(keyword in lower for keyword in _SENSITIVE_HEADER_KEYWORDS)
+    return any(keyword in lower or keyword in normalized for keyword in _SENSITIVE_HEADER_KEYWORDS)
 
 
 def _scrub_secret_values(text: str, secret_values: Sequence[str]) -> str:
@@ -91,31 +99,48 @@ def _scoped_client_headers(
     *,
     strip_default_auth: bool,
     extra_secret_names: frozenset[str],
+    isolate_cookies: bool = True,
 ) -> Iterator[None]:
-    """Temporarily scope client default auth headers and redaction keys for a probe."""
-    original_secret_names = client._secret_header_names
-    combined_secrets = original_secret_names | extra_secret_names
-    client._secret_header_names = combined_secrets
+    """Temporarily scope client auth headers, cookies, and redaction keys for a probe."""
+    lock = getattr(client, "_lock", None)
+    lock_ctx = lock if lock is not None else nullcontext()
 
-    original_headers: httpx.Headers | None = None
-    if strip_default_auth:
-        raw_client_headers = client._client.headers
-        keys_to_remove = [
-            key
-            for key in list(raw_client_headers.keys())
-            if _is_sensitive_header_name(key, combined_secrets)
-        ]
-        if keys_to_remove:
-            original_headers = raw_client_headers.copy()
-            for key in keys_to_remove:
-                del raw_client_headers[key]
+    with lock_ctx:
+        original_secret_names = client._secret_header_names
+        combined_secrets = original_secret_names | extra_secret_names
+        client._secret_header_names = combined_secrets
 
-    try:
-        yield
-    finally:
-        client._secret_header_names = original_secret_names
-        if original_headers is not None:
-            client._client.headers = original_headers
+        original_headers: httpx.Headers | None = None
+        if strip_default_auth:
+            raw_client_headers = client._client.headers
+            keys_to_remove = [
+                key
+                for key in list(raw_client_headers.keys())
+                if _is_sensitive_header_name(key, combined_secrets)
+            ]
+            if keys_to_remove:
+                original_headers = raw_client_headers.copy()
+                for key in keys_to_remove:
+                    del raw_client_headers[key]
+
+        original_cookies: list[Any] | None = None
+        if isolate_cookies:
+            cookies = getattr(client._client, "cookies", None)
+            if cookies is not None and hasattr(cookies, "jar"):
+                original_cookies = [copy.deepcopy(cookie) for cookie in cookies.jar]
+                cookies.clear()
+
+        try:
+            yield
+        finally:
+            client._secret_header_names = original_secret_names
+            if original_headers is not None:
+                client._client.headers = original_headers
+            if original_cookies is not None:
+                cookies = client._client.cookies
+                cookies.clear()
+                for cookie in original_cookies:
+                    cookies.jar.set_cookie(cookie)
 
 
 def _invoke_client_factory(
@@ -177,114 +202,135 @@ def run_auth_matrix(
 
     is_factory = callable(client_factory_or_client)
     role_clients: dict[str, tuple[ReinwrightAPIClient, bool]] = {}
+    created_clients: list[ReinwrightAPIClient] = []
+    client_id_roles: dict[int, set[str]] = {}
 
     results: list[AuthMatrixFinding] = []
     violations: list[AuthMatrixFinding] = []
     security_findings: list[SecurityFinding] = []
 
-    for case in cases:
-        method = case.method.upper()
-        case_name = case.name or f"{method} {case.path}"
+    try:
+        for case in cases:
+            method = case.method.upper()
+            case_name = case.name or f"{method} {case.path}"
 
-        for role, role_headers in roles.items():
-            if role not in case.expected_statuses:
-                continue
+            for role, role_headers in roles.items():
+                if role not in case.expected_statuses:
+                    continue
 
-            expected_set = case.expected_statuses[role]
-            expected_sorted = sorted(expected_set)
-            merged_headers = _merge_headers(case.headers, role_headers)
+                expected_set = case.expected_statuses[role]
+                expected_sorted = sorted(expected_set)
+                merged_headers = _merge_headers(case.headers, role_headers)
 
-            if is_factory:
-                if role not in role_clients:
-                    role_clients[role] = _invoke_client_factory(
-                        client_factory_or_client,
-                        role,
-                        role_headers,
-                    )
-                client, role_aware = role_clients[role]
-            else:
-                client = client_factory_or_client
-                role_aware = False
-
-            actual_status: int | None = None
-            passed = False
-            redacted_req_headers: dict[str, str] = redact_headers(
-                merged_headers,
-                extra_secret_names=all_role_header_keys,
-            )
-
-            with _scoped_client_headers(
-                client,
-                strip_default_auth=not role_aware,
-                extra_secret_names=all_role_header_keys,
-            ):
-                try:
-                    response = client.request(
-                        method,
-                        case.path,
-                        params=case.params or None,
-                        headers=merged_headers or None,
-                        json=case.json_body,
-                    )
-                except httpx.HTTPError as exc:
-                    safe_err = _scrub_secret_values(str(exc), all_secret_values)
-                    message = (
-                        f"Authorization probe transport error for role '{role}' on "
-                        f"{method} {case.path}: {type(exc).__name__}: {safe_err}"
-                    )
+                if is_factory:
+                    if role not in role_clients:
+                        created_client, role_aware = _invoke_client_factory(
+                            client_factory_or_client,
+                            role,
+                            role_headers,
+                        )
+                        created_clients.append(created_client)
+                        role_clients[role] = (created_client, role_aware)
+                        client_id_roles.setdefault(id(created_client), set()).add(role)
+                    client, role_aware = role_clients[role]
+                    shared_factory_client = len(client_id_roles.get(id(client), set())) > 1
+                    isolate_cookies = (not role_aware) or shared_factory_client
                 else:
-                    actual_status = response.status_code
-                    passed = actual_status in expected_set
-                    recorded_headers = (
-                        response.record.request_headers
-                        if response.record.request_headers
-                        else merged_headers
-                    )
-                    redacted_req_headers = redact_headers(
-                        recorded_headers,
-                        extra_secret_names=all_role_header_keys,
-                    )
-                    if passed:
+                    client = client_factory_or_client
+                    role_aware = False
+                    isolate_cookies = True
+
+                actual_status: int | None = None
+                passed = False
+                redacted_req_headers: dict[str, str] = redact_headers(
+                    merged_headers,
+                    extra_secret_names=all_role_header_keys,
+                )
+
+                with _scoped_client_headers(
+                    client,
+                    strip_default_auth=not role_aware,
+                    extra_secret_names=all_role_header_keys,
+                    isolate_cookies=isolate_cookies,
+                ):
+                    try:
+                        response = client.request(
+                            method,
+                            case.path,
+                            params=case.params or None,
+                            headers=merged_headers or None,
+                            json=case.json_body,
+                        )
+                    except httpx.HTTPError as exc:
+                        safe_err = redact_text(_scrub_secret_values(str(exc), all_secret_values))
                         message = (
-                            f"Role '{role}' received allowed status {actual_status} for "
-                            f"{method} {case.path} (expected one of {expected_sorted})."
+                            f"Authorization probe transport error for role '{role}' on "
+                            f"{method} {case.path}: {type(exc).__name__}: {safe_err}"
                         )
                     else:
-                        message = (
-                            f"Authorization violation for role '{role}' on {method} "
-                            f"{case.path}: expected status in {expected_sorted}, "
-                            f"got {actual_status}."
+                        actual_status = response.status_code
+                        passed = actual_status in expected_set
+                        recorded_headers = (
+                            response.record.request_headers
+                            if response.record.request_headers
+                            else merged_headers
                         )
+                        redacted_req_headers = redact_headers(
+                            recorded_headers,
+                            extra_secret_names=all_role_header_keys,
+                        )
+                        if passed:
+                            message = (
+                                f"Role '{role}' received allowed status {actual_status} for "
+                                f"{method} {case.path} (expected one of {expected_sorted})."
+                            )
+                        else:
+                            message = (
+                                f"Authorization violation for role '{role}' on {method} "
+                                f"{case.path}: expected status in {expected_sorted}, "
+                                f"got {actual_status}."
+                            )
 
-            finding = AuthMatrixFinding(
-                case_name=case_name,
-                method=method,
-                path=case.path,
-                role=role,
-                expected_statuses=expected_sorted,
-                actual_status=actual_status,
-                passed=passed,
-                message=message,
-                redacted_request_headers=redacted_req_headers,
-            )
-            results.append(finding)
-
-            if not passed:
-                violations.append(finding)
-                redacted_evidence = (
-                    f"role={role}; expected={expected_sorted}; actual={actual_status}; "
-                    f"headers={json.dumps(redacted_req_headers, sort_keys=True)}"
+                finding = AuthMatrixFinding(
+                    case_name=case_name,
+                    method=method,
+                    path=case.path,
+                    role=role,
+                    expected_statuses=expected_sorted,
+                    actual_status=actual_status,
+                    passed=passed,
+                    message=message,
+                    redacted_request_headers=redacted_req_headers,
                 )
-                security_findings.append(
-                    SecurityFinding(
-                        rule_id="bola-idor-access-violation",
-                        category="authz",
-                        severity=SecuritySeverity.CRITICAL,
-                        location=f"{method} {case.path}",
-                        message=message,
-                        redacted_evidence=redacted_evidence,
+                results.append(finding)
+
+                if not passed:
+                    violations.append(finding)
+                    redacted_evidence = (
+                        f"role={role}; expected={expected_sorted}; actual={actual_status}; "
+                        f"headers={json.dumps(redacted_req_headers, sort_keys=True)}"
                     )
-                )
+                    security_findings.append(
+                        SecurityFinding(
+                            rule_id="bola-idor-access-violation",
+                            category="authz",
+                            severity=SecuritySeverity.CRITICAL,
+                            location=f"{method} {case.path}",
+                            message=message,
+                            redacted_evidence=redacted_evidence,
+                        )
+                    )
+    finally:
+        closed_ids: set[int] = set()
+        for created_client in created_clients:
+            obj_id = id(created_client)
+            if obj_id in closed_ids:
+                continue
+            closed_ids.add(obj_id)
+            close_fn = getattr(created_client, "close", None)
+            if callable(close_fn):
+                with suppress(Exception):
+                    close_fn()
 
     duration_ms = max(0.0, (time.perf_counter() - start) * 1000.0)
     total_checks = len(results)
@@ -334,31 +380,49 @@ def run_idempotency_probe(
     barrier = threading.Barrier(concurrency)
     start = time.perf_counter()
 
-    def _worker() -> tuple[int | None, str | None, str | None]:
-        try:
-            barrier.wait(timeout=30.0)
-        except threading.BrokenBarrierError as exc:
-            return None, None, f"BrokenBarrierError: {exc}"
+    use_isolated = (
+        isinstance(client, ReinwrightAPIClient)
+        and type(client).request is ReinwrightAPIClient.request
+        and hasattr(client, "_clone_isolated_client")
+    )
+    worker_clients: list[ReinwrightAPIClient] = []
+    try:
+        if use_isolated:
+            worker_clients = [
+                client._clone_isolated_client(inherit_cookies=True)
+                for _ in range(concurrency)
+            ]
 
-        try:
-            response = client.request(
-                upper_method,
-                path,
-                headers=req_headers or None,
-                json=json_body,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return None, None, f"{type(exc).__name__}: {exc}"
+        def _worker(idx: int) -> tuple[int | None, str | None, str | None]:
+            target_client = worker_clients[idx] if use_isolated else client
+            try:
+                barrier.wait(timeout=30.0)
+            except threading.BrokenBarrierError as exc:
+                return None, None, f"BrokenBarrierError: {exc}"
 
-        extracted_id: str | None = None
-        if id_json_path and 200 <= response.status_code < 300:
-            extracted_id = extract_id_by_path(response.body, id_json_path)
+            try:
+                response = target_client.request(
+                    upper_method,
+                    path,
+                    headers=dict(req_headers) if req_headers else None,
+                    json=json_body,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return None, None, f"{type(exc).__name__}: {exc}"
 
-        return response.status_code, extracted_id, None
+            extracted_id: str | None = None
+            if id_json_path and 200 <= response.status_code < 300:
+                extracted_id = extract_id_by_path(response.body, id_json_path)
 
-    with ThreadPoolExecutor(max_workers=concurrency) as executor:
-        futures = [executor.submit(_worker) for _ in range(concurrency)]
-        outcomes = [future.result() for future in futures]
+            return response.status_code, extracted_id, None
+
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            futures = [executor.submit(_worker, idx) for idx in range(concurrency)]
+            outcomes = [future.result() for future in futures]
+    finally:
+        for worker_client in worker_clients:
+            with suppress(Exception):
+                worker_client.close()
 
     statuses: list[int | None] = [status for status, _, _ in outcomes]
     errors: list[str] = [err for _, _, err in outcomes if err is not None]

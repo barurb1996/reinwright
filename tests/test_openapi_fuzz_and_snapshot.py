@@ -447,5 +447,5 @@ def test_load_traffic_schema_snapshot_supports_snapshot_and_test_evidence_json(
 
     evidence_loaded = load_traffic_schema_snapshot(evidence_file)
     assert evidence_loaded == direct_loaded
-    assert evidence_loaded["GET /users/42"]["x-status-codes"] == [200]
-    assert set(evidence_loaded["GET /users/42"]["properties"].keys()) == {"email", "id"}
+    assert evidence_loaded["GET /users/{id}"]["x-status-codes"] == [200]
+    assert set(evidence_loaded["GET /users/{id}"]["properties"].keys()) == {"email", "id"}

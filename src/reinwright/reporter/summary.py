@@ -14,13 +14,24 @@ from reinwright.reporter.sections import (
     _DEFAULT_JPEG_QUALITY,
     _DEFAULT_MAX_WIDTH,
     _apply_screenshot_mode,
+    _is_sensitive_key,
     _maybe_compress_b64,
+    _redact_body,
+    _redact_headers,
     _redact_inline_secrets,
+    _redact_url,
 )
 from reinwright.types import (
     A11yReport,
+    AssertionResult,
+    AuthMatrixReport,
+    CDCContract,
+    ContractViolation,
+    FuzzReport,
+    IdempotencyReport,
     LoadTestResult,
     MobileA11yReport,
+    SecurityFinding,
     SecurityReport,
     TestEvidence,
     TestStatus,
@@ -43,27 +54,385 @@ _SENSITIVE_STEP_RE = re.compile(
 
 
 def _redact_nested_strings(value: Any) -> Any:
-    """Recursively redact inline secrets in nested string/list/dict values."""
-    if isinstance(value, str):
-        return _redact_inline_secrets(value)
-    if isinstance(value, list):
-        return [_redact_nested_strings(item) for item in value]
-    if isinstance(value, tuple):
-        return [_redact_nested_strings(item) for item in value]
-    if isinstance(value, dict):
-        return {k: _redact_nested_strings(v) for k, v in value.items()}
-    return value
+    """Recursively redact sensitive keys and inline secrets without mutating *value*."""
+    return _redact_body(value)
 
 
 def _redact_header_map(headers: dict[str, str]) -> dict[str, str]:
-    redacted: dict[str, str] = {}
-    for k, v in headers.items():
-        lk = k.lower()
-        if any(kw in lk for kw in _SENSITIVE_HEADER_KEYWORDS):
-            redacted[k] = "[REDACTED]"
+    return _redact_headers(headers)
+
+
+def _sanitize_security_findings(
+    findings: Sequence[SecurityFinding],
+) -> tuple[list[SecurityFinding], bool]:
+    out: list[SecurityFinding] = []
+    changed = False
+    for f in findings:
+        red_loc = _redact_inline_secrets(f.location)
+        red_msg = _redact_inline_secrets(f.message)
+        red_ev = _redact_inline_secrets(f.redacted_evidence)
+        if red_loc != f.location or red_msg != f.message or red_ev != f.redacted_evidence:
+            changed = True
+            out.append(
+                f.model_copy(
+                    update={
+                        "location": red_loc,
+                        "message": red_msg,
+                        "redacted_evidence": red_ev,
+                    }
+                )
+            )
         else:
-            redacted[k] = v
-    return redacted
+            out.append(f)
+    return out, changed
+
+
+def _sanitize_security_reports(
+    reports: Sequence[SecurityReport],
+) -> tuple[list[SecurityReport], bool]:
+    out: list[SecurityReport] = []
+    changed = False
+    for rep in reports:
+        red_url = _redact_url(rep.url)
+        red_findings, f_changed = _sanitize_security_findings(rep.findings)
+        if red_url != rep.url or f_changed:
+            changed = True
+            out.append(rep.model_copy(update={"url": red_url, "findings": red_findings}))
+        else:
+            out.append(rep)
+    return out, changed
+
+
+def _sanitize_a11y_reports(reports: Sequence[A11yReport]) -> tuple[list[A11yReport], bool]:
+    out: list[A11yReport] = []
+    changed = False
+    for rep in reports:
+        red_url = _redact_url(rep.url)
+        new_viols = []
+        v_changed = False
+        for v in rep.violations:
+            red_msg = _redact_inline_secrets(v.message)
+            red_sel = _redact_inline_secrets(v.selector)
+            red_snip = _redact_inline_secrets(v.html_snippet)
+            if red_msg != v.message or red_sel != v.selector or red_snip != v.html_snippet:
+                v_changed = True
+                new_viols.append(
+                    v.model_copy(
+                        update={
+                            "message": red_msg,
+                            "selector": red_sel,
+                            "html_snippet": red_snip,
+                        }
+                    )
+                )
+            else:
+                new_viols.append(v)
+        if red_url != rep.url or v_changed:
+            changed = True
+            out.append(rep.model_copy(update={"url": red_url, "violations": new_viols}))
+        else:
+            out.append(rep)
+    return out, changed
+
+
+def _sanitize_mobile_a11y_reports(
+    reports: Sequence[MobileA11yReport],
+) -> tuple[list[MobileA11yReport], bool]:
+    out: list[MobileA11yReport] = []
+    changed = False
+    for rep in reports:
+        red_screen = _redact_inline_secrets(rep.screen)
+        new_viols = []
+        v_changed = False
+        for v in rep.violations:
+            red_msg = _redact_inline_secrets(v.message)
+            red_sug = _redact_inline_secrets(v.suggestion)
+            if red_msg != v.message or red_sug != v.suggestion:
+                v_changed = True
+                new_viols.append(v.model_copy(update={"message": red_msg, "suggestion": red_sug}))
+            else:
+                new_viols.append(v)
+        if red_screen != rep.screen or v_changed:
+            changed = True
+            out.append(rep.model_copy(update={"screen": red_screen, "violations": new_viols}))
+        else:
+            out.append(rep)
+    return out, changed
+
+
+def _sanitize_contract_violations(
+    violations: Sequence[ContractViolation],
+) -> tuple[list[ContractViolation], bool]:
+    out: list[ContractViolation] = []
+    changed = False
+    for cv in violations:
+        red_ep = _redact_url(cv.endpoint) if cv.endpoint else cv.endpoint
+        red_path = _redact_inline_secrets(cv.path)
+        red_msg = _redact_inline_secrets(cv.message)
+        red_exp = _redact_body(cv.expected)
+        red_act = _redact_body(cv.actual)
+        if (
+            red_ep != cv.endpoint
+            or red_path != cv.path
+            or red_msg != cv.message
+            or red_exp != cv.expected
+            or red_act != cv.actual
+        ):
+            changed = True
+            out.append(
+                cv.model_copy(
+                    update={
+                        "endpoint": red_ep,
+                        "path": red_path,
+                        "message": red_msg,
+                        "expected": red_exp,
+                        "actual": red_act,
+                    }
+                )
+            )
+        else:
+            out.append(cv)
+    return out, changed
+
+
+def _sanitize_assertion_results(
+    results: Sequence[AssertionResult],
+) -> tuple[list[AssertionResult], bool]:
+    out: list[AssertionResult] = []
+    changed = False
+    for r in results:
+        red_name = _redact_inline_secrets(r.name)
+        red_msg = _redact_inline_secrets(r.message)
+        red_exp = _redact_body(r.expected)
+        red_act = _redact_body(r.actual)
+        if (
+            red_name != r.name
+            or red_msg != r.message
+            or red_exp != r.expected
+            or red_act != r.actual
+        ):
+            changed = True
+            out.append(
+                r.model_copy(
+                    update={
+                        "name": red_name,
+                        "message": red_msg,
+                        "expected": red_exp,
+                        "actual": red_act,
+                    }
+                )
+            )
+        else:
+            out.append(r)
+    return out, changed
+
+
+def _sanitize_auth_matrix_reports(
+    reports: Sequence[AuthMatrixReport],
+) -> tuple[list[AuthMatrixReport], bool]:
+    out: list[AuthMatrixReport] = []
+    changed = False
+    for rep in reports:
+        rep_updates: dict[str, Any] = {}
+        for attr in ("results", "violations"):
+            items = getattr(rep, attr)
+            new_items = []
+            items_changed = False
+            for item in items:
+                red_path = _redact_url(item.path)
+                red_msg = _redact_inline_secrets(item.message)
+                red_hdrs = _redact_header_map(item.redacted_request_headers)
+                if (
+                    red_path != item.path
+                    or red_msg != item.message
+                    or red_hdrs != item.redacted_request_headers
+                ):
+                    items_changed = True
+                    new_items.append(
+                        item.model_copy(
+                            update={
+                                "path": red_path,
+                                "message": red_msg,
+                                "redacted_request_headers": red_hdrs,
+                            }
+                        )
+                    )
+                else:
+                    new_items.append(item)
+            if items_changed:
+                rep_updates[attr] = new_items
+        red_sec, sec_changed = _sanitize_security_findings(rep.security_findings)
+        if sec_changed:
+            rep_updates["security_findings"] = red_sec
+        if rep_updates:
+            changed = True
+            out.append(rep.model_copy(update=rep_updates))
+        else:
+            out.append(rep)
+    return out, changed
+
+
+def _sanitize_fuzz_reports(reports: Sequence[FuzzReport]) -> tuple[list[FuzzReport], bool]:
+    out: list[FuzzReport] = []
+    changed = False
+    for rep in reports:
+        rep_updates: dict[str, Any] = {}
+        red_endpoints = [_redact_url(ep) for ep in rep.endpoints_tested]
+        if red_endpoints != rep.endpoints_tested:
+            rep_updates["endpoints_tested"] = red_endpoints
+        new_findings = []
+        f_changed = False
+        for f in rep.findings:
+            red_path = _redact_url(f.path)
+            red_msg = _redact_inline_secrets(f.message)
+            red_payload = _redact_body(f.redacted_payload)
+            red_excerpt = _redact_inline_secrets(f.response_excerpt)
+            if (
+                red_path != f.path
+                or red_msg != f.message
+                or red_payload != f.redacted_payload
+                or red_excerpt != f.response_excerpt
+            ):
+                f_changed = True
+                new_findings.append(
+                    f.model_copy(
+                        update={
+                            "path": red_path,
+                            "message": red_msg,
+                            "redacted_payload": red_payload,
+                            "response_excerpt": red_excerpt,
+                        }
+                    )
+                )
+            else:
+                new_findings.append(f)
+        if f_changed:
+            rep_updates["findings"] = new_findings
+        red_sec, sec_changed = _sanitize_security_findings(rep.security_findings)
+        if sec_changed:
+            rep_updates["security_findings"] = red_sec
+        if rep_updates:
+            changed = True
+            out.append(rep.model_copy(update=rep_updates))
+        else:
+            out.append(rep)
+    return out, changed
+
+
+def _sanitize_idempotency_reports(
+    reports: Sequence[IdempotencyReport],
+) -> tuple[list[IdempotencyReport], bool]:
+    out: list[IdempotencyReport] = []
+    changed = False
+    for rep in reports:
+        red_path = _redact_url(rep.path)
+        red_msg = _redact_inline_secrets(rep.message)
+        if red_path != rep.path or red_msg != rep.message:
+            changed = True
+            out.append(rep.model_copy(update={"path": red_path, "message": red_msg}))
+        else:
+            out.append(rep)
+    return out, changed
+
+
+def _sanitize_load_results(
+    results: Sequence[LoadTestResult],
+) -> tuple[list[LoadTestResult], bool]:
+    out: list[LoadTestResult] = []
+    changed = False
+    for res in results:
+        red_viols = [_redact_inline_secrets(v) for v in res.sla_violations]
+        if red_viols != res.sla_violations:
+            changed = True
+            out.append(res.model_copy(update={"sla_violations": red_viols}))
+        else:
+            out.append(res)
+    return out, changed
+
+
+def _sanitize_cdc_contracts(
+    contracts: Sequence[CDCContract],
+) -> tuple[list[CDCContract], bool]:
+    out: list[CDCContract] = []
+    changed = False
+    for contract in contracts:
+        red_consumer = _redact_inline_secrets(contract.consumer)
+        red_provider = _redact_inline_secrets(contract.provider)
+        new_interactions = []
+        inter_changed = False
+        for inter in contract.interactions:
+            red_desc = _redact_inline_secrets(inter.description)
+            red_path = _redact_url(inter.path)
+            red_query = _redact_body(inter.query) if inter.query else inter.query
+            red_req_h = _redact_header_map(inter.request_headers)
+            red_resp_h = _redact_header_map(inter.response_headers)
+            red_req_body = (
+                _redact_body(inter.request_body) if inter.request_body is not None else None
+            )
+            red_resp_body = (
+                _redact_body(inter.response_body) if inter.response_body is not None else None
+            )
+            if (
+                red_desc != inter.description
+                or red_path != inter.path
+                or red_query != inter.query
+                or red_req_h != inter.request_headers
+                or red_resp_h != inter.response_headers
+                or red_req_body != inter.request_body
+                or red_resp_body != inter.response_body
+            ):
+                inter_changed = True
+                new_interactions.append(
+                    inter.model_copy(
+                        update={
+                            "description": red_desc,
+                            "path": red_path,
+                            "query": red_query,
+                            "request_headers": red_req_h,
+                            "response_headers": red_resp_h,
+                            "request_body": red_req_body,
+                            "response_body": red_resp_body,
+                        }
+                    )
+                )
+            else:
+                new_interactions.append(inter)
+        if red_consumer != contract.consumer or red_provider != contract.provider or inter_changed:
+            changed = True
+            out.append(
+                contract.model_copy(
+                    update={
+                        "consumer": red_consumer,
+                        "provider": red_provider,
+                        "interactions": new_interactions,
+                    }
+                )
+            )
+        else:
+            out.append(contract)
+    return out, changed
+
+
+def _sanitize_metadata_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _redact_url(value) if "://" in value else _redact_body(value)
+    if isinstance(value, dict):
+        return _sanitize_metadata(value)
+    if isinstance(value, list):
+        return [_sanitize_metadata_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_metadata_value(item) for item in value)
+    return _redact_body(value)
+
+
+def _sanitize_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in metadata.items():
+        if isinstance(k, str) and _is_sensitive_key(k):
+            out[k] = "[REDACTED]"
+        else:
+            out[k] = _sanitize_metadata_value(v)
+    return out
 
 
 def _sanitize_evidence_for_disk(
@@ -79,31 +448,95 @@ def _sanitize_evidence_for_disk(
     mask_sensitive = working.metadata.get("mask_sensitive") is not False
     keep_raw_screenshots = working.metadata.get("keep_raw_screenshots") is True
     changed = working is not ev
+    ev_updates: dict[str, Any] = {}
 
     new_network = []
+    net_changed = False
     for rec in working.network:
+        rec_updates: dict[str, Any] = {}
         req_h = _redact_header_map(rec.request_headers)
         resp_h = _redact_header_map(rec.response_headers)
-        if req_h != rec.request_headers or resp_h != rec.response_headers:
-            changed = True
-            new_network.append(
-                rec.model_copy(update={"request_headers": req_h, "response_headers": resp_h})
-            )
+        if req_h != rec.request_headers:
+            rec_updates["request_headers"] = req_h
+        if resp_h != rec.response_headers:
+            rec_updates["response_headers"] = resp_h
+        if mask_sensitive:
+            red_url = _redact_url(rec.url)
+            if red_url != rec.url:
+                rec_updates["url"] = red_url
+            if rec.request_body is not None:
+                red_req_body = _redact_body(rec.request_body)
+                if red_req_body != rec.request_body:
+                    rec_updates["request_body"] = red_req_body
+            if rec.response_body is not None:
+                red_resp_body = _redact_body(rec.response_body)
+                if red_resp_body != rec.response_body:
+                    rec_updates["response_body"] = red_resp_body
+            if rec.failure_text:
+                red_fail = _redact_inline_secrets(rec.failure_text)
+                if red_fail != rec.failure_text:
+                    rec_updates["failure_text"] = red_fail
+        if rec_updates:
+            net_changed = True
+            new_network.append(rec.model_copy(update=rec_updates))
         else:
             new_network.append(rec)
+    if net_changed:
+        changed = True
+        ev_updates["network"] = new_network
 
     new_steps = []
+    steps_changed = False
     for step in working.steps:
         step_updates: dict[str, Any] = {}
-        if (
-            mask_sensitive
-            and step.action.text
-            and step.action.text != "[REDACTED]"
-            and _SENSITIVE_STEP_RE.search(
-                f"{step.outcome.target_description} {step.action.reason} {step.goal}"
-            )
-        ):
-            step_updates["action"] = step.action.model_copy(update={"text": "[REDACTED]"})
+        action_updates: dict[str, Any] = {}
+        outcome_updates: dict[str, Any] = {}
+
+        if mask_sensitive:
+            if (
+                step.action.text
+                and step.action.text != "[REDACTED]"
+                and _SENSITIVE_STEP_RE.search(
+                    f"{step.outcome.target_description} {step.action.reason} {step.goal}"
+                )
+            ):
+                action_updates["text"] = "[REDACTED]"
+            elif step.action.text:
+                red_text = _redact_inline_secrets(step.action.text)
+                if red_text != step.action.text:
+                    action_updates["text"] = red_text
+            if step.action.url:
+                red_act_url = _redact_url(step.action.url)
+                if red_act_url != step.action.url:
+                    action_updates["url"] = red_act_url
+            if step.action.reason:
+                red_reason = _redact_inline_secrets(step.action.reason)
+                if red_reason != step.action.reason:
+                    action_updates["reason"] = red_reason
+            if step.url_before:
+                red_before = _redact_url(step.url_before)
+                if red_before != step.url_before:
+                    step_updates["url_before"] = red_before
+            if step.url_after:
+                red_after = _redact_url(step.url_after)
+                if red_after != step.url_after:
+                    step_updates["url_after"] = red_after
+            if step.goal:
+                red_goal = _redact_inline_secrets(step.goal)
+                if red_goal != step.goal:
+                    step_updates["goal"] = red_goal
+            if step.outcome.url_after:
+                red_out_url = _redact_url(step.outcome.url_after)
+                if red_out_url != step.outcome.url_after:
+                    outcome_updates["url_after"] = red_out_url
+            if step.outcome.error:
+                red_out_err = _redact_inline_secrets(step.outcome.error)
+                if red_out_err != step.outcome.error:
+                    outcome_updates["error"] = red_out_err
+            if step.outcome.target_description:
+                red_target_desc = _redact_inline_secrets(step.outcome.target_description)
+                if red_target_desc != step.outcome.target_description:
+                    outcome_updates["target_description"] = red_target_desc
 
         ann_b64 = step.annotated_screenshot_b64
         raw_b64 = step.screenshot_b64
@@ -141,19 +574,169 @@ def _sanitize_evidence_for_disk(
         if raw_b64 != step.screenshot_b64:
             step_updates["screenshot_b64"] = raw_b64
         if outcome_b64 != step.outcome.screenshot_b64:
-            step_updates["outcome"] = step.outcome.model_copy(
-                update={"screenshot_b64": outcome_b64}
-            )
+            outcome_updates["screenshot_b64"] = outcome_b64
+
+        if action_updates:
+            step_updates["action"] = step.action.model_copy(update=action_updates)
+        if outcome_updates:
+            step_updates["outcome"] = step.outcome.model_copy(update=outcome_updates)
 
         if step_updates:
-            changed = True
+            steps_changed = True
             new_steps.append(step.model_copy(update=step_updates))
         else:
             new_steps.append(step)
+    if steps_changed:
+        changed = True
+        ev_updates["steps"] = new_steps
+
+    if mask_sensitive:
+        if working.goals:
+            red_goals = [_redact_inline_secrets(g) for g in working.goals]
+            if red_goals != working.goals:
+                changed = True
+                ev_updates["goals"] = red_goals
+
+        if working.console_errors:
+            red_console = [_redact_inline_secrets(e) for e in working.console_errors]
+            if red_console != working.console_errors:
+                changed = True
+                ev_updates["console_errors"] = red_console
+
+        if working.page_errors:
+            red_page_errs = [_redact_inline_secrets(e) for e in working.page_errors]
+            if red_page_errs != working.page_errors:
+                changed = True
+                ev_updates["page_errors"] = red_page_errs
+
+        if working.ws_messages:
+            new_ws = []
+            ws_changed = False
+            for msg in working.ws_messages:
+                red_ws_url = _redact_url(msg.url)
+                red_ws_payload = _redact_body(msg.payload) if msg.payload is not None else None
+                red_ws_raw = _redact_body(msg.raw_text) if msg.raw_text else msg.raw_text
+                if (
+                    red_ws_url != msg.url
+                    or red_ws_payload != msg.payload
+                    or red_ws_raw != msg.raw_text
+                ):
+                    ws_changed = True
+                    new_ws.append(
+                        msg.model_copy(
+                            update={
+                                "url": red_ws_url,
+                                "payload": red_ws_payload,
+                                "raw_text": red_ws_raw,
+                            }
+                        )
+                    )
+                else:
+                    new_ws.append(msg)
+            if ws_changed:
+                changed = True
+                ev_updates["ws_messages"] = new_ws
+
+        if working.extractions:
+            new_exts = []
+            ext_changed = False
+            for ext in working.extractions:
+                red_url = _redact_url(ext.url)
+                red_prompt = _redact_inline_secrets(ext.prompt)
+                red_raw = _redact_body(ext.raw_output)
+                red_val = _redact_body(ext.validated_output)
+                red_err = _redact_inline_secrets(ext.error) if ext.error else ext.error
+                if (
+                    red_url != ext.url
+                    or red_prompt != ext.prompt
+                    or red_raw != ext.raw_output
+                    or red_val != ext.validated_output
+                    or red_err != ext.error
+                ):
+                    ext_changed = True
+                    new_exts.append(
+                        ext.model_copy(
+                            update={
+                                "url": red_url,
+                                "prompt": red_prompt,
+                                "raw_output": red_raw,
+                                "validated_output": red_val,
+                                "error": red_err,
+                            }
+                        )
+                    )
+                else:
+                    new_exts.append(ext)
+            if ext_changed:
+                changed = True
+                ev_updates["extractions"] = new_exts
+
+        if working.web_vitals:
+            new_vitals = []
+            vitals_changed = False
+            for vital in working.web_vitals:
+                red_v_url = _redact_url(vital.url)
+                if red_v_url != vital.url:
+                    vitals_changed = True
+                    new_vitals.append(vital.model_copy(update={"url": red_v_url}))
+                else:
+                    new_vitals.append(vital)
+            if vitals_changed:
+                changed = True
+                ev_updates["web_vitals"] = new_vitals
+
+        if working.load_results:
+            red_load, load_changed = _sanitize_load_results(working.load_results)
+            if load_changed:
+                changed = True
+                ev_updates["load_results"] = red_load
+
+        if working.contract_violations:
+            red_contracts, c_changed = _sanitize_contract_violations(working.contract_violations)
+            if c_changed:
+                changed = True
+                ev_updates["contract_violations"] = red_contracts
+
+        if working.a11y_reports:
+            red_a11y, a_changed = _sanitize_a11y_reports(working.a11y_reports)
+            if a_changed:
+                changed = True
+                ev_updates["a11y_reports"] = red_a11y
+
+        if working.mobile_a11y_reports:
+            red_ma11y, ma_changed = _sanitize_mobile_a11y_reports(working.mobile_a11y_reports)
+            if ma_changed:
+                changed = True
+                ev_updates["mobile_a11y_reports"] = red_ma11y
+
+        if working.security_reports:
+            red_sec, s_changed = _sanitize_security_reports(working.security_reports)
+            if s_changed:
+                changed = True
+                ev_updates["security_reports"] = red_sec
+
+        if working.auth_matrix_reports:
+            red_auth, am_changed = _sanitize_auth_matrix_reports(working.auth_matrix_reports)
+            if am_changed:
+                changed = True
+                ev_updates["auth_matrix_reports"] = red_auth
+
+        if working.fuzz_reports:
+            red_fuzz, fz_changed = _sanitize_fuzz_reports(working.fuzz_reports)
+            if fz_changed:
+                changed = True
+                ev_updates["fuzz_reports"] = red_fuzz
+
+        if working.idempotency_reports:
+            red_idem, id_changed = _sanitize_idempotency_reports(working.idempotency_reports)
+            if id_changed:
+                changed = True
+                ev_updates["idempotency_reports"] = red_idem
 
     new_visual_diffs = []
     diffs_changed = False
     for diff in working.visual_diffs:
+        diff_updates: dict[str, Any] = {}
         if diff.diff_image_b64:
             comp_diff = _maybe_compress_b64(
                 diff.diff_image_b64,
@@ -162,18 +745,28 @@ def _sanitize_evidence_for_disk(
                 max_width=max_width,
             )
             if comp_diff != diff.diff_image_b64:
-                diffs_changed = True
-                new_visual_diffs.append(diff.model_copy(update={"diff_image_b64": comp_diff}))
-                continue
-        new_visual_diffs.append(diff)
+                diff_updates["diff_image_b64"] = comp_diff
+        if mask_sensitive and diff.message:
+            red_msg = _redact_inline_secrets(diff.message)
+            if red_msg != diff.message:
+                diff_updates["message"] = red_msg
+        if diff_updates:
+            diffs_changed = True
+            new_visual_diffs.append(diff.model_copy(update=diff_updates))
+        else:
+            new_visual_diffs.append(diff)
+    if diffs_changed:
+        changed = True
+        ev_updates["visual_diffs"] = new_visual_diffs
 
-    new_verification = working.verification
     if working.verification is not None:
+        ver = working.verification
         ver_updates: dict[str, Any] = {}
-        if working.verification.visual_diffs:
+        if ver.visual_diffs:
             ver_diffs = []
             ver_diffs_changed = False
-            for diff in working.verification.visual_diffs:
+            for diff in ver.visual_diffs:
+                diff_updates = {}
                 if diff.diff_image_b64:
                     comp_diff = _maybe_compress_b64(
                         diff.diff_image_b64,
@@ -182,42 +775,113 @@ def _sanitize_evidence_for_disk(
                         max_width=max_width,
                     )
                     if comp_diff != diff.diff_image_b64:
-                        ver_diffs_changed = True
-                        ver_diffs.append(diff.model_copy(update={"diff_image_b64": comp_diff}))
-                        continue
-                ver_diffs.append(diff)
+                        diff_updates["diff_image_b64"] = comp_diff
+                if mask_sensitive and diff.message:
+                    red_msg = _redact_inline_secrets(diff.message)
+                    if red_msg != diff.message:
+                        diff_updates["message"] = red_msg
+                if diff_updates:
+                    ver_diffs_changed = True
+                    ver_diffs.append(diff.model_copy(update=diff_updates))
+                else:
+                    ver_diffs.append(diff)
             if ver_diffs_changed:
                 ver_updates["visual_diffs"] = ver_diffs
 
-        if mask_sensitive and working.verification.invariant_violations:
-            ver_invs = []
-            ver_invs_changed = False
-            for inv in working.verification.invariant_violations:
-                red_msg = _redact_inline_secrets(inv.message)
-                red_details = _redact_nested_strings(inv.details) if inv.details else inv.details
-                if red_msg != inv.message or red_details != inv.details:
-                    ver_invs_changed = True
-                    ver_invs.append(
-                        inv.model_copy(update={"message": red_msg, "details": red_details})
-                    )
-                else:
-                    ver_invs.append(inv)
-            if ver_invs_changed:
-                ver_updates["invariant_violations"] = ver_invs
+        if mask_sensitive:
+            if ver.invariant_violations:
+                ver_invs = []
+                ver_invs_changed = False
+                for inv in ver.invariant_violations:
+                    red_msg = _redact_inline_secrets(inv.message)
+                    red_details = _redact_body(inv.details) if inv.details else inv.details
+                    if red_msg != inv.message or red_details != inv.details:
+                        ver_invs_changed = True
+                        ver_invs.append(
+                            inv.model_copy(update={"message": red_msg, "details": red_details})
+                        )
+                    else:
+                        ver_invs.append(inv)
+                if ver_invs_changed:
+                    ver_updates["invariant_violations"] = ver_invs
+
+            if ver.network_results:
+                red_nr, nr_changed = _sanitize_assertion_results(ver.network_results)
+                if nr_changed:
+                    ver_updates["network_results"] = red_nr
+
+            if ver.assertion_results:
+                red_ar, ar_changed = _sanitize_assertion_results(ver.assertion_results)
+                if ar_changed:
+                    ver_updates["assertion_results"] = red_ar
+
+            if ver.contract_violations:
+                red_cv, cv_changed = _sanitize_contract_violations(ver.contract_violations)
+                if cv_changed:
+                    ver_updates["contract_violations"] = red_cv
+
+            if ver.sla_results:
+                red_sla, sla_changed = _sanitize_load_results(ver.sla_results)
+                if sla_changed:
+                    ver_updates["sla_results"] = red_sla
+
+            if ver.a11y_reports:
+                red_a11y, a_changed = _sanitize_a11y_reports(ver.a11y_reports)
+                if a_changed:
+                    ver_updates["a11y_reports"] = red_a11y
+
+            if ver.mobile_a11y_reports:
+                red_ma11y, ma_changed = _sanitize_mobile_a11y_reports(ver.mobile_a11y_reports)
+                if ma_changed:
+                    ver_updates["mobile_a11y_reports"] = red_ma11y
+
+            if ver.security_reports:
+                red_sec, s_changed = _sanitize_security_reports(ver.security_reports)
+                if s_changed:
+                    ver_updates["security_reports"] = red_sec
+
+            if ver.auth_matrix_reports:
+                red_auth, am_changed = _sanitize_auth_matrix_reports(ver.auth_matrix_reports)
+                if am_changed:
+                    ver_updates["auth_matrix_reports"] = red_auth
+
+            if ver.fuzz_reports:
+                red_fuzz, fz_changed = _sanitize_fuzz_reports(ver.fuzz_reports)
+                if fz_changed:
+                    ver_updates["fuzz_reports"] = red_fuzz
+
+            if ver.idempotency_reports:
+                red_idem, id_changed = _sanitize_idempotency_reports(ver.idempotency_reports)
+                if id_changed:
+                    ver_updates["idempotency_reports"] = red_idem
 
         if ver_updates:
             changed = True
-            new_verification = working.verification.model_copy(update=ver_updates)
+            ev_updates["verification"] = ver.model_copy(update=ver_updates)
 
-    if diffs_changed:
-        changed = True
+    if mask_sensitive:
+        red_test_name = _redact_inline_secrets(working.test_name)
+        if red_test_name != working.test_name:
+            changed = True
+            ev_updates["test_name"] = red_test_name
 
-    new_error_message = working.error_message
+        if working.metadata:
+            red_metadata = _sanitize_metadata(working.metadata)
+            if red_metadata != working.metadata:
+                changed = True
+                ev_updates["metadata"] = red_metadata
+
+        if working.cdc_contracts:
+            red_cdc, cdc_changed = _sanitize_cdc_contracts(working.cdc_contracts)
+            if cdc_changed:
+                changed = True
+                ev_updates["cdc_contracts"] = red_cdc
+
     if mask_sensitive and working.error_message:
         red_err = _redact_inline_secrets(working.error_message)
         if red_err != working.error_message:
             changed = True
-            new_error_message = red_err
+            ev_updates["error_message"] = red_err
 
     new_app_logs = []
     app_logs_changed = False
@@ -229,6 +893,9 @@ def _sanitize_evidence_for_disk(
             new_app_logs.append(log.model_copy(update={"message": red_msg, "tag": red_tag}))
         else:
             new_app_logs.append(log)
+    if app_logs_changed:
+        changed = True
+        ev_updates["app_logs"] = new_app_logs
 
     new_oracle_violations = []
     oracle_changed = False
@@ -241,26 +908,12 @@ def _sanitize_evidence_for_disk(
             new_oracle_violations.append(event.model_copy(update={"prompt_excerpt": red_excerpt}))
         else:
             new_oracle_violations.append(event)
-
-    if app_logs_changed or oracle_changed:
+    if oracle_changed:
         changed = True
+        ev_updates["oracle_violations"] = new_oracle_violations
 
     if not changed:
         return working
-    ev_updates: dict[str, Any] = {
-        "network": new_network,
-        "steps": new_steps,
-    }
-    if diffs_changed:
-        ev_updates["visual_diffs"] = new_visual_diffs
-    if new_verification is not working.verification:
-        ev_updates["verification"] = new_verification
-    if new_error_message != working.error_message:
-        ev_updates["error_message"] = new_error_message
-    if app_logs_changed:
-        ev_updates["app_logs"] = new_app_logs
-    if oracle_changed:
-        ev_updates["oracle_violations"] = new_oracle_violations
     return working.model_copy(update=ev_updates)
 
 
@@ -540,7 +1193,7 @@ def format_terminal_summary(
             checks_passed = sum(1 for c in all_checks if c.passed)
 
         lines.append(
-            f"[{badge}] {ev.test_name}"
+            f"[{badge}] {_redact_inline_secrets(ev.test_name)}"
             f"  (steps={len(ev.steps)}, checks={checks_passed}/{checks_total},"
             f" net={len(ev.network)}, invariants_broken={inv_count},"
             f" {_format_duration(ev.duration_ms)})"
@@ -553,7 +1206,8 @@ def format_terminal_summary(
             failure_lines.append(ev.error_message)
 
         for failure in failure_lines:
-            first_line = failure.splitlines()[0] if failure.splitlines() else failure
+            safe_failure = _redact_inline_secrets(failure)
+            first_line = safe_failure.splitlines()[0] if safe_failure.splitlines() else safe_failure
             lines.append(f"    -> {first_line}")
 
     lines.append("-" * 72)

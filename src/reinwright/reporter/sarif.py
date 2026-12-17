@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
-import re
+import sys
 from collections.abc import Sequence
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from pathlib import Path
 from typing import Any
 
 from reinwright.protocols import EvidenceSink
+from reinwright.reporter.sections import (
+    _redact_inline_secrets,
+    _redact_url,
+)
 from reinwright.types import (
     A11yImpact,
     A11yReport,
@@ -23,30 +29,28 @@ SARIF_SCHEMA_URI = (
     "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json"
 )
 SARIF_VERSION = "2.1.0"
-
-_INLINE_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{12,}\b", re.IGNORECASE),
-    re.compile(r"\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b"),
-    re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{16,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
-    re.compile(
-        r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\s*([=:])\s*([^\s,;\"']{4,})"
-    ),
-)
+_FALLBACK_TOOL_VERSION = "1.6.1"
 
 
-def _redact_inline_secrets(text: str) -> str:
-    """Redact common bearer tokens, API keys, JWTs, and inline secret assignments."""
-    if not text:
-        return text
-    redacted = text
-    for pattern in _INLINE_SECRET_PATTERNS[:-1]:
-        redacted = pattern.sub("[REDACTED]", redacted)
-    kv_pat = _INLINE_SECRET_PATTERNS[-1]
-    redacted = kv_pat.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", redacted)
-    return redacted
+def _default_tool_version() -> str:
+    """Resolve Reinwright's package version without importing top-level ``reinwright``."""
+    pkg = sys.modules.get("reinwright")
+    pkg_ver = getattr(pkg, "__version__", None)
+    if isinstance(pkg_ver, str) and pkg_ver.strip():
+        return pkg_ver.strip()
+    try:
+        return _pkg_version("reinwright")
+    except PackageNotFoundError:
+        return _FALLBACK_TOOL_VERSION
+
+
+def _redact_artifact_uri(value: str) -> str:
+    """Redact credentials, query secrets, and inline secrets in a SARIF artifact URI."""
+    if not value:
+        return value
+    if "://" in value:
+        return _redact_inline_secrets(_redact_url(value))
+    return _redact_inline_secrets(value)
 
 
 def _normalize_evidences(
@@ -96,13 +100,13 @@ def _contract_level(severity: str) -> str:
 def render_sarif_report(
     evidences: Sequence[TestEvidence] | TestEvidence,
     *,
-    tool_version: str = "1.0.1",
+    tool_version: str | None = None,
 ) -> dict[str, Any]:
     """Render A11y, Security, and Contract findings as a SARIF 2.1.0 dict.
 
-    Security findings emit ONLY ``SecurityFinding.redacted_evidence`` and never
-    persist raw secrets.
+    Security findings emit ONLY redacted evidence and never persist raw secrets.
     """
+    resolved_version = tool_version if tool_version is not None else _default_tool_version()
     items = _normalize_evidences(evidences)
     rules: list[dict[str, Any]] = []
     rule_index_by_id: dict[str, int] = {}
@@ -135,6 +139,7 @@ def render_sarif_report(
         return idx
 
     for ev in items:
+        safe_test_name = _redact_inline_secrets(ev.test_name)
         a11y_reports: list[A11yReport] = _dedup_models(
             ev.a11y_reports,
             ev.verification.a11y_reports if ev.verification is not None else (),
@@ -151,25 +156,27 @@ def render_sarif_report(
                     help_uri=v.help_url,
                     tags=["accessibility", f"wcag-{v.wcag}"],
                 )
-                artifact_uri = rep.url or ev.test_name
+                artifact_uri = _redact_artifact_uri(rep.url or ev.test_name)
+                safe_selector = _redact_inline_secrets(v.selector)
+                safe_msg = _redact_inline_secrets(v.message)
                 loc: dict[str, Any] = {
                     "physicalLocation": {"artifactLocation": {"uri": artifact_uri}}
                 }
-                if v.selector:
-                    loc["logicalLocations"] = [{"name": v.selector, "kind": "element"}]
+                if safe_selector:
+                    loc["logicalLocations"] = [{"name": safe_selector, "kind": "element"}]
                 results.append(
                     {
                         "ruleId": sarif_rule_id,
                         "ruleIndex": r_idx,
                         "level": level,
-                        "message": {"text": f"[{ev.test_name}] {v.message}"},
+                        "message": {"text": f"[{safe_test_name}] {safe_msg}"},
                         "locations": [loc],
                         "properties": {
                             "category": "accessibility",
                             "wcag": v.wcag,
                             "impact": v.impact.value,
-                            "selector": v.selector,
-                            "test_name": ev.test_name,
+                            "selector": safe_selector,
+                            "test_name": safe_test_name,
                         },
                     }
                 )
@@ -189,10 +196,12 @@ def render_sarif_report(
                     level=level,
                     tags=["security", f.category],
                 )
-                artifact_uri = f.location or rep.url or ev.test_name
-                msg_text = f"[{ev.test_name}] {f.message}"
-                if f.redacted_evidence:
-                    msg_text = f"{msg_text} (evidence: {f.redacted_evidence})"
+                artifact_uri = _redact_artifact_uri(f.location or rep.url or ev.test_name)
+                safe_msg = _redact_inline_secrets(f.message)
+                safe_evidence = _redact_inline_secrets(f.redacted_evidence)
+                msg_text = f"[{safe_test_name}] {safe_msg}"
+                if safe_evidence:
+                    msg_text = f"{msg_text} (evidence: {safe_evidence})"
                 results.append(
                     {
                         "ruleId": sarif_rule_id,
@@ -206,8 +215,8 @@ def render_sarif_report(
                             "category": "security",
                             "security_category": f.category,
                             "severity": f.severity.value,
-                            "redacted_evidence": f.redacted_evidence,
-                            "test_name": ev.test_name,
+                            "redacted_evidence": safe_evidence,
+                            "test_name": safe_test_name,
                         },
                     }
                 )
@@ -226,13 +235,16 @@ def render_sarif_report(
                 level=level,
                 tags=["contracts", cv.kind],
             )
-            artifact_uri = cv.endpoint or cv.path or ev.test_name
+            safe_endpoint = _redact_artifact_uri(cv.endpoint) if cv.endpoint else ""
+            safe_path = _redact_inline_secrets(cv.path)
+            safe_msg = _redact_inline_secrets(cv.message)
+            artifact_uri = safe_endpoint or safe_path or safe_test_name
             results.append(
                 {
                     "ruleId": sarif_rule_id,
                     "ruleIndex": r_idx,
                     "level": level,
-                    "message": {"text": f"[{ev.test_name}] {cv.message}"},
+                    "message": {"text": f"[{safe_test_name}] {safe_msg}"},
                     "locations": [
                         {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
                     ],
@@ -240,9 +252,9 @@ def render_sarif_report(
                         "category": "contract",
                         "kind": cv.kind,
                         "method": cv.method,
-                        "endpoint": cv.endpoint,
-                        "path": cv.path,
-                        "test_name": ev.test_name,
+                        "endpoint": safe_endpoint,
+                        "path": safe_path,
+                        "test_name": safe_test_name,
                     },
                 }
             )
@@ -261,14 +273,15 @@ def render_sarif_report(
                 tags=["zero-trust", "oracle-guard"],
             )
             redacted_excerpt = _redact_inline_secrets(event.prompt_excerpt)
+            safe_suggestion = _redact_inline_secrets(event.suggestion)
             msg_parts = [
-                f"[{ev.test_name}] Prohibited AI oracle in `{event.entrypoint}` "
+                f"[{safe_test_name}] Prohibited AI oracle in `{event.entrypoint}` "
                 f"(rule={event.matched_rule}, mode={event.mode})"
             ]
             if redacted_excerpt:
                 msg_parts.append(f"prompt={redacted_excerpt!r}")
-            if event.suggestion:
-                msg_parts.append(f"suggestion={event.suggestion}")
+            if safe_suggestion:
+                msg_parts.append(f"suggestion={safe_suggestion}")
             results.append(
                 {
                     "ruleId": sarif_rule_id,
@@ -277,7 +290,7 @@ def render_sarif_report(
                     "message": {"text": " | ".join(msg_parts)},
                     "locations": [
                         {
-                            "physicalLocation": {"artifactLocation": {"uri": ev.test_name}},
+                            "physicalLocation": {"artifactLocation": {"uri": safe_test_name}},
                             "logicalLocations": [
                                 {"name": event.entrypoint, "kind": "function"},
                             ],
@@ -289,8 +302,8 @@ def render_sarif_report(
                         "matched_rule": event.matched_rule,
                         "mode": event.mode,
                         "prompt_excerpt": redacted_excerpt,
-                        "suggestion": event.suggestion,
-                        "test_name": ev.test_name,
+                        "suggestion": safe_suggestion,
+                        "test_name": safe_test_name,
                     },
                 }
             )
@@ -315,7 +328,9 @@ def render_sarif_report(
                     level=level,
                     tags=["accessibility", "mobile", rep.platform.value],
                 )
-                artifact_uri = rep.screen or ev.test_name
+                artifact_uri = _redact_artifact_uri(rep.screen or ev.test_name)
+                safe_msg = _redact_inline_secrets(v.message)
+                safe_suggestion = _redact_inline_secrets(v.suggestion)
                 loc = {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
                 logical_name = v.element_id or v.element_class
                 if logical_name:
@@ -325,7 +340,7 @@ def render_sarif_report(
                         "ruleId": sarif_rule_id,
                         "ruleIndex": r_idx,
                         "level": level,
-                        "message": {"text": f"[{ev.test_name}] {v.message}"},
+                        "message": {"text": f"[{safe_test_name}] {safe_msg}"},
                         "locations": [loc],
                         "properties": {
                             "category": "mobile-accessibility",
@@ -334,8 +349,8 @@ def render_sarif_report(
                             "element_id": v.element_id,
                             "element_class": v.element_class,
                             "bounds": list(v.bounds) if v.bounds is not None else None,
-                            "suggestion": v.suggestion,
-                            "test_name": ev.test_name,
+                            "suggestion": safe_suggestion,
+                            "test_name": safe_test_name,
                         },
                     }
                 )
@@ -358,15 +373,15 @@ def render_sarif_report(
                             "ruleIndex": r_idx,
                             "level": "error",
                             "message": {
-                                "text": f"[{ev.test_name}] {_redact_inline_secrets(inv.message)}"
+                                "text": f"[{safe_test_name}] {_redact_inline_secrets(inv.message)}"
                             },
                             "locations": [
-                                {"physicalLocation": {"artifactLocation": {"uri": ev.test_name}}}
+                                {"physicalLocation": {"artifactLocation": {"uri": safe_test_name}}}
                             ],
                             "properties": {
                                 "category": "zero-trust",
                                 "invariant": inv.rule,
-                                "test_name": ev.test_name,
+                                "test_name": safe_test_name,
                             },
                         }
                     )
@@ -385,15 +400,15 @@ def render_sarif_report(
                             "ruleIndex": r_idx,
                             "level": "error",
                             "message": {
-                                "text": f"[{ev.test_name}] {_redact_inline_secrets(inv.message)}"
+                                "text": f"[{safe_test_name}] {_redact_inline_secrets(inv.message)}"
                             },
                             "locations": [
-                                {"physicalLocation": {"artifactLocation": {"uri": ev.test_name}}}
+                                {"physicalLocation": {"artifactLocation": {"uri": safe_test_name}}}
                             ],
                             "properties": {
                                 "category": "zero-trust",
                                 "invariant": inv.rule,
-                                "test_name": ev.test_name,
+                                "test_name": safe_test_name,
                             },
                         }
                     )
@@ -406,7 +421,7 @@ def render_sarif_report(
                 "tool": {
                     "driver": {
                         "name": "Reinwright",
-                        "semanticVersion": tool_version,
+                        "semanticVersion": resolved_version,
                         "informationUri": "https://github.com/barurb1996/reinwright",
                         "rules": rules,
                     }
@@ -421,7 +436,7 @@ def generate_sarif_report(
     evidences: Sequence[TestEvidence] | TestEvidence,
     output_path: str | Path,
     *,
-    tool_version: str = "1.0.1",
+    tool_version: str | None = None,
 ) -> Path:
     """Render and write a SARIF 2.1.0 JSON report to `output_path`."""
     out = Path(output_path)
@@ -434,7 +449,7 @@ def generate_sarif_report(
 class SARIFSink(EvidenceSink):
     """`EvidenceSink` implementation writing SARIF 2.1.0 reports."""
 
-    def __init__(self, *, tool_version: str = "1.0.1") -> None:
+    def __init__(self, *, tool_version: str | None = None) -> None:
         self.tool_version = tool_version
 
     def write(

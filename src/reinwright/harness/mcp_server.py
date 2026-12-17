@@ -21,7 +21,9 @@ exclusively for newline-delimited JSON-RPC 2.0 frames.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
+import os
 import re
 import subprocess
 import sys
@@ -78,6 +80,7 @@ _VALUE_PYTEST_FLAGS = frozenset(
     {
         "-k",
         "-m",
+        "-n",
         "--maxfail",
         "--tb",
         "--reinwright-trace",
@@ -85,18 +88,61 @@ _VALUE_PYTEST_FLAGS = frozenset(
         "--reinwright-browser",
         "--reinwright-max-steps",
         "--reinwright-timeout",
+        "--reinwright-oracle-guard",
+        "--reinwright-platform",
+        "--reinwright-device",
+        "--reinwright-api-base-url",
+        "--reinwright-cache-dir",
+        "--reinwright-junit",
+        "--reinwright-sarif",
+        "--reinwright-provider",
+        "--reinwright-model",
     }
 )
 _ALLOWED_TB_STYLES = frozenset({"auto", "long", "short", "line", "native", "no"})
 _ALLOWED_SCREENSHOT_MODES = frozenset({"all", "on-failure", "none", "external", "off"})
 _ALLOWED_BROWSERS = frozenset({"chromium", "firefox", "webkit"})
-_ALLOWED_TRACE_MODES = frozenset({"off", "on", "on-failure", "retain-on-failure"})
+_ALLOWED_TRACE_MODES = frozenset({"off", "on-failure", "all"})
+_ALLOWED_ORACLE_GUARD_MODES = frozenset({"strict", "warn", "off"})
+_ALLOWED_PLATFORMS = frozenset({"web", "android", "ios"})
+_ALLOWED_PROVIDERS = frozenset({"openai", "anthropic", "gemini", "ollama", "mock"})
+_ALLOWED_XDIST_KEYWORDS = frozenset({"auto", "logical"})
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.com",
+        "metadata.azure.internal",
+        "metadata.aws.internal",
+        "metadata.internal",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+_BLOCKED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("100.100.100.200/32"),
+)
+_BLOCKED_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("fd00:ec2::254/128"),
+)
+_IPV6_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
+_IPV6_V4COMPAT_NET = ipaddress.IPv6Network("::/96")
+_IPV6_UNSPECIFIED = ipaddress.IPv6Address("::")
+_IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
 
 _SHELL_METACHARS_RE = re.compile(r"[;|&`$<>\\\r\n\x00]")
 _PATH_METACHARS_RE = re.compile(r"[;|&`$<>\r\n\x00]")
 _POSITIVE_INT_RE = re.compile(r"^[1-9]\d*$")
 _POSITIVE_FLOAT_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)$")
 _SAFE_EXPR_RE = re.compile(r"^[A-Za-z0-9_.\-:\s()\[\]=/+*,]+$")
+_SAFE_DEVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.\-()/+]*$")
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/\-]*$")
+_IP_NUMERIC_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
+_WINDOWS_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
 
 _MAX_STDOUT_TAIL_LINES = 40
 _MAX_STDERR_TAIL_LINES = 20
@@ -149,8 +195,120 @@ def _has_path_traversal(raw_path: str) -> bool:
     return any(seg == ".." for seg in segments)
 
 
+def _get_workspace_root() -> Path:
+    """Return the resolved workspace root directory for MCP filesystem confinement."""
+    configured = os.environ.get("REINWRIGHT_MCP_ROOT", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return Path.cwd().resolve()
+
+
+def _ensure_within_workspace(raw_path: str, *, field_name: str) -> Path:
+    """Resolve *raw_path* relative to workspace root and reject any escape outside it."""
+    if _has_path_traversal(raw_path):
+        raise ValueError(f"Path traversal ('..') is forbidden in {field_name}: {raw_path!r}")
+
+    root = _get_workspace_root()
+    if os.name != "nt" and _WINDOWS_ABS_PATH_RE.match(raw_path):
+        raise ValueError(
+            f"{field_name} {raw_path!r} resolves outside workspace root {str(root)!r}."
+        )
+
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(
+            f"{field_name} {raw_path!r} resolves outside workspace root {str(root)!r}."
+        )
+    return resolved
+
+
+def _is_blocked_metadata_hostname(hostname: str) -> bool:
+    """Return True if *hostname* refers to a cloud instance metadata endpoint."""
+    normalized = hostname.strip().lower().rstrip(".")
+    if not normalized:
+        return False
+    if normalized in _BLOCKED_METADATA_HOSTS:
+        return True
+    if normalized.startswith("metadata."):
+        return True
+    if normalized.endswith((".metadata.google.internal", ".metadata.goog")):
+        return True
+    return ".metadata." in normalized
+
+
+def _parse_ip_address(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard IPv4/IPv6 or alternate integer/octal/hex IPv4 literals."""
+    cleaned = hostname.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    cleaned = cleaned.rstrip(".")
+    if not cleaned:
+        return None
+
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        pass
+
+    # Handle BSD inet_aton-style integer, hex, octal, and shortened dotted IPv4 forms
+    parts = cleaned.split(".")
+    if 1 <= len(parts) <= 4 and all(_IP_NUMERIC_PART_RE.match(part) for part in parts):
+        nums: list[int] = []
+        for part in parts:
+            lower = part.lower()
+            try:
+                if lower.startswith("0x"):
+                    nums.append(int(lower, 16))
+                elif len(lower) > 1 and lower.startswith("0"):
+                    nums.append(int(lower, 8))
+                else:
+                    nums.append(int(lower, 10))
+            except ValueError:
+                return None
+
+        if len(nums) == 1 and 0 <= nums[0] <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(nums[0])
+        if len(nums) == 2 and 0 <= nums[0] <= 0xFF and 0 <= nums[1] <= 0xFFFFFF:
+            return ipaddress.IPv4Address((nums[0] << 24) | nums[1])
+        if (
+            len(nums) == 3
+            and 0 <= nums[0] <= 0xFF
+            and 0 <= nums[1] <= 0xFF
+            and 0 <= nums[2] <= 0xFFFF
+        ):
+            return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | nums[2])
+        if len(nums) == 4 and all(0 <= n <= 0xFF for n in nums):
+            return ipaddress.IPv4Address(
+                (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+            )
+
+    return None
+
+
+def _is_blocked_ssrf_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if *ip* targets link-local or cloud metadata SSRF destinations."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_blocked_ssrf_ip(ip.ipv4_mapped)
+        if ip.sixtofour is not None and _is_blocked_ssrf_ip(ip.sixtofour):
+            return True
+        if ip in _IPV6_NAT64_NET or (
+            ip in _IPV6_V4COMPAT_NET and ip not in (_IPV6_UNSPECIFIED, _IPV6_LOOPBACK)
+        ):
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            if _is_blocked_ssrf_ip(embedded_v4):
+                return True
+        return any(ip in net for net in _BLOCKED_IPV6_NETWORKS)
+    return any(ip in net for net in _BLOCKED_IPV4_NETWORKS)
+
+
 def _validate_http_url(url: str) -> str:
-    """Validate that *url* uses http/https with a host and no control chars."""
+    """Validate that *url* uses http/https, has a host, and does not target cloud metadata."""
     if not isinstance(url, str) or not url.strip():
         raise ValueError("URL must be a non-empty string.")
     if any(ch in url for ch in ("\x00", "\r", "\n")):
@@ -162,13 +320,23 @@ def _validate_http_url(url: str) -> str:
         raise ValueError(
             f"Unsupported URL scheme {parsed.scheme!r}: only 'http' and 'https' URLs are permitted."
         )
-    if not parsed.netloc:
+    hostname = parsed.hostname
+    if not parsed.netloc or not hostname:
         raise ValueError(f"URL must include a hostname: {cleaned!r}")
+    if _is_blocked_metadata_hostname(hostname):
+        raise ValueError(
+            f"Blocked cloud metadata hostname {hostname!r} (SSRF protection)."
+        )
+    parsed_ip = _parse_ip_address(hostname)
+    if parsed_ip is not None and _is_blocked_ssrf_ip(parsed_ip):
+        raise ValueError(
+            f"Blocked link-local or cloud metadata IP address {hostname!r} (SSRF protection)."
+        )
     return cleaned
 
 
 def _validate_target(target: str) -> str:
-    """Validate pytest target path/nodeid against traversal and flag injection."""
+    """Validate pytest target path/nodeid against traversal, workspace escape, and flag injection."""
     if not isinstance(target, str) or not target.strip():
         raise ValueError("target must be a non-empty string.")
     cleaned = target.strip()
@@ -181,13 +349,16 @@ def _validate_target(target: str) -> str:
 
     # Split pytest nodeid suffix (`path/to/test_file.py::TestCls::test_fn`)
     file_part = cleaned.split("::", 1)[0]
+    if not file_part.strip():
+        raise ValueError(f"target must include a file or directory path: {cleaned!r}")
     if _has_path_traversal(file_part) or _has_path_traversal(cleaned):
         raise ValueError(f"Path traversal ('..') is forbidden in target: {cleaned!r}")
+    _ensure_within_workspace(file_part, field_name="target")
     return cleaned
 
 
 def _validate_report_dir(report_dir: str) -> str:
-    """Validate report output directory against traversal and option injection."""
+    """Validate report output directory against traversal, workspace escape, and option injection."""
     if not isinstance(report_dir, str) or not report_dir.strip():
         raise ValueError("report_dir must be a non-empty string.")
     cleaned = report_dir.strip()
@@ -197,18 +368,20 @@ def _validate_report_dir(report_dir: str) -> str:
         raise ValueError(f"report_dir must not start with '-': {cleaned!r}")
     if _PATH_METACHARS_RE.search(cleaned):
         raise ValueError(f"report_dir contains disallowed characters: {cleaned!r}")
-    if _has_path_traversal(cleaned):
-        raise ValueError(f"Path traversal ('..') is forbidden in report_dir: {cleaned!r}")
+    _ensure_within_workspace(cleaned, field_name="report_dir")
     return cleaned
 
 
 def _validate_evidence_path(path: str) -> Path:
-    """Validate evidence file or directory path."""
+    """Validate evidence file or directory path strictly within the configured workspace root."""
     if not isinstance(path, str) or not path.strip():
         raise ValueError("path must be a non-empty string.")
-    if any(ch in path for ch in ("\x00", "\r", "\n")):
+    cleaned = path.strip()
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
         raise ValueError("path must not contain null bytes or newlines.")
-    target = Path(path.strip())
+    if _PATH_METACHARS_RE.search(cleaned):
+        raise ValueError(f"path contains disallowed characters: {cleaned!r}")
+    target = _ensure_within_workspace(cleaned, field_name="path")
     if not target.exists():
         raise FileNotFoundError(f"Evidence path does not exist: {target}")
     return target
@@ -219,6 +392,20 @@ def _validate_flag_value(flag: str, value: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"Flag {flag!r} requires a non-empty value.")
     cleaned = value.strip()
+
+    if flag == "--reinwright-api-base-url":
+        return _validate_http_url(cleaned)
+
+    if flag in {"--reinwright-cache-dir", "--reinwright-junit", "--reinwright-sarif"}:
+        if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+            raise ValueError(f"Disallowed control characters in value for {flag!r}: {cleaned!r}")
+        if cleaned.startswith("-"):
+            raise ValueError(f"Value for {flag!r} must not start with '-': {cleaned!r}")
+        if _PATH_METACHARS_RE.search(cleaned):
+            raise ValueError(f"Disallowed characters in value for {flag!r}: {cleaned!r}")
+        _ensure_within_workspace(cleaned, field_name=flag)
+        return cleaned
+
     if _SHELL_METACHARS_RE.search(cleaned):
         raise ValueError(f"Disallowed characters in value for {flag!r}: {cleaned!r}")
     if _has_path_traversal(cleaned):
@@ -228,6 +415,17 @@ def _validate_flag_value(flag: str, value: str) -> str:
         if not _SAFE_EXPR_RE.match(cleaned):
             raise ValueError(f"Unsafe expression for {flag!r}: {cleaned!r}")
         return cleaned
+
+    if flag == "-n":
+        lowered = cleaned.lower()
+        if lowered in _ALLOWED_XDIST_KEYWORDS:
+            return lowered
+        if _POSITIVE_INT_RE.match(cleaned):
+            return cleaned
+        raise ValueError(
+            f"Flag '-n' requires a positive integer or one of "
+            f"{sorted(_ALLOWED_XDIST_KEYWORDS)}, got {cleaned!r}"
+        )
 
     if flag in {"--maxfail", "--reinwright-max-steps"}:
         if not _POSITIVE_INT_RE.match(cleaned):
@@ -270,6 +468,41 @@ def _validate_flag_value(flag: str, value: str) -> str:
             )
         return cleaned
 
+    if flag == "--reinwright-oracle-guard":
+        if cleaned not in _ALLOWED_ORACLE_GUARD_MODES:
+            raise ValueError(
+                f"Flag '--reinwright-oracle-guard' must be one of "
+                f"{sorted(_ALLOWED_ORACLE_GUARD_MODES)}, got {cleaned!r}"
+            )
+        return cleaned
+
+    if flag == "--reinwright-platform":
+        if cleaned not in _ALLOWED_PLATFORMS:
+            raise ValueError(
+                f"Flag '--reinwright-platform' must be one of "
+                f"{sorted(_ALLOWED_PLATFORMS)}, got {cleaned!r}"
+            )
+        return cleaned
+
+    if flag == "--reinwright-provider":
+        lowered = cleaned.lower()
+        if lowered not in _ALLOWED_PROVIDERS:
+            raise ValueError(
+                f"Flag '--reinwright-provider' must be one of "
+                f"{sorted(_ALLOWED_PROVIDERS)}, got {cleaned!r}"
+            )
+        return lowered
+
+    if flag == "--reinwright-device":
+        if not _SAFE_DEVICE_RE.match(cleaned):
+            raise ValueError(f"Unsafe value for '--reinwright-device': {cleaned!r}")
+        return cleaned
+
+    if flag == "--reinwright-model":
+        if not _SAFE_MODEL_RE.match(cleaned):
+            raise ValueError(f"Unsafe value for '--reinwright-model': {cleaned!r}")
+        return cleaned
+
     raise ValueError(f"Unsupported pytest flag: {flag!r}")
 
 
@@ -301,7 +534,7 @@ def _validate_extra_args(extra_args: Sequence[str] | None) -> list[str]:
             if flag not in _VALUE_PYTEST_FLAGS:
                 raise ValueError(f"Disallowed pytest flag in extra_args: {flag!r}")
             safe_val = _validate_flag_value(flag, val)
-            if flag in {"-k", "-m"}:
+            if flag in {"-k", "-m", "-n"}:
                 validated.extend([flag, safe_val])
             else:
                 validated.append(f"{flag}={safe_val}")
@@ -315,7 +548,7 @@ def _validate_extra_args(extra_args: Sequence[str] | None) -> list[str]:
             if not isinstance(raw_val, str):
                 raise ValueError(f"Value for pytest flag {token!r} must be a string.")
             safe_val = _validate_flag_value(token, raw_val)
-            if token in {"-k", "-m"}:
+            if token in {"-k", "-m", "-n"}:
                 validated.extend([token, safe_val])
             else:
                 validated.append(f"{token}={safe_val}")
@@ -516,6 +749,7 @@ def run_zero_trust_tests(
     extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
     """Execute a Reinwright pytest target safely with strict argument validation."""
+    workspace_root = _get_workspace_root()
     safe_target = _validate_target(target)
     if not isinstance(cache_mode, str) or cache_mode not in _ALLOWED_CACHE_MODES:
         raise ValueError(
@@ -537,6 +771,7 @@ def run_zero_trust_tests(
     try:
         proc = subprocess.run(
             cmd,
+            cwd=str(workspace_root),
             shell=False,
             capture_output=True,
             text=True,
@@ -548,7 +783,10 @@ def run_zero_trust_tests(
             f"pytest execution timed out after {_PYTEST_TIMEOUT_SECONDS}s for target {safe_target!r}."
         ) from exc
 
-    report_path = Path(safe_report_dir)
+    raw_report_path = Path(safe_report_dir)
+    report_path = (
+        raw_report_path if raw_report_path.is_absolute() else workspace_root / raw_report_path
+    )
     evidence_path = report_path / "evidence.json"
     report_html_path = report_path / "report.html"
 
@@ -840,10 +1078,15 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Optional allowlisted pytest flags (-k, -m, -q, -v, -vv, -s, -x, "
+                        "Optional allowlisted pytest flags (-k, -m, -n, -q, -v, -vv, -s, -x, "
                         "--maxfail=..., --tb=..., --lf, --ff, --no-header, --reinwright-trace=..., "
                         "--reinwright-screenshots=..., --reinwright-browser=..., "
-                        "--reinwright-max-steps=..., --reinwright-timeout=...)."
+                        "--reinwright-max-steps=..., --reinwright-timeout=..., "
+                        "--reinwright-oracle-guard=..., --reinwright-platform=..., "
+                        "--reinwright-device=..., --reinwright-api-base-url=..., "
+                        "--reinwright-cache-dir=..., --reinwright-junit=..., "
+                        "--reinwright-sarif=..., --reinwright-provider=..., "
+                        "--reinwright-model=...)."
                     ),
                 },
             },

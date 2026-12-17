@@ -45,6 +45,13 @@ coverage.xml
 .env.*
 !.env.example
 
+# Local internal roadmaps, playbooks & planning docs (never commit)
+docs/ROADMAP_AND_PLAN.md
+docs/SWARM_PLAYBOOK.md
+*ROADMAP*.md
+*SWARM_PLAYBOOK*.md
+*_AUDIT*.md
+
 # Reinwright generated report artifacts
 .reinwright-report/
 reinwright-report.html

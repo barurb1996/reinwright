@@ -9,9 +9,10 @@ import io
 import json
 import re
 import struct
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from reinwright.reporter.svg_charts import (
     render_network_waterfall_svg,
@@ -42,17 +43,126 @@ _SENSITIVE_FIELD_RE = re.compile(
     r"\b(password|passwd|pwd|secret|token|api[_-]?key|apikey|cvv|cvc|ssn|pin|passcode)\b",
     re.IGNORECASE,
 )
-_INLINE_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{12,}\b", re.IGNORECASE),
-    re.compile(r"\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b"),
-    re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{16,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
+_SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
+    "auth",
+    "token",
+    "secret",
+    "api-key",
+    "apikey",
+    "cookie",
+    "password",
+    "passwd",
+    "credential",
+    "signature",
+    "session",
+    "private-key",
+)
+_SENSITIVE_QUERY_EXACT: frozenset[str] = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "secret",
+        "client_secret",
+        "password",
+        "passwd",
+        "pwd",
+        "key",
+        "auth",
+        "sig",
+        "signature",
+        "private_key",
+        "authorization",
+        "credential",
+        "session",
+        "session_id",
+    }
+)
+_SENSITIVE_QUERY_SUBSTRINGS: tuple[str, ...] = (
+    "api_key",
+    "apikey",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "private_key",
+    "privatekey",
+    "signature",
+    "credential",
+)
+_NON_SENSITIVE_TOKEN_KEYS: frozenset[str] = frozenset(
+    {
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+        "max_llm_tokens",
+        "token_count",
+        "tokens",
+        "input_tokens",
+        "output_tokens",
+    }
+)
+_SENSITIVE_BODY_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "secret",
+    "client_secret",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "private_key",
+    "privatekey",
+    "token",
+    "authorization",
+)
+_URL_USERINFO_PAIR_RE = re.compile(r"((?:https?|wss?|ftp)://)([^/@\s:]+):([^/@\s]+)@")
+_URL_USERINFO_USER_RE = re.compile(r"((?:https?|wss?|ftp)://)([^/@\s:]+)@")
+_TEXT_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&#])("
+    r"[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|token|secret|password|passwd|private[_-]?key|signature|credential)[A-Za-z0-9_.-]*"
+    r"|key|auth|sig|pwd"
+    r")(=)(?!\[REDACTED\](?:[&#\s'\"<>)\]]|$))([^&#\s'\"<>)\]]+)"
+)
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer)\s+([A-Za-z0-9._~+/=-]{6,})")
+_BASIC_TOKEN_RE = re.compile(
+    r"(?i)\b(Basic)\s+"
+    r"(?!(?:auth(?:entication|orization)?|usage|info|check|mode|test|plan|tier|user|access|config|setup|error|settings?|details?)\b)"
+    r"([A-Za-z0-9._~+/=-]{4,})"
+)
+_JSON_SECRET_KV_RE = re.compile(
+    r"(?i)(([\"'])[A-Za-z0-9_.-]*"
+    r"(?:password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|private[_-]?key|privatekey|token|authorization)"
+    r"[A-Za-z0-9_.-]*\2\s*:\s*)([\"'])(?:\\.|[^\\\"'])*\3"
+)
+_INLINE_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?<![A-Za-z0-9])(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}(?![A-Za-z0-9])"),
     re.compile(
-        r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\s*([=:])\s*([^\s,;\"']{4,})"
+        r"(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-|svcacct-|admin-)?[A-Za-z0-9_\-]{16,}(?![A-Za-z0-9_\-])"
+    ),
+    re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])"),
+    re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_\-]{35}(?![A-Za-z0-9_\-])"),
+    re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9\-]{10,}(?![A-Za-z0-9\-])"),
+    re.compile(
+        r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}(?![A-Za-z0-9_\-])"
     ),
 )
+_INLINE_KV_SECRET_RE = re.compile(
+    r"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|private[_-]?key|privatekey|token|authorization))\s*([=:])\s*([^\s,;\"'&{}\[\]()<>]{4,})"
+)
+_FORM_URLENCODED_PAIR_RE = re.compile(r"^[A-Za-z0-9_.%\-+]+=[^\s&]*(?:&[A-Za-z0-9_.%\-+]+=[^\s&]*)*$")
 _MOBILE_CRASH_MARKERS_LOWER: tuple[str, ...] = (
     "fatal exception",
     "sigsegv",
@@ -89,16 +199,136 @@ def esc(value: Any) -> str:
 _esc = esc
 
 
+def _is_sensitive_key(name: str) -> bool:
+    """Return True if *name* is a sensitive secret/credential key (excluding LLM token counts)."""
+    norm = name.strip().lower().replace("-", "_")
+    if not norm or norm in _NON_SENSITIVE_TOKEN_KEYS or norm.endswith("_tokens"):
+        return False
+    return any(sub in norm for sub in _SENSITIVE_BODY_KEY_SUBSTRINGS)
+
+
+def _is_sensitive_query_param(name: str) -> bool:
+    norm = name.strip().lower().replace("-", "_")
+    if not norm or norm in _NON_SENSITIVE_TOKEN_KEYS or norm.endswith("_tokens"):
+        return False
+    if norm in _SENSITIVE_QUERY_EXACT:
+        return True
+    return any(sub in norm for sub in _SENSITIVE_QUERY_SUBSTRINGS)
+
+
+def _redact_query_pairs(query: str, *, use_body_keys: bool = False) -> str:
+    if not query:
+        return query
+    parts: list[str] = []
+    changed = False
+    for pair in query.split("&"):
+        if "=" in pair:
+            raw_key, raw_val = pair.split("=", 1)
+            decoded_key = unquote_plus(raw_key)
+            is_sensitive = _is_sensitive_query_param(decoded_key) or (
+                use_body_keys and _is_sensitive_key(decoded_key)
+            )
+            if is_sensitive:
+                parts.append(f"{raw_key}=[REDACTED]")
+                changed = True
+                continue
+            red_val = _redact_inline_secrets(raw_val)
+            if red_val != raw_val:
+                parts.append(f"{raw_key}={red_val}")
+                changed = True
+                continue
+        parts.append(pair)
+    return "&".join(parts) if changed else query
+
+
 def _redact_inline_secrets(text: str) -> str:
-    """Redact bearer tokens, API keys, JWTs, and inline secret assignments."""
+    """Redact URL credentials, query secrets, Bearer/Basic tokens, JWTs, API keys, and k=v secrets."""
     if not text:
         return text
-    redacted = text
-    for pattern in _INLINE_SECRET_PATTERNS[:-1]:
+    redacted = _PEM_PRIVATE_KEY_RE.sub("[REDACTED]", text)
+    redacted = _URL_USERINFO_PAIR_RE.sub(r"\1[REDACTED]:[REDACTED]@", redacted)
+    redacted = _URL_USERINFO_USER_RE.sub(r"\1[REDACTED]@", redacted)
+    redacted = _TEXT_QUERY_SECRET_RE.sub(r"\1\2\3[REDACTED]", redacted)
+    redacted = _BEARER_TOKEN_RE.sub(r"\1 [REDACTED]", redacted)
+    redacted = _BASIC_TOKEN_RE.sub(r"\1 [REDACTED]", redacted)
+    for pattern in _INLINE_KEY_PATTERNS:
         redacted = pattern.sub("[REDACTED]", redacted)
-    kv_pat = _INLINE_SECRET_PATTERNS[-1]
-    redacted = kv_pat.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", redacted)
+    redacted = _JSON_SECRET_KV_RE.sub(r"\1\3[REDACTED]\3", redacted)
+    redacted = _INLINE_KV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", redacted)
     return redacted
+
+
+def _redact_url(url: str) -> str:
+    """Redact URL userinfo, sensitive query/fragment parameters, and inline secrets."""
+    if not url:
+        return url
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return _redact_inline_secrets(url)
+    netloc = parsed.netloc
+    if "@" in netloc:
+        userinfo, hostport = netloc.rsplit("@", 1)
+        redacted_userinfo = "[REDACTED]:[REDACTED]" if ":" in userinfo else "[REDACTED]"
+        netloc = f"{redacted_userinfo}@{hostport}"
+
+    query = _redact_query_pairs(parsed.query)
+    fragment = (
+        _redact_query_pairs(parsed.fragment)
+        if "=" in parsed.fragment
+        else _redact_inline_secrets(parsed.fragment)
+    )
+    path = _redact_inline_secrets(parsed.path)
+    rebuilt = urlunsplit((parsed.scheme, netloc, path, query, fragment))
+    return _redact_inline_secrets(rebuilt)
+
+
+def _redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy of *headers* with sensitive header values and inline secrets redacted."""
+    redacted: dict[str, str] = {}
+    for k, v in headers.items():
+        lk = str(k).lower()
+        norm = lk.replace("_", "-")
+        if any(kw in lk or kw in norm for kw in _SENSITIVE_HEADER_KEYWORDS):
+            redacted[str(k)] = "[REDACTED]"
+        else:
+            redacted[str(k)] = _redact_inline_secrets(str(v))
+    return redacted
+
+
+def _redact_body(value: Any) -> Any:
+    """Return a recursively secret-redacted copy of a body/payload without mutating *value*."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, Mapping):
+        out_map: dict[Any, Any] = {}
+        for k, v in value.items():
+            if isinstance(k, str) and _is_sensitive_key(k):
+                out_map[k] = "[REDACTED]"
+            else:
+                out_map[k] = _redact_body(v)
+        return out_map
+    if isinstance(value, list):
+        return [_redact_body(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_body(item) for item in value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and stripped[0] in "{[":
+            try:
+                parsed = json.loads(value)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                redacted_obj = _redact_body(parsed)
+                if redacted_obj != parsed:
+                    return json.dumps(redacted_obj, ensure_ascii=False)
+                return _redact_inline_secrets(value)
+        if "=" in stripped and _FORM_URLENCODED_PAIR_RE.match(stripped):
+            form_redacted = _redact_query_pairs(stripped, use_body_keys=True)
+            return _redact_inline_secrets(form_redacted)
+        return _redact_inline_secrets(value)
+    return value
 
 
 def _classify_mobile_log(log: AppLogRecord) -> str | None:
@@ -845,14 +1075,15 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
         if rule in covered_rules:
             continue
         for v in rule_violations:
+            red_details = _redact_body(v.details) if v.details else None
             rows.append(
                 {
                     "status": "FAIL",
                     "category": "invariant",
                     "name": v.rule,
                     "expected": "invariant satisfied",
-                    "actual": _format_compact_value(v.details) if v.details else "violated",
-                    "message": v.message,
+                    "actual": _format_compact_value(red_details) if red_details else "violated",
+                    "message": _redact_inline_secrets(v.message),
                 }
             )
 
@@ -868,10 +1099,10 @@ def _render_oracle_section(ev: TestEvidence) -> str:
                 {
                     "status": "PASS" if net_res.passed else "FAIL",
                     "category": net_res.category or "network",
-                    "name": net_res.name,
-                    "expected": _format_compact_value(net_res.expected),
-                    "actual": _format_compact_value(net_res.actual),
-                    "message": net_res.message,
+                    "name": _redact_inline_secrets(net_res.name),
+                    "expected": _format_compact_value(_redact_body(net_res.expected)),
+                    "actual": _format_compact_value(_redact_body(net_res.actual)),
+                    "message": _redact_inline_secrets(net_res.message),
                 }
             )
         for assert_res in ev.verification.assertion_results:
@@ -879,10 +1110,10 @@ def _render_oracle_section(ev: TestEvidence) -> str:
                 {
                     "status": "PASS" if assert_res.passed else "FAIL",
                     "category": assert_res.category or "assertion",
-                    "name": assert_res.name,
-                    "expected": _format_compact_value(assert_res.expected),
-                    "actual": _format_compact_value(assert_res.actual),
-                    "message": assert_res.message,
+                    "name": _redact_inline_secrets(assert_res.name),
+                    "expected": _format_compact_value(_redact_body(assert_res.expected)),
+                    "actual": _format_compact_value(_redact_body(assert_res.actual)),
+                    "message": _redact_inline_secrets(assert_res.message),
                 }
             )
     elif ev.network_expectations:
@@ -962,14 +1193,19 @@ def _render_runtime_errors_section(ev: TestEvidence) -> str:
         return ""
     blocks: list[str] = []
     if ev.console_errors:
-        items = "".join(f"<li class='mono'>{esc(err)}</li>" for err in ev.console_errors)
+        items = "".join(
+            f"<li class='mono'>{esc(_redact_inline_secrets(err))}</li>"
+            for err in ev.console_errors
+        )
         blocks.append(
             f'<div class="error-box">'
             f"<strong>Console Errors ({len(ev.console_errors)})</strong>"
             f"<ul>{items}</ul></div>"
         )
     if ev.page_errors:
-        items = "".join(f"<li class='mono'>{esc(err)}</li>" for err in ev.page_errors)
+        items = "".join(
+            f"<li class='mono'>{esc(_redact_inline_secrets(err))}</li>" for err in ev.page_errors
+        )
         blocks.append(
             f'<div class="error-box">'
             f"<strong>Uncaught Page Errors ({len(ev.page_errors)})</strong>"
@@ -1146,7 +1382,7 @@ def _render_step_card(
         meta_chips.append(f'<span class="chip mono">({target_x:.0f}, {target_y:.0f})</span>')
     if step.outcome.target_description:
         meta_chips.append(
-            f'<span class="chip" title="Target element">{esc(step.outcome.target_description)}</span>'
+            f'<span class="chip" title="Target element">{esc(_redact_inline_secrets(step.outcome.target_description))}</span>'
         )
     if step.token_usage is not None and (
         step.token_usage.total_tokens > 0 or step.token_usage.cost_usd > 0
@@ -1166,7 +1402,7 @@ def _render_step_card(
             )
         else:
             param_parts.append(
-                f'<span class="param-label">Input:</span> <code>{esc(step.action.text)}</code>'
+                f'<span class="param-label">Input:</span> <code>{esc(_redact_inline_secrets(step.action.text))}</code>'
             )
     if step.action.key is not None:
         param_parts.append(
@@ -1174,7 +1410,7 @@ def _render_step_card(
         )
     if step.action.url is not None:
         param_parts.append(
-            f'<span class="param-label">Navigate:</span> <code>{esc(step.action.url)}</code>'
+            f'<span class="param-label">Navigate:</span> <code>{esc(_redact_url(step.action.url))}</code>'
         )
     if step.action.direction is not None:
         amt = f" ({step.action.amount}px)" if step.action.amount is not None else ""
@@ -1208,26 +1444,28 @@ def _render_step_card(
     )
 
     # URL transition
-    url_after = step.url_after or step.outcome.url_after or step.url_before
-    if url_after and url_after != step.url_before:
+    url_before_safe = _redact_url(step.url_before)
+    url_after_raw = step.url_after or step.outcome.url_after or step.url_before
+    url_after_safe = _redact_url(url_after_raw)
+    if url_after_safe and url_after_safe != url_before_safe:
         url_html = (
             f'<div class="step-url mono">'
-            f"<span>{esc(step.url_before)}</span>"
+            f"<span>{esc(url_before_safe)}</span>"
             f' <span class="arrow">→</span> '
-            f"<span>{esc(url_after)}</span>"
+            f"<span>{esc(url_after_safe)}</span>"
             f"</div>"
         )
     else:
-        url_html = f'<div class="step-url mono">{esc(step.url_before)}</div>'
+        url_html = f'<div class="step-url mono">{esc(url_before_safe)}</div>'
 
     rationale_html = (
-        f'<div class="step-reason"><span class="param-label">Rationale:</span> {esc(step.action.reason)}</div>'
+        f'<div class="step-reason"><span class="param-label">Rationale:</span> {esc(_redact_inline_secrets(step.action.reason))}</div>'
         if step.action.reason
         else ""
     )
 
     error_html = (
-        f'<div class="step-error"><strong>Action Error:</strong> {esc(step.outcome.error)}</div>'
+        f'<div class="step-error"><strong>Action Error:</strong> {esc(_redact_inline_secrets(step.outcome.error))}</div>'
         if step.outcome.error
         else ""
     )
@@ -1392,15 +1630,19 @@ def _render_extractions_section(ev: TestEvidence) -> str:
             if ext.succeeded
             else '<span class="badge badge-fail">SCHEMA ERROR</span>'
         )
-        payload = ext.validated_output if ext.succeeded else ext.raw_output
+        payload = _redact_body(ext.validated_output if ext.succeeded else ext.raw_output)
         payload_pretty = _format_json_pretty(payload)
-        err_html = f'<div class="inline-error">{esc(ext.error)}</div>' if ext.error else ""
+        err_html = (
+            f'<div class="inline-error">{esc(_redact_inline_secrets(ext.error))}</div>'
+            if ext.error
+            else ""
+        )
         rows.append(
             "<tr>"
             f"<td>{status_badge}</td>"
             f'<td><span class="cat-pill mono">{esc(ext.schema_name)}</span></td>'
-            f'<td class="cell-wrap">{esc(ext.prompt)}'
-            f'<div class="muted mono small">{esc(ext.url)}</div></td>'
+            f'<td class="cell-wrap">{esc(_redact_inline_secrets(ext.prompt))}'
+            f'<div class="muted mono small">{esc(_redact_url(ext.url))}</div></td>'
             f'<td class="mono">{_format_duration(ext.duration_ms)}</td>'
             f'<td><pre class="json-pre">{esc(payload_pretty)}</pre>{err_html}</td>'
             "</tr>"
@@ -1425,7 +1667,12 @@ def _render_extractions_section(ev: TestEvidence) -> str:
 
 
 def _render_network_section(ev: TestEvidence) -> str:
-    waterfall_html = render_network_waterfall_svg(ev.network) if ev.network else ""
+    safe_waterfall_records = [
+        rec.model_copy(update={"url": _redact_url(rec.url)}) for rec in ev.network
+    ]
+    waterfall_html = (
+        render_network_waterfall_svg(safe_waterfall_records) if safe_waterfall_records else ""
+    )
     if not ev.network:
         body = '<p class="empty-state">No network traffic captured.</p>'
     else:
@@ -1445,16 +1692,20 @@ def _render_network_section(ev: TestEvidence) -> str:
                 status_cls = "badge-neutral"
                 row_cls = ""
 
+            safe_failure_text = _redact_inline_secrets(rec.failure_text) if rec.failure_text else ""
             status_text = (
-                f"FAILED ({rec.failure_text})"
-                if rec.failed and rec.failure_text
+                f"FAILED ({safe_failure_text})"
+                if rec.failed and safe_failure_text
                 else (
                     "FAILED" if rec.failed else (str(status_val) if status_val is not None else "—")
                 )
             )
             content_type = _content_type_from_headers(rec.response_headers)
             matched = _match_network_contracts(rec, ev.network_expectations)
-            contract_pills = [f'<span class="contract-pill">{esc(m)}</span>' for m in matched]
+            contract_pills = [
+                f'<span class="contract-pill">{esc(_redact_inline_secrets(m))}</span>'
+                for m in matched
+            ]
             if rec.graphql_operation:
                 contract_pills.append(
                     f'<span class="cat-pill mono">gql:{esc(rec.graphql_operation)}</span>'
@@ -1474,24 +1725,28 @@ def _render_network_section(ev: TestEvidence) -> str:
             if has_detail:
                 detail_parts: list[str] = []
                 if rec.request_body is not None:
+                    safe_req_body = _redact_body(rec.request_body)
                     detail_parts.append(
                         f'<div class="payload-block"><strong>Request Body</strong>'
-                        f'<pre class="json-pre">{esc(_format_json_pretty(rec.request_body))}</pre></div>'
+                        f'<pre class="json-pre">{esc(_format_json_pretty(safe_req_body))}</pre></div>'
                     )
                 if rec.response_body is not None:
+                    safe_resp_body = _redact_body(rec.response_body)
                     detail_parts.append(
                         f'<div class="payload-block"><strong>Response Body</strong>'
-                        f'<pre class="json-pre">{esc(_format_json_pretty(rec.response_body))}</pre></div>'
+                        f'<pre class="json-pre">{esc(_format_json_pretty(safe_resp_body))}</pre></div>'
                     )
                 if rec.request_headers:
+                    safe_req_headers = _redact_headers(rec.request_headers)
                     detail_parts.append(
                         f'<div class="payload-block"><strong>Request Headers</strong>'
-                        f'<pre class="json-pre">{esc(_format_json_pretty(rec.request_headers))}</pre></div>'
+                        f'<pre class="json-pre">{esc(_format_json_pretty(safe_req_headers))}</pre></div>'
                     )
                 if rec.response_headers:
+                    safe_resp_headers = _redact_headers(rec.response_headers)
                     detail_parts.append(
                         f'<div class="payload-block"><strong>Response Headers</strong>'
-                        f'<pre class="json-pre">{esc(_format_json_pretty(rec.response_headers))}</pre></div>'
+                        f'<pre class="json-pre">{esc(_format_json_pretty(safe_resp_headers))}</pre></div>'
                     )
                 payload_cell = (
                     '<details class="payload-details">'
@@ -1506,7 +1761,7 @@ def _render_network_section(ev: TestEvidence) -> str:
                 f'<tr class="{row_cls}">'
                 f'<td><span class="method-pill">{esc(rec.method.upper())}</span></td>'
                 f'<td><span class="badge {status_cls}">{esc(status_text)}</span></td>'
-                f'<td class="mono cell-wrap">{esc(rec.url)}</td>'
+                f'<td class="mono cell-wrap">{esc(_redact_url(rec.url))}</td>'
                 f'<td class="mono small">{esc(content_type)}</td>'
                 f'<td class="mono">{_format_duration(rec.duration_ms)}</td>'
                 f"<td>{contract_html}</td>"
@@ -1531,8 +1786,8 @@ def _render_network_section(ev: TestEvidence) -> str:
             "<tr>"
             f'<td><span class="cat-pill">{esc(msg.event_type)}</span></td>'
             f'<td><span class="method-pill">{esc(msg.direction)}</span></td>'
-            f'<td class="mono cell-wrap">{esc(msg.url)}</td>'
-            f'<td><pre class="json-pre">{esc(_format_json_pretty(msg.payload if msg.payload is not None else msg.raw_text))}</pre></td>'
+            f'<td class="mono cell-wrap">{esc(_redact_url(msg.url))}</td>'
+            f'<td><pre class="json-pre">{esc(_format_json_pretty(_redact_body(msg.payload if msg.payload is not None else msg.raw_text)))}</pre></td>'
             "</tr>"
             for msg in ev.ws_messages
         )
@@ -1582,11 +1837,11 @@ def _render_contracts_section(ev: TestEvidence) -> str:
                 '<tr class="row-fail">'
                 f'<td><span class="badge {sev_cls}">{esc(sev.upper())}</span></td>'
                 f'<td><span class="cat-pill mono">{esc(cv.kind)}</span></td>'
-                f'<td class="mono">{esc(cv.method.upper() if cv.method else "—")} {esc(cv.endpoint or "—")}</td>'
-                f'<td class="mono small">{esc(cv.path or "—")}</td>'
-                f'<td class="mono cell-wrap">{esc(_format_compact_value(cv.expected))}</td>'
-                f'<td class="mono cell-wrap">{esc(_format_compact_value(cv.actual))}</td>'
-                f'<td class="cell-wrap">{esc(cv.message)}</td>'
+                f'<td class="mono">{esc(cv.method.upper() if cv.method else "—")} {esc(_redact_url(cv.endpoint) if cv.endpoint else "—")}</td>'
+                f'<td class="mono small">{esc(_redact_inline_secrets(cv.path) if cv.path else "—")}</td>'
+                f'<td class="mono cell-wrap">{esc(_format_compact_value(_redact_body(cv.expected)))}</td>'
+                f'<td class="mono cell-wrap">{esc(_format_compact_value(_redact_body(cv.actual)))}</td>'
+                f'<td class="cell-wrap">{esc(_redact_inline_secrets(cv.message))}</td>'
                 "</tr>"
             )
         parts.append(
@@ -1601,9 +1856,9 @@ def _render_contracts_section(ev: TestEvidence) -> str:
     if cdc_contracts:
         cdc_rows = "".join(
             "<tr>"
-            f'<td class="mono">{esc(c.consumer)}</td>'
-            f'<td class="mono">{esc(c.provider)}</td>'
-            f'<td class="mono">{esc(c.version)}</td>'
+            f'<td class="mono">{esc(_redact_inline_secrets(c.consumer))}</td>'
+            f'<td class="mono">{esc(_redact_inline_secrets(c.provider))}</td>'
+            f'<td class="mono">{esc(_redact_inline_secrets(c.version))}</td>'
             f'<td class="mono">{len(c.interactions)}</td>'
             "</tr>"
             for c in cdc_contracts
@@ -1641,12 +1896,13 @@ def _render_performance_section(ev: TestEvidence) -> str:
 
     parts: list[str] = []
     if ev.web_vitals:
+        safe_vitals = [v.model_copy(update={"url": _redact_url(v.url)}) for v in ev.web_vitals]
         parts.append(
             '<div class="section-header">'
             "<h3>Core Web Vitals</h3>"
-            f'<span class="section-meta">{len(ev.web_vitals)} capture(s)</span>'
+            f'<span class="section-meta">{len(safe_vitals)} capture(s)</span>'
             "</div>"
-            f"{render_web_vitals_cards_html(ev.web_vitals)}"
+            f"{render_web_vitals_cards_html(safe_vitals)}"
         )
 
     if load_results:
@@ -1659,7 +1915,9 @@ def _render_performance_section(ev: TestEvidence) -> str:
             )
             viol_html = ""
             if res.sla_violations:
-                v_items = "".join(f"<li>{esc(v)}</li>" for v in res.sla_violations)
+                v_items = "".join(
+                    f"<li>{esc(_redact_inline_secrets(v))}</li>" for v in res.sla_violations
+                )
                 viol_html = f'<div class="error-box"><strong>SLA Violations</strong><ul>{v_items}</ul></div>'
             load_blocks.append(
                 '<div class="audit-card">'
@@ -1710,10 +1968,10 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
                     f'<td><span class="badge badge-fail">{esc(v.impact.value.upper())}</span></td>'
                     f'<td class="mono">{esc(v.rule_id)}</td>'
                     f'<td class="mono">{esc(v.wcag)}</td>'
-                    f'<td class="mono small cell-wrap">{esc(v.selector or "—")}</td>'
-                    f'<td class="cell-wrap">{esc(v.message)}'
+                    f'<td class="mono small cell-wrap">{esc(_redact_inline_secrets(v.selector) if v.selector else "—")}</td>'
+                    f'<td class="cell-wrap">{esc(_redact_inline_secrets(v.message))}'
                     + (
-                        f'<pre class="json-pre" style="margin-top:4px;">{esc(v.html_snippet)}</pre>'
+                        f'<pre class="json-pre" style="margin-top:4px;">{esc(_redact_inline_secrets(v.html_snippet))}</pre>'
                         if v.html_snippet
                         else ""
                     )
@@ -1731,7 +1989,7 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
             a11y_cards.append(
                 '<div class="audit-card">'
                 '<div class="audit-header">'
-                f'<span class="mono small">{esc(rep.url or "Current Page")}</span>'
+                f'<span class="mono small">{esc(_redact_url(rep.url) if rep.url else "Current Page")}</span>'
                 f'<div>{badge} <span class="chip">min: {esc(rep.min_impact.value)}</span></div>'
                 "</div>"
                 f"{body}"
@@ -1819,9 +2077,9 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
                     f'<td><span class="badge badge-fail">{esc(f.severity.value.upper())}</span></td>'
                     f'<td class="mono">{esc(f.rule_id)}</td>'
                     f'<td><span class="cat-pill">{esc(f.category)}</span></td>'
-                    f'<td class="mono small cell-wrap">{esc(f.location or "—")}</td>'
-                    f'<td class="cell-wrap">{esc(f.message)}</td>'
-                    f'<td class="mono small cell-wrap"><code>{esc(f.redacted_evidence or "—")}</code></td>'
+                    f'<td class="mono small cell-wrap">{esc(_redact_inline_secrets(f.location) if f.location else "—")}</td>'
+                    f'<td class="cell-wrap">{esc(_redact_inline_secrets(f.message))}</td>'
+                    f'<td class="mono small cell-wrap"><code>{esc(_redact_inline_secrets(f.redacted_evidence) if f.redacted_evidence else "—")}</code></td>'
                     "</tr>"
                     for f in rep.findings
                 )
@@ -1836,7 +2094,7 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
             sec_cards.append(
                 '<div class="audit-card">'
                 '<div class="audit-header">'
-                f'<span class="mono small">{esc(rep.url or "Audited Target")}</span>'
+                f'<span class="mono small">{esc(_redact_url(rep.url) if rep.url else "Audited Target")}</span>'
                 f'<div>{badge} <span class="chip">cookies: {rep.cookies_checked}</span> '
                 f'<span class="chip">scans: {rep.secrets_scanned}</span></div>'
                 "</div>"
@@ -1901,7 +2159,11 @@ def _render_visual_diff_section(
                 "</div>"
             )
 
-        msg_html = f'<p class="small muted">{esc(diff.message)}</p>' if diff.message else ""
+        msg_html = (
+            f'<p class="small muted">{esc(_redact_inline_secrets(diff.message))}</p>'
+            if diff.message
+            else ""
+        )
         base_html = (
             f'<div class="mono small muted">Baseline: {esc(diff.baseline_path)}</div>'
             if diff.baseline_path
@@ -2101,7 +2363,7 @@ def _render_test_card(
     elif ev.status == TestStatus.SKIPPED and ev.metadata.get("skip_reason"):
         error_banner = (
             '<div class="skip-banner">'
-            f"<strong>Skipped:</strong> {esc(ev.metadata['skip_reason'])}"
+            f"<strong>Skipped:</strong> {esc(_redact_inline_secrets(str(ev.metadata['skip_reason'])))}"
             "</div>"
         )
 
@@ -2109,7 +2371,7 @@ def _render_test_card(
     goals_html = ""
     if ev.goals:
         goal_items = "".join(
-            f'<li><span class="goal-idx">{idx}</span><span>{esc(g)}</span></li>'
+            f'<li><span class="goal-idx">{idx}</span><span>{esc(_redact_inline_secrets(g))}</span></li>'
             for idx, g in enumerate(ev.goals, start=1)
         )
         goals_html = (
@@ -2202,15 +2464,16 @@ def _render_test_card(
         f'<div class="card-tab-panels">{"".join(tab_panels)}</div>'
     )
 
+    safe_test_name = _redact_inline_secrets(ev.test_name)
     return (
         f'<details class="test-card status-{filter_status}" '
         f'data-status="{filter_status}" '
         f'data-zt="{"true" if zt_violation else "false"}" '
-        f'data-name="{esc(ev.test_name.lower())}"{open_attr}>'
+        f'data-name="{esc(safe_test_name.lower())}"{open_attr}>'
         '<summary class="test-card-summary">'
         '<div class="test-title-group">'
         f'<span class="badge {badge_cls}">{esc(badge_text)}</span>'
-        f'<span class="test-name mono">{esc(ev.test_name)}</span>'
+        f'<span class="test-name mono">{esc(safe_test_name)}</span>'
         "</div>"
         '<div class="test-kpis">'
         f"{platform_pill_html}"

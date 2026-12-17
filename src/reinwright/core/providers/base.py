@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
-from collections.abc import Iterator, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 
 import httpx
@@ -17,12 +21,19 @@ from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepReco
 
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     # OpenAI (input USD / 1M, output USD / 1M)
+    "gpt-5": (1.25, 10.00),
+    "gpt-5-mini": (0.25, 2.00),
+    "gpt-5-nano": (0.05, 0.40),
+    "o1": (15.00, 60.00),
+    "o1-mini": (1.10, 4.40),
+    "o3": (2.00, 8.00),
+    "o3-mini": (1.10, 4.40),
+    "o4-mini": (1.10, 4.40),
     "gpt-4o": (2.50, 10.00),
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4.1": (2.00, 8.00),
     "gpt-4.1-mini": (0.40, 1.60),
     "gpt-4.1-nano": (0.10, 0.40),
-    "o3-mini": (1.10, 4.40),
     # Anthropic
     "claude-3-5-sonnet-latest": (3.00, 15.00),
     "claude-3-5-sonnet": (3.00, 15.00),
@@ -41,11 +52,47 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "claude-opus-4-6": (5.00, 25.00),
     # Google Gemini
     "gemini-2.5-flash": (0.15, 0.60),
+    "gemini-2.5-flash-lite": (0.10, 0.40),
     "gemini-2.5-pro": (1.25, 10.00),
     "gemini-2.0-flash": (0.10, 0.40),
     "gemini-1.5-flash": (0.075, 0.30),
     "gemini-1.5-pro": (1.25, 5.00),
 }
+
+RETRYABLE_HTTP_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+DEFAULT_HTTP_MAX_RETRIES: int = 2
+DEFAULT_HTTP_BACKOFF_BASE_S: float = 0.5
+DEFAULT_HTTP_BACKOFF_MAX_S: float = 10.0
+_TRANSIENT_HTTPX_ERRORS = (
+    httpx.TimeoutException,
+    httpx.ConnectError,
+    httpx.RemoteProtocolError,
+)
+
+
+def _parse_retry_after_seconds(
+    headers: httpx.Headers,
+    *,
+    max_delay_s: float,
+) -> float | None:
+    """Parse an HTTP `Retry-After` header into bounded non-negative seconds."""
+    raw = headers.get("retry-after")
+    if not raw or not raw.strip():
+        return None
+    cleaned = raw.strip()
+    try:
+        seconds = float(cleaned)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(cleaned)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        seconds = (dt - datetime.now(UTC)).total_seconds()
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return min(seconds, max_delay_s)
 
 _PROVIDER_LOGGER = logging.getLogger("reinwright.core.providers")
 _WARNED_UNKNOWN_MODELS: set[str] = set()
@@ -554,6 +601,10 @@ class BaseHTTPProvider:
         model: str,
         base_url: str,
         transport: httpx.BaseTransport | None = None,
+        max_retries: int | None = None,
+        backoff_base_s: float = DEFAULT_HTTP_BACKOFF_BASE_S,
+        backoff_max_s: float = DEFAULT_HTTP_BACKOFF_MAX_S,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         self.config = config
         self._api_key = api_key
@@ -563,6 +614,12 @@ class BaseHTTPProvider:
             timeout=config.timeout_s,
             transport=transport,
         )
+        self._max_retries = (
+            DEFAULT_HTTP_MAX_RETRIES if max_retries is None else max(0, int(max_retries))
+        )
+        self._backoff_base_s = max(0.0, float(backoff_base_s))
+        self._backoff_max_s = max(0.0, float(backoff_max_s))
+        self._sleep: Callable[[float], None] = sleep_fn if sleep_fn is not None else time.sleep
         self._last_token_usage: TokenUsage | None = None
         self._total_token_usage = TokenUsage(model=model, provider=self.provider_name)
 
@@ -651,25 +708,65 @@ class BaseHTTPProvider:
         *,
         headers: dict[str, str],
         payload: dict[str, Any],
+        max_retries: int | None = None,
+        backoff_base_s: float | None = None,
+        backoff_max_s: float | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> dict[str, Any]:
-        """POST JSON to an LLM REST endpoint and return the decoded response object."""
+        """POST JSON to an LLM REST endpoint with bounded retry on transient failures."""
         self._clear_last_usage()
-        try:
-            response = self._client.post(url, headers=headers, json=payload)
-        except httpx.HTTPError as exc:
-            safe_msg = redact_secret(str(exc), self._api_key)
-            raise ProviderError(
-                f"{self.provider_name} request failed: {safe_msg}",
-                provider=self.provider_name,
-            ) from None
+        retries = (
+            self._max_retries if max_retries is None else max(0, int(max_retries))
+        )
+        base_delay = (
+            self._backoff_base_s if backoff_base_s is None else max(0.0, float(backoff_base_s))
+        )
+        max_delay = (
+            self._backoff_max_s if backoff_max_s is None else max(0.0, float(backoff_max_s))
+        )
+        sleeper = sleep_fn if sleep_fn is not None else self._sleep
 
-        if response.status_code >= 400:
-            body_preview = redact_secret(response.text[:500], self._api_key)
-            raise ProviderError(
-                f"{self.provider_name} API returned HTTP {response.status_code}: {body_preview}",
-                provider=self.provider_name,
-                status_code=response.status_code,
-            )
+        response: httpx.Response | None = None
+        for attempt in range(retries + 1):
+            try:
+                response = self._client.post(url, headers=headers, json=payload)
+            except httpx.HTTPError as exc:
+                is_retryable = isinstance(exc, _TRANSIENT_HTTPX_ERRORS)
+                if is_retryable and attempt < retries:
+                    delay = min(base_delay * (2**attempt), max_delay)
+                    sleeper(delay)
+                    continue
+                safe_msg = redact_secret(str(exc), self._api_key)
+                raise ProviderError(
+                    f"{self.provider_name} request failed: {safe_msg}",
+                    provider=self.provider_name,
+                    retryable=is_retryable,
+                ) from None
+
+            if response.status_code >= 400:
+                is_retryable = response.status_code in RETRYABLE_HTTP_STATUS_CODES
+                if is_retryable and attempt < retries:
+                    retry_after = _parse_retry_after_seconds(
+                        response.headers,
+                        max_delay_s=max_delay,
+                    )
+                    delay = (
+                        retry_after
+                        if retry_after is not None
+                        else min(base_delay * (2**attempt), max_delay)
+                    )
+                    sleeper(delay)
+                    continue
+                body_preview = redact_secret(response.text[:500], self._api_key)
+                raise ProviderError(
+                    f"{self.provider_name} API returned HTTP {response.status_code}: {body_preview}",
+                    provider=self.provider_name,
+                    status_code=response.status_code,
+                    retryable=is_retryable,
+                )
+            break
+
+        assert response is not None  # pragma: no cover
 
         try:
             decoded = response.json()

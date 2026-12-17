@@ -2,11 +2,106 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from reinwright.types import NetworkRecord, SchemaDriftItem
+
+_VERSION_SEGMENT_RE = re.compile(
+    r"^v\d+(?:\.\d+)*(?:(?:alpha|beta|rc)\d*)?$",
+    re.IGNORECASE,
+)
+_NUMERIC_ID_RE = re.compile(r"^\d+$")
+_UUID_RE = re.compile(
+    r"^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$"
+)
+_HEX_24_PLUS_RE = re.compile(r"^[0-9a-fA-F]{24,}$")
+_HEX_16_WITH_DIGIT_RE = re.compile(r"^(?=.*\d)[0-9a-fA-F]{16,}$")
+_LONG_ALNUM_ID_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9]{12,}$")
+_PREFIXED_ID_RE = re.compile(r"^([A-Za-z]{1,12})([-_])(.+)$")
+_ALNUM_WITH_DIGIT_RE = re.compile(r"^(?=.*\d)[A-Za-z0-9]+$")
+_MULTI_NUMERIC_RE = re.compile(r"^\d+(?:[-_]\d+)+$")
+
+
+def _is_dynamic_path_segment(segment: str) -> bool:
+    """Return True when a single URL path segment looks like a dynamic resource ID."""
+    if not segment:
+        return False
+    # Preserve already-parameterized segments such as `{id}` or `:id`.
+    if (segment.startswith("{") and segment.endswith("}") and len(segment) > 2) or (
+        segment.startswith(":") and len(segment) > 1
+    ):
+        return False
+    # Preserve API version prefixes (v1, v2, v1.0, v2beta1, etc.).
+    if _VERSION_SEGMENT_RE.match(segment):
+        return False
+    # Numeric IDs (e.g. 42, 9821)
+    if _NUMERIC_ID_RE.match(segment):
+        return True
+    # Standard UUIDs (e.g. 550e8400-e29b-41d4-a716-446655440000)
+    if _UUID_RE.match(segment):
+        return True
+    # Hex object IDs (e.g. 24-char Mongo ObjectId, 32-char compact UUID, SHA digests)
+    if _HEX_24_PLUS_RE.match(segment) or _HEX_16_WITH_DIGIT_RE.match(segment):
+        return True
+    # Long unprefixed opaque IDs (e.g. ULIDs, nanoids >= 12 mixed alnum chars)
+    if _LONG_ALNUM_ID_RE.match(segment):
+        return True
+
+    # Prefixed opaque IDs (e.g. ord-101, usr_abc123, inv_01J9XYZ, cus_NffrFeUfNV2Hib)
+    # while preserving kebab-case / snake_case endpoint words (health-check, user-profile).
+    prefix_match = _PREFIXED_ID_RE.match(segment)
+    if prefix_match is not None:
+        prefix, sep, tail = prefix_match.groups()
+        if _VERSION_SEGMENT_RE.match(tail):
+            return False
+        if _NUMERIC_ID_RE.match(tail):
+            return True
+        if _UUID_RE.match(tail):
+            return True
+        if _MULTI_NUMERIC_RE.match(tail):
+            return True
+        if _ALNUM_WITH_DIGIT_RE.match(tail):
+            return True
+        if len(prefix) <= 6 and ("-" in tail or "_" in tail):
+            tail_parts = re.split(r"[-_]", tail)
+            if tail_parts and any(
+                (_NUMERIC_ID_RE.match(part) or _ALNUM_WITH_DIGIT_RE.match(part))
+                and not _VERSION_SEGMENT_RE.match(part)
+                for part in tail_parts
+            ):
+                return True
+        if (
+            sep == "_"
+            and 2 <= len(prefix) <= 5
+            and prefix.islower()
+            and len(tail) >= 10
+            and tail.isalpha()
+            and sum(ch.isupper() for ch in tail) >= 2
+            and sum(ch.islower() for ch in tail) >= 2
+        ):
+            return True
+
+    return False
+
+
+def normalize_endpoint_path(url_or_path: str) -> str:
+    """Deterministically normalize dynamic ID path segments to `{id}`.
+
+    Preserves static version prefixes (`v1`, `v2`, `api`) and normal words
+    (including kebab-case / snake_case names such as `health-check` or `user-profile`)
+    while collapsing numeric IDs, UUIDs, hex object IDs, and prefixed opaque IDs.
+    """
+    raw_path = urlsplit(url_or_path).path if url_or_path else "/"
+    if not raw_path or raw_path == "/":
+        return "/"
+    segments = [seg for seg in raw_path.split("/") if seg]
+    if not segments:
+        return "/"
+    normalized = ["{id}" if _is_dynamic_path_segment(seg) else seg for seg in segments]
+    return "/" + "/".join(normalized)
 
 
 def _type_set(schema: dict[str, Any]) -> set[str]:
@@ -113,14 +208,14 @@ def infer_json_schema(payload: Any) -> dict[str, Any]:
 
 
 def snapshot_traffic_schemas(records: Sequence[NetworkRecord]) -> dict[str, dict[str, Any]]:
-    """Infer and merge response JSON schemas per `METHOD /path` from network traffic."""
+    """Infer and merge response JSON schemas per normalized `METHOD /path` from network traffic."""
     snapshots: dict[str, dict[str, Any]] = {}
     for record in records:
         if record.failed:
             continue
         if record.status is not None and record.status >= 400:
             continue
-        path = urlsplit(record.url).path or "/"
+        path = normalize_endpoint_path(record.url)
         key = f"{record.method.upper()} {path}"
         inferred = infer_json_schema(record.response_body)
         if key in snapshots:
@@ -135,6 +230,28 @@ def _split_endpoint_key(key: str) -> tuple[str, str]:
     if len(parts) == 2 and parts[0].isalpha():
         return parts[0].upper(), parts[1]
     return "", key
+
+
+def _normalize_endpoint_key(key: str) -> str:
+    method, raw_path = _split_endpoint_key(key)
+    if method:
+        return f"{method} {normalize_endpoint_path(raw_path)}"
+    if raw_path.startswith("/") or "://" in raw_path:
+        return normalize_endpoint_path(raw_path)
+    return key
+
+
+def _normalize_endpoint_map(mapping: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    normalized: dict[str, dict[str, Any]] = {}
+    for key, value in mapping.items():
+        norm_key = _normalize_endpoint_key(key)
+        schema = dict(value) if isinstance(value, dict) else {}
+        if norm_key in normalized:
+            merged = _merge_schemas(normalized[norm_key], schema)
+            normalized[norm_key] = merged
+        else:
+            normalized[norm_key] = schema
+    return normalized
 
 
 def _is_single_schema(mapping: dict[str, Any]) -> bool:
@@ -152,15 +269,24 @@ def _diff_schemas(
     field_path: str,
     baseline: dict[str, Any],
     current: dict[str, Any],
+    direction: Literal["response", "request"] = "response",
 ) -> list[SchemaDriftItem]:
+    if direction not in {"response", "request"}:
+        raise ValueError(f"direction must be 'response' or 'request', got {direction!r}")
+
     items: list[SchemaDriftItem] = []
 
     base_types = _type_set(baseline)
     curr_types = _type_set(current)
     if base_types and curr_types and base_types != curr_types:
-        # Narrowing (e.g. ["string", "null"] -> "string") is non-breaking for consumers;
-        # widening or changing to an incompatible type is breaking.
-        is_breaking = not curr_types.issubset(base_types)
+        # For responses (covariant): narrowing (e.g. ["string", "null"] -> "string") is
+        # non-breaking for consumers; widening or changing to an incompatible type is breaking.
+        # For requests (contravariant): widening accepted types is non-breaking for clients;
+        # narrowing or changing to an incompatible type is breaking.
+        if direction == "response":
+            is_breaking = not curr_types.issubset(base_types)
+        else:
+            is_breaking = not base_types.issubset(curr_types)
         items.append(
             SchemaDriftItem(
                 endpoint=endpoint,
@@ -206,26 +332,30 @@ def _diff_schemas(
             continue
 
         if prop not in base_req and prop in curr_req:
+            # Response: optional -> always present is additive/safer (non-breaking).
+            # Request: optional -> required breaks clients that omit the field (breaking).
             items.append(
                 SchemaDriftItem(
                     endpoint=endpoint,
                     method=method,
                     change_type="field_became_required",
                     field_path=prop_path,
-                    breaking=True,
+                    breaking=(direction == "request"),
                     previous=False,
                     current=True,
                     message=f"Field {prop_path} became required.",
                 )
             )
         elif prop in base_req and prop not in curr_req:
+            # Response: always present -> optional breaks consumers expecting it (breaking).
+            # Request: required -> optional is relaxed/compatible (non-breaking).
             items.append(
                 SchemaDriftItem(
                     endpoint=endpoint,
                     method=method,
                     change_type="field_became_optional",
                     field_path=prop_path,
-                    breaking=False,
+                    breaking=(direction == "response"),
                     previous=True,
                     current=False,
                     message=f"Field {prop_path} became optional.",
@@ -240,6 +370,7 @@ def _diff_schemas(
                     field_path=prop_path,
                     baseline=base_props[prop],
                     current=curr_props[prop],
+                    direction=direction,
                 )
             )
 
@@ -248,26 +379,43 @@ def _diff_schemas(
             continue
         prop_path = f"{field_path}.{prop}"
         is_req = prop in curr_req
-        items.append(
-            SchemaDriftItem(
-                endpoint=endpoint,
-                method=method,
-                change_type="required_field_added" if is_req else "field_added",
-                field_path=prop_path,
-                breaking=is_req,
-                previous=None,
-                current=curr_props[prop],
-                message=(
-                    f"New required field {prop_path} added."
-                    if is_req
-                    else f"New optional field {prop_path} added."
-                ),
+        if direction == "response":
+            # Additive fields in responses are always non-breaking for consumers.
+            items.append(
+                SchemaDriftItem(
+                    endpoint=endpoint,
+                    method=method,
+                    change_type="field_added",
+                    field_path=prop_path,
+                    breaking=False,
+                    previous=None,
+                    current=curr_props[prop],
+                    message=f"New field {prop_path} added.",
+                )
             )
-        )
+        else:
+            items.append(
+                SchemaDriftItem(
+                    endpoint=endpoint,
+                    method=method,
+                    change_type="required_field_added" if is_req else "field_added",
+                    field_path=prop_path,
+                    breaking=is_req,
+                    previous=None,
+                    current=curr_props[prop],
+                    message=(
+                        f"New required field {prop_path} added."
+                        if is_req
+                        else f"New optional field {prop_path} added."
+                    ),
+                )
+            )
 
     base_items = baseline.get("items")
     curr_items = current.get("items")
-    if isinstance(base_items, dict) and isinstance(curr_items, dict) and (base_items or curr_items):
+    # Skip array item diff when either side observed only empty arrays (`items == {}`),
+    # preventing false `field_removed` / `required_field_added` drift when no elements were sampled.
+    if isinstance(base_items, dict) and isinstance(curr_items, dict) and base_items and curr_items:
         items.extend(
             _diff_schemas(
                 endpoint=endpoint,
@@ -275,6 +423,7 @@ def _diff_schemas(
                 field_path=f"{field_path}[]",
                 baseline=base_items,
                 current=curr_items,
+                direction=direction,
             )
         )
 
@@ -284,8 +433,20 @@ def _diff_schemas(
 def detect_schema_drift(
     baseline: dict[str, Any],
     current: dict[str, Any],
+    *,
+    direction: Literal["response", "request"] = "response",
 ) -> list[SchemaDriftItem]:
-    """Compare baseline and current traffic schemas to detect breaking and non-breaking drift."""
+    """Compare baseline and current traffic schemas to detect breaking and non-breaking drift.
+
+    Args:
+        baseline: Baseline endpoint-to-schema mapping or single JSON Schema dict.
+        current: Current endpoint-to-schema mapping or single JSON Schema dict.
+        direction: Schema direction (`"response"` default for HTTP response payloads,
+            or `"request"` for HTTP request payloads).
+    """
+    if direction not in {"response", "request"}:
+        raise ValueError(f"direction must be 'response' or 'request', got {direction!r}")
+
     if _is_single_schema(baseline) or _is_single_schema(current):
         return _diff_schemas(
             endpoint="",
@@ -293,12 +454,16 @@ def detect_schema_drift(
             field_path="$",
             baseline=baseline,
             current=current,
+            direction=direction,
         )
 
+    norm_baseline = _normalize_endpoint_map(baseline)
+    norm_current = _normalize_endpoint_map(current)
+
     drift: list[SchemaDriftItem] = []
-    for key in sorted(baseline.keys()):
+    for key in sorted(norm_baseline.keys()):
         method, endpoint = _split_endpoint_key(key)
-        if key not in current:
+        if key not in norm_current:
             drift.append(
                 SchemaDriftItem(
                     endpoint=endpoint,
@@ -306,14 +471,14 @@ def detect_schema_drift(
                     change_type="endpoint_removed",
                     field_path="$",
                     breaking=True,
-                    previous=baseline[key],
+                    previous=norm_baseline[key],
                     current=None,
                     message=f"Endpoint {key} was removed from current traffic.",
                 )
             )
             continue
-        base_schema = baseline[key] if isinstance(baseline[key], dict) else {}
-        curr_schema = current[key] if isinstance(current[key], dict) else {}
+        base_schema = norm_baseline[key]
+        curr_schema = norm_current[key]
         drift.extend(
             _diff_schemas(
                 endpoint=endpoint,
@@ -321,11 +486,12 @@ def detect_schema_drift(
                 field_path="$",
                 baseline=base_schema,
                 current=curr_schema,
+                direction=direction,
             )
         )
 
-    for key in sorted(current.keys()):
-        if key in baseline:
+    for key in sorted(norm_current.keys()):
+        if key in norm_baseline:
             continue
         method, endpoint = _split_endpoint_key(key)
         drift.append(
@@ -336,7 +502,7 @@ def detect_schema_drift(
                 field_path="$",
                 breaking=False,
                 previous=None,
-                current=current[key],
+                current=norm_current[key],
                 message=f"New endpoint {key} observed in current traffic.",
             )
         )

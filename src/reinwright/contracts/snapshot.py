@@ -9,10 +9,13 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Any, Literal
 
-from reinwright.contracts.drift import detect_schema_drift, snapshot_traffic_schemas
+from reinwright.contracts.drift import (
+    detect_schema_drift,
+    normalize_endpoint_path,
+    snapshot_traffic_schemas,
+)
 from reinwright.types import NetworkRecord, SchemaDriftItem
 
 _STATUS_CODES_KEY = "x-status-codes"
@@ -25,10 +28,35 @@ def _split_endpoint_key(key: str) -> tuple[str, str]:
     return "", key
 
 
-def build_traffic_snapshot(records: Sequence[NetworkRecord]) -> dict[str, dict[str, Any]]:
-    """Infer merged response schemas plus observed status codes per `METHOD /path`.
+def _normalize_snapshot_key(key: str) -> str:
+    method, raw_path = _split_endpoint_key(key)
+    if method:
+        return f"{method} {normalize_endpoint_path(raw_path)}"
+    if raw_path.startswith("/") or "://" in raw_path:
+        return normalize_endpoint_path(raw_path)
+    return key
 
-    The returned mapping uses `METHOD /path` keys directly compatible with
+
+def _collect_status_codes_by_normalized_key(
+    snapshot: dict[str, dict[str, Any]],
+) -> dict[str, set[int]]:
+    codes_by_key: dict[str, set[int]] = {}
+    for key, entry in snapshot.items():
+        if not isinstance(entry, dict):
+            continue
+        norm_key = _normalize_snapshot_key(key)
+        raw_codes = entry.get(_STATUS_CODES_KEY)
+        if isinstance(raw_codes, list):
+            parsed = {int(c) for c in raw_codes if isinstance(c, int) and not isinstance(c, bool)}
+            if parsed:
+                codes_by_key.setdefault(norm_key, set()).update(parsed)
+    return codes_by_key
+
+
+def build_traffic_snapshot(records: Sequence[NetworkRecord]) -> dict[str, dict[str, Any]]:
+    """Infer merged response schemas plus observed status codes per normalized `METHOD /path`.
+
+    The returned mapping uses normalized `METHOD /path` keys directly compatible with
     `detect_schema_drift(baseline, current)` and attaches sorted observed
     successful HTTP status codes under `"x-status-codes"`.
     """
@@ -39,7 +67,7 @@ def build_traffic_snapshot(records: Sequence[NetworkRecord]) -> dict[str, dict[s
             continue
         if record.status is not None and record.status >= 400:
             continue
-        path = urlsplit(record.url).path or "/"
+        path = normalize_endpoint_path(record.url)
         key = f"{record.method.upper()} {path}"
         if record.status is not None:
             observed_statuses.setdefault(key, set()).add(int(record.status))
@@ -103,27 +131,24 @@ def load_traffic_schema_snapshot(path: str | Path) -> dict[str, dict[str, Any]]:
 def diff_traffic_snapshots(
     baseline: dict[str, dict[str, Any]],
     current: dict[str, dict[str, Any]],
+    *,
+    direction: Literal["response", "request"] = "response",
 ) -> list[SchemaDriftItem]:
     """Compare two traffic snapshots for schema drift and removed response status codes."""
-    drift = detect_schema_drift(baseline, current)
+    drift = detect_schema_drift(baseline, current, direction=direction)
 
-    for key in sorted(baseline.keys()):
-        if key not in current:
+    norm_base_keys = {_normalize_snapshot_key(k) for k in baseline}
+    norm_curr_keys = {_normalize_snapshot_key(k) for k in current}
+    base_status_map = _collect_status_codes_by_normalized_key(baseline)
+    curr_status_map = _collect_status_codes_by_normalized_key(current)
+
+    for key in sorted(norm_base_keys):
+        if key not in norm_curr_keys:
             continue
-        base_entry = baseline[key]
-        curr_entry = current[key]
-        if not isinstance(base_entry, dict) or not isinstance(curr_entry, dict):
+        base_codes = base_status_map.get(key)
+        if not base_codes:
             continue
-        base_codes_raw = base_entry.get(_STATUS_CODES_KEY)
-        if not isinstance(base_codes_raw, list) or not base_codes_raw:
-            continue
-        base_codes = {int(c) for c in base_codes_raw if isinstance(c, int) and not isinstance(c, bool)}
-        curr_codes_raw = curr_entry.get(_STATUS_CODES_KEY)
-        curr_codes = (
-            {int(c) for c in curr_codes_raw if isinstance(c, int) and not isinstance(c, bool)}
-            if isinstance(curr_codes_raw, list)
-            else set()
-        )
+        curr_codes = curr_status_map.get(key, set())
         removed_codes = sorted(base_codes - curr_codes)
         if removed_codes:
             method, endpoint = _split_endpoint_key(key)

@@ -328,8 +328,9 @@ class TestMCPJsonRpcProtocol:
 
 class TestEvidenceMCPTools:
     def test_inspect_evidence_full_and_only_failed_redacts_all_secrets(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
         evidence_file = tmp_path / "evidence.json"
         save_evidence(_build_sample_evidences(), evidence_file)
 
@@ -381,7 +382,10 @@ class TestEvidenceMCPTools:
         assert _RAW_AUTH_HEADER not in serialized
         assert "supersecretcookievalue" not in serialized
 
-    def test_summarize_evidence_markdown_json_and_text_via_mcp(self, tmp_path: Path) -> None:
+    def test_summarize_evidence_markdown_json_and_text_via_mcp(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
         evidence_file = tmp_path / "evidence.json"
         save_evidence(_build_sample_evidences(), evidence_file)
 
@@ -426,6 +430,7 @@ class TestRunZeroTrustTestsTool:
     def test_run_zero_trust_tests_builds_exact_command_and_reads_summary(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
         report_dir = tmp_path / "mcp-report"
         save_evidence(_build_sample_evidences(), report_dir / "evidence.json")
         captured: dict[str, Any] = {}

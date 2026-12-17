@@ -13,6 +13,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -278,6 +279,110 @@ def _decode_ws_frame(raw_frame: Any) -> tuple[str, Any]:
         with contextlib.suppress(Exception):
             parsed = json.loads(raw_text)
     return raw_text, parsed
+
+
+@dataclass(frozen=True)
+class SSEFrame:
+    """Single parsed RFC 8895 / WHATWG Server-Sent Events frame."""
+
+    data: str
+    event: str | None = None
+    event_id: str | None = None
+    retry_ms: int | None = None
+
+
+def _parse_sse_payload(data: str) -> Any:
+    """Decode SSE frame data as JSON when valid, otherwise return the raw string."""
+    if not data.strip():
+        return data
+    try:
+        return json.loads(data)
+    except (json.JSONDecodeError, ValueError):
+        return data
+
+
+def parse_sse_frames(raw_text: str) -> list[SSEFrame]:
+    """Parse an RFC 8895 / WHATWG `text/event-stream` payload into structured SSE frames.
+
+    Supports `event:`, multi-line `data:` (joined with `\\n`), `id:`, `retry:`,
+    comments starting with `:`, optional UTF-8 BOM, and `\\n`, `\\r\\n`, or `\\r`
+    line breaks / blank-line frame delimiters.
+    """
+    if not raw_text:
+        return []
+
+    normalized = raw_text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    frames: list[SSEFrame] = []
+    event_name: str | None = None
+    data_lines: list[str] = []
+    event_id: str | None = None
+    retry_ms: int | None = None
+
+    def _flush() -> None:
+        nonlocal event_name, data_lines, retry_ms
+        if data_lines:
+            frames.append(
+                SSEFrame(
+                    data="\n".join(data_lines),
+                    event=event_name or None,
+                    event_id=event_id,
+                    retry_ms=retry_ms,
+                )
+            )
+        event_name = None
+        data_lines = []
+        retry_ms = None
+
+    for line in normalized.split("\n"):
+        if line == "":
+            _flush()
+            continue
+        if line.startswith(":"):
+            continue
+        if ":" in line:
+            field, value = line.split(":", 1)
+            if value.startswith(" "):
+                value = value[1:]
+        else:
+            field, value = line, ""
+
+        if field == "event":
+            event_name = value
+        elif field == "data":
+            data_lines.append(value)
+        elif field == "id":
+            if "\x00" not in value:
+                event_id = value
+        elif field == "retry" and value.isdigit():
+            retry_ms = int(value)
+
+    if data_lines:
+        _flush()
+
+    return frames
+
+
+def _read_response_text_safely(response: Any) -> str | None:
+    """Safely read text from a Playwright response without ever raising."""
+    try:
+        text_fn = getattr(response, "text", None)
+        if callable(text_fn):
+            raw = text_fn()
+            if isinstance(raw, (bytes, bytearray)):
+                return bytes(raw).decode("utf-8", errors="replace")
+            if isinstance(raw, str):
+                return raw
+            return None
+        body_fn = getattr(response, "body", None)
+        if callable(body_fn):
+            raw_bytes = body_fn()
+            if isinstance(raw_bytes, (bytes, bytearray)):
+                return bytes(raw_bytes).decode("utf-8", errors="replace")
+            if isinstance(raw_bytes, str):
+                return raw_bytes
+    except Exception:
+        return None
+    return None
 
 
 _SECRET_HEADER_NAMES: frozenset[str] = frozenset(
@@ -1092,13 +1197,19 @@ class PlaywrightDriver:
                     headers=resp_headers,
                     body=body_str,
                 )
+                redacted_resp_headers = _redact_headers(resp_headers)
+                if (
+                    body_str
+                    and "text/event-stream" in redacted_resp_headers.get("content-type", "").lower()
+                ):
+                    self._emit_sse_frames(req_url, body_str)
                 record = NetworkRecord(
                     method=req_method or desired_method or "GET",
                     url=req_url,
                     status=config.status,
                     resource_type=resource_type,
                     request_headers=req_headers,
-                    response_headers=_redact_headers(resp_headers),
+                    response_headers=redacted_resp_headers,
                     request_body=req_body,
                     response_body=resp_body,
                     failed=False,
@@ -1172,43 +1283,70 @@ class PlaywrightDriver:
             self._request_start_times.clear()
         self._request_start_times[id(request)] = time.perf_counter()
 
+    def _emit_sse_frames(self, url: str, raw_text: str) -> None:
+        """Parse an SSE stream body and forward each frame to realtime observers."""
+        if not self._ws_callbacks or not raw_text:
+            return
+        for frame in parse_sse_frames(raw_text):
+            record = WebSocketMessageRecord(
+                url=url,
+                direction="received",
+                payload=_parse_sse_payload(frame.data),
+                raw_text=frame.data,
+                event_type=frame.event or "sse",
+            )
+            for cb in list(self._ws_callbacks):
+                cb(record)
+
     def _handle_response(self, response: Any) -> None:
-        if not self._network_callbacks:
+        if not self._network_callbacks and not self._ws_callbacks:
             return
         try:
-            request = response.request
-            req_id = id(request)
-            if req_id in self._mocked_request_ids:
+            request = getattr(response, "request", None)
+            req_id = id(request) if request is not None else None
+            if req_id is not None and req_id in self._mocked_request_ids:
                 self._mocked_request_ids.discard(req_id)
                 self._request_start_times.pop(req_id, None)
                 return
+
+            resp_headers = _safe_headers(response)
+            content_type = resp_headers.get("content-type", "").lower()
+            is_sse = "text/event-stream" in content_type
+            resp_url = str(getattr(response, "url", "") or "")
+            status = int(getattr(response, "status", 200))
+
+            sse_raw_text: str | None = None
+            if is_sse and status not in (204, 301, 302, 303, 304, 307, 308):
+                sse_raw_text = _read_response_text_safely(response)
+                if sse_raw_text and self._ws_callbacks:
+                    self._emit_sse_frames(resp_url, sse_raw_text)
+
+            if not self._network_callbacks:
+                return
+
             now = time.perf_counter()
-            start = self._request_start_times.pop(req_id, None)
+            start = self._request_start_times.pop(req_id, None) if req_id is not None else None
             duration_ms = (now - start) * 1000.0 if start is not None else 0.0
             started_offset_ms = max(
                 0.0, ((start if start is not None else now) - self._session_start) * 1000.0
             )
 
-            req_headers = _safe_headers(request)
-            resp_headers = _safe_headers(response)
-            content_type = resp_headers.get("content-type", "").lower()
+            req_headers = _safe_headers(request) if request is not None else {}
 
             response_body: Any = None
-            status = int(response.status)
-            if status not in (204, 301, 302, 303, 304, 307, 308) and (
+            if is_sse:
+                response_body = sse_raw_text[:4000] if sse_raw_text else None
+            elif status not in (204, 301, 302, 303, 304, 307, 308) and (
                 "json" in content_type or "text/plain" in content_type
             ):
-                try:
-                    raw_text = response.text()
+                raw_text = _read_response_text_safely(response)
+                if raw_text is not None:
                     if "json" in content_type or raw_text.lstrip().startswith(("{", "[")):
                         response_body = _safe_parse_json(raw_text)
                     else:
                         response_body = raw_text[:4000]
-                except Exception:
-                    response_body = None
 
-            req_body = _extract_request_body(request)
-            resp_url = str(getattr(response, "url", "") or "")
+            req_body = _extract_request_body(request) if request is not None else None
             record = NetworkRecord(
                 method=str(getattr(request, "method", "GET") or "GET").upper(),
                 url=resp_url,

@@ -509,7 +509,7 @@ def test_schema_inference_snapshot_and_drift_detection() -> None:
                         },
                     },
                 },
-                "currency": {"type": "string"},  # breaking newly required field
+                "currency": {"type": "string"},  # additive response field (non-breaking)
             },
         },
         "POST /orders": {
@@ -528,7 +528,7 @@ def test_schema_inference_snapshot_and_drift_detection() -> None:
     assert by_type[("field_removed", "$.customer.email")].breaking is True
     assert by_type[("field_added", "$.customer.tier")].breaking is False
     assert by_type[("field_added", "$.items[].discount")].breaking is False
-    assert by_type[("required_field_added", "$.currency")].breaking is True
+    assert by_type[("field_added", "$.currency")].breaking is False
 
 
 def test_anonymize_value_masks_secrets_and_pii_recursively() -> None:

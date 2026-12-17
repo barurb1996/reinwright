@@ -15,7 +15,7 @@ import json
 import re
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlparse
@@ -26,7 +26,6 @@ from reinwright.core.grounding import draw_action_marker, encode_compressed_scre
 from reinwright.core.replay_cache import ReplayCacheStore
 from reinwright.exceptions import (
     ActionExecutionError,
-    AIOracleForbiddenError,
     GoalTimeoutError,
     MaxStepsExceededError,
     ProviderError,
@@ -91,6 +90,49 @@ def _schema_display_name(schema: Any) -> str:
     if isinstance(name, str) and name:
         return name
     return str(schema)
+
+
+def _iter_data_text_fragments(
+    value: Any,
+    *,
+    _seen: set[int] | None = None,
+) -> Iterator[str]:
+    """Yield text fragments from `data` keys and values recursively for Oracle Guard checks."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return
+    if isinstance(value, str):
+        if value.strip():
+            yield value
+        return
+    if isinstance(value, (bytes, bytearray)):
+        decoded = bytes(value).decode("utf-8", errors="replace")
+        if decoded.strip():
+            yield decoded
+        return
+
+    seen = _seen if _seen is not None else set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return
+
+    if isinstance(value, Mapping):
+        seen.add(obj_id)
+        for k, v in value.items():
+            yield from _iter_data_text_fragments(k, _seen=seen)
+            yield from _iter_data_text_fragments(v, _seen=seen)
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                yield f"{k} {v}"
+        return
+
+    if isinstance(value, (list, tuple, set, frozenset)):
+        seen.add(obj_id)
+        for item in value:
+            yield from _iter_data_text_fragments(item, _seen=seen)
+        return
+
+    rendered = str(value)
+    if rendered.strip():
+        yield rendered
 
 
 def _merge_context(context: str | None, data: dict[str, Any] | None) -> str | None:
@@ -693,55 +735,41 @@ class AIDriver:
         *,
         entrypoint: str,
         schema: Any = None,
-    ) -> None:
+    ) -> OracleGuardEvent | None:
         mode = self.config.oracle_guard_mode
         if mode == "off":
-            return
-        if mode == "warn":
-            if self._has_oracle_listeners():
-                try:
-                    validate_no_ai_oracle(
-                        prompt,
-                        entrypoint=entrypoint,
-                        schema=schema,
-                        mode="strict",
-                    )
-                except AIOracleForbiddenError as exc:
-                    self._emit_oracle_event(
-                        OracleGuardEvent(
-                            entrypoint=exc.entrypoint,
-                            matched_rule=exc.matched_rule,
-                            prompt_excerpt=exc.prompt_excerpt,
-                            suggestion=exc.suggestion,
-                            mode="warn",
-                        )
-                    )
-            validate_no_ai_oracle(
-                prompt,
-                entrypoint=entrypoint,
-                schema=schema,
-                mode="warn",
-            )
-            return
+            return None
+        on_violation = self._emit_oracle_event if self._has_oracle_listeners() else None
+        return validate_no_ai_oracle(
+            prompt,
+            entrypoint=entrypoint,
+            schema=schema,
+            mode=mode,
+            on_violation=on_violation,
+        )
 
-        try:
-            validate_no_ai_oracle(
-                prompt,
-                entrypoint=entrypoint,
-                schema=schema,
-                mode=mode,
-            )
-        except AIOracleForbiddenError as exc:
-            self._emit_oracle_event(
-                OracleGuardEvent(
-                    entrypoint=exc.entrypoint,
-                    matched_rule=exc.matched_rule,
-                    prompt_excerpt=exc.prompt_excerpt,
-                    suggestion=exc.suggestion,
-                    mode="strict",
-                )
-            )
-            raise
+    def _enforce_achieve_oracle_guard(
+        self,
+        *,
+        goal: str,
+        context: str | None,
+        data: dict[str, Any] | None,
+    ) -> None:
+        """Validate `goal`, `context`, and recursive `data` strings before any snapshot/LLM call."""
+        if self.config.oracle_guard_mode == "off":
+            return
+        if self._enforce_oracle_guard(goal, entrypoint="ai.achieve") is not None:
+            return
+        if (
+            context
+            and context.strip()
+            and self._enforce_oracle_guard(context, entrypoint="ai.achieve") is not None
+        ):
+            return
+        if data is not None:
+            for fragment in _iter_data_text_fragments(data):
+                if self._enforce_oracle_guard(fragment, entrypoint="ai.achieve") is not None:
+                    return
 
     def _take_snapshot(
         self,
@@ -1083,9 +1111,7 @@ class AIDriver:
         NOTE: `GoalResult(completed=True)` only indicates the AI actuator stopped
         driving. Under Zero-Trust, it NEVER implies a test passed.
         """
-        self._enforce_oracle_guard(goal, entrypoint="ai.achieve")
-        if context and context.strip():
-            self._enforce_oracle_guard(context, entrypoint="ai.achieve")
+        self._enforce_achieve_oracle_guard(goal=goal, context=context, data=data)
 
         effective_max_steps = max_steps if max_steps is not None else self.config.max_steps
         effective_timeout_s = timeout_s if timeout_s is not None else self.config.timeout_s

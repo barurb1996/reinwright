@@ -60,8 +60,8 @@ def test_a11y_audit_js_contains_all_eight_wcag_rules() -> None:
         "heading-order",
         "color-contrast",
     }
-    assert set(CHECKED_A11Y_RULES) == expected_rules
-    for rule in expected_rules:
+    assert expected_rules <= set(CHECKED_A11Y_RULES)
+    for rule in CHECKED_A11Y_RULES:
         assert rule in A11Y_AUDIT_JS
     assert A11Y_AUDIT_JS.strip().startswith("() =>")
 
@@ -132,7 +132,7 @@ def test_evaluate_a11y_findings_covers_all_rules_and_impact_filtering() -> None:
     )
     assert not minor_report.passed
     assert len(minor_report.violations) == 8
-    assert {v.rule_id for v in minor_report.violations} == set(CHECKED_A11Y_RULES)
+    assert {v.rule_id for v in minor_report.violations} <= set(CHECKED_A11Y_RULES)
 
     moderate_report = evaluate_a11y_findings(
         raw_findings, url="https://app.example.com", min_impact=A11yImpact.MODERATE

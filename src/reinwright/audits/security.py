@@ -33,7 +33,11 @@ _HEADER_SEVERITY: dict[str, SecuritySeverity] = {
 
 _AWS_KEY_RE = re.compile(r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b")
 _ANTHROPIC_KEY_RE = re.compile(r"\b(sk-ant-[A-Za-z0-9_-]{12,})\b")
-_OPENAI_KEY_RE = re.compile(r"\b(sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,})\b")
+_OPENAI_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])"
+    r"(sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,}))"
+    r"(?![A-Za-z0-9_-])"
+)
 _GITHUB_TOKEN_RE = re.compile(
     r"\b((?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,})\b"
 )
@@ -45,10 +49,22 @@ _PEM_HEADER_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9]{1,20}(?: [A-Z0-9]{1,20}){0,3} )?PRIVATE KEY-----"
 )
 _BEARER_BASIC_RE = re.compile(r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})")
-_JWT_RE = re.compile(r"\b(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b")
+_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])"
+    r"(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
+    r"(?![A-Za-z0-9_-])"
+)
 _URL_USERINFO_RE = re.compile(r"(https?|wss?)://([^/@\s:]+):([^/@\s]+)@")
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:api_?key|token|access_token|auth|secret|password|passwd|pwd|key|openai|anthropic|gemini)=)([^&\s#]+)"
+    r"(?i)([?&](?:api[_-]?key|token|access_token|refresh_token|id_token|auth|"
+    r"secret|client_secret|password|passwd|pwd|key|openai|anthropic|gemini)=)"
+    r"([^&\s#\"')>}]+)"
+)
+_AUTH_REQUEST_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
+_AUTH_ENDPOINT_PATH_RE = re.compile(
+    r"(?i)(?:^|/)(?:log[-_]?in|sign[-_]?in|sign[-_]?up|auth|authenticate|"
+    r"token|oauth\d*|register|password|reset[-_]?password|change[-_]?password|"
+    r"forgot[-_]?password)(?:/|$)"
 )
 _HARDCODED_PASSWORD_RE = re.compile(
     r"""(?i)(?:["']?)\b(password|passwd|pwd|db_password|admin_password|secret_key|client_secret)\b"""
@@ -112,6 +128,21 @@ def _is_placeholder_value(raw: str) -> bool:
     return bool(stripped.startswith("<") and stripped.endswith(">"))
 
 
+def _is_plain_english_basic_word(scheme: str, token: str) -> bool:
+    """Avoid false positives on prose such as 'Basic authentication required'."""
+    if scheme.lower() != "basic":
+        return False
+    return token.isalpha() and (token.islower() or (token[0].isupper() and token[1:].islower()))
+
+
+def _is_auth_request(rec: NetworkRecord) -> bool:
+    """Return True if *rec* is a standard outbound authentication request."""
+    if (rec.method or "").upper() not in _AUTH_REQUEST_METHODS:
+        return False
+    path = urlparse(rec.url or "").path
+    return bool(_AUTH_ENDPOINT_PATH_RE.search(path))
+
+
 def _redact_inline_secrets(snippet: str) -> str:
     """Mask any known secret patterns inside an arbitrary snippet (e.g. stack trace or URL)."""
     out = _PEM_BLOCK_RE.sub(lambda m: mask_secret_match(m.group(0)), snippet)
@@ -121,7 +152,15 @@ def _redact_inline_secrets(snippet: str) -> str:
     out = _AWS_KEY_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
     out = _GITHUB_TOKEN_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
     out = _JWT_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
-    out = _BEARER_BASIC_RE.sub(lambda m: f"{m.group(1)} {mask_secret_match(m.group(2))}", out)
+    out = _BEARER_BASIC_RE.sub(
+        lambda m: (
+            m.group(0)
+            if _is_placeholder_value(m.group(2))
+            or _is_plain_english_basic_word(m.group(1), m.group(2))
+            else f"{m.group(1)} {mask_secret_match(m.group(2))}"
+        ),
+        out,
+    )
     out = _URL_USERINFO_RE.sub(r"\1://[REDACTED]:[REDACTED]@", out)
     out = _QUERY_SECRET_RE.sub(
         lambda m: (
@@ -143,7 +182,7 @@ def _redact_inline_secrets(snippet: str) -> str:
 
 
 def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
-    """Scan *text* for leaked API keys, private keys, passwords, and stack traces.
+    """Scan *text* for leaked API keys, tokens, URL credentials, passwords, and stack traces.
 
     Every finding masks matched secret material via :func:`mask_secret_match`.
     """
@@ -154,10 +193,13 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
 
     findings: list[SecurityFinding] = []
     anthropic_spans: list[tuple[int, int]] = []
+    covered_token_spans: list[tuple[int, int]] = []
+    query_secret_spans: list[tuple[int, int]] = []
     pem_spans: list[tuple[int, int]] = []
     safe_location = _redact_inline_secrets(location) if location else ""
 
     for match in _AWS_KEY_RE.finditer(text):
+        covered_token_spans.append(match.span(1))
         findings.append(
             SecurityFinding(
                 rule_id="secret-aws-key",
@@ -171,6 +213,7 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
 
     for match in _ANTHROPIC_KEY_RE.finditer(text):
         anthropic_spans.append(match.span(1))
+        covered_token_spans.append(match.span(1))
         findings.append(
             SecurityFinding(
                 rule_id="secret-anthropic-key",
@@ -186,6 +229,7 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
         start, end = match.span(1)
         if any(a_start <= start and end <= a_end for a_start, a_end in anthropic_spans):
             continue
+        covered_token_spans.append((start, end))
         findings.append(
             SecurityFinding(
                 rule_id="secret-openai-key",
@@ -198,6 +242,7 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
         )
 
     for match in _GITHUB_TOKEN_RE.finditer(text):
+        covered_token_spans.append(match.span(1))
         findings.append(
             SecurityFinding(
                 rule_id="secret-github-token",
@@ -206,6 +251,77 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
                 location=safe_location,
                 message="Potential GitHub personal/app token exposed.",
                 redacted_evidence=mask_secret_match(match.group(1)),
+            )
+        )
+
+    for match in _JWT_RE.finditer(text):
+        covered_token_spans.append(match.span(1))
+        findings.append(
+            SecurityFinding(
+                rule_id="secret-jwt",
+                category="secret",
+                severity=SecuritySeverity.HIGH,
+                location=safe_location,
+                message="Potential JSON Web Token (JWT) exposed.",
+                redacted_evidence=mask_secret_match(match.group(1)),
+            )
+        )
+
+    for match in _BEARER_BASIC_RE.finditer(text):
+        scheme = match.group(1)
+        token_val = match.group(2)
+        if (
+            not token_val
+            or _is_placeholder_value(token_val)
+            or _is_plain_english_basic_word(scheme, token_val)
+        ):
+            continue
+        start, end = match.span(2)
+        if any(c_start <= start and end <= c_end for c_start, c_end in covered_token_spans):
+            continue
+        rule_id = "secret-basic-auth" if scheme.lower() == "basic" else "secret-bearer-token"
+        findings.append(
+            SecurityFinding(
+                rule_id=rule_id,
+                category="secret",
+                severity=SecuritySeverity.HIGH,
+                location=safe_location,
+                message=f"Potential HTTP {scheme} authorization credential exposed.",
+                redacted_evidence=f"{scheme} {mask_secret_match(token_val)}",
+            )
+        )
+
+    for match in _URL_USERINFO_RE.finditer(text):
+        scheme = match.group(1)
+        password_val = match.group(3)
+        if not password_val or _is_placeholder_value(password_val):
+            continue
+        findings.append(
+            SecurityFinding(
+                rule_id="secret-url-userinfo",
+                category="secret",
+                severity=SecuritySeverity.HIGH,
+                location=safe_location,
+                message="Credentials embedded in URL userinfo component detected.",
+                redacted_evidence=f"{scheme}://[REDACTED]:[REDACTED]@",
+            )
+        )
+
+    for match in _QUERY_SECRET_RE.finditer(text):
+        param_prefix = match.group(1)
+        secret_val = match.group(2)
+        if not secret_val or len(secret_val) < 4 or _is_placeholder_value(secret_val):
+            continue
+        query_secret_spans.append(match.span(0))
+        param_name = param_prefix.lstrip("?&").rstrip("=")
+        findings.append(
+            SecurityFinding(
+                rule_id="secret-query-param",
+                category="secret",
+                severity=SecuritySeverity.HIGH,
+                location=safe_location,
+                message=f"Sensitive credential exposed in URL query parameter ({param_name}).",
+                redacted_evidence=f"{param_prefix}{mask_secret_match(secret_val)}",
             )
         )
 
@@ -238,6 +354,9 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
         )
 
     for match in _HARDCODED_PASSWORD_RE.finditer(text):
+        start, end = match.span(0)
+        if any(q_start <= start and end <= q_end for q_start, q_end in query_secret_spans):
+            continue
         key_name = match.group(1)
         secret_val = match.group(3) if match.group(3) is not None else match.group(4)
         if not secret_val or _is_placeholder_value(secret_val):
@@ -445,6 +564,8 @@ def run_security_audit(
     network_records: Sequence[NetworkRecord] = (),
     cookies: Sequence[Mapping[str, Any]] = (),
     local_storage: Mapping[str, str] | None = None,
+    session_storage: Mapping[str, str] | None = None,
+    dom_content: str = "",
     console_errors: Sequence[str] = (),
     page_errors: Sequence[str] = (),
     check_headers: bool = True,
@@ -457,6 +578,7 @@ def run_security_audit(
     headers_checked: dict[str, bool] = {}
     secrets_scanned = 0
     local_storage_map = local_storage if local_storage is not None else {}
+    session_storage_map = session_storage if session_storage is not None else {}
 
     resolved_url = url
     if not resolved_url and network_records:
@@ -496,19 +618,28 @@ def run_security_audit(
         findings.extend(audit_cookies(cookies, is_https=is_https))
 
     if check_secrets:
+        if resolved_url:
+            secrets_scanned += 1
+            findings.extend(scan_secrets(resolved_url, location="page:url"))
+
         for rec in network_records:
             safe_rec_url = _redact_inline_secrets(rec.url)
-            for label, raw in (
+            targets: list[tuple[str, str]] = [
                 (
                     f"network:response:{rec.method} {safe_rec_url}",
                     _stringify_payload(rec.response_body),
                 ),
-                (
-                    f"network:request:{rec.method} {safe_rec_url}",
-                    _stringify_payload(rec.request_body),
-                ),
                 (f"network:url:{rec.method}", rec.url),
-            ):
+            ]
+            if not _is_auth_request(rec):
+                targets.append(
+                    (
+                        f"network:request:{rec.method} {safe_rec_url}",
+                        _stringify_payload(rec.request_body),
+                    )
+                )
+
+            for label, raw in targets:
                 if raw:
                     secrets_scanned += 1
                     findings.extend(scan_secrets(raw, location=label))
@@ -534,6 +665,17 @@ def run_security_audit(
             secrets_scanned += 1
             text_to_scan = f'{ls_key}="{ls_val}"'
             findings.extend(scan_secrets(text_to_scan, location=f"localStorage:{ls_key}"))
+
+        for ss_key, ss_val in session_storage_map.items():
+            if not ss_val or ss_val == "[REDACTED]":
+                continue
+            secrets_scanned += 1
+            text_to_scan = f'{ss_key}="{ss_val}"'
+            findings.extend(scan_secrets(text_to_scan, location=f"sessionStorage:{ss_key}"))
+
+        if dom_content:
+            secrets_scanned += 1
+            findings.extend(scan_secrets(dom_content, location="dom"))
 
         for idx, err in enumerate(console_errors):
             if err:
