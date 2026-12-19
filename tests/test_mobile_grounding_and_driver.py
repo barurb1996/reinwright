@@ -41,6 +41,7 @@ from reinwright.types import (
     MobilePlatform,
 )
 from tests.conftest import make_png_bytes
+from tests.fakes import FakePage
 
 ANDROID_SAMPLE_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <hierarchy rotation="0">
@@ -536,64 +537,13 @@ class TestAppiumW3CDriverOffline:
         assert fake.closed is True
 
 
-class _FakeMouse:
-    def __init__(self) -> None:
-        self.events: list[tuple[Any, ...]] = []
-
-    def click(self, x: float, y: float, **kwargs: Any) -> None:
-        self.events.append(("click", x, y, kwargs))
-
-    def move(self, x: float, y: float, **kwargs: Any) -> None:
-        self.events.append(("move", x, y, kwargs))
-
-    def down(self) -> None:
-        self.events.append(("down",))
-
-    def up(self) -> None:
-        self.events.append(("up",))
-
-    def wheel(self, dx: float, dy: float) -> None:
-        self.events.append(("wheel", dx, dy))
-
-
-class _FakeTouchscreen:
-    def __init__(self, *, fail: bool = False) -> None:
-        self.fail = fail
-        self.taps: list[tuple[float, float]] = []
-
-    def tap(self, x: float, y: float) -> None:
-        if self.fail:
-            raise RuntimeError("touch not enabled")
-        self.taps.append((x, y))
-
-
-class _FakePlaywrightPage:
-    def __init__(self, *, fail_touch: bool = False) -> None:
-        self.url = "https://m.example.com/"
-        self.viewport_size = {"width": 393, "height": 852}
-        self.mouse = _FakeMouse()
-        self.touchscreen = _FakeTouchscreen(fail=fail_touch)
-        self.waits: list[int] = []
-        self.went_back = 0
-        self.navigated_urls: list[str] = []
-        self.evaluated: list[str] = []
-
-    def wait_for_timeout(self, ms: int) -> None:
-        self.waits.append(ms)
-
-    def wait_for_load_state(self, state: str, timeout: int = 2000) -> None:
-        return None
-
-    def go_back(self, timeout: int = 10000) -> None:
-        self.went_back += 1
-
-    def goto(self, url: str, wait_until: str = "load", timeout: int = 10000) -> None:
-        self.url = url
-        self.navigated_urls.append(url)
-
-    def evaluate(self, script: str, *args: Any) -> Any:
-        self.evaluated.append(script)
-        return None
+def _make_mobile_fake_page(*, fail_touch: bool = False) -> FakePage:
+    return FakePage(
+        url="https://m.example.com/",
+        viewport_size={"width": 393, "height": 852},
+        fail_touch=fail_touch,
+        eval_result=None,
+    )
 
 
 class TestDeviceProfilesPlaywrightGesturesAndMobileVisualMasks:
@@ -626,7 +576,7 @@ class TestDeviceProfilesPlaywrightGesturesAndMobileVisualMasks:
             resolve_device_profile("Nokia 3310")
 
     def test_playwright_driver_mobile_touch_gestures_offline(self) -> None:
-        page = _FakePlaywrightPage(fail_touch=False)
+        page = _make_mobile_fake_page(fail_touch=False)
         drv = PlaywrightDriver(page, include_screenshots=False)
 
         assert drv.execute_action(
@@ -652,10 +602,10 @@ class TestDeviceProfilesPlaywrightGesturesAndMobileVisualMasks:
         assert page.navigated_urls[-1] == "https://m.example.com/offer/7"
 
         assert drv.execute_action(AgentAction(action=ActionType.HIDE_KEYBOARD), []).success
-        assert any("blur" in js for js in page.evaluated)
+        assert any("blur" in js for js in page.evaluated_scripts)
 
         # Tap falls back cleanly to mouse.click when touchscreen is unavailable
-        fallback_page = _FakePlaywrightPage(fail_touch=True)
+        fallback_page = _make_mobile_fake_page(fail_touch=True)
         fallback_drv = PlaywrightDriver(fallback_page, include_screenshots=False)
         assert fallback_drv.execute_action(
             AgentAction(action=ActionType.TAP, x=50.0, y=80.0), []
@@ -663,7 +613,7 @@ class TestDeviceProfilesPlaywrightGesturesAndMobileVisualMasks:
         assert fallback_page.mouse.events[0][:3] == ("click", 50.0, 80.0)
 
     def test_playwright_driver_deep_link_blocks_non_http_schemes(self) -> None:
-        page = _FakePlaywrightPage()
+        page = _make_mobile_fake_page()
         drv = PlaywrightDriver(page, include_screenshots=False)
 
         for bad_url in (

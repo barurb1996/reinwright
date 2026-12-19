@@ -10,7 +10,6 @@ Covers:
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -50,256 +49,13 @@ from reinwright.types import (
     TokenUsage,
     WebSocketMessageRecord,
 )
-from tests.conftest import FakeBrowserDriver, make_png_bytes
-
-
-class _FakeMouse:
-    def __init__(self) -> None:
-        self.events: list[tuple[Any, ...]] = []
-
-    def move(self, x: float, y: float) -> None:
-        self.events.append(("move", x, y))
-
-    def click(self, x: float, y: float, *, button: str = "left") -> None:
-        self.events.append(("click", x, y, button))
-
-    def dblclick(self, x: float, y: float) -> None:
-        self.events.append(("dblclick", x, y))
-
-    def down(self) -> None:
-        self.events.append(("down",))
-
-    def up(self) -> None:
-        self.events.append(("up",))
-
-    def wheel(self, dx: float, dy: float) -> None:
-        self.events.append(("wheel", dx, dy))
-
-
-class _FakeKeyboard:
-    def __init__(self) -> None:
-        self.events: list[tuple[Any, ...]] = []
-
-    def press(self, key: str) -> None:
-        self.events.append(("press", key))
-
-    def type(self, text: str, *, delay: int = 0) -> None:
-        self.events.append(("type", text, delay))
-
-
-class _FakeLocator:
-    def __init__(self, selector: str, owner: Any) -> None:
-        self.selector = selector
-        self.owner = owner
-
-    @property
-    def first(self) -> _FakeLocator:
-        return self
-
-    def set_input_files(self, files: list[str]) -> None:
-        self.owner.uploaded_files.append((self.selector, list(files)))
-
-    def select_option(
-        self,
-        *,
-        label: str | None = None,
-        value: str | None = None,
-        timeout: int | None = None,
-    ) -> None:
-        if label is not None and label in self.owner.fail_select_labels:
-            raise ValueError(f"No option with label {label!r}")
-        self.owner.selected_options.append(
-            (self.selector, {"label": label, "value": value, "timeout": timeout})
-        )
-
-
-class _FakeFrameElement:
-    def __init__(self, x: float, y: float, width: float = 400.0, height: float = 300.0) -> None:
-        self._box = {"x": x, "y": y, "width": width, "height": height}
-
-    def bounding_box(self) -> dict[str, float]:
-        return dict(self._box)
-
-
-class _FakeFrame:
-    def __init__(
-        self,
-        *,
-        name: str,
-        url: str,
-        elements: list[dict[str, Any]],
-        offset: tuple[float, float] = (0.0, 0.0),
-        parent_frame: Any = None,
-    ) -> None:
-        self.name = name
-        self.url = url
-        self._elements = elements
-        self._offset = offset
-        self.parent_frame = parent_frame
-        self.uploaded_files: list[tuple[str, list[str]]] = []
-        self.selected_options: list[tuple[str, dict[str, Any]]] = []
-        self.fail_select_labels: set[str] = set()
-        self.evaluate_calls: list[Any] = []
-
-    def frame_element(self) -> _FakeFrameElement:
-        return _FakeFrameElement(self._offset[0], self._offset[1])
-
-    def evaluate(self, script: str, arg: Any = None) -> dict[str, Any]:
-        self.evaluate_calls.append(arg)
-        return {
-            "viewportWidth": 1280,
-            "viewportHeight": 720,
-            "textExcerpt": f"frame:{self.name}",
-            "elements": list(self._elements),
-        }
-
-    def locator(self, selector: str) -> _FakeLocator:
-        return _FakeLocator(selector, self)  # type: ignore[arg-type]
-
-
-class _FakeWebSocket:
-    def __init__(self, url: str) -> None:
-        self.url = url
-        self._handlers: dict[str, list[Callable[[Any], None]]] = {}
-
-    def on(self, event: str, handler: Callable[[Any], None]) -> None:
-        self._handlers.setdefault(event, []).append(handler)
-
-    def emit(self, event: str, payload: Any) -> None:
-        for handler in self._handlers.get(event, []):
-            handler(payload)
-
-
-class _FakeDialog:
-    def __init__(self, message: str = "Are you sure?") -> None:
-        self.message = message
-        self.accepted_with: tuple[bool, str | None] | None = None
-        self.dismissed = False
-
-    def accept(self, prompt_text: str | None = None) -> None:
-        self.accepted_with = (True, prompt_text)
-
-    def dismiss(self) -> None:
-        self.dismissed = True
-
-
-class _FakeRoute:
-    def __init__(self, method: str, url: str, headers: dict[str, str] | None = None) -> None:
-        self.request = type(
-            "FakeReq",
-            (),
-            {
-                "method": method,
-                "url": url,
-                "headers": headers or {},
-                "post_data": None,
-                "resource_type": "xhr",
-            },
-        )()
-        self.fulfilled: dict[str, Any] | None = None
-        self.aborted = False
-        self.fell_back = False
-
-    def fulfill(
-        self, *, status: int = 200, headers: dict[str, str] | None = None, body: str = ""
-    ) -> None:
-        self.fulfilled = {"status": status, "headers": headers or {}, "body": body}
-
-    def abort(self) -> None:
-        self.aborted = True
-
-    def fallback(self) -> None:
-        self.fell_back = True
-
-
-class _FakeContext:
-    def __init__(self, pages: list[_FakePlaywrightPage] | None = None) -> None:
-        self.pages: list[_FakePlaywrightPage] = pages or []
-
-    def cookies(self) -> list[dict[str, Any]]:
-        return []
-
-
-class _FakePlaywrightPage:
-    def __init__(
-        self,
-        *,
-        url: str = "https://app.example.com",
-        title: str = "App",
-        elements: list[dict[str, Any]] | None = None,
-        frames: list[Any] | None = None,
-    ) -> None:
-        self.url = url
-        self._title = title
-        self._elements = elements or []
-        self.main_frame = self
-        self.frames = frames if frames is not None else [self]
-        self.mouse = _FakeMouse()
-        self.keyboard = _FakeKeyboard()
-        self.viewport_size = {"width": 1280, "height": 720}
-        self.context = _FakeContext([self])
-
-        self.screenshot_calls = 0
-        self.evaluate_calls: list[Any] = []
-        self.uploaded_files: list[tuple[str, list[str]]] = []
-        self.selected_options: list[tuple[str, dict[str, Any]]] = []
-        self.fail_select_labels: set[str] = set()
-        self.routes: list[tuple[Any, Callable[..., None]]] = []
-        self.unroute_all_calls = 0
-        self.brought_to_front = 0
-        self._listeners: dict[str, list[Callable[..., None]]] = {}
-        self._once_listeners: dict[str, list[Callable[..., None]]] = {}
-
-    def title(self) -> str:
-        return self._title
-
-    def evaluate(self, script: str, arg: Any = None) -> dict[str, Any]:
-        self.evaluate_calls.append(arg)
-        return {
-            "viewportWidth": 1280,
-            "viewportHeight": 720,
-            "textExcerpt": "Main page body",
-            "elements": list(self._elements),
-        }
-
-    def screenshot(self, *, type: str = "png") -> bytes:
-        self.screenshot_calls += 1
-        return make_png_bytes(width=1280, height=720)
-
-    def wait_for_load_state(self, state: str, *, timeout: int = 2000) -> None:
-        return None
-
-    def wait_for_timeout(self, ms: int) -> None:
-        return None
-
-    def locator(self, selector: str) -> _FakeLocator:
-        return _FakeLocator(selector, self)
-
-    def on(self, event: str, handler: Callable[..., None]) -> None:
-        self._listeners.setdefault(event, []).append(handler)
-
-    def once(self, event: str, handler: Callable[..., None]) -> None:
-        self._once_listeners.setdefault(event, []).append(handler)
-
-    def emit(self, event: str, *args: Any) -> None:
-        for handler in list(self._listeners.get(event, [])):
-            handler(*args)
-        once_list = self._once_listeners.pop(event, [])
-        for handler in once_list:
-            handler(*args)
-
-    def route(self, pattern: Any, handler: Callable[..., None]) -> None:
-        self.routes.append((pattern, handler))
-
-    def unroute_all(self, *, behavior: str = "ignoreErrors") -> None:
-        self.unroute_all_calls += 1
-        self.routes.clear()
-
-    def bring_to_front(self) -> None:
-        self.brought_to_front += 1
-
-    def close(self) -> None:
-        return None
+from tests.conftest import FakeBrowserDriver
+from tests.fakes import FakeContext as _FakeContext
+from tests.fakes import FakeDialog as _FakeDialog
+from tests.fakes import FakeFrame as _FakeFrame
+from tests.fakes import FakePage as _FakePlaywrightPage
+from tests.fakes import FakeRoute as _FakeRoute
+from tests.fakes import FakeWebSocket as _FakeWebSocket
 
 
 class TestGroundingUIPro:
@@ -416,7 +172,7 @@ class TestPlaywrightDriverUIPro:
     def test_seven_new_action_types(self) -> None:
         page_1 = _FakePlaywrightPage(url="https://app.example.com/1")
         page_2 = _FakePlaywrightPage(url="https://app.example.com/2")
-        ctx = _FakeContext([page_1, page_2])
+        ctx = _FakeContext(pages=[page_1, page_2])
         page_1.context = ctx
         page_2.context = ctx
 
@@ -503,7 +259,7 @@ class TestPlaywrightDriverUIPro:
         assert switch_outcome.url_after == "https://app.example.com/2"
 
     def test_mock_route_fulfill_abort_and_clear_routes(self) -> None:
-        page = _FakePlaywrightPage()
+        page = _FakePlaywrightPage(has_unroute=False)
         driver = PlaywrightDriver(page, include_screenshots=False)
         observed: list[NetworkRecord] = []
         driver.attach_observer(on_network=observed.append)
@@ -519,12 +275,12 @@ class TestPlaywrightDriverUIPro:
         assert len(page.routes) == 1
         _pattern, handler = page.routes[0]
 
-        get_route = _FakeRoute("GET", "https://app.example.com/api/orders")
+        get_route = _FakeRoute("https://app.example.com/api/orders", method="GET", resource_type="xhr")
         handler(get_route)
         assert get_route.fell_back is True
         assert observed == []
 
-        post_route = _FakeRoute("POST", "https://app.example.com/api/orders")
+        post_route = _FakeRoute("https://app.example.com/api/orders", method="POST", resource_type="xhr")
         handler(post_route)
         assert post_route.fulfilled is not None
         assert post_route.fulfilled["status"] == 201
@@ -535,7 +291,7 @@ class TestPlaywrightDriverUIPro:
 
         driver.mock_route(MockRouteConfig(url_pattern="/api/fail", abort=True))
         _pat2, abort_handler = page.routes[1]
-        abort_route = _FakeRoute("GET", "https://app.example.com/api/fail")
+        abort_route = _FakeRoute("https://app.example.com/api/fail", method="GET", resource_type="xhr")
         abort_handler(abort_route)
         assert abort_route.aborted is True
         assert observed[-1].failed is True

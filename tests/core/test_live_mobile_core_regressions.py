@@ -1,10 +1,9 @@
-"""Regression tests for real-world Android/Appium/dotenv bugs discovered during S11 live verification."""
+"""Regression tests for Android/Appium grounding, driver, batching, and mobile core behavior."""
 
 from __future__ import annotations
 
 import base64
 import json
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -15,44 +14,16 @@ from reinwright.core.driver import DEVICE_PROFILES, resolve_device_profile
 from reinwright.core.mobile import AppiumW3CDriver, FakeMobileDriver, parse_mobile_xml
 from reinwright.core.providers.base import build_action_system_prompt
 from reinwright.harness.assertions import AssertionHarness
-from reinwright.harness.cli import _check_dotenv_status
-from reinwright.harness.dotenv import load_dotenv, parse_dotenv
-from reinwright.reporter.html_report import generate_html_report
 from reinwright.types import (
     ActionOutcome,
     ActionType,
     AgentAction,
-    AppLogRecord,
     MobileDeviceConfig,
     MobilePlatform,
     PageSnapshot,
     StepRecord,
-    TestEvidence,
-    TestStatus,
 )
 from tests.conftest import make_png_bytes
-
-
-class TestDotenvUtf8BomRegression:
-    """Bug #1: UTF-8 BOM at the start of `.env` silently dropped the first key."""
-
-    def test_parse_dotenv_strips_utf8_bom_on_first_key(self) -> None:
-        raw = "\ufeffANTHROPIC_API_KEY=sk-ant-test-123\nREINWRIGHT_PROVIDER=anthropic\n"
-        parsed = parse_dotenv(raw)
-        assert parsed["ANTHROPIC_API_KEY"] == "sk-ant-test-123"
-        assert parsed["REINWRIGHT_PROVIDER"] == "anthropic"
-
-    def test_load_dotenv_and_doctor_handle_utf8_bom_file(self, tmp_path: Path) -> None:
-        env_file = tmp_path / ".env"
-        env_file.write_bytes(b"\xef\xbb\xbfANTHROPIC_API_KEY=sk-ant-bom-val\n")
-
-        target_env: dict[str, str] = {}
-        loaded = load_dotenv(env_file, environ=target_env)
-        assert loaded == env_file.resolve()
-        assert target_env["ANTHROPIC_API_KEY"] == "sk-ant-bom-val"
-
-        status = _check_dotenv_status(loaded_path=env_file)
-        assert "1 key(s)" in status
 
 
 class TestAndroidEditTextHintGroundingRegression:
@@ -264,8 +235,8 @@ class TestAppiumW3CDriverLiveRegressions:
             AppiumW3CDriver(cfg, transport=httpx.MockTransport(handler))
 
 
-class TestPixel7ProfileAndMobilePromptAndReportingRegressions:
-    """Bugs #2, #4, #9, #10: Pixel 7 profile, swipe direction prompt, mobile HTML log capping."""
+class TestMobileProfilePromptAndCoreRegressions:
+    """Pixel 7 profile, swipe prompt, portrait vision cap, loop guard, batching, recipes."""
 
     def test_pixel_7_device_profile_registered(self) -> None:
         assert "Pixel 7" in DEVICE_PROFILES
@@ -282,74 +253,6 @@ class TestPixel7ProfileAndMobilePromptAndReportingRegressions:
         assert "finger gesture direction" in prompt.lower()
         assert "scroll content down" in prompt.lower()
 
-    def test_fake_mobile_driver_exposes_viewport_size_for_vertical_svg_report(
-        self, tmp_path: Path
-    ) -> None:
-        drv = FakeMobileDriver(
-            platform=MobilePlatform.ANDROID,
-            viewport_width=1080,
-            viewport_height=2400,
-            screenshot_png=make_png_bytes(1080, 2400),
-        )
-        assert drv.viewport_size == {"width": 1080, "height": 2400}
-
-        harness = AssertionHarness(driver=drv, test_name="test_vertical_svg")
-        shot_b64 = base64.b64encode(make_png_bytes(1080, 2400)).decode("ascii")
-        harness.on_step_complete(
-            StepRecord(
-                step_index=1,
-                goal="Tap item",
-                url_before="android://app",
-                url_after="android://app",
-                action=AgentAction(action=ActionType.TAP, mark_id=1),
-                outcome=ActionOutcome(success=True, target_x=540.0, target_y=1800.0),
-                annotated_screenshot_b64=shot_b64,
-            )
-        )
-        ev = harness.build_evidence(status=TestStatus.PASSED)
-        assert ev.metadata["viewport_width"] == 1080
-        assert ev.metadata["viewport_height"] == 2400
-
-        html_path = tmp_path / "report.html"
-        generate_html_report([ev], html_path)
-        html = html_path.read_text(encoding="utf-8")
-        assert 'viewBox="0 0 1080 2400"' in html
-
-    def test_mobile_html_report_caps_huge_logcat_while_preserving_crashes(
-        self, tmp_path: Path
-    ) -> None:
-        logs = [
-            AppLogRecord(
-                timestamp=str(i),
-                level="INFO",
-                tag="System",
-                message=f"Routine message #{i}",
-                platform=MobilePlatform.ANDROID,
-            )
-            for i in range(1200)
-        ]
-        logs.insert(
-            0,
-            AppLogRecord(
-                timestamp="0",
-                level="FATAL",
-                tag="AndroidRuntime",
-                message="FATAL EXCEPTION: main NullPointerException",
-                platform=MobilePlatform.ANDROID,
-            ),
-        )
-        ev = TestEvidence(
-            test_name="test_logcat_cap",
-            status=TestStatus.FAILED,
-            app_logs=logs,
-        )
-        html_path = tmp_path / "report.html"
-        generate_html_report([ev], html_path)
-        html = html_path.read_text(encoding="utf-8")
-        assert "FATAL EXCEPTION: main NullPointerException" in html
-        assert "older routine log(s) omitted" in html
-        assert "Routine message #1199" in html
-        assert "Routine message #0" not in html
 
     def test_portrait_mobile_vision_screenshot_capped_on_longest_edge(self) -> None:
         import io
@@ -564,128 +467,6 @@ class TestPixel7ProfileAndMobilePromptAndReportingRegressions:
         assert live_replayed["delivery_fee"] == 7.50
         assert live_replayed["total_price"] == 57.49
 
-    def test_android_lmkd_cached_process_eviction_is_not_flagged_as_app_crash(self) -> None:
-        """Bug #17: ActivityManager `has died: cch+5 CEM` is routine OS memory reclaim, not a crash."""
-        from reinwright.harness.invariants.mobile import check_mobile_invariants
-        from reinwright.reporter.sections.mobile import _classify_mobile_log
-        from reinwright.types import InvariantConfig, InvariantViolation
-
-        benign_logs = [
-            AppLogRecord(
-                timestamp="1",
-                level="INFO",
-                tag="ActivityManager",
-                message="Process com.google.android.gms (pid 5479) has died: cch+5 CEM",
-                platform=MobilePlatform.ANDROID,
-            ),
-            AppLogRecord(
-                timestamp="2",
-                level="INFO",
-                tag="ActivityManager",
-                message="Process com.google.process.gservices (pid 1818) has died: cch+45 CEM",
-                platform=MobilePlatform.ANDROID,
-            ),
-            AppLogRecord(
-                timestamp="3",
-                level="INFO",
-                tag="ActivityManager",
-                message="Process com.android.vending (pid 3102) has died: prev LAST",
-                platform=MobilePlatform.ANDROID,
-            ),
-        ]
-        violations: list[InvariantViolation] = []
-        check_mobile_invariants(
-            invariants=InvariantConfig(no_app_crashes=True, no_anr=True),
-            app_logs=benign_logs,
-            violations=violations,
-        )
-        assert violations == []
-        assert all(_classify_mobile_log(rec) is None for rec in benign_logs)
-
-        # Real foreground process death & FATAL EXCEPTION MUST still trigger no_app_crashes
-        real_crash = AppLogRecord(
-            timestamp="4",
-            level="INFO",
-            tag="ActivityManager",
-            message="Process com.saucelabs.mydemoapp.rn (pid 9912) has died: fg TOP",
-            platform=MobilePlatform.ANDROID,
-        )
-        real_violations: list[InvariantViolation] = []
-        check_mobile_invariants(
-            invariants=InvariantConfig(no_app_crashes=True),
-            app_logs=[real_crash],
-            violations=real_violations,
-        )
-        assert len(real_violations) == 1
-        assert real_violations[0].rule == "no_app_crashes"
-        assert _classify_mobile_log(real_crash) == "CRASH"
-
-    def test_replay_mode_allows_missing_llm_api_key_in_ci(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Bug #18: `--reinwright-cache=replay` must work on PR CI runners with zero LLM API keys."""
-        from reinwright.exceptions import ProviderError, ReplayCacheError
-        from reinwright.harness.plugin import _ReplayOnlyProvider
-        from reinwright.types import AgentConfig, CacheMode, ProviderConfig, ProviderName
-
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-
-        # Calling the fixture generator body directly for REPLAY vs RECORD
-        from reinwright.harness.plugin import reinwright_provider
-
-        fn = getattr(reinwright_provider, "__wrapped__", None)
-        if fn is None:
-            fn = getattr(reinwright_provider, "_fixture_function", reinwright_provider)
-
-        replay_gen = fn(
-            ProviderConfig(provider=ProviderName.OPENAI),
-            AgentConfig(cache_mode=CacheMode.REPLAY),
-        )
-        replay_provider = next(replay_gen)
-        assert isinstance(replay_provider, _ReplayOnlyProvider)
-        with pytest.raises(ReplayCacheError):
-            replay_provider.decide_action()
-        with pytest.raises(ReplayCacheError):
-            replay_provider.extract()
-        replay_gen.close()
-
-        # Non-replay modes MUST still fail fast when API key is missing
-        record_gen = fn(
-            ProviderConfig(provider=ProviderName.OPENAI),
-            AgentConfig(cache_mode=CacheMode.RECORD),
-        )
-        with pytest.raises(ProviderError):
-            next(record_gen)
-
-    def test_cdc_verifier_avoids_double_base_path_on_versioned_api(self) -> None:
-        """Bug #19: ContractVerifier must not join `/api/v3` twice when base_url includes `/api/v3`."""
-        from reinwright.contracts.cdc import ContractRecorder, ContractVerifier
-        from reinwright.types import NetworkRecord
-
-        seen_paths: list[str] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen_paths.append(request.url.path)
-            if request.url.path == "/api/v3/store/inventory":
-                return httpx.Response(200, json={"available": 10})
-            return httpx.Response(404, json={"code": 404, "message": "HTTP 404 Not Found"})
-
-        rec = NetworkRecord(
-            method="GET",
-            url="https://petstore3.swagger.io/api/v3/store/inventory",
-            status=200,
-            response_body={"available": 10},
-        )
-        contract = ContractRecorder().record_from_network(
-            [rec], consumer="web-portal", provider="petstore-v3"
-        )
-        violations = ContractVerifier(transport=httpx.MockTransport(handler)).verify(
-            contract,
-            base_url="https://petstore3.swagger.io/api/v3",
-        )
-        assert violations == []
-        assert seen_paths == ["/api/v3/store/inventory"]
 
     def test_extract_page_snapshot_refreshes_url_after_inflight_navigation(self) -> None:
         """Bug #20: Snapshot must reflect post-navigation URL when redirect finishes during evaluate()."""

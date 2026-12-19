@@ -565,17 +565,15 @@ class TestTurboReplayFastPath:
 
     def test_until_url_flushes_browser_paint_on_live_page(self, tmp_path: Path) -> None:
         """Reaching until_url flushes animation frames on Playwright-like page objects."""
-        eval_scripts: list[str] = []
+        from tests.fakes import FakePage
 
-        class _FakePage:
-            def evaluate(self, script: str) -> bool:
-                eval_scripts.append(script)
-                return True
+        fake_page = FakePage(eval_result=True)
+        eval_scripts = fake_page.evaluated_scripts
 
         class _NavDriver(_SpyBrowserDriver):
             def __init__(self) -> None:
                 super().__init__(url="https://shop.example.com/checkout-step-two.html")
-                self.page = _FakePage()
+                self.page = fake_page
 
             def execute_action(
                 self,

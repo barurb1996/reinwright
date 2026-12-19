@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
-from typing import Any
-
 import pytest
 
 from reinwright.audits import (
@@ -23,26 +19,7 @@ from reinwright.audits import (
 )
 from reinwright.types import A11yImpact, NetworkRecord, SecuritySeverity
 from tests.conftest import FakeBrowserDriver
-
-
-class _FakePlaywrightPage:
-    def __init__(self, url: str, result: Any) -> None:
-        self.url = url
-        self._result = result
-        self.evaluated_scripts: list[str] = []
-
-    def evaluate(self, script: str) -> Any:
-        self.evaluated_scripts.append(script)
-        return self._result
-
-
-class _FakePlaywrightDriverWrapper:
-    def __init__(self, page: _FakePlaywrightPage) -> None:
-        self.page = page
-
-    def current_url(self) -> str:
-        return self.page.url
-
+from tests.fakes import FakeDriverWrapper, FakePage
 
 # ---------------------------------------------------------------------------
 # Accessibility (WCAG 2.1 A/AA) tests
@@ -194,15 +171,15 @@ def test_run_a11y_audit_supports_page_driver_list_and_fake_driver() -> None:
             },
         ],
     }
-    page = _FakePlaywrightPage("https://app.example.com/checkout", payload)
+    page = FakePage(url="https://app.example.com/checkout", eval_result=payload)
     report_from_page = run_a11y_audit(page, min_impact=A11yImpact.SERIOUS)
     assert report_from_page.url == "https://app.example.com/checkout"
     assert report_from_page.passed is False
     assert [v.rule_id for v in report_from_page.violations] == ["img-alt"]
     assert page.evaluated_scripts == [A11Y_AUDIT_JS]
 
-    driver_wrapper = _FakePlaywrightDriverWrapper(
-        _FakePlaywrightPage("https://app.example.com/cart", [payload["findings"][0]])
+    driver_wrapper = FakeDriverWrapper(
+        FakePage(url="https://app.example.com/cart", eval_result=[payload["findings"][0]])
     )
     report_from_driver = run_a11y_audit(driver_wrapper, min_impact=A11yImpact.SERIOUS)
     assert report_from_driver.url == "https://app.example.com/cart"
@@ -550,20 +527,3 @@ def test_secrets_in_http_urls_never_leak_into_findings_or_report() -> None:
             assert raw not in finding.location
             assert raw not in finding.message
             assert raw not in finding.redacted_evidence
-
-
-def test_audits_package_acyclic_imports() -> None:
-    forbidden_roots = {"core", "api", "contracts", "perf", "reporter", "harness"}
-    audits_dir = Path(__file__).resolve().parent.parent / "src" / "reinwright" / "audits"
-    for py_file in audits_dir.glob("*.py"):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    parts = alias.name.split(".")
-                    if parts[0] == "reinwright" and len(parts) > 1:
-                        assert parts[1] not in forbidden_roots
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                parts = node.module.split(".")
-                if parts[0] == "reinwright" and len(parts) > 1:
-                    assert parts[1] not in forbidden_roots

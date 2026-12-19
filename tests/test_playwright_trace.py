@@ -14,6 +14,9 @@ from reinwright.core.driver import PlaywrightDriver
 from reinwright.harness.plugin import _resolve_trace_mode, _sanitize_trace_filename
 from reinwright.reporter.html_report import generate_html_report, render_html_report
 from reinwright.types import TestEvidence, TestStatus
+from tests.fakes import FakeContext as _FakeContext
+from tests.fakes import FakePage as _FakePage
+from tests.fakes import FakeTracing as _FakeTracing
 
 pytest_plugins = ["pytester"]
 
@@ -21,56 +24,6 @@ pytest_plugins = ["pytester"]
 # ---------------------------------------------------------------------------
 # Helpers for unit tests
 # ---------------------------------------------------------------------------
-
-
-class _FakeTracing:
-    def __init__(self, *, fail_start: bool = False, fail_stop: bool = False) -> None:
-        self.fail_start = fail_start
-        self.fail_stop = fail_stop
-        self.start_calls: list[dict[str, Any]] = []
-        self.stop_calls: list[dict[str, Any]] = []
-
-    def start(
-        self,
-        *,
-        screenshots: bool = True,
-        snapshots: bool = True,
-        sources: bool = False,
-    ) -> None:
-        if self.fail_start:
-            raise RuntimeError("tracing start boom")
-        self.start_calls.append(
-            {"screenshots": screenshots, "snapshots": snapshots, "sources": sources}
-        )
-
-    def stop(self, *, path: str | None = None) -> None:
-        if self.fail_stop:
-            raise RuntimeError("tracing stop boom")
-        self.stop_calls.append({"path": path})
-        if path is not None:
-            out = Path(path)
-            with zipfile.ZipFile(out, "w") as zf:
-                zf.writestr("trace.trace", '{"type":"context-options"}\n')
-
-
-class _FakeContext:
-    def __init__(self, tracing: Any = None) -> None:
-        self.tracing = tracing
-
-    def close(self) -> None:
-        pass
-
-
-class _FakePage:
-    def __init__(self, context: Any = None) -> None:
-        self.context = context
-        self._closed = False
-
-    def is_closed(self) -> bool:
-        return self._closed
-
-    def close(self) -> None:
-        self._closed = True
 
 
 class _DummyConfig:

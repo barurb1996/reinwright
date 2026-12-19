@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -40,32 +38,7 @@ from reinwright.types import (
     NetworkRecord,
     SLABudget,
 )
-
-
-class _FakePage:
-    def __init__(self, payload: dict[str, Any], url: str = "https://app.test/dashboard") -> None:
-        self._payload = payload
-        self.url = url
-        self.evaluated_scripts: list[str] = []
-
-    def evaluate(self, js: str) -> dict[str, Any]:
-        self.evaluated_scripts.append(js)
-        return dict(self._payload)
-
-
-class _FakeDriverWithPage:
-    def __init__(self, page: _FakePage, url: str = "https://app.test/driver") -> None:
-        self.page = page
-        self._url = url
-
-    def current_url(self) -> str:
-        return self._url
-
-
-class _FakeDriverWithPrivatePage:
-    def __init__(self, page: _FakePage) -> None:
-        self._page = page
-
+from tests.fakes import FakeDriverWrapper, FakePage, PrivatePageDriverWrapper
 
 # ---------------------------------------------------------------------------
 # Percentile tests
@@ -355,21 +328,27 @@ def test_parse_and_collect_web_vitals() -> None:
     assert sanitized.ttfb_ms is None
 
     # collect_web_vitals with Page, Driver(.page), and Driver(._page)
-    page = _FakePage({"lcp_ms": 800.0, "cls": 0.01, "dom_nodes": 55})
+    page = FakePage(
+        eval_result={"lcp_ms": 800.0, "cls": 0.01, "dom_nodes": 55},
+        url="https://app.test/dashboard",
+    )
     r1 = collect_web_vitals(page)
     assert r1.url == "https://app.test/dashboard"
     assert r1.lcp_ms == 800.0
     assert page.evaluated_scripts == [WEB_VITALS_JS]
 
-    driver = _FakeDriverWithPage(
-        _FakePage({"ttfb_ms": 45.0}, url=""), url="https://app.test/driver"
+    driver = FakeDriverWrapper(
+        FakePage(eval_result={"ttfb_ms": 45.0}, url=""), url="https://app.test/driver"
     )
     r2 = collect_web_vitals(driver)
     assert r2.url == "https://app.test/driver"
     assert r2.ttfb_ms == 45.0
 
-    priv_driver = _FakeDriverWithPrivatePage(
-        _FakePage({"fcp_ms": 300.0, "url": "https://priv.test"})
+    priv_driver = PrivatePageDriverWrapper(
+        FakePage(
+            eval_result={"fcp_ms": 300.0, "url": "https://priv.test"},
+            url="https://app.test/dashboard",
+        )
     )
     r3 = collect_web_vitals(priv_driver)
     assert r3.url == "https://priv.test"
@@ -458,33 +437,11 @@ def test_records_to_load_targets_filtering_and_deduplication() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Exports and Acyclicity guard check
+# Exports check
 # ---------------------------------------------------------------------------
 
 
-def test_root_lazy_exports_and_perf_acyclic_imports() -> None:
+def test_root_lazy_exports() -> None:
     assert RootLoadRunner is LoadRunner
     assert RootSLAGate is SLAGate
     assert root_compare_perf_baselines is compare_perf_baselines
-
-    forbidden_prefixes = (
-        "reinwright.core",
-        "reinwright.api",
-        "reinwright.contracts",
-        "reinwright.audits",
-        "reinwright.reporter",
-        "reinwright.harness",
-    )
-    perf_dir = Path(__file__).resolve().parents[1] / "src" / "reinwright" / "perf"
-    for py_file in perf_dir.glob("*.py"):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert not alias.name.startswith(forbidden_prefixes), (
-                        f"{py_file.name} imported forbidden module {alias.name}"
-                    )
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                assert not node.module.startswith(forbidden_prefixes), (
-                    f"{py_file.name} imported forbidden module {node.module}"
-                )

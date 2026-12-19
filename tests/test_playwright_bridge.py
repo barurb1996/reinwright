@@ -27,6 +27,7 @@ from reinwright.reporter.junit import JUnitXMLSink
 from reinwright.reporter.sarif import SARIFSink
 from reinwright.types import A11yImpact, InvariantConfig
 from tests.conftest import FakeBrowserDriver
+from tests.fakes import FakeContext, FakePage
 
 pytest_plugins = ["pytester"]
 
@@ -36,20 +37,8 @@ pytest_plugins = ["pytester"]
 # ---------------------------------------------------------------------------
 
 
-class _FakeContext:
-    def __init__(self, cookies: list[dict[str, Any]] | None = None) -> None:
-        self._cookies = list(cookies or [])
-        self.closed = False
-
-    def cookies(self) -> list[dict[str, Any]]:
-        return list(self._cookies)
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _FakePlaywrightPage:
-    """In-memory Playwright `Page` test double supporting events, evaluate, and cookies."""
+class _BridgeFakePage(FakePage):
+    """FakePage preconfigured with Web Vitals, a11y, localStorage, and body text dispatch."""
 
     def __init__(
         self,
@@ -63,12 +52,6 @@ class _FakePlaywrightPage:
         vitals_payload: dict[str, Any] | None = None,
         a11y_findings: list[dict[str, Any]] | None = None,
     ) -> None:
-        self.url = url
-        self._title = title
-        self._body_text = body_text
-        self._html = html
-        self.context = _FakeContext(cookies)
-        self._local_storage = dict(local_storage or {})
         self._vitals_payload = dict(
             vitals_payload
             if vitals_payload is not None
@@ -85,34 +68,17 @@ class _FakePlaywrightPage:
             }
         )
         self._a11y_findings = list(a11y_findings or [])
-        self.viewport_size: dict[str, int] = {"width": 1280, "height": 720}
-        self.listeners: dict[str, list[Callable[..., Any]]] = {}
-        self.closed = False
+        super().__init__(
+            url=url,
+            title=title,
+            body_text=body_text,
+            html=html,
+            context=FakeContext(cookies),
+            local_storage=local_storage,
+            eval_handler=self._dispatch_eval,
+        )
 
-    def on(self, event: str, handler: Callable[..., Any]) -> None:
-        self.listeners.setdefault(event, []).append(handler)
-
-    def remove_listener(self, event: str, handler: Callable[..., Any]) -> None:
-        handlers = self.listeners.get(event)
-        if handlers is not None:
-            self.listeners[event] = [h for h in handlers if h != handler]
-
-    def goto(self, url: str, **_kwargs: Any) -> None:
-        self.url = url
-
-    def title(self) -> str:
-        return self._title
-
-    def content(self) -> str:
-        return self._html
-
-    def is_closed(self) -> bool:
-        return self.closed
-
-    def close(self) -> None:
-        self.closed = True
-
-    def evaluate(self, script: str, *_args: Any) -> Any:
+    def _dispatch_eval(self, script: str, _arg: Any = None) -> Any:
         if script == WEB_VITALS_JS or "largest-contentful-paint" in script:
             return dict(self._vitals_payload)
         if script == A11Y_AUDIT_JS or "html-has-lang" in script:
@@ -122,12 +88,6 @@ class _FakePlaywrightPage:
         if "document.body.innerText" in script:
             return self._body_text
         return None
-
-    # -- Event emitters for tests --
-
-    def emit(self, event: str, payload: Any) -> None:
-        for handler in list(self.listeners.get(event, ())):
-            handler(payload)
 
     def emit_response(
         self,
@@ -177,6 +137,9 @@ class _FakePlaywrightPage:
         event_name = "framesent" if direction == "sent" else "framereceived"
         for fn in ws_handlers.get(event_name, ()):
             fn(payload)
+
+
+_FakePlaywrightPage = _BridgeFakePage
 
 
 _SECURE_HEADERS = {

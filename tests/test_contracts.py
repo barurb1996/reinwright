@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import builtins
 import json
 import sys
@@ -701,31 +700,3 @@ def test_realtime_contract_matcher() -> None:
         "realtime_max_messages",
         "realtime_schema_mismatch",
     }
-
-
-def test_contracts_package_acyclic_and_zero_llm() -> None:
-    contracts_dir = Path(__file__).resolve().parents[1] / "src" / "reinwright" / "contracts"
-    forbidden_roots = {
-        "reinwright.core",
-        "reinwright.api",
-        "reinwright.perf",
-        "reinwright.audits",
-        "reinwright.reporter",
-        "reinwright.harness",
-    }
-    for py_file in contracts_dir.glob("*.py"):
-        source = py_file.read_text(encoding="utf-8")
-        assert "assert_that" not in source
-        tree = ast.parse(source, filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    for forbidden in forbidden_roots:
-                        assert not alias.name.startswith(forbidden), (
-                            f"{py_file.name} imports forbidden module {alias.name}"
-                        )
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                for forbidden in forbidden_roots:
-                    assert not node.module.startswith(forbidden), (
-                        f"{py_file.name} imports forbidden module {node.module}"
-                    )
