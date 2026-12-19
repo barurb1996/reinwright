@@ -72,6 +72,7 @@ class _ASGILifespanManager:
         self._receive_queue: asyncio.Queue[dict[str, Any]] | None = None
         self._shutdown_event: asyncio.Event | None = None
         self._shutdown_error: str | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def active(self) -> bool:
@@ -83,12 +84,23 @@ class _ASGILifespanManager:
             self._lock = asyncio.Lock()
         return self._lock
 
+    def _reset_sync(self) -> None:
+        """Clear internal state synchronously when the owning event loop is already closed."""
+        self._active = False
+        self._started = False
+        self._task = None
+        self._receive_queue = None
+        self._shutdown_event = None
+        self._lock = None
+        self._loop = None
+
     async def startup(self) -> None:
         """Start ASGI lifespan once (idempotent)."""
         async with self._get_lock():
             if self._started:
                 return
             self._started = True
+            self._loop = asyncio.get_running_loop()
             try:
                 await self._start_lifespan()
             except BaseException:
@@ -96,13 +108,19 @@ class _ASGILifespanManager:
                 raise
 
     async def _start_lifespan(self) -> None:
+        self._shutdown_error = None
         receive_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         startup_complete = asyncio.Event()
         shutdown_complete = asyncio.Event()
         startup_failed_msg: list[str] = []
+        startup_received = False
 
         async def _receive() -> dict[str, Any]:
-            return await receive_queue.get()
+            nonlocal startup_received
+            msg = await receive_queue.get()
+            if msg.get("type") == "lifespan.startup":
+                startup_received = True
+            return msg
 
         async def _send(message: dict[str, Any]) -> None:
             msg_type = message.get("type")
@@ -161,11 +179,13 @@ class _ASGILifespanManager:
             return
 
         if task in done:
-            # App returned or raised without sending lifespan.startup.complete/failed:
-            # treat as an ASGI app that does not implement lifespan and skip gracefully.
-            with contextlib.suppress(BaseException):
-                task.exception()
             self._active = False
+            exc = task.exception() if not task.cancelled() else None
+            if exc is not None and startup_received:
+                # The app accepted lifespan.startup via receive() and then crashed.
+                raise exc
+            # Otherwise the app rejected scope["type"] == "lifespan" before receiving
+            # or returned without sending any lifespan event -> lifespan unsupported.
             return
 
         task.cancel()
@@ -174,7 +194,7 @@ class _ASGILifespanManager:
         raise TimeoutError(f"ASGI lifespan startup timed out after {self._timeout_s}s.")
 
     async def shutdown(self) -> None:
-        """Shut down ASGI lifespan cleanly if active (idempotent)."""
+        """Shut down ASGI lifespan cleanly if active (idempotent), propagating errors."""
         async with self._get_lock():
             if not self._active:
                 self._started = False
@@ -191,8 +211,17 @@ class _ASGILifespanManager:
             if task is None or receive_queue is None or shutdown_event is None:
                 return
             if task.done():
-                with contextlib.suppress(BaseException):
-                    task.exception()
+                exc = task.exception() if not task.cancelled() else None
+                if self._shutdown_error is not None:
+                    detail = self._shutdown_error
+                    self._shutdown_error = None
+                    raise RuntimeError(
+                        f"ASGI lifespan shutdown failed: {detail}"
+                        if detail
+                        else "ASGI lifespan shutdown failed."
+                    )
+                if exc is not None:
+                    raise exc
                 return
 
             await receive_queue.put({"type": "lifespan.shutdown"})
@@ -209,6 +238,7 @@ class _ASGILifespanManager:
                     with contextlib.suppress(asyncio.CancelledError):
                         await shutdown_waiter
 
+            timed_out = False
             if not task.done():
                 try:
                     await asyncio.wait_for(
@@ -216,12 +246,30 @@ class _ASGILifespanManager:
                         timeout=min(1.0, self._timeout_s),
                     )
                 except TimeoutError:
+                    timed_out = not shutdown_event.is_set()
                     task.cancel()
-                    with contextlib.suppress(BaseException):
+                    with contextlib.suppress(asyncio.CancelledError):
                         await task
-            else:
-                with contextlib.suppress(BaseException):
-                    task.exception()
+
+            if self._shutdown_error is not None:
+                if task.done() and not task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        task.exception()
+                detail = self._shutdown_error
+                self._shutdown_error = None
+                raise RuntimeError(
+                    f"ASGI lifespan shutdown failed: {detail}"
+                    if detail
+                    else "ASGI lifespan shutdown failed."
+                )
+
+            if task.done() and not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
+
+            if timed_out:
+                raise TimeoutError(f"ASGI lifespan shutdown timed out after {self._timeout_s}s.")
 
 
 class AsyncStreamingResponse:
@@ -399,6 +447,7 @@ class AsyncReinwrightAPIClient:
         self._client = httpx.AsyncClient(**client_kwargs)
         self._session_start = time.perf_counter()
         self._closed = False
+        self._loop: asyncio.AbstractEventLoop | None = None
 
         self.records: list[NetworkRecord] = []
         self.history: list[NetworkRecord] = self.records
@@ -489,8 +538,20 @@ class AsyncReinwrightAPIClient:
     async def _ensure_started(self) -> None:
         if self._closed:
             raise RuntimeError("AsyncReinwrightAPIClient is closed.")
+        with contextlib.suppress(RuntimeError):
+            self._loop = asyncio.get_running_loop()
         if self._lifespan_manager is not None:
             await self._lifespan_manager.startup()
+
+    def _close_sync_fallback(self) -> None:
+        """Mark closed synchronously when the owning event loop is already gone."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._lifespan_manager is not None:
+            self._lifespan_manager._reset_sync()
+        self._network_observers.clear()
+        self._assertion_observers.clear()
 
     async def astart(self) -> AsyncReinwrightAPIClient:
         """Explicitly start ASGI lifespan (if configured) and return ``self``."""
@@ -816,6 +877,7 @@ class AsyncReinwrightAPIClient:
         start = time.perf_counter()
         started_offset_ms = max(0.0, (start - self._session_start) * 1000.0)
 
+        recorded = False
         try:
             async with self._client.stream(upper_method, path, **req_kwargs) as response:
                 raw_req_headers = _extract_headers(response.request.headers)
@@ -827,10 +889,18 @@ class AsyncReinwrightAPIClient:
                     headers=raw_resp_headers,
                     url=raw_url,
                 )
+                stream_exc: BaseException | None = None
                 try:
                     yield streaming
+                except BaseException as exc:
+                    stream_exc = exc
+                    raise
                 finally:
+                    with contextlib.suppress(Exception):
+                        await streaming.aclose()
                     duration_ms = max(0.0, (time.perf_counter() - start) * 1000.0)
+                    is_http_err = isinstance(stream_exc, httpx.HTTPError)
+                    failure_text = str(stream_exc) if is_http_err else None
                     record = NetworkRecord(
                         method=upper_method,
                         url=self._redact_url_value(raw_url),
@@ -842,8 +912,12 @@ class AsyncReinwrightAPIClient:
                         response_headers=self._redact_headers_value(raw_resp_headers),
                         request_body=self._redact_body_value(req_body),
                         response_body=None,
-                        failed=False,
-                        failure_text=None,
+                        failed=is_http_err,
+                        failure_text=(
+                            self._redact_text_value(failure_text)
+                            if failure_text is not None
+                            else None
+                        ),
                         duration_ms=duration_ms,
                         source="api",
                         started_offset_ms=started_offset_ms,
@@ -853,25 +927,29 @@ class AsyncReinwrightAPIClient:
                         response_headers=raw_resp_headers,
                         request_body=copy.deepcopy(req_body) if req_body is not None else None,
                         response_body=None,
+                        failure_text=failure_text,
                         has_request_body=True,
                         has_response_body=True,
+                        has_failure_text=is_http_err,
                     )
                     streaming.record = record
+                    recorded = True
                     await self._emit_record(record)
         except httpx.HTTPError as exc:
-            duration_ms = max(0.0, (time.perf_counter() - start) * 1000.0)
-            failed_record = self._build_failed_record(
-                method=upper_method,
-                path=path,
-                params=params,
-                headers=headers,
-                req_body=req_body,
-                exc=exc,
-                duration_ms=duration_ms,
-                started_offset_ms=started_offset_ms,
-                graphql_operation=None,
-            )
-            await self._emit_record(failed_record)
+            if not recorded:
+                duration_ms = max(0.0, (time.perf_counter() - start) * 1000.0)
+                failed_record = self._build_failed_record(
+                    method=upper_method,
+                    path=path,
+                    params=params,
+                    headers=headers,
+                    req_body=req_body,
+                    exc=exc,
+                    duration_ms=duration_ms,
+                    started_offset_ms=started_offset_ms,
+                    graphql_operation=None,
+                )
+                await self._emit_record(failed_record)
             raise
 
     async def stream_sse(
@@ -892,7 +970,7 @@ class AsyncReinwrightAPIClient:
         if not any(k.lower() == "accept" for k in merged_headers):
             merged_headers["Accept"] = "text/event-stream"
 
-        async with self.stream(
+        stream_cm = self.stream(
             method,
             path,
             params=params,
@@ -902,9 +980,24 @@ class AsyncReinwrightAPIClient:
             content=content,
             timeout=timeout,
             **kwargs,
-        ) as resp:
-            async for event in resp.aiter_sse():
+        )
+        resp = await stream_cm.__aenter__()
+        sse_iter = resp.aiter_sse()
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
+        try:
+            async for event in sse_iter:
                 yield event
+        except BaseException as exc:
+            exc_info = (type(exc), exc, exc.__traceback__)
+            raise
+        finally:
+            aclose_iter = getattr(sse_iter, "aclose", None)
+            if callable(aclose_iter):
+                with contextlib.suppress(Exception):
+                    await aclose_iter()
+            with contextlib.suppress(Exception):
+                await resp.aclose()
+            await stream_cm.__aexit__(*exc_info)
 
 
 __all__ = [

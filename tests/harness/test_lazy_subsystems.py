@@ -17,7 +17,11 @@ import httpx
 import pytest
 
 from reinwright.api.client import ReinwrightAPIClient
-from reinwright.exceptions import SecurityViolationError, ZeroTrustViolationError
+from reinwright.exceptions import (
+    ContractViolationError,
+    SecurityViolationError,
+    ZeroTrustViolationError,
+)
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.harness.evaluator import ZeroTrustEvaluator
 from reinwright.harness.oracles import WebhookCall
@@ -46,6 +50,7 @@ from reinwright.types import (
     LoadTestConfig,
     NetworkRecord,
     SecurityFinding,
+    SecurityReport,
     SecuritySeverity,
     WebSocketMessageRecord,
 )
@@ -121,6 +126,57 @@ class TestLazyHarnessImports:
         assert evaluator_mod.matches_pattern("https://example.com/api/orders", "/api/orders")
         assert callable(evaluator_mod._is_ignored)
         assert evaluator_mod._is_ignored("https://cdn.test/img.png", ["cdn.test"])
+
+    def test_import_harness_package_and_plugin_stay_lazy(self) -> None:
+        forbidden = [
+            "reinwright.harness.assertions",
+            "reinwright.harness.async_harness",
+            "reinwright.harness.async_playwright_bridge",
+            "reinwright.harness.evaluator",
+        ]
+        code = (
+            "import json, sys; "
+            "import reinwright.harness; "
+            "import reinwright.harness.plugin; "
+            f"targets = {forbidden!r}; "
+            "print(json.dumps({m: (m in sys.modules) for m in targets}))"
+        )
+        loaded = _run_import_probe(code)
+        eager = [mod for mod, is_loaded in loaded.items() if is_loaded]
+        assert eager == [], f"Harness modules eagerly imported on plugin load: {eager}"
+
+    def test_pytest_configure_skips_dotenv_and_shard_cleanup_without_reinwright_options(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from reinwright.harness import plugin
+
+        (tmp_path / ".env").write_text("RW_UNRELATED_VAR=should_not_load\n", encoding="utf-8")
+        shard_dir = tmp_path / ".reinwright-report"
+        shard_dir.mkdir(parents=True)
+        shard_file = shard_dir / "evidence.gw0.json"
+        shard_file.write_text("[]", encoding="utf-8")
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("RW_UNRELATED_VAR", raising=False)
+        for key in list(os.environ):
+            if key.startswith("REINWRIGHT_"):
+                monkeypatch.delenv(key, raising=False)
+
+        class _PlainCfg:
+            rootpath = tmp_path
+
+            def getoption(self, name: str) -> Any:
+                return None
+
+            def getini(self, name: str) -> str:
+                return ""
+
+            def addinivalue_line(self, name: str, line: str) -> None:
+                return None
+
+        plugin.pytest_configure(_PlainCfg())  # type: ignore[arg-type]
+        assert "RW_UNRELATED_VAR" not in os.environ
+        assert shard_file.exists(), "Unrelated pytest runs must not wipe shard files"
 
 
 # ---------------------------------------------------------------------------
@@ -704,3 +760,384 @@ class TestPlaywrightBridgeProtocol:
         harness.ensure_default_invariants(no_console_errors=True, no_4xx=True)
         assert harness.invariant_config.no_console_errors is False
         assert harness.invariant_config.no_4xx is False
+
+
+# ---------------------------------------------------------------------------
+# 5. P0/P1 Swarm 5.5 hardening: scoped probes, fail-closed eval, routing, Stage 4, oracles
+# ---------------------------------------------------------------------------
+
+
+class TestSwarm55HarnessHardening:
+    def test_url_scoped_and_thread_local_negative_probes(self) -> None:
+        import threading
+
+        from tests.fakes import FakeDriverWrapper
+
+        driver = FakeDriverWrapper(url="https://app.test")
+        harness = AssertionHarness(driver, test_name="scoped_probe")  # type: ignore[arg-type]
+        harness.invariants(no_5xx=True)
+
+        # URL-scoped simulate_network silences /api/flaky but NOT /api/checkout
+        with harness.simulate_network(profile="flaky_503", url_pattern="**/api/flaky"):
+            harness.record_network(
+                NetworkRecord(method="GET", url="https://app.test/api/flaky", status=503)
+            )
+            harness.record_network(
+                NetworkRecord(method="POST", url="https://app.test/api/checkout", status=500)
+            )
+
+        assert harness.network_records[0].is_negative_probe is True
+        assert harness.network_records[1].is_negative_probe is False
+        rep = harness.evaluate()
+        assert rep.passed is False
+        assert any(v.rule == "no_5xx" for v in rep.invariant_violations)
+
+        # Thread-local isolation: probe scope on worker thread does not tag main thread records
+        harness2 = AssertionHarness(test_name="thread_local_probe")
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _worker() -> None:
+            with harness2._negative_probe_scope():
+                entered.set()
+                release.wait(timeout=2.0)
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        try:
+            assert entered.wait(timeout=2.0)
+            harness2.record_network(
+                NetworkRecord(method="GET", url="https://app.test/api/main", status=500)
+            )
+        finally:
+            release.set()
+            t.join(timeout=2.0)
+
+        assert harness2.network_records[0].is_negative_probe is False
+
+    def test_fail_closed_device_logs_current_url_and_session_storage_secret_leaks(self) -> None:
+        class _FailingDriver(FakeBrowserDriver):
+            def device_logs(self, clear: bool = False) -> list[Any]:
+                raise RuntimeError("adb disconnected")
+
+            def current_url(self) -> str:
+                raise RuntimeError("page closed")
+
+        h_fail = AssertionHarness(_FailingDriver(), test_name="fail_closed")
+        h_fail.invariants(
+            no_app_crashes=True,
+            no_anr=True,
+            allowed_domains=["app.test"],
+            forbidden_url_patterns=["*/admin*"],
+        )
+        rep = h_fail.evaluate()
+        assert rep.passed is False
+        rules = {v.rule for v in rep.invariant_violations}
+        assert {"no_app_crashes", "no_anr", "allowed_domains", "forbidden_url_patterns"}.issubset(
+            rules
+        )
+
+        class _SessionSecretDriver(FakeBrowserDriver):
+            def session_storage(self) -> dict[str, str]:
+                return {"aws_key": "AKIAIOSFODNN7EXAMPLE"}
+
+        h_ss = AssertionHarness(_SessionSecretDriver(), test_name="session_storage_leak")
+        h_ss.invariants(no_secret_leaks=True)
+        rep_ss = h_ss.evaluate()
+        assert rep_ss.passed is False
+        assert any(v.rule == "no_secret_leaks" for v in rep_ss.invariant_violations)
+
+    def test_verify_routes_schema_snapshot_to_contract_error_and_preserves_security_findings(
+        self, tmp_path: Path
+    ) -> None:
+        baseline = tmp_path / "snap.json"
+        h_snap = AssertionHarness(test_name="schema_drift_routing")
+        h_snap.record_network(
+            NetworkRecord(
+                method="GET",
+                url="https://api.test/orders",
+                status=200,
+                response_headers={"content-type": "application/json"},
+                response_body={"id": 1, "total": 100},
+                source="api",
+            )
+        )
+        h_snap.expect_schema_snapshot(baseline, update_baseline=True)
+
+        # Breaking change: remove `total` field
+        h_snap2 = AssertionHarness(test_name="schema_drift_fail")
+        h_snap2.record_network(
+            NetworkRecord(
+                method="GET",
+                url="https://api.test/orders",
+                status=200,
+                response_headers={"content-type": "application/json"},
+                response_body={"id": 1},
+                source="api",
+            )
+        )
+        h_snap2.expect_schema_snapshot(baseline, update_baseline=False)
+        with pytest.raises(ContractViolationError) as c_exc:
+            h_snap2.verify()
+        assert len(c_exc.value.violations) >= 1
+
+        # SecurityViolationError preserves findings from BOTH audit_security AND auth_matrix / fuzz
+        h_sec = AssertionHarness(test_name="combined_security_findings")
+        h_sec._security_reports.append(
+            SecurityReport(
+                url="https://api.test",
+                passed=False,
+                findings=[
+                    SecurityFinding(
+                        rule_id="missing-header-csp",
+                        severity=SecuritySeverity.HIGH,
+                        category="headers",
+                        message="Missing CSP",
+                        location="https://api.test",
+                    )
+                ],
+            )
+        )
+        h_sec._auth_matrix_reports.append(
+            AuthMatrixReport(
+                total_checks=1,
+                passed_checks=0,
+                failed_checks=1,
+                passed=False,
+                security_findings=[
+                    SecurityFinding(
+                        rule_id="bola-idor-access-violation",
+                        severity=SecuritySeverity.CRITICAL,
+                        category="authorization",
+                        message="BOLA leak",
+                        location="GET /orders/1",
+                    )
+                ],
+            )
+        )
+        h_sec._fuzz_reports.append(
+            FuzzReport(
+                seed=1,
+                total_cases=1,
+                server_errors=1,
+                passed=False,
+                security_findings=[
+                    SecurityFinding(
+                        rule_id="openapi-fuzz-5xx",
+                        severity=SecuritySeverity.HIGH,
+                        category="resilience",
+                        message="500 on fuzz",
+                        location="POST /orders",
+                    )
+                ],
+            )
+        )
+        with pytest.raises(SecurityViolationError) as s_exc:
+            h_sec.verify()
+        rule_ids = {f.rule_id for f in s_exc.value.findings}
+        assert rule_ids == {
+            "missing-header-csp",
+            "bola-idor-access-violation",
+            "openapi-fuzz-5xx",
+        }
+
+    def test_stage4_parameters_wired_through_harness_and_subsystems(self) -> None:
+        # 1. audit_a11y(engine="minimal", tags, context, options, include_frames)
+        class _A11yPage:
+            url = "https://app.test"
+
+            def evaluate(self, script: str) -> dict[str, Any]:
+                return {"url": self.url, "findings": []}
+
+        class _A11yDriver(FakeBrowserDriver):
+            def __init__(self) -> None:
+                super().__init__(url="https://app.test")
+                self.page = _A11yPage()
+
+        h = AssertionHarness(_A11yDriver(), test_name="stage4_wiring")
+        a11y_rep = h.audit_a11y(
+            engine="minimal",
+            tags=["wcag21aa"],
+            context="#main",
+            options={"resultTypes": ["violations"]},
+            include_frames=False,
+        )
+        assert a11y_rep.passed is True
+
+        # 2. audit_security(trusted_origins, httponly_exempt_cookies, auth_token_response_paths)
+        sec_rep = h.audit_security(
+            check_headers=False,
+            trusted_origins=["https://app.test"],
+            httponly_exempt_cookies=["my_csrf"],
+            auth_token_response_paths=["/custom/token"],
+        )
+        assert sec_rep.passed is True
+
+        # 3. fuzz_openapi(validate_responses, fail_on_schema_violation, spec_base_dir)
+        spec = {
+            "openapi": "3.0.3",
+            "paths": {
+                "/health": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "OK",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "required": ["ok"],
+                                            "properties": {"ok": {"type": "boolean"}},
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        with ReinwrightAPIClient(
+            base_url="https://api.test",
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"wrong": 1})),
+        ) as client:
+            fuzz_rep = h.fuzz_openapi(
+                client,
+                spec,
+                validate_responses=True,
+                fail_on_schema_violation=False,
+                spec_base_dir=None,
+            )
+            assert fuzz_rep.passed is True
+
+        # 4. run_load_test(transport_factory, expected_statuses, lock_shared_transport)
+        factory_calls = {"n": 0}
+
+        def _make_transport() -> httpx.BaseTransport:
+            factory_calls["n"] += 1
+            return httpx.MockTransport(lambda req: httpx.Response(202, json={"queued": True}))
+
+        load_res = h.run_load_test(
+            LoadTarget(url="https://api.test/jobs", method="POST"),
+            LoadTestConfig(profile=LoadProfile.FIXED_ITERATIONS, vus=2, iterations=2),
+            transport_factory=_make_transport,
+            expected_statuses={202},
+            lock_shared_transport=False,
+        )
+        assert load_res.total_requests == 2
+        assert load_res.status_counts == {"202": 2}
+        assert load_res.error_buckets == {}
+        assert load_res.sla_passed is True
+        assert factory_calls["n"] >= 1
+
+    def test_bridge_detach_listener_leak_driver_clear_and_oracles_hardening(self) -> None:
+        import inspect
+        import io
+        from email.message import Message
+
+        from reinwright.harness._http_server_common import (
+            format_http_url,
+            read_http_request_body,
+        )
+        from reinwright.harness.oracles import SQLOracle, WebhookCaptureServer
+        from reinwright.harness.playwright_bridge import attach_playwright_page
+        from reinwright.harness.upstream_mock import UpstreamMockServer
+
+        # 1. detach_driver clears _driver; repeated attach_playwright_page detaches prior bridge
+        class _TinyPage:
+            def __init__(self) -> None:
+                self.url = "https://app.test"
+                self.listeners: dict[str, list[Any]] = {}
+
+            def on(self, evt: str, fn: Any) -> None:
+                self.listeners.setdefault(evt, []).append(fn)
+
+            def remove_listener(self, evt: str, fn: Any) -> None:
+                if evt in self.listeners and fn in self.listeners[evt]:
+                    self.listeners[evt].remove(fn)
+
+        h = AssertionHarness(test_name="bridge_leak")
+        p1, p2 = _TinyPage(), _TinyPage()
+        b1 = attach_playwright_page(p1, h)
+        assert b1.attached is True
+        b2 = attach_playwright_page(p2, h)
+        assert b1.attached is False
+        assert all(len(v) == 0 for v in p1.listeners.values())
+        assert b2.attached is True
+        b2.detach()
+        assert h._driver is None
+
+        # 2. SQLOracle redacts sensitive row columns / secrets & rollback_on_retry works on sqlite3
+        raw_conn = sqlite3.connect(":memory:")
+        try:
+            raw_conn.execute("CREATE TABLE secrets (id INT, api_key TEXT, note TEXT)")
+            raw_conn.execute(
+                "INSERT INTO secrets VALUES (1, 'sk-live-secret9999999999999999', 'ok')"
+            )
+            raw_conn.commit()
+            res = SQLOracle.expect_row(
+                raw_conn,
+                "SELECT id, api_key, note FROM secrets",
+                expected={"api_key": "sk-live-expected00000000000000"},
+            )
+            assert res.passed is False
+            assert "sk-live-secret9999999999999999" not in res.message
+            assert "sk-live-expected00000000000000" not in res.message
+            assert res.actual["rows"][0]["api_key"] == "[REDACTED]"
+
+            # sqlite3.Connection subclass tracking rollback() calls when rollback_on_retry=True
+            class _TrackingSQLiteConn(sqlite3.Connection):
+                rollback_count = 0
+
+                def rollback(self) -> None:
+                    self.rollback_count += 1
+                    super().rollback()
+
+            tracked = sqlite3.connect(":memory:", factory=_TrackingSQLiteConn)
+            try:
+                tracked.execute("CREATE TABLE jobs (status TEXT)")
+                tracked.execute("INSERT INTO jobs VALUES ('pending')")
+                tracked.commit()
+                res_retry = SQLOracle.expect_row(
+                    tracked,
+                    "SELECT status FROM jobs",
+                    expected={"status": "done"},
+                    timeout_s=0.05,
+                    poll_interval_ms=10,
+                    rollback_on_retry=True,
+                )
+                assert res_retry.passed is False
+                assert tracked.rollback_count >= 1
+            finally:
+                tracked.close()
+        finally:
+            raw_conn.close()
+
+        # 3. Dead rollback_on_retry removed from WebhookCaptureServer.expect_webhook
+        assert "rollback_on_retry" not in inspect.signature(WebhookCaptureServer.expect_webhook).parameters
+
+        # 4. IPv6 URL bracketing on both servers
+        assert format_http_url("::1", 8080) == "http://[::1]:8080"
+        assert format_http_url("[::1]", 8080) == "http://[::1]:8080"
+        assert WebhookCaptureServer(host="::1", port=9000).url == "http://[::1]:9000"
+        assert UpstreamMockServer(host="::1", port=9001).url == "http://[::1]:9001"
+
+        # 5. Strict Content-Length & truncated chunked body raise ValueError (mapped to HTTP 400)
+        bad_cl_headers = Message()
+        bad_cl_headers["Content-Length"] = "not-a-number"
+        with pytest.raises(ValueError, match="Invalid Content-Length"):
+            read_http_request_body(io.BytesIO(b"hello"), bad_cl_headers, 1024)
+
+        neg_cl_headers = Message()
+        neg_cl_headers["Content-Length"] = "-5"
+        with pytest.raises(ValueError, match="Invalid Content-Length"):
+            read_http_request_body(io.BytesIO(b""), neg_cl_headers, 1024)
+
+        chunked_headers = Message()
+        chunked_headers["Transfer-Encoding"] = "chunked"
+        # Missing terminating 0-chunk
+        with pytest.raises(ValueError, match="Truncated chunked"):
+            read_http_request_body(io.BytesIO(b"5\r\nhello\r\n"), chunked_headers, 1024)
+        # Truncated chunk payload
+        with pytest.raises(ValueError, match="Truncated chunked"):
+            read_http_request_body(io.BytesIO(b"a\r\nhi"), chunked_headers, 1024)

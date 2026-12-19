@@ -36,14 +36,15 @@ def _get_harness_chaos_controller_cls() -> type[Any]:
         ) -> None:
             super().__init__(target, config, sleep_fn=sleep_fn)
             self._harness = harness
-            self._probe_active = False
+            self._probe_rule_token: int | None = None
 
         def activate(self) -> NetworkChaosController:
             result = super().activate()
             with self._harness._lock:
-                if self.active and not self._probe_active:
-                    self._harness._negative_probe_depth += 1
-                    self._probe_active = True
+                if self.active and self._probe_rule_token is None:
+                    self._probe_rule_token = self._harness._push_negative_probe_rule(
+                        self.config.url_pattern
+                    )
             return result
 
         def deactivate(self) -> None:
@@ -51,11 +52,9 @@ def _get_harness_chaos_controller_cls() -> type[Any]:
                 super().deactivate()
             finally:
                 with self._harness._lock:
-                    if self._probe_active:
-                        self._harness._negative_probe_depth = max(
-                            0, self._harness._negative_probe_depth - 1
-                        )
-                        self._probe_active = False
+                    if self._probe_rule_token is not None:
+                        self._harness._pop_negative_probe_rule(self._probe_rule_token)
+                        self._probe_rule_token = None
 
     _HARNESS_CHAOS_CONTROLLER_CLS = _HarnessChaosController
     return _HARNESS_CHAOS_CONTROLLER_CLS
@@ -164,7 +163,7 @@ class ChaosSubsystem:
         """Probe concurrent idempotency/race behavior and record the deterministic verdict."""
         from reinwright.api.security_probes import run_idempotency_probe
 
-        with self._harness._negative_probe_scope():
+        with self._harness._negative_probe_scope(url_pattern=path, cross_thread=True):
             report = run_idempotency_probe(
                 client,
                 method,

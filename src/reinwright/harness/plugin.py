@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 import pytest
 
 from reinwright.exceptions import ZeroTrustViolationError
-from reinwright.harness.assertions import AssertionHarness
 from reinwright.oracle_guard import OracleGuardMode
 from reinwright.types import (
     AgentConfig,
@@ -47,6 +46,7 @@ if TYPE_CHECKING:
     from reinwright.api.client import ReinwrightAPIClient
     from reinwright.api.explorer import AIAPIExplorer
     from reinwright.core.agent import AIDriver
+    from reinwright.harness.assertions import AssertionHarness
     from reinwright.harness.async_harness import AsyncAssertionHarness
     from reinwright.protocols import BrowserDriver, LLMProvider, MobileDriver
 
@@ -62,7 +62,8 @@ _REPORT_PATHS_KEY = "_reinwright_report_paths"
 
 _STASH_EVIDENCES: pytest.StashKey[list[TestEvidence]] = pytest.StashKey()
 _STASH_REPORT_PATHS: pytest.StashKey[_ReportPaths | None] = pytest.StashKey()
-_STASH_HARNESS: pytest.StashKey[AssertionHarness | None] = pytest.StashKey()
+_STASH_SESSION_INITIALIZED: pytest.StashKey[bool] = pytest.StashKey()
+_STASH_HARNESS: pytest.StashKey[Any] = pytest.StashKey()
 _STASH_VERIFIED_IN_CALL: pytest.StashKey[bool] = pytest.StashKey()
 _STASH_CALL_ERROR: pytest.StashKey[Exception | None] = pytest.StashKey()
 _STASH_TRACE_STOPPER: pytest.StashKey[_TraceStopper | None] = pytest.StashKey()
@@ -75,11 +76,86 @@ _STASH_REP_SETUP: pytest.StashKey[pytest.TestReport | None] = pytest.StashKey()
 _STASH_REP_CALL: pytest.StashKey[pytest.TestReport | None] = pytest.StashKey()
 _STASH_REP_TEARDOWN: pytest.StashKey[pytest.TestReport | None] = pytest.StashKey()
 _STASH_TEARDOWN_REPORT: pytest.StashKey[VerificationReport | None] = pytest.StashKey()
+_STASH_TEARDOWN_ERROR: pytest.StashKey[ZeroTrustViolationError | None] = pytest.StashKey()
+_STASH_PAGE_VIEWPORT: pytest.StashKey[tuple[int, int] | None] = pytest.StashKey()
 _STASH_REP_BY_WHEN: dict[str, pytest.StashKey[pytest.TestReport | None]] = {
     "setup": _STASH_REP_SETUP,
     "call": _STASH_REP_CALL,
     "teardown": _STASH_REP_TEARDOWN,
 }
+
+_PENDING_ASYNC_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
+
+_REINWRIGHT_CLI_OPTIONS: tuple[str, ...] = (
+    "--reinwright-provider",
+    "--reinwright-model",
+    "--reinwright-api-key",
+    "--reinwright-base-url",
+    "--reinwright-api-base-url",
+    "--reinwright-browser",
+    "--reinwright-headed",
+    "--reinwright-max-steps",
+    "--reinwright-timeout",
+    "--reinwright-cache",
+    "--reinwright-cache-dir",
+    "--reinwright-update-baselines",
+    "--reinwright-update-contracts",
+    "--reinwright-screenshots",
+    "--reinwright-no-screenshots",
+    "--reinwright-trace",
+    "--reinwright-report-dir",
+    "--reinwright-report",
+    "--reinwright-zero-trust",
+    "--reinwright-junit",
+    "--reinwright-sarif",
+    "--reinwright-no-auto-verify",
+    "--reinwright-oracle-guard",
+    "--reinwright-platform",
+    "--reinwright-device",
+    "--reinwright-appium-url",
+    "--reinwright-app",
+    "--reinwright-udid",
+)
+
+_REINWRIGHT_INI_OPTIONS: tuple[str, ...] = (
+    "reinwright_provider",
+    "reinwright_model",
+    "reinwright_api_base_url",
+    "reinwright_browser",
+    "reinwright_max_steps",
+    "reinwright_timeout",
+    "reinwright_cache",
+    "reinwright_cache_dir",
+    "reinwright_screenshots",
+    "reinwright_trace",
+    "reinwright_report_dir",
+    "reinwright_junit",
+    "reinwright_sarif",
+    "reinwright_oracle_guard",
+    "reinwright_platform",
+    "reinwright_device",
+    "reinwright_appium_url",
+    "reinwright_app",
+    "reinwright_udid",
+    "reinwright_zero_trust",
+)
+
+_REINWRIGHT_FIXTURE_NAMES: frozenset[str] = frozenset(
+    {
+        "harness",
+        "ai",
+        "api",
+        "ai_api",
+        "zero_trust_page",
+        "async_harness",
+        "async_api_client",
+        "reinwright_driver",
+        "mobile_driver",
+        "reinwright_provider",
+        "reinwright_provider_config",
+        "reinwright_agent_config",
+    }
+)
 
 
 def _stash_get(
@@ -441,29 +517,79 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
-def pytest_configure(config: pytest.Config) -> None:
-    """Initialize per-session evidence storage, `.env` auto-loading, markers, and xdist cleanup."""
+def _has_reinwright_config_options(config: pytest.Config) -> bool:
+    """Return True when any Reinwright CLI flag, ini option, or env var is explicitly active."""
+    for opt in _REINWRIGHT_CLI_OPTIONS:
+        try:
+            val = config.getoption(opt)
+        except (ValueError, KeyError, AttributeError):
+            continue
+        if val not in (None, False, ""):
+            return True
+    for ini in _REINWRIGHT_INI_OPTIONS:
+        if _get_ini_str(config, ini):
+            return True
+    return any(
+        key.startswith("REINWRIGHT_") and key != "REINWRIGHT_NO_DOTENV" and bool(val.strip())
+        for key, val in os.environ.items()
+    )
+
+
+def _ensure_reinwright_session_initialized(config: pytest.Config) -> None:
+    """Lazily load `.env` and clean stale xdist shards once Reinwright is actually active."""
+    if _stash_get(config, _STASH_SESSION_INITIALIZED, False):
+        return
+    _stash_set(config, _STASH_SESSION_INITIALIZED, True)
+
     from reinwright.harness.dotenv import auto_load_dotenv
 
-    no_dotenv = bool(config.getoption("--reinwright-no-dotenv"))
+    try:
+        no_dotenv = bool(config.getoption("--reinwright-no-dotenv"))
+    except (ValueError, KeyError, AttributeError):
+        no_dotenv = False
     search_dirs: list[Path] = [Path.cwd()]
     rootpath = getattr(config, "rootpath", None)
     if rootpath is not None:
         search_dirs.append(Path(rootpath))
     auto_load_dotenv(search_dirs=search_dirs, disabled=no_dotenv)
 
-    _stash_set(config, _STASH_EVIDENCES, [], legacy_attr=_EVIDENCES_KEY)
-    _stash_set(config, _STASH_REPORT_PATHS, None, legacy_attr=_REPORT_PATHS_KEY)
-    config.addinivalue_line(
-        "markers",
-        "reinwright: Zero-Trust AI E2E browser test driven by Reinwright.",
-    )
-
     if not os.environ.get("PYTEST_XDIST_WORKER") and not _is_collect_only(config):
         from reinwright.harness.xdist_merge import cleanup_stale_shards
 
         report_dir = _resolve_report_dir(config)
         cleanup_stale_shards(report_dir)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Initialize per-session evidence storage and markers (deferring `.env`/shard I/O until active)."""
+    _stash_set(config, _STASH_EVIDENCES, [], legacy_attr=_EVIDENCES_KEY)
+    _stash_set(config, _STASH_REPORT_PATHS, None, legacy_attr=_REPORT_PATHS_KEY)
+    _stash_set(config, _STASH_SESSION_INITIALIZED, False)
+    config.addinivalue_line(
+        "markers",
+        "reinwright: Zero-Trust AI E2E browser test driven by Reinwright.",
+    )
+
+    if _has_reinwright_config_options(config):
+        _ensure_reinwright_session_initialized(config)
+
+
+def pytest_collection_modifyitems(
+    session: pytest.Session,
+    config: pytest.Config,
+    items: list[pytest.Item],
+) -> None:
+    """Activate `.env` loading and stale shard cleanup when collected tests use Reinwright."""
+    if _stash_get(config, _STASH_SESSION_INITIALIZED, False):
+        return
+    for item in items:
+        fixturenames = getattr(item, "fixturenames", ())
+        if any(name in _REINWRIGHT_FIXTURE_NAMES for name in fixturenames):
+            _ensure_reinwright_session_initialized(config)
+            return
+        if item.get_closest_marker("reinwright") is not None:
+            _ensure_reinwright_session_initialized(config)
+            return
 
 
 def _get_ini_str(config: pytest.Config, name: str) -> str:
@@ -770,19 +896,19 @@ def _enable_zero_trust_redaction(active_harness: AssertionHarness) -> None:
     orig_page_error = active_harness.record_page_error
 
     def _redacted_network(record: Any) -> None:
-        redacted = record.model_copy(
-            update={
-                "url": redact_url(record.url),
-                "request_headers": redact_headers(record.request_headers),
-                "response_headers": redact_headers(record.response_headers),
-                "request_body": redact_body(record.request_body),
-                "response_body": redact_body(record.response_body),
-                "failure_text": redact_text(record.failure_text)
-                if record.failure_text is not None
-                else None,
-            }
-        )
-        orig_network(redacted)
+        # Mutate in-place under harness lock so async response-body capture tasks
+        # holding a reference to *record* still populate the registered instance.
+        lock = getattr(active_harness, "_lock", None)
+        ctx = lock if lock is not None else contextlib.nullcontext()
+        with ctx:
+            record.url = redact_url(record.url)
+            record.request_headers = redact_headers(record.request_headers)
+            record.response_headers = redact_headers(record.response_headers)
+            record.request_body = redact_body(record.request_body)
+            record.response_body = redact_body(record.response_body)
+            if record.failure_text is not None:
+                record.failure_text = redact_text(record.failure_text)
+        orig_network(record)
 
     def _redacted_console(message: str) -> None:
         orig_console(redact_inline_secrets(message))
@@ -975,6 +1101,9 @@ def pytest_runtest_setup(item: pytest.Item) -> Generator[None, Any, None]:
         _stash_set(item, _STASH_DROPIN_MODE, True, legacy_attr="_reinwright_dropin_mode")
         return
 
+    _ensure_reinwright_session_initialized(item.config)
+    from reinwright.harness.assertions import AssertionHarness
+
     update_baselines = bool(item.config.getoption("--reinwright-update-baselines"))
     update_contracts = bool(item.config.getoption("--reinwright-update-contracts"))
     active_harness = AssertionHarness(
@@ -1028,13 +1157,28 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
         outcome.force_exception(exc)
 
 
-def _finalize_zero_trust_item_evidence(
+def _read_viewport_size(obj: Any) -> tuple[int, int] | None:
+    """Safely extract ``(width, height)`` from a Playwright page or driver without raising."""
+    if obj is None:
+        return None
+    with contextlib.suppress(Exception):
+        vp = getattr(obj, "viewport_size", None)
+        if isinstance(vp, Mapping) and vp.get("width") and vp.get("height"):
+            return int(vp["width"]), int(vp["height"])
+    return None
+
+
+def _finalize_item_evidence(
     item: pytest.Item,
     active_harness: AssertionHarness,
     *,
+    fixturenames: tuple[str, ...] | list[str] = (),
     page_ref: Any = None,
+    trace_mode: _TraceMode | None = None,
+    request: pytest.FixtureRequest | None = None,
+    force_dropin_mode: bool = False,
 ) -> ZeroTrustViolationError | None:
-    """Build and append session ``TestEvidence`` for an auto-attached Zero-Trust harness."""
+    """Unified evidence builder & session recorder for both `harness` and drop-in zero-trust."""
     rep_setup = _stash_get(
         item,
         _STASH_REP_SETUP,
@@ -1066,11 +1210,15 @@ def _finalize_zero_trust_item_evidence(
         None,
         legacy_attr="_reinwright_call_error",
     )
-    cached_report = active_harness._last_report if verified_in_call else None
+    cached_report = _stash_get(item, _STASH_TEARDOWN_REPORT, None)
+    if verified_in_call and cached_report is None and active_harness._last_report is not None:
+        cached_report = active_harness._last_report
 
-    teardown_error: ZeroTrustViolationError | None = None
+    teardown_error = _stash_get(item, _STASH_TEARDOWN_ERROR, None)
     if (
-        not setup_failed
+        teardown_error is None
+        and cached_report is None
+        and not setup_failed
         and not setup_skipped
         and not call_failed
         and not call_skipped
@@ -1104,24 +1252,53 @@ def _finalize_zero_trust_item_evidence(
         status = TestStatus.FAILED
         error_message = str(teardown_error)
 
+    is_dropin = (
+        force_dropin_mode
+        or bool(
+            _stash_get(
+                item,
+                _STASH_DROPIN_MODE,
+                False,
+                legacy_attr="_reinwright_dropin_mode",
+            )
+        )
+        or active_harness.playwright_bridge is not None
+    )
+    uses_llm = (
+        "ai" in fixturenames
+        or "ai_api" in fixturenames
+        or bool(active_harness.goals)
+        or active_harness.token_usage is not None
+    )
+    provider_label = (
+        "none" if (is_dropin and not uses_llm) else _resolve_provider_name(item.config).value
+    )
+
     platform = _resolve_platform(item.config)
     device = _resolve_device(item.config)
     metadata: dict[str, Any] = {
         "nodeid": item.nodeid,
-        "provider": "none",
+        "provider": provider_label,
         "browser": _resolve_browser(item.config),
         "platform": platform.value,
-        "mode": "drop-in-zero-trust",
     }
     if device:
         metadata["device"] = device
+    if is_dropin and not uses_llm:
+        metadata["mode"] = "drop-in-zero-trust"
     if skip_reason:
         metadata["skip_reason"] = skip_reason
-    if page_ref is not None:
-        vp = getattr(page_ref, "viewport_size", None)
-        if isinstance(vp, Mapping) and vp.get("width") and vp.get("height"):
-            metadata["viewport_width"] = int(vp["width"])
-            metadata["viewport_height"] = int(vp["height"])
+
+    vp_tuple = _stash_get(item, _STASH_PAGE_VIEWPORT, None) or _read_viewport_size(page_ref)
+    if vp_tuple is None and active_harness._driver is not None:
+        active_driver = active_harness._driver
+        driver_page = getattr(active_driver, "page", None) or getattr(active_driver, "_page", None)
+        vp_tuple = _read_viewport_size(driver_page) or _read_viewport_size(active_driver)
+    if vp_tuple is not None:
+        metadata["viewport_width"], metadata["viewport_height"] = vp_tuple
+    elif active_harness._driver is not None and active_harness.steps:
+        metadata["viewport_width"] = 1280
+        metadata["viewport_height"] = 720
 
     evidence = _build_evidence_with_cached_report(
         active_harness,
@@ -1130,6 +1307,41 @@ def _finalize_zero_trust_item_evidence(
         error_message=error_message,
         metadata=metadata,
     )
+
+    if request is not None and trace_mode is not None:
+        verification_failed = (
+            evidence.verification is not None and not evidence.verification.passed
+        )
+        test_failed = (
+            status in (TestStatus.FAILED, TestStatus.ERROR)
+            or teardown_error is not None
+            or verification_failed
+        )
+        trace_rel_path = _stash_get(
+            item,
+            _STASH_TRACE_REL_PATH,
+            None,
+            legacy_attr="_reinwright_trace_rel_path",
+        )
+        if trace_rel_path is None:
+            trace_rel_path = _finalize_trace_recording(
+                request,
+                trace_mode=trace_mode,
+                test_failed=test_failed,
+            )
+        if trace_rel_path:
+            evidence = evidence.model_copy(
+                update={"metadata": {**evidence.metadata, "trace_path": trace_rel_path}}
+            )
+
+        screenshot_mode = _resolve_screenshot_mode(item.config)
+        if screenshot_mode in ("none", "off") or (
+            screenshot_mode == "on-failure"
+            and evidence.status == TestStatus.PASSED
+            and (evidence.verification is None or evidence.verification.passed)
+        ):
+            evidence = _strip_step_screenshots(evidence)
+
     evidences = _stash_get(
         item.config,
         _STASH_EVIDENCES,
@@ -1153,31 +1365,82 @@ def pytest_runtest_teardown(
     item: pytest.Item,
     nextitem: pytest.Item | None,
 ) -> Generator[None, Any, None]:
-    """Detach auto-attached ``--reinwright-zero-trust`` bridges and record session evidence."""
-    bridge = _stash_get(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, None)
+    """Evaluate/detach Playwright bridges BEFORE user `page` fixtures close to prevent TargetClosedError."""
+    auto_bridge = _stash_get(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, None)
     owned_harness = bool(_stash_get(item, _STASH_ZERO_TRUST_OWNED_HARNESS, False))
     _stash_set(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, None)
     _stash_set(item, _STASH_ZERO_TRUST_OWNED_HARNESS, False)
 
-    page_ref = getattr(bridge, "page", None) if bridge is not None else None
-    if bridge is not None:
-        with contextlib.suppress(Exception):
-            bridge.detach()
+    active_harness = _stash_get(
+        item,
+        _STASH_HARNESS,
+        None,
+        legacy_attr="_reinwright_harness",
+    )
+    active_bridge = auto_bridge
+    if active_bridge is None and active_harness is not None:
+        active_bridge = active_harness.get_playwright_bridge()
+
+    page_ref = getattr(active_bridge, "page", None) if active_bridge is not None else None
+    vp_tuple = _read_viewport_size(page_ref)
+    if vp_tuple is not None:
+        _stash_set(item, _STASH_PAGE_VIEWPORT, vp_tuple)
 
     teardown_error: ZeroTrustViolationError | None = None
-    if owned_harness:
-        active_harness = _stash_get(
-            item,
-            _STASH_HARNESS,
-            None,
-            legacy_attr="_reinwright_harness",
-        )
-        if active_harness is not None:
-            teardown_error = _finalize_zero_trust_item_evidence(
+    if owned_harness and active_harness is not None:
+        try:
+            teardown_error = _finalize_item_evidence(
                 item,
                 active_harness,
                 page_ref=page_ref,
+                force_dropin_mode=True,
             )
+        finally:
+            if active_bridge is not None:
+                with contextlib.suppress(Exception):
+                    active_bridge.detach()
+    elif active_harness is not None and active_bridge is not None:
+        # Preserve drop-in metadata before detaching the bridge clears harness.playwright_bridge.
+        _stash_set(item, _STASH_DROPIN_MODE, True, legacy_attr="_reinwright_dropin_mode")
+        # For `def test_x(harness, page):` (or `zero_trust_page`), pytest tears down `page`
+        # BEFORE `harness`. Evaluate & cache report while `page` is still open, then detach
+        # the bridge so `harness` teardown never inspects a closed Playwright page.
+        rep_setup = _stash_get(item, _STASH_REP_SETUP, None, legacy_attr="_reinwright_rep_setup")
+        rep_call = _stash_get(item, _STASH_REP_CALL, None, legacy_attr="_reinwright_rep_call")
+        setup_failed = rep_setup is not None and rep_setup.failed
+        setup_skipped = rep_setup is not None and rep_setup.skipped
+        call_failed = rep_call is not None and rep_call.failed
+        call_skipped = rep_call is not None and rep_call.skipped
+        verified_in_call = bool(
+            _stash_get(item, _STASH_VERIFIED_IN_CALL, False, legacy_attr="_reinwright_verified_in_call")
+        )
+        no_auto_verify = bool(item.config.getoption("--reinwright-no-auto-verify"))
+        existing_cached = _stash_get(item, _STASH_TEARDOWN_REPORT, None)
+
+        if existing_cached is None and active_harness._last_report is None:
+            if (
+                not setup_failed
+                and not setup_skipped
+                and not call_failed
+                and not call_skipped
+                and not verified_in_call
+                and not no_auto_verify
+            ):
+                try:
+                    active_harness.verify()
+                except ZeroTrustViolationError as exc:
+                    _stash_set(item, _STASH_TEARDOWN_ERROR, exc)
+                if active_harness._last_report is not None:
+                    _stash_set(item, _STASH_TEARDOWN_REPORT, active_harness._last_report)
+            else:
+                with contextlib.suppress(Exception):
+                    evaluated = active_harness.evaluate()
+                    _stash_set(item, _STASH_TEARDOWN_REPORT, evaluated)
+        with contextlib.suppress(Exception):
+            active_bridge.detach()
+    elif auto_bridge is not None:
+        with contextlib.suppress(Exception):
+            auto_bridge.detach()
 
     outcome = yield
     if teardown_error is not None and outcome.excinfo is None:
@@ -1247,6 +1510,7 @@ def _strip_step_screenshots(evidence: TestEvidence) -> TestEvidence:
 def reinwright_provider_config(request: pytest.FixtureRequest) -> ProviderConfig:
     """Resolve :class:`ProviderConfig` from CLI flags, env vars, and pytest ini."""
     cfg = request.config
+    _ensure_reinwright_session_initialized(cfg)
     return ProviderConfig(
         provider=_resolve_provider_name(cfg),
         model=_resolve_model(cfg),
@@ -1259,6 +1523,7 @@ def reinwright_provider_config(request: pytest.FixtureRequest) -> ProviderConfig
 def reinwright_agent_config(request: pytest.FixtureRequest) -> AgentConfig:
     """Resolve :class:`AgentConfig` guardrails from CLI flags and pytest ini."""
     cfg = request.config
+    _ensure_reinwright_session_initialized(cfg)
     screenshot_mode, screenshot_explicit = _resolve_screenshot_setting(cfg)
     include_screenshots = screenshot_mode not in ("none", "off") and not bool(
         cfg.getoption("--reinwright-no-screenshots")
@@ -1466,6 +1731,9 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
     `reinwright_driver` or `ai`, so API-only `(api, harness)` tests never start
     a browser.
     """
+    _ensure_reinwright_session_initialized(request.config)
+    from reinwright.harness.assertions import AssertionHarness
+
     update_baselines = bool(request.config.getoption("--reinwright-update-baselines"))
     update_contracts = bool(request.config.getoption("--reinwright-update-contracts"))
     trace_mode = _resolve_trace_mode(request.config)
@@ -1488,6 +1756,8 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
         legacy_attr="_reinwright_trace_rel_path",
     )
     _stash_set(request.node, _STASH_TEARDOWN_REPORT, None)
+    _stash_set(request.node, _STASH_TEARDOWN_ERROR, None)
+    _stash_set(request.node, _STASH_PAGE_VIEWPORT, None)
 
     if "reinwright_driver" in request.fixturenames or "ai" in request.fixturenames:
         driver: BrowserDriver = request.getfixturevalue("reinwright_driver")
@@ -1539,181 +1809,13 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
     yield active_harness
 
     try:
-        rep_setup = _stash_get(
+        teardown_error = _finalize_item_evidence(
             request.node,
-            _STASH_REP_SETUP,
-            None,
-            legacy_attr="_reinwright_rep_setup",
-        )
-        rep_call = _stash_get(
-            request.node,
-            _STASH_REP_CALL,
-            None,
-            legacy_attr="_reinwright_rep_call",
-        )
-        setup_failed = rep_setup is not None and rep_setup.failed
-        setup_skipped = rep_setup is not None and rep_setup.skipped
-        call_failed = rep_call is not None and rep_call.failed
-        call_skipped = rep_call is not None and rep_call.skipped
-        verified_in_call = bool(
-            _stash_get(
-                request.node,
-                _STASH_VERIFIED_IN_CALL,
-                False,
-                legacy_attr="_reinwright_verified_in_call",
-            )
-        )
-        no_auto_verify = bool(request.config.getoption("--reinwright-no-auto-verify"))
-        call_error = _stash_get(
-            request.node,
-            _STASH_CALL_ERROR,
-            None,
-            legacy_attr="_reinwright_call_error",
-        )
-        cached_report = _stash_get(request.node, _STASH_TEARDOWN_REPORT, None)
-        if verified_in_call and cached_report is None and active_harness._last_report is not None:
-            cached_report = active_harness._last_report
-
-        teardown_error: ZeroTrustViolationError | None = None
-        if (
-            not setup_failed
-            and not setup_skipped
-            and not call_failed
-            and not call_skipped
-            and not verified_in_call
-            and not no_auto_verify
-        ):
-            try:
-                active_harness.verify()
-            except ZeroTrustViolationError as exc:
-                teardown_error = exc
-            if active_harness._last_report is not None:
-                cached_report = active_harness._last_report
-
-        status: TestStatus | None = None
-        error_message: str | None = None
-        skip_reason: str | None = None
-        if setup_failed:
-            status = TestStatus.ERROR
-            if rep_setup is not None:
-                error_message = _extract_failure_message(rep_setup)
-        elif setup_skipped or call_skipped:
-            status = TestStatus.SKIPPED
-            skip_reason = _extract_skip_reason(rep_setup if setup_skipped else rep_call)
-        elif call_failed:
-            status = TestStatus.FAILED
-            if call_error is not None:
-                error_message = str(call_error)
-            elif rep_call is not None:
-                error_message = _extract_failure_message(rep_call)
-        elif teardown_error is not None:
-            status = TestStatus.FAILED
-            error_message = str(teardown_error)
-
-        is_dropin = (
-            bool(
-                _stash_get(
-                    request.node,
-                    _STASH_DROPIN_MODE,
-                    False,
-                    legacy_attr="_reinwright_dropin_mode",
-                )
-            )
-            or active_harness.playwright_bridge is not None
-        )
-        uses_llm = (
-            "ai" in request.fixturenames
-            or "ai_api" in request.fixturenames
-            or bool(active_harness.goals)
-            or active_harness.token_usage is not None
-        )
-        provider_label = (
-            "none" if (is_dropin and not uses_llm) else _resolve_provider_name(request.config).value
-        )
-
-        platform = _resolve_platform(request.config)
-        device = _resolve_device(request.config)
-        metadata: dict[str, Any] = {
-            "nodeid": request.node.nodeid,
-            "provider": provider_label,
-            "browser": _resolve_browser(request.config),
-            "platform": platform.value,
-        }
-        if device:
-            metadata["device"] = device
-        if is_dropin and not uses_llm:
-            metadata["mode"] = "drop-in-zero-trust"
-        if skip_reason:
-            metadata["skip_reason"] = skip_reason
-        if active_harness._driver is not None:
-            active_driver = active_harness._driver
-            page = getattr(active_driver, "page", None) or getattr(active_driver, "_page", None)
-            vp = getattr(page, "viewport_size", None) if page is not None else None
-            if not (isinstance(vp, Mapping) and vp.get("width") and vp.get("height")):
-                vp = getattr(active_driver, "viewport_size", None)
-            if isinstance(vp, Mapping) and vp.get("width") and vp.get("height"):
-                metadata["viewport_width"] = int(vp["width"])
-                metadata["viewport_height"] = int(vp["height"])
-            elif active_harness.steps:
-                metadata["viewport_width"] = 1280
-                metadata["viewport_height"] = 720
-
-        evidence = _build_evidence_with_cached_report(
             active_harness,
-            cached_report=cached_report,
-            status=status,
-            error_message=error_message,
-            metadata=metadata,
+            fixturenames=request.fixturenames,
+            trace_mode=trace_mode,
+            request=request,
         )
-
-        verification_failed = (
-            evidence.verification is not None and not evidence.verification.passed
-        )
-        test_failed = (
-            status in (TestStatus.FAILED, TestStatus.ERROR)
-            or teardown_error is not None
-            or verification_failed
-        )
-        trace_rel_path = _stash_get(
-            request.node,
-            _STASH_TRACE_REL_PATH,
-            None,
-            legacy_attr="_reinwright_trace_rel_path",
-        )
-        if trace_rel_path is None:
-            trace_rel_path = _finalize_trace_recording(
-                request,
-                trace_mode=trace_mode,
-                test_failed=test_failed,
-            )
-        if trace_rel_path:
-            evidence = evidence.model_copy(
-                update={"metadata": {**evidence.metadata, "trace_path": trace_rel_path}}
-            )
-
-        screenshot_mode = _resolve_screenshot_mode(request.config)
-        if screenshot_mode in ("none", "off") or (
-            screenshot_mode == "on-failure"
-            and evidence.status == TestStatus.PASSED
-            and (evidence.verification is None or evidence.verification.passed)
-        ):
-            evidence = _strip_step_screenshots(evidence)
-        evidences = _stash_get(
-            request.config,
-            _STASH_EVIDENCES,
-            None,
-            legacy_attr=_EVIDENCES_KEY,
-        )
-        if evidences is None:
-            evidences = []
-            _stash_set(
-                request.config,
-                _STASH_EVIDENCES,
-                evidences,
-                legacy_attr=_EVIDENCES_KEY,
-            )
-        evidences.append(evidence)
-
         if teardown_error is not None:
             raise teardown_error
     finally:
@@ -2056,14 +2158,28 @@ def async_api_client(
         yield client
     finally:
         if not client.closed:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
+            owner_loop = getattr(client, "_loop", None)
+            running_loop: asyncio.AbstractEventLoop | None = None
+            with contextlib.suppress(RuntimeError):
+                running_loop = asyncio.get_running_loop()
+
+            if running_loop is not None and (owner_loop is None or owner_loop is running_loop):
                 with contextlib.suppress(Exception):
-                    asyncio.run(client.aclose())
+                    task = running_loop.create_task(client.aclose())
+                    _PENDING_ASYNC_CLOSE_TASKS.add(task)
+                    task.add_done_callback(_PENDING_ASYNC_CLOSE_TASKS.discard)
+            elif (
+                running_loop is None
+                and owner_loop is not None
+                and not owner_loop.is_closed()
+                and not owner_loop.is_running()
+            ):
+                with contextlib.suppress(Exception):
+                    owner_loop.run_until_complete(client.aclose())
             else:
-                with contextlib.suppress(Exception):
-                    loop.create_task(client.aclose())
+                # Never call asyncio.run(client.aclose()) on a brand-new event loop
+                # after the test's event loop is already closed.
+                client._close_sync_fallback()
 
 
 @pytest.fixture
@@ -2089,17 +2205,23 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if _is_collect_only(session.config):
         return
 
-    from reinwright.harness.xdist_merge import (
-        discover_worker_shards,
-        generate_merged_reports,
-        save_worker_shard,
-    )
-
     evidences = _stash_get(
         session.config,
         _STASH_EVIDENCES,
         [],
         legacy_attr=_EVIDENCES_KEY,
+    )
+    if (
+        not evidences
+        and not _stash_get(session.config, _STASH_SESSION_INITIALIZED, False)
+        and not _has_reinwright_config_options(session.config)
+    ):
+        return
+
+    from reinwright.harness.xdist_merge import (
+        discover_worker_shards,
+        generate_merged_reports,
+        save_worker_shard,
     )
     report_dir = _resolve_report_dir(session.config)
     worker_id = os.environ.get("PYTEST_XDIST_WORKER")

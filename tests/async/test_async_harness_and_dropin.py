@@ -199,6 +199,8 @@ class _FakeAsyncPage:
         visible_selectors: set[str] | None = None,
         cookies: list[dict[str, Any]] | None = None,
         local_storage: dict[str, str] | None = None,
+        session_storage: dict[str, str] | None = None,
+        axe_violations: list[dict[str, Any]] | None = None,
     ) -> None:
         self.url = url
         self._title = title
@@ -206,6 +208,8 @@ class _FakeAsyncPage:
         self.visible_selectors: set[str] = set(visible_selectors or {"#main", ".ready"})
         self.context = _FakeAsyncContext(cookies)
         self._local_storage: dict[str, str] = dict(local_storage or {})
+        self._session_storage: dict[str, str] = dict(session_storage or {})
+        self._axe_violations: list[dict[str, Any]] = list(axe_violations or [])
         self.listeners: dict[str, list[Callable[..., Any]]] = {}
         self.closed = False
         self.viewport_size = {"width": 1280, "height": 720}
@@ -229,8 +233,12 @@ class _FakeAsyncPage:
         return self._title
 
     async def evaluate(self, script: str, arg: Any = None) -> Any:
+        if "window.sessionStorage" in script:
+            return dict(self._session_storage)
         if "window.localStorage" in script:
             return dict(self._local_storage)
+        if "axe.run(" in script:
+            return {"url": self.url, "violations": list(self._axe_violations), "passes": []}
         if "document.body.innerText" in script:
             return self._body_text
         if "querySelector" in script and isinstance(arg, str):
@@ -559,6 +567,75 @@ class TestAsyncReinwrightAPIClient:
 
         asyncio.run(_run())
 
+    def test_asgi_lifespan_propagates_startup_crash_and_shutdown_errors(self) -> None:
+        async def startup_crash_after_receive(
+            scope: dict[str, Any], receive: Any, send: Any
+        ) -> None:
+            if scope["type"] == "lifespan":
+                msg = await receive()
+                if msg["type"] == "lifespan.startup":
+                    raise ValueError("database pool init exploded")
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        async def shutdown_failed_event(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if scope["type"] == "lifespan":
+                while True:
+                    msg = await receive()
+                    if msg["type"] == "lifespan.startup":
+                        await send({"type": "lifespan.startup.complete"})
+                    elif msg["type"] == "lifespan.shutdown":
+                        await send(
+                            {"type": "lifespan.shutdown.failed", "message": "flush failed"}
+                        )
+                        return
+
+        async def shutdown_crash_exception(
+            scope: dict[str, Any], receive: Any, send: Any
+        ) -> None:
+            if scope["type"] == "lifespan":
+                while True:
+                    msg = await receive()
+                    if msg["type"] == "lifespan.startup":
+                        await send({"type": "lifespan.startup.complete"})
+                    elif msg["type"] == "lifespan.shutdown":
+                        raise RuntimeError("shutdown crash boom")
+
+        async def _run() -> None:
+            with pytest.raises(ValueError, match="database pool init exploded"):
+                async with AsyncReinwrightAPIClient(asgi_app=startup_crash_after_receive):
+                    pass
+
+            with pytest.raises(RuntimeError, match="flush failed"):
+                async with AsyncReinwrightAPIClient(asgi_app=shutdown_failed_event):
+                    pass
+
+            with pytest.raises(RuntimeError, match="shutdown crash boom"):
+                async with AsyncReinwrightAPIClient(asgi_app=shutdown_crash_exception):
+                    pass
+
+        asyncio.run(_run())
+
+    def test_stream_sse_early_break_closes_stream_and_records_network_in_finally(self) -> None:
+        app, _ = _build_starlette_app()
+
+        async def _run() -> None:
+            async with AsyncReinwrightAPIClient(asgi_app=app) as client:
+                sse_gen = client.stream_sse("/events")
+                first: SSEEvent | None = None
+                try:
+                    async for ev in sse_gen:
+                        first = ev
+                        break
+                finally:
+                    await sse_gen.aclose()
+                assert first is not None and first.event == "progress"
+                assert len(client.history) == 1
+                assert client.history[0].resource_type == "eventsource"
+                assert client.history[0].status == 200
+
+        asyncio.run(_run())
+
 
 # ---------------------------------------------------------------------------
 # 2. AsyncPlaywrightZeroTrustBridge & AsyncAssertionHarness tests
@@ -750,6 +827,105 @@ class TestAsyncPlaywrightBridgeAndHarness:
             with pytest.raises(ZeroTrustViolationError):
                 await harness_dom.assert_url("https://app.example.com/expected")
             harness_dom._detach_sync()
+
+        asyncio.run(_run())
+
+    def test_async_harness_enforces_page_invariants_redaction_assert_api_and_expected_5xx(
+        self,
+    ) -> None:
+        app, _ = _build_starlette_app()
+
+        async def _run() -> None:
+            # 1. https_only, secure_cookies, no_secret_leaks (localStorage + sessionStorage), no_a11y_violations
+            bad_page = _FakeAsyncPage(
+                url="http://insecure.example.com/login",
+                cookies=[
+                    {
+                        "name": "session_id",
+                        "value": "raw-cookie-secret-999",
+                        "secure": False,
+                        "httpOnly": False,
+                    }
+                ],
+                local_storage={"api_token": "sk-proj-1234567890abcdef1234567890"},
+                session_storage={"session_secret": "AKIAIOSFODNN7EXAMPLE"},
+                axe_violations=[
+                    {
+                        "id": "img-alt",
+                        "impact": "critical",
+                        "description": "Images must have alternate text",
+                        "nodes": [{"target": ["img.hero"]}],
+                    }
+                ],
+            )
+            harness_sec = AsyncAssertionHarness(test_name="async_invariants_active")
+            harness_sec.attach_async_page(bad_page)
+            harness_sec.invariants(
+                https_only=True,
+                secure_cookies=True,
+                no_secret_leaks=True,
+                no_a11y_violations=True,
+            )
+            report = await harness_sec.aevaluate()
+            assert report.passed is False
+            rules = {v.rule for v in report.invariant_violations}
+            assert {"https_only", "secure_cookies", "no_secret_leaks", "no_a11y_violations"}.issubset(
+                rules
+            )
+            secret_viol = next(v for v in report.invariant_violations if v.rule == "no_secret_leaks")
+            locations = {item["location"] for item in secret_viol.details["findings"]}
+            assert any(loc.startswith("localStorage:") for loc in locations)
+            assert any(loc.startswith("sessionStorage:") for loc in locations)
+            harness_sec._detach_sync()
+
+            # 2. Secret redaction in cookie / localStorage / sessionStorage violation messages
+            red_page = _FakeAsyncPage(
+                cookies=[{"name": "session_id", "value": "super-secret-cookie-val"}],
+                local_storage={"api_key": "sk-live-secret9999999999999999"},
+                session_storage={"auth_token": "ghp_1234567890abcdefghij123456"},
+            )
+            h_red = AsyncAssertionHarness(test_name="async_storage_redaction")
+            h_red.attach_async_page(red_page)
+            with pytest.raises(ZeroTrustViolationError) as cookie_exc:
+                await h_red.assert_cookie("session_id", value="wrong-cookie-secret")
+            assert "super-secret-cookie-val" not in str(cookie_exc.value)
+            assert "wrong-cookie-secret" not in str(cookie_exc.value)
+
+            with pytest.raises(ZeroTrustViolationError) as ls_exc:
+                await h_red.assert_local_storage("api_key", value="sk-live-expected00000000000000")
+            assert "sk-live-secret9999999999999999" not in str(ls_exc.value)
+            assert "sk-live-expected00000000000000" not in str(ls_exc.value)
+
+            with pytest.raises(ZeroTrustViolationError) as ss_exc:
+                await h_red.assert_session_storage("auth_token", value="ghp_expected00000000000000000")
+            assert "ghp_1234567890abcdefghij123456" not in str(ss_exc.value)
+            assert "ghp_expected00000000000000000" not in str(ss_exc.value)
+            h_red._detach_sync()
+
+            # 3. assert_api records assertions even when client is NOT attached (non-None _on_assertion)
+            async with AsyncReinwrightAPIClient(asgi_app=app) as client:
+                resp = await client.get("/health")
+                h_unattached = AsyncAssertionHarness(test_name="assert_api_unattached")
+                assert getattr(resp, "_on_assertion", None) is not None
+                h_unattached.assert_api(resp, status=200, json_path=("status", "ok"))
+                assert len(h_unattached.assertions) == 2
+
+                # And does not double-record when client IS attached
+                h_attached = AsyncAssertionHarness(test_name="assert_api_attached")
+                h_attached.attach_async_api(client)
+                resp2 = await client.get("/health")
+                h_attached.assert_api(resp2, status=200)
+                assert len(h_attached.assertions) == 1
+                h_attached._detach_sync()
+
+            # 4. assert_no_5xx respects _is_expected_error_status
+            h_5xx = AsyncAssertionHarness(test_name="expected_5xx")
+            h_5xx.expect_network("/fail", status=503)
+            h_5xx.record_network(
+                NetworkRecord(method="GET", url="http://testserver/fail", status=503)
+            )
+            res_5xx = h_5xx.assert_no_5xx()
+            assert res_5xx.passed is True
 
         asyncio.run(_run())
 
@@ -1038,6 +1214,181 @@ class TestZeroConfigDropInPlugin:
         result.assert_outcomes(passed=1, failed=1)
         assert (report_dir / "evidence.json").exists()
         assert (report_dir / "report.html").exists()
+
+    def test_zero_trust_async_playwright_preserves_redacted_response_body(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        pytester.makeconftest(
+            """
+            import asyncio
+            from types import SimpleNamespace
+            import pytest
+
+            class AsyncBodyPage:
+                def __init__(self):
+                    self.url = "https://async.example.com/checkout"
+                    self.listeners = {}
+                    self.closed = False
+                    self.viewport_size = {"width": 1280, "height": 720}
+
+                def on(self, event, fn):
+                    self.listeners.setdefault(event, []).append(fn)
+
+                def remove_listener(self, event, fn):
+                    if event in self.listeners and fn in self.listeners[event]:
+                        self.listeners[event].remove(fn)
+
+                async def goto(self, url):
+                    self.url = url
+
+                async def evaluate(self, script):
+                    return {}
+
+                async def close(self):
+                    self.closed = True
+
+                async def emit_async_json_response(self):
+                    req = SimpleNamespace(
+                        method="POST",
+                        url="https://async.example.com/api/orders",
+                        resource_type="fetch",
+                        headers={},
+                        post_data=None,
+                    )
+
+                    async def _text():
+                        await asyncio.sleep(0.01)
+                        return '{"order_id": "ord-42", "api_key": "sk-live-secret9999999999999999"}'
+
+                    resp = SimpleNamespace(
+                        request=req,
+                        url="https://async.example.com/api/orders",
+                        status=200,
+                        headers={"content-type": "application/json"},
+                        text=_text,
+                    )
+                    for fn in list(self.listeners.get("request", ())):
+                        fn(req)
+                    for fn in list(self.listeners.get("response", ())):
+                        fn(resp)
+                    await asyncio.sleep(0.05)
+
+            @pytest.fixture
+            def page():
+                p = AsyncBodyPage()
+                yield p
+                assert p.closed is False
+            """
+        )
+        pytester.makepyfile(
+            test_zt_async_body="""
+            import asyncio
+
+            def test_async_response_body_preserved(page):
+                asyncio.run(page.emit_async_json_response())
+            """
+        )
+        report_dir = pytester.path / "zt-async-body"
+        result = pytester.runpytest(
+            "--reinwright-zero-trust",
+            f"--reinwright-report-dir={report_dir}",
+        )
+        result.assert_outcomes(passed=1)
+        evidence_path = report_dir / "evidence.json"
+        assert evidence_path.exists()
+        evidences = json.loads(evidence_path.read_text(encoding="utf-8"))
+        assert len(evidences) == 1
+        net = evidences[0]["network"]
+        assert len(net) == 1
+        assert net[0]["response_body"] == {"order_id": "ord-42", "api_key": "[REDACTED]"}
+        assert "sk-live-secret9999999999999999" not in evidence_path.read_text(encoding="utf-8")
+
+    def test_harness_before_page_teardown_avoids_target_closed_error_and_async_client_no_new_loop(
+        self, pytester: pytest.Pytester
+    ) -> None:
+        pytester.makeconftest(
+            """
+            import pytest
+
+            class StrictClosedPage:
+                def __init__(self):
+                    self.url = "https://app.example.com/items"
+                    self.listeners = {}
+                    self.closed = False
+                    self.viewport_size = {"width": 1280, "height": 720}
+                    self.context = self
+
+                def on(self, event, fn):
+                    self.listeners.setdefault(event, []).append(fn)
+
+                def remove_listener(self, event, fn):
+                    if event in self.listeners and fn in self.listeners[event]:
+                        self.listeners[event].remove(fn)
+
+                def cookies(self):
+                    if self.closed:
+                        raise RuntimeError("TargetClosedError: Target page, context or browser has been closed")
+                    return []
+
+                def evaluate(self, script):
+                    if self.closed:
+                        raise RuntimeError("TargetClosedError: Target page, context or browser has been closed")
+                    return {}
+
+                def title(self):
+                    if self.closed:
+                        raise RuntimeError("TargetClosedError: Target page, context or browser has been closed")
+                    return "Items"
+
+                def close(self):
+                    self.closed = True
+
+            @pytest.fixture
+            def page():
+                p = StrictClosedPage()
+                yield p
+                p.close()
+            """
+        )
+        pytester.makepyfile(
+            test_teardown_order="""
+            import asyncio
+            import httpx
+            import pytest
+
+            def test_harness_before_page_no_auto_verify(harness, page):
+                harness.attach(page).invariants(secure_cookies=True, no_secret_leaks=True)
+                assert page.url.endswith("/items")
+
+            def test_harness_before_page_failing_body(harness, page):
+                harness.attach(page).invariants(secure_cookies=True)
+                assert False, "intentional call failure"
+
+            def test_async_api_client_teardown_does_not_call_asyncio_run(
+                async_api_client, monkeypatch
+            ):
+                async def _run():
+                    # Leave client unclosed intentionally so fixture teardown handles it
+                    assert async_api_client.closed is False
+
+                asyncio.run(_run())
+                orig_run = asyncio.run
+
+                def _forbid_new_loop(*args, **kwargs):
+                    raise AssertionError("fixture teardown must NOT call asyncio.run()")
+
+                monkeypatch.setattr(asyncio, "run", _forbid_new_loop)
+                assert orig_run is not None
+            """
+        )
+        report_dir = pytester.path / "teardown-order"
+        result = pytester.runpytest(
+            "--reinwright-no-auto-verify",
+            f"--reinwright-report-dir={report_dir}",
+        )
+        # 2 pass, 1 expected call failure, 0 teardown errors!
+        result.assert_outcomes(passed=2, failed=1, errors=0)
+        assert "TargetClosedError" not in result.stdout.str()
 
 
 # ---------------------------------------------------------------------------

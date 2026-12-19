@@ -468,11 +468,17 @@ class AsyncPlaywrightZeroTrustBridge:
             return
 
         parsed = _parse_response_text(raw_text, content_type)
-        record.response_body = redact_body(parsed)
-        if record._raw_snapshot is not None:
-            record._raw_snapshot["response_body"] = (
-                copy.deepcopy(parsed) if parsed is not None else None
-            )
+        lock = getattr(self._harness, "_lock", None)
+        if lock is None:
+            sync_h = getattr(self._harness, "sync_harness", None)
+            lock = getattr(sync_h, "_lock", None)
+        ctx = lock if lock is not None else contextlib.nullcontext()
+        with ctx:
+            record.response_body = redact_body(parsed)
+            if record._raw_snapshot is not None:
+                record._raw_snapshot["response_body"] = (
+                    copy.deepcopy(parsed) if parsed is not None else None
+                )
 
     # ------------------------------------------------------------------
     # Playwright page event handlers
@@ -669,6 +675,10 @@ def attach_async_playwright_page(
         if not bridge.attached:
             bridge.attach()
     else:
+        if existing is not None:
+            detach_fn = getattr(existing, "detach", None)
+            if callable(detach_fn):
+                detach_fn()
         bridge = AsyncPlaywrightZeroTrustBridge(page, harness, auto_attach=True)
 
     if invariants:
