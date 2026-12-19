@@ -8,19 +8,56 @@ browser ownership (never launches or closes the caller's page/context/browser).
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, Literal
-
-from reinwright.core.driver import PlaywrightDriver
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from reinwright.harness.assertions import AssertionHarness
 
 
-def _remove_callback(callbacks: list[Callable[..., Any]], target: Callable[..., Any]) -> None:
-    """Remove all occurrences of *target* from *callbacks* in place."""
-    callbacks[:] = [cb for cb in callbacks if cb != target]
+@runtime_checkable
+class BridgeDriverProtocol(Protocol):
+    """Public observer-lifecycle interface expected from a bridge-managed driver."""
+
+    @property
+    def page(self) -> Any: ...
+
+    def attach_observer(
+        self,
+        on_network: Callable[[Any], None] | None = None,
+        on_console_error: Callable[[str], None] | None = None,
+        on_page_error: Callable[[str], None] | None = None,
+        on_ws_message: Callable[[Any], None] | None = None,
+    ) -> None: ...
+
+    def detach_observer(
+        self,
+        on_network: Callable[[Any], None] | None = None,
+        on_console_error: Callable[[str], None] | None = None,
+        on_page_error: Callable[[str], None] | None = None,
+        on_ws_message: Callable[[Any], None] | None = None,
+        *,
+        remove_listeners: bool = False,
+    ) -> None: ...
+
+    def detach_listeners(self) -> None: ...
+
+
+@runtime_checkable
+class BridgeHarnessProtocol(Protocol):
+    """Public bridge-integration interface expected from an assertion harness."""
+
+    def attach_driver(self, driver: Any) -> None: ...
+
+    def detach_driver(self, driver: Any) -> None: ...
+
+    def get_playwright_bridge(self) -> Any: ...
+
+    def set_playwright_bridge(self, bridge: Any | None) -> None: ...
+
+    invariants: Callable[..., Any]
+
+    def ensure_default_invariants(self, **kwargs: Any) -> None: ...
 
 
 class PlaywrightZeroTrustBridge:
@@ -34,9 +71,10 @@ class PlaywrightZeroTrustBridge:
     def __init__(
         self,
         page: Any,
-        harness: AssertionHarness,
+        harness: AssertionHarness | BridgeHarnessProtocol,
         *,
         auto_attach: bool = True,
+        driver: Any | None = None,
     ) -> None:
         if page is None:
             raise ValueError("PlaywrightZeroTrustBridge requires a non-None Playwright page.")
@@ -44,13 +82,18 @@ class PlaywrightZeroTrustBridge:
             raise ValueError("PlaywrightZeroTrustBridge requires a non-None AssertionHarness.")
 
         self._page = page
-        self._harness = harness
-        self._driver = PlaywrightDriver(
-            page,
-            include_screenshots=False,
-            annotate_som=False,
-            capture_action_screenshots=False,
-        )
+        self._harness: Any = harness
+        if driver is not None:
+            self._driver: Any = driver
+        else:
+            from reinwright.core.driver import PlaywrightDriver
+
+            self._driver = PlaywrightDriver(
+                page,
+                include_screenshots=False,
+                annotate_som=False,
+                capture_action_screenshots=False,
+            )
         self._attached = False
         self._detached = False
 
@@ -63,13 +106,13 @@ class PlaywrightZeroTrustBridge:
         return self._page
 
     @property
-    def driver(self) -> PlaywrightDriver:
-        """The lightweight :class:`PlaywrightDriver` adapter bound to :attr:`page`."""
+    def driver(self) -> Any:
+        """The lightweight driver adapter bound to :attr:`page`."""
         return self._driver
 
     @property
-    def harness(self) -> AssertionHarness:
-        """The :class:`AssertionHarness` receiving observed runtime telemetry."""
+    def harness(self) -> Any:
+        """The assertion harness receiving observed runtime telemetry."""
         return self._harness
 
     @property
@@ -80,12 +123,12 @@ class PlaywrightZeroTrustBridge:
     def attach(self) -> PlaywrightZeroTrustBridge:
         """Attach runtime observers to :attr:`page` idempotently."""
         if self._attached and not self._detached:
-            self._harness._playwright_bridge = self
+            self._harness.set_playwright_bridge(self)
             return self
 
         self._detached = False
         self._harness.attach_driver(self._driver)
-        self._harness._playwright_bridge = self
+        self._harness.set_playwright_bridge(self)
         self._attached = True
         return self
 
@@ -93,40 +136,20 @@ class PlaywrightZeroTrustBridge:
         """Remove Reinwright listeners cleanly without closing the user's page/context/browser."""
         if self._detached or not self._attached:
             self._detached = True
+            if self._harness.get_playwright_bridge() is self:
+                self._harness.set_playwright_bridge(None)
             return
 
-        remove_fn = getattr(self._page, "remove_listener", None)
-        if not callable(remove_fn):
-            remove_fn = getattr(self._page, "off", None)
-
-        listener_pairs = (
-            ("request", self._driver._handle_request),
-            ("response", self._driver._handle_response),
-            ("requestfailed", self._driver._handle_request_failed),
-            ("console", self._driver._handle_console),
-            ("pageerror", self._driver._handle_page_error),
-            ("websocket", self._driver._handle_websocket),
-        )
-        if callable(remove_fn):
-            for event_name, handler in listener_pairs:
-                with contextlib.suppress(Exception):
-                    remove_fn(event_name, handler)
-
-        _remove_callback(self._driver._network_callbacks, self._harness.record_network)
-        _remove_callback(self._driver._console_callbacks, self._harness.record_console_error)
-        _remove_callback(self._driver._page_error_callbacks, self._harness.record_page_error)
-        _remove_callback(self._driver._ws_callbacks, self._harness.record_ws_message)
-
-        self._driver._listeners_attached = False
-        self._driver._observed_page_ids.discard(id(self._page))
-        self._driver._request_start_times.clear()
-
-        attached_ids = getattr(self._harness, "_attached_driver_ids", None)
-        if isinstance(attached_ids, set):
-            attached_ids.discard(id(self._driver))
-
-        self._attached = False
-        self._detached = True
+        try:
+            self._harness.detach_driver(self._driver)
+            detach_listeners = getattr(self._driver, "detach_listeners", None)
+            if callable(detach_listeners):
+                detach_listeners()
+        finally:
+            if self._harness.get_playwright_bridge() is self:
+                self._harness.set_playwright_bridge(None)
+            self._attached = False
+            self._detached = True
 
     def __enter__(self) -> PlaywrightZeroTrustBridge:
         if not self._attached or self._detached:
@@ -140,7 +163,7 @@ class PlaywrightZeroTrustBridge:
 
 def attach_playwright_page(
     page: Any,
-    harness: AssertionHarness,
+    harness: AssertionHarness | BridgeHarnessProtocol,
     *,
     invariants: Mapping[str, Any] | None = None,
     default_invariants: bool = True,
@@ -161,30 +184,30 @@ def attach_playwright_page(
     Returns:
         The active :class:`PlaywrightZeroTrustBridge` (never owns or closes *page*).
     """
-    existing = getattr(harness, "_playwright_bridge", None)
+    existing = harness.get_playwright_bridge()
     if isinstance(existing, PlaywrightZeroTrustBridge) and existing.page is page:
         bridge = existing
         if not bridge.attached:
             bridge.attach()
     else:
         bridge = PlaywrightZeroTrustBridge(page, harness, auto_attach=True)
-        harness._playwright_bridge = bridge
+        harness.set_playwright_bridge(bridge)
 
     if invariants:
         harness.invariants(**dict(invariants))
-    elif default_invariants and not getattr(harness, "_invariants_customized", False):
-        harness.invariants(
+    elif default_invariants:
+        harness.ensure_default_invariants(
             no_5xx=True,
             no_page_errors=True,
             no_console_errors=True,
         )
-        if hasattr(harness, "_invariants_customized"):
-            harness._invariants_customized = False
 
     return bridge
 
 
 __all__ = [
+    "BridgeDriverProtocol",
+    "BridgeHarnessProtocol",
     "PlaywrightZeroTrustBridge",
     "attach_playwright_page",
 ]
