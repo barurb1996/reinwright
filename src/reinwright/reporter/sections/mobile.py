@@ -91,6 +91,7 @@ def _render_mobile_logs_section(ev: TestEvidence) -> str:
             status_badge = '<span class="badge badge-neutral">OK</span>'
         safe_tag = _redact_inline_secrets(log.tag)
         safe_msg = _redact_inline_secrets(log.message)
+        safe_ts = _redact_inline_secrets(log.timestamp) if log.timestamp else ""
         rows.append(
             f'<tr class="{row_cls}">'
             f"<td>{status_badge}</td>"
@@ -98,7 +99,7 @@ def _render_mobile_logs_section(ev: TestEvidence) -> str:
             f'<td class="mono">{esc(log.level)}</td>'
             f'<td class="mono small">{esc(safe_tag or "—")}</td>'
             f'<td class="mono cell-wrap">{esc(safe_msg)}</td>'
-            f'<td class="mono small">{esc(log.timestamp or "—")}</td>'
+            f'<td class="mono small">{esc(safe_ts or "—")}</td>'
             "</tr>"
         )
     omitted_note = (
@@ -148,12 +149,12 @@ def _render_mobile_a11y_block(
             rows = "".join(
                 '<tr class="row-fail">'
                 f'<td><span class="badge badge-fail">{esc(v.impact.value.upper())}</span></td>'
-                f'<td class="mono">{esc(v.rule_id)}</td>'
-                f'<td class="mono small cell-wrap">{esc(v.element_id or v.element_class or "—")}</td>'
+                f'<td class="mono">{esc(_redact_inline_secrets(v.rule_id))}</td>'
+                f'<td class="mono small cell-wrap">{esc(_redact_inline_secrets(v.element_id or v.element_class) or "—")}</td>'
                 f'<td class="mono small">{esc(str(v.bounds) if v.bounds is not None else "—")}</td>'
-                f'<td class="cell-wrap">{esc(v.message)}'
+                f'<td class="cell-wrap">{esc(_redact_inline_secrets(v.message))}'
                 + (
-                    f'<div class="muted small" style="margin-top:4px;">{esc(v.suggestion)}</div>'
+                    f'<div class="muted small" style="margin-top:4px;">{esc(_redact_inline_secrets(v.suggestion))}</div>'
                     if v.suggestion
                     else ""
                 )
@@ -168,11 +169,12 @@ def _render_mobile_a11y_block(
             )
         else:
             body = '<p class="empty-state">0 mobile accessibility violations detected.</p>'
+        safe_screen = _redact_inline_secrets(rep.screen) if rep.screen else "Mobile Screen"
         mobile_cards.append(
             '<div class="audit-card">'
             '<div class="audit-header">'
             f'<div><span class="cat-pill">{esc(rep.platform.value)}</span> '
-            f'<span class="mono small">{esc(rep.screen or "Mobile Screen")}</span></div>'
+            f'<span class="mono small">{esc(safe_screen)}</span></div>'
             f'<div>{badge} <span class="chip">checked: {rep.checked_elements}/{rep.total_elements}</span> '
             f'<span class="chip">min: {esc(rep.min_impact.value)}</span></div>'
             "</div>"

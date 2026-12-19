@@ -166,9 +166,10 @@ jobs:
         env:
           REINWRIGHT_PROVIDER: anthropic
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TEST_PATH: ${{ inputs.test_path }}
         run: |
           pytest -n auto \
-            ${{ inputs.test_path || '' }} \
+            ${TEST_PATH:+"$TEST_PATH"} \
             --reinwright-cache=heal \
             --reinwright-cache-dir=.reinwright-cache \
             --reinwright-screenshots=on-failure \
@@ -190,6 +191,7 @@ jobs:
         if: steps.pytest_heal.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.ref_name }}
         run: |
           if [ -z "$(git status --porcelain .reinwright-cache/)" ]; then
             echo "No replay cache changes detected."
@@ -209,7 +211,7 @@ jobs:
             gh pr create \
               --title "chore(reinwright): self-heal replay cache" \
               --body-file .reinwright-report/summary.md \
-              --base "${{ github.ref_name }}" \
+              --base "$BASE_REF" \
               --head "$HEAL_BRANCH"
           fi
 

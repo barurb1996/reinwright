@@ -17,6 +17,7 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from reinwright.redaction import redact_inline_secrets as _redact_inline_secrets
 from reinwright.reporter.summary import load_evidence
 from reinwright.types import TestEvidence, TestStatus
 
@@ -107,8 +108,13 @@ def _truncate(text: str, max_len: int) -> str:
     return text[: max_len - 3] + "..."
 
 
+def _md_inline(text: str) -> str:
+    redacted = _redact_inline_secrets(text)
+    return redacted.replace("`", "\\`").replace("\r", " ").replace("\n", " ")
+
+
 def _md_cell(text: str) -> str:
-    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    return _md_inline(text).replace("|", "\\|")
 
 
 def _effective_status(ev: TestEvidence) -> str:
@@ -353,10 +359,11 @@ def compute_trends(
     if min_cost_delta_usd < 0.0:
         raise ValueError(f"min_cost_delta_usd must be >= 0.0, got {min_cost_delta_usd}")
 
+    safe_title = _redact_inline_secrets(title)
     resolved_files = discover_evidence_files(evidence_files)
     if not resolved_files:
         return TrendReport(
-            title=title,
+            title=safe_title,
             run_count=0,
             runs=[],
             tests=[],
@@ -410,7 +417,7 @@ def compute_trends(
             run_duration += dur_ms
             run_cost += cost_usd
 
-            name = ev.test_name
+            name = _redact_inline_secrets(ev.test_name)
             test_statuses.setdefault(name, []).append(status)
             test_durations.setdefault(name, []).append(dur_ms)
             test_costs.setdefault(name, []).append(cost_usd)
@@ -425,8 +432,8 @@ def compute_trends(
         run_pass_rate = (run_passed / effective_run) if effective_run > 0 else 1.0
         run_snapshots.append(
             RunSnapshot(
-                label=label,
-                source_path=str(file_path),
+                label=_redact_inline_secrets(label),
+                source_path=_redact_inline_secrets(str(file_path)),
                 total_tests=len(evidences),
                 passed=run_passed,
                 failed=run_failed,
@@ -532,7 +539,7 @@ def compute_trends(
     )
 
     return TrendReport(
-        title=title,
+        title=safe_title,
         run_count=len(run_snapshots),
         runs=run_snapshots,
         tests=test_summaries,
@@ -561,7 +568,7 @@ def evaluate_trend_gates(
     if fail_on_flaky and report.flaky_tests:
         score_by_name = {t.test_name: t.flakiness_score for t in report.tests}
         details = ", ".join(
-            f"{name} (score={score_by_name.get(name, 0.0):.2f})"
+            f"{_redact_inline_secrets(name)} (score={score_by_name.get(name, 0.0):.2f})"
             for name in report.flaky_tests
         )
         failures.append(
@@ -622,7 +629,7 @@ def format_trends_markdown(report: TrendReport) -> str:
         else ""
     )
     lines: list[str] = [
-        f"# {report.title}",
+        f"# {_md_inline(report.title)}",
         "",
         (
             f"**Runs:** {report.run_count} | "
@@ -663,7 +670,7 @@ def format_trends_markdown(report: TrendReport) -> str:
                 continue
             history = " -> ".join(s.upper() for s in item.statuses)
             lines.append(
-                f"- **`{name}`** — flakiness `{item.flakiness_score:.2f}` "
+                f"- **`{_md_inline(name)}`** — flakiness `{item.flakiness_score:.2f}` "
                 f"({item.flakiness_score * 100:.0f}%), pass rate `{item.pass_rate * 100:.1f}%`, "
                 f"history: `{history}`"
             )
@@ -672,9 +679,31 @@ def format_trends_markdown(report: TrendReport) -> str:
     return "\n".join(lines)
 
 
+def _sanitize_trend_report(report: TrendReport) -> TrendReport:
+    return report.model_copy(
+        update={
+            "title": _redact_inline_secrets(report.title),
+            "runs": [
+                r.model_copy(
+                    update={
+                        "label": _redact_inline_secrets(r.label),
+                        "source_path": _redact_inline_secrets(r.source_path),
+                    }
+                )
+                for r in report.runs
+            ],
+            "tests": [
+                t.model_copy(update={"test_name": _redact_inline_secrets(t.test_name)})
+                for t in report.tests
+            ],
+            "flaky_tests": [_redact_inline_secrets(n) for n in report.flaky_tests],
+        }
+    )
+
+
 def format_trends_json(report: TrendReport) -> str:
     """Serialize a `TrendReport` to pretty-printed JSON."""
-    return report.model_dump_json(indent=2) + "\n"
+    return _sanitize_trend_report(report).model_dump_json(indent=2) + "\n"
 
 
 def _render_pass_rate_cost_svg(runs: Sequence[RunSnapshot]) -> str:
@@ -744,8 +773,9 @@ def _render_pass_rate_cost_svg(runs: Sequence[RunSnapshot]) -> str:
         cost_ratio = min(1.0, max(0.0, run.total_cost_usd / cost_scale_max))
         bh = cost_ratio * chart_h
         by = pad_top + chart_h - bh
+        safe_label = _redact_inline_secrets(run.label)
         if bh > 0.0:
-            cost_tip = f"{run.label}: LLM cost ${run.total_cost_usd:.4f}"
+            cost_tip = f"{safe_label}: LLM cost ${run.total_cost_usd:.4f}"
             parts.append(
                 f'<rect x="{cx - bar_w / 2.0:.1f}" y="{by:.1f}" width="{bar_w:.1f}" '
                 f'height="{max(2.0, bh):.1f}" rx="3" fill="#2563eb" opacity="0.45">'
@@ -758,7 +788,7 @@ def _render_pass_rate_cost_svg(runs: Sequence[RunSnapshot]) -> str:
         points.append((cx, py, run))
 
         # X-axis label
-        short_label = _truncate(run.label, 14)
+        short_label = _truncate(safe_label, 14)
         parts.append(
             f'<text x="{cx:.1f}" y="{pad_top + chart_h + 18}" text-anchor="middle" '
             f'fill="var(--text-muted)" font-size="10.5" font-family="monospace">'
@@ -781,8 +811,9 @@ def _render_pass_rate_cost_svg(runs: Sequence[RunSnapshot]) -> str:
     # Pass rate markers & tooltips
     for cx, py, run in points:
         color = "#16a34a" if run.failed == 0 else ("#d97706" if run.pass_rate >= 0.5 else "#dc2626")
+        safe_label = _redact_inline_secrets(run.label)
         tip = (
-            f"{run.label}: {run.pass_rate * 100:.1f}% pass rate "
+            f"{safe_label}: {run.pass_rate * 100:.1f}% pass rate "
             f"({run.passed} passed, {run.failed} failed, {run.skipped} skipped) · "
             f"cost ${run.total_cost_usd:.4f}"
         )
@@ -843,9 +874,10 @@ def _render_flakiness_svg(tests: Sequence[TestTrendSummary]) -> str:
             bar_w = max(8.0, score * chart_w)
             val_label = f"{score * 100:.0f}% (flaky)"
 
-        short_name = _truncate(t.test_name, 34)
+        safe_name = _redact_inline_secrets(t.test_name)
+        short_name = _truncate(safe_name, 34)
         tip = (
-            f"{t.test_name}: flakiness {score * 100:.1f}% "
+            f"{safe_name}: flakiness {score * 100:.1f}% "
             f"({t.passed}P/{t.failed}F/{t.skipped}S across {t.runs} runs)"
         )
         parts.append(
@@ -1116,7 +1148,7 @@ def render_trends_html(report: TrendReport) -> str:
         )
         rows_html.append(
             "<tr>"
-            f'<td class="mono">{_esc(t.test_name)}</td>'
+            f'<td class="mono">{_esc(_redact_inline_secrets(t.test_name))}</td>'
             f'<td class="num mono">{t.runs}</td>'
             f'<td class="num mono">{t.pass_rate * 100:.1f}%</td>'
             f"<td>{_render_status_dots(t.statuses)}</td>"
@@ -1150,7 +1182,7 @@ def render_trends_html(report: TrendReport) -> str:
     else:
         table_section = '<p class="empty-state">No test evidence records found.</p>'
 
-    escaped_title = _esc(report.title)
+    escaped_title = _esc(_redact_inline_secrets(report.title))
     cost_sub = (
         f"First ${report.first_total_cost_usd:.4f} -> Latest ${report.latest_total_cost_usd:.4f} "
         f"({report.cost_delta_usd:+.4f}$, {cost_pct_label})"

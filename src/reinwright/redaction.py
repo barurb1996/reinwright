@@ -66,6 +66,10 @@ SENSITIVE_QUERY_EXACT: frozenset[str] = frozenset(
         "password",
         "passwd",
         "pwd",
+        "passcode",
+        "pin",
+        "cvc",
+        "cvv",
         "key",
         "auth",
         "sig",
@@ -85,6 +89,7 @@ SENSITIVE_QUERY_SUBSTRINGS: tuple[str, ...] = (
     "secret",
     "password",
     "passwd",
+    "passcode",
     "private_key",
     "privatekey",
     "signature",
@@ -94,6 +99,12 @@ SENSITIVE_QUERY_SUBSTRINGS: tuple[str, ...] = (
 SENSITIVE_BODY_KEY_SUBSTRINGS: tuple[str, ...] = (
     "password",
     "passwd",
+    "pwd",
+    "passcode",
+    "pin",
+    "cvc",
+    "cvv",
+    "ssn",
     "secret",
     "client_secret",
     "api_key",
@@ -108,6 +119,36 @@ SENSITIVE_BODY_KEY_SUBSTRINGS: tuple[str, ...] = (
     "authorization",
 )
 
+_SENSITIVE_KEY_EXACT_TOKENS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "passcode",
+        "pin",
+        "cvc",
+        "cvv",
+        "ssn",
+        "secret",
+        "apikey",
+        "token",
+        "tokens",
+        "authorization",
+    }
+)
+
+_SENSITIVE_KEY_LONG_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "passcode",
+    "secret",
+    "api_key",
+    "apikey",
+    "private_key",
+    "privatekey",
+    "authorization",
+)
+
 NON_SENSITIVE_TOKEN_KEYS: frozenset[str] = frozenset(
     {
         "prompt_tokens",
@@ -119,6 +160,11 @@ NON_SENSITIVE_TOKEN_KEYS: frozenset[str] = frozenset(
         "token_count",
         "input_tokens",
         "output_tokens",
+        "next_page_token",
+        "pagination_token",
+        "token_type",
+        "password_policy",
+        "has_password",
     }
 )
 
@@ -170,43 +216,76 @@ INLINE_JWT_RE = re.compile(
 )
 PEM_BLOCK_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9]{1,20}(?: [A-Z0-9]{1,20}){0,3} )?PRIVATE KEY-----"
-    r"[\s\S]{0,8192}?-----END (?:[A-Z0-9]{1,20}(?: [A-Z0-9]{1,20}){0,3} )?PRIVATE KEY-----"
+    r"[\s\S]*?-----END (?:[A-Z0-9]{1,20}(?: [A-Z0-9]{1,20}){0,3} )?PRIVATE KEY-----"
 )
 PEM_HEADER_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9]{1,20}(?: [A-Z0-9]{1,20}){0,3} )?PRIVATE KEY-----"
 )
-URL_USERINFO_PAIR_RE = re.compile(r"((?:https?|wss?|ftp)://)([^/@\s:]+):([^/@\s]+)@")
-URL_USERINFO_USER_RE = re.compile(r"((?:https?|wss?|ftp)://)([^/@\s:]+)@")
+DB_URI_SCHEMES: tuple[str, ...] = (
+    "postgres",
+    "postgresql",
+    "mysql",
+    "mongodb",
+    "mongodb+srv",
+    "redis",
+    "rediss",
+    "amqp",
+    "amqps",
+)
+_URI_SCHEME_PATTERN = (
+    r"https?|wss?|ftp|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?"
+)
+URL_USERINFO_PAIR_RE = re.compile(
+    rf"(?i)((?:{_URI_SCHEME_PATTERN})://)([^/@\s:'\"<>]*):([^/@\s'\"<>]+)@"
+)
+URL_USERINFO_USER_RE = re.compile(
+    rf"(?i)((?:{_URI_SCHEME_PATTERN})://)([^/@\s:'\"<>]+)@"
+)
 BEARER_BASIC_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{4,})")
 BEARER_BASIC_SCAN_RE = re.compile(r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})")
 QUERY_SECRET_SCAN_RE = re.compile(
-    r"(?i)([?&](?:api[_-]?key|token|access_token|refresh_token|id_token|auth|"
-    r"secret|client_secret|password|passwd|pwd|key|openai|anthropic|gemini)=)"
+    r"(?i)([?&](?:api[_-]?key|apikey|token|access_token|refresh_token|id_token|auth|"
+    r"secret|client_secret|password|passwd|pwd|passcode|pin|cvc|cvv|key|openai|anthropic|gemini)=)"
     r"([^&\s#\"')>}]+)"
 )
 TEXT_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&#])("
-    r"[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|token|secret|password|passwd|private[_-]?key|signature|credential)[A-Za-z0-9_.-]*"
-    r"|key|auth|sig|pwd"
+    r"[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|token|secret|password|passwd|passcode|private[_-]?key|signature|credential|pwd|pin|cvc|cvv)[A-Za-z0-9_.-]*"
+    r"|key|auth|sig"
     r")(=)(?!\[REDACTED\](?:[&#\s'\"<>)\]]|$))([^&#\s'\"<>)\]]+)"
 )
 JSON_SECRET_KV_RE = re.compile(
     r"(?i)(([\"'])([A-Za-z0-9_.-]*"
-    r"(?:password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|private[_-]?key|privatekey|token|authorization)"
+    r"(?:password|passwd|passcode|pwd|pin|cvc|cvv|ssn|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|private[_-]?key|privatekey|token|authorization)"
     r"[A-Za-z0-9_.-]*)\2\s*:\s*)([\"'])(?:\\.|[^\\\"'])*\4"
 )
 INLINE_KV_SECRET_RE = re.compile(
-    r"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|private[_-]?key|privatekey|token|authorization))\s*([=:])\s*([^\s,;\"'&{}\[\]()<>]{4,})"
+    r"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|passcode|pwd|pin|cvc|cvv|ssn|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|private[_-]?key|privatekey|token|authorization))\s*([=:])\s*([^\s,;\"'&{}\[\]()<>]{4,})"
 )
 HARDCODED_PASSWORD_RE = re.compile(
-    r"""(?i)(?:["']?)\b(password|passwd|pwd|db_password|admin_password|secret_key|client_secret)\b"""
+    r"""(?i)(?:["']?)\b(password|passwd|pwd|passcode|db_password|admin_password|secret_key|client_secret)\b"""
     r"""(?:["']?)\s*[:=]\s*(?:(["'])([^\r\n"']{4,})\2|([^\s"',;&{}\[\]]{4,}))"""
+)
+_TOK_START = r"(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z0-9])(?=[A-Z])))"
+_TOK_END = r"(?:(?![A-Za-z0-9])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))"
+SENSITIVE_FIELD_RE = re.compile(
+    rf"{_TOK_START}(?i:password|passwd|pwd|passcode|secret|token|api[_-]?key|apikey|"
+    rf"credit(?:[\s_-]?card)?|card[\s_-]?num(?:ber)?|cvv|cvc|ssn|pin){_TOK_END}"
+)
+_CAMEL_BOUNDARY_1_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_BOUNDARY_2_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]+")
+_NON_SENSITIVE_FIELD_PHRASE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:next[_-]?page[_-]?token|pagination[_-]?token|token[_-]?type|"
+    r"password[_-]?policy|has[_-]?password|prompt[_-]?tokens|completion[_-]?tokens|"
+    r"total[_-]?tokens|cache[_-]?read[_-]?tokens|cache[_-]?creation[_-]?tokens|"
+    r"max[_-]?llm[_-]?tokens|token[_-]?count|input[_-]?tokens|output[_-]?tokens)(?![A-Za-z0-9])"
 )
 _FORM_URLENCODED_PAIR_RE = re.compile(
     r"^[A-Za-z0-9_.%\-+]+=[^\s&]*(?:&[A-Za-z0-9_.%\-+]+=[^\s&]*)*$"
 )
 
-AWS_KEY_INLINE_RE = re.compile(r"\b((?:AKIA|ASIA)[0-9A-Z]{16,})\b")
+AWS_KEY_INLINE_RE = re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16,})(?![A-Za-z0-9])")
 INLINE_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
     STRIPE_KEY_RE,
     SK_GENERIC_KEY_RE,
@@ -242,22 +321,58 @@ def is_sensitive_header_name(
     return any(kw in lower or kw in normalized for kw in SENSITIVE_HEADER_KEYWORDS)
 
 
+def _normalize_key(name: str) -> str:
+    """Normalize snake_case, kebab-case, camelCase, and PascalCase key names."""
+    stripped = name.strip()
+    if not stripped:
+        return ""
+    step1 = _CAMEL_BOUNDARY_2_RE.sub(r"\1_\2", stripped)
+    step2 = _CAMEL_BOUNDARY_1_RE.sub(r"\1_\2", step1)
+    return _NON_ALNUM_RE.sub("_", step2).strip("_").lower()
+
+
+def is_sensitive_field(text: str) -> bool:
+    """Return True if prose/selector/step *text* describes a sensitive input field.
+
+    Uses word and camelCase/snake_case/kebab-case token boundaries so ordinary
+    words like ``discard``, ``cardboard``, ``spin``, ``opinion``, or ``mapping``
+    are not falsely flagged.
+    """
+    if not text:
+        return False
+    cleaned = _NON_SENSITIVE_FIELD_PHRASE_RE.sub(" ", text)
+    return bool(SENSITIVE_FIELD_RE.search(cleaned))
+
+
 def is_sensitive_key(name: str) -> bool:
-    """Return True if *name* is a sensitive payload/body key (excluding LLM token counts)."""
-    norm = name.strip().lower().replace("-", "_")
+    """Return True if *name* is a sensitive payload/body key (excluding non-sensitive metadata)."""
+    norm = _normalize_key(name)
     if not norm or norm in NON_SENSITIVE_TOKEN_KEYS or norm.endswith("_tokens"):
         return False
-    return any(sub in norm for sub in SENSITIVE_BODY_KEY_SUBSTRINGS)
+    tokens = set(norm.split("_"))
+    if tokens & _SENSITIVE_KEY_EXACT_TOKENS:
+        return True
+    if "card" in tokens and ("credit" in tokens or "number" in tokens):
+        return True
+    if norm.endswith("token"):
+        return True
+    return any(sub in norm for sub in _SENSITIVE_KEY_LONG_SUBSTRINGS)
 
 
 def is_sensitive_query_param(name: str) -> bool:
     """Return True if query parameter *name* is sensitive."""
-    norm = name.strip().lower().replace("-", "_")
+    norm = _normalize_key(name)
     if not norm or norm in NON_SENSITIVE_TOKEN_KEYS or norm.endswith("_tokens"):
         return False
     if norm in SENSITIVE_QUERY_EXACT:
         return True
-    return any(sub in norm for sub in SENSITIVE_QUERY_SUBSTRINGS)
+    if is_sensitive_key(name):
+        return True
+    return any(
+        sub in norm
+        for sub in SENSITIVE_QUERY_SUBSTRINGS
+        if sub != "token"
+    )
 
 
 def is_placeholder_value(raw: str) -> bool:
@@ -384,7 +499,11 @@ def redact_url(url: str) -> str:
     netloc = parsed.netloc
     if "@" in netloc:
         userinfo, hostport = netloc.rsplit("@", 1)
-        redacted_userinfo = f"{REDACTED}:{REDACTED}" if ":" in userinfo else REDACTED
+        if ":" in userinfo:
+            user_part, _ = userinfo.split(":", 1)
+            redacted_userinfo = f":{REDACTED}" if not user_part else f"{REDACTED}:{REDACTED}"
+        else:
+            redacted_userinfo = REDACTED
         netloc = f"{redacted_userinfo}@{hostport}"
 
     query = _redact_query_pairs(parsed.query)
@@ -396,6 +515,21 @@ def redact_url(url: str) -> str:
     path = redact_inline_secrets(parsed.path)
     rebuilt = urlunsplit((parsed.scheme, netloc, path, query, fragment))
     return redact_inline_secrets(rebuilt)
+
+
+def _replace_url_userinfo_pair(match: re.Match[str]) -> str:
+    scheme_prefix = match.group(1)
+    user_part = match.group(2)
+    if not user_part:
+        return f"{scheme_prefix}:{REDACTED}@"
+    return f"{scheme_prefix}{REDACTED}:{REDACTED}@"
+
+
+def _replace_text_query_secret(match: re.Match[str]) -> str:
+    key_name = match.group(2)
+    if not is_sensitive_query_param(key_name):
+        return match.group(0)
+    return f"{match.group(1)}{key_name}{match.group(3)}{REDACTED}"
 
 
 def _replace_bearer_basic(match: re.Match[str]) -> str:
@@ -428,14 +562,14 @@ def _replace_inline_kv_secret(match: re.Match[str]) -> str:
 
 
 def redact_inline_secrets(text: str) -> str:
-    """Scrub URL userinfo, sensitive query params, tokens, keys, PEMs, and k=v secrets."""
+    """Scrub URL/DB userinfo, sensitive query params, tokens, keys, PEMs, and k=v secrets."""
     if not text:
         return text
     out = PEM_BLOCK_RE.sub(REDACTED, text)
     out = PEM_HEADER_RE.sub(REDACTED, out)
-    out = URL_USERINFO_PAIR_RE.sub(rf"\1{REDACTED}:{REDACTED}@", out)
+    out = URL_USERINFO_PAIR_RE.sub(_replace_url_userinfo_pair, out)
     out = URL_USERINFO_USER_RE.sub(rf"\1{REDACTED}@", out)
-    out = TEXT_QUERY_SECRET_RE.sub(rf"\1\2\3{REDACTED}", out)
+    out = TEXT_QUERY_SECRET_RE.sub(_replace_text_query_secret, out)
     out = BEARER_BASIC_RE.sub(_replace_bearer_basic, out)
     for pattern in INLINE_KEY_PATTERNS:
         out = pattern.sub(REDACTED, out)
@@ -467,15 +601,17 @@ def mask_inline_secrets(snippet: str) -> str:
         ),
         out,
     )
-    out = URL_USERINFO_PAIR_RE.sub(rf"\1{REDACTED}:{REDACTED}@", out)
-    out = QUERY_SECRET_SCAN_RE.sub(
-        lambda m: (
-            m.group(0)
-            if is_placeholder_value(m.group(2))
-            else f"{m.group(1)}{mask_secret_match(m.group(2))}"
-        ),
-        out,
-    )
+    out = URL_USERINFO_PAIR_RE.sub(_replace_url_userinfo_pair, out)
+
+    def _mask_query(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        val = match.group(2)
+        param_name = prefix.lstrip("?&").rstrip("=")
+        if is_placeholder_value(val) or not is_sensitive_query_param(param_name):
+            return match.group(0)
+        return f"{prefix}{mask_secret_match(val)}"
+
+    out = QUERY_SECRET_SCAN_RE.sub(_mask_query, out)
 
     def _mask_pw(match: re.Match[str]) -> str:
         key = match.group(1)
@@ -521,8 +657,18 @@ def redact_body(body: Any) -> Any:
         return tuple(redact_body(item) for item in body)
 
     if isinstance(body, (bytes, bytearray)):
-        decoded = bytes(body).decode("utf-8", errors="replace")
-        return redact_body(decoded)
+        raw = bytes(body)
+        try:
+            decoded = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return bytearray(raw) if isinstance(body, bytearray) else raw
+        redacted_text = redact_body(decoded)
+        encoded = (
+            redacted_text.encode("utf-8")
+            if isinstance(redacted_text, str)
+            else json.dumps(redacted_text, ensure_ascii=False).encode("utf-8")
+        )
+        return bytearray(encoded) if isinstance(body, bytearray) else encoded
 
     if isinstance(body, str):
         stripped = body.strip()
@@ -558,6 +704,7 @@ __all__ = [
     "AWS_KEY_RE",
     "BEARER_BASIC_RE",
     "BEARER_BASIC_SCAN_RE",
+    "DB_URI_SCHEMES",
     "GITHUB_TOKEN_RE",
     "GOOGLE_API_KEY_RE",
     "HARDCODED_PASSWORD_RE",
@@ -575,6 +722,7 @@ __all__ = [
     "REDACTED",
     "SECRET_HEADER_NAMES",
     "SENSITIVE_BODY_KEY_SUBSTRINGS",
+    "SENSITIVE_FIELD_RE",
     "SENSITIVE_HEADER_KEYWORDS",
     "SENSITIVE_QUERY_EXACT",
     "SENSITIVE_QUERY_SUBSTRINGS",
@@ -586,6 +734,7 @@ __all__ = [
     "URL_USERINFO_USER_RE",
     "is_placeholder_value",
     "is_plain_english_basic_word",
+    "is_sensitive_field",
     "is_sensitive_header_name",
     "is_sensitive_key",
     "is_sensitive_query_param",

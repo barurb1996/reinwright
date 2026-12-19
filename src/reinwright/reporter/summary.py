@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import TypeAdapter
 
+from reinwright.redaction import (
+    SENSITIVE_FIELD_RE,
+)
+from reinwright.redaction import (
+    is_sensitive_field as _is_sensitive_field,
+)
 from reinwright.redaction import (
     is_sensitive_key as _is_sensitive_key,
 )
@@ -50,10 +55,7 @@ from reinwright.types import (
 )
 
 _EVIDENCE_LIST_ADAPTER: TypeAdapter[list[TestEvidence]] = TypeAdapter(list[TestEvidence])
-_SENSITIVE_STEP_RE = re.compile(
-    r"(password|passwd|secret|token|api[_-]?key|credit|card|cvv|ssn)",
-    re.IGNORECASE,
-)
+_SENSITIVE_STEP_RE = SENSITIVE_FIELD_RE
 
 
 def _redact_nested_strings(value: Any) -> Any:
@@ -150,9 +152,25 @@ def _sanitize_mobile_a11y_reports(
         for v in rep.violations:
             red_msg = _redact_inline_secrets(v.message)
             red_sug = _redact_inline_secrets(v.suggestion)
-            if red_msg != v.message or red_sug != v.suggestion:
+            red_el_id = _redact_inline_secrets(v.element_id)
+            red_el_cls = _redact_inline_secrets(v.element_class)
+            if (
+                red_msg != v.message
+                or red_sug != v.suggestion
+                or red_el_id != v.element_id
+                or red_el_cls != v.element_class
+            ):
                 v_changed = True
-                new_viols.append(v.model_copy(update={"message": red_msg, "suggestion": red_sug}))
+                new_viols.append(
+                    v.model_copy(
+                        update={
+                            "message": red_msg,
+                            "suggestion": red_sug,
+                            "element_id": red_el_id,
+                            "element_class": red_el_cls,
+                        }
+                    )
+                )
             else:
                 new_viols.append(v)
         if red_screen != rep.screen or v_changed:
@@ -242,11 +260,13 @@ def _sanitize_auth_matrix_reports(
             new_items = []
             items_changed = False
             for item in items:
+                red_case = _redact_inline_secrets(item.case_name)
                 red_path = _redact_url(item.path)
                 red_msg = _redact_inline_secrets(item.message)
                 red_hdrs = _redact_header_map(item.redacted_request_headers)
                 if (
-                    red_path != item.path
+                    red_case != item.case_name
+                    or red_path != item.path
                     or red_msg != item.message
                     or red_hdrs != item.redacted_request_headers
                 ):
@@ -254,6 +274,7 @@ def _sanitize_auth_matrix_reports(
                     new_items.append(
                         item.model_copy(
                             update={
+                                "case_name": red_case,
                                 "path": red_path,
                                 "message": red_msg,
                                 "redacted_request_headers": red_hdrs,
@@ -287,11 +308,15 @@ def _sanitize_fuzz_reports(reports: Sequence[FuzzReport]) -> tuple[list[FuzzRepo
         f_changed = False
         for f in rep.findings:
             red_path = _redact_url(f.path)
+            red_mut = _redact_inline_secrets(f.mutation)
+            red_field_path = _redact_inline_secrets(f.field_path)
             red_msg = _redact_inline_secrets(f.message)
             red_payload = _redact_body(f.redacted_payload)
             red_excerpt = _redact_inline_secrets(f.response_excerpt)
             if (
                 red_path != f.path
+                or red_mut != f.mutation
+                or red_field_path != f.field_path
                 or red_msg != f.message
                 or red_payload != f.redacted_payload
                 or red_excerpt != f.response_excerpt
@@ -301,6 +326,8 @@ def _sanitize_fuzz_reports(reports: Sequence[FuzzReport]) -> tuple[list[FuzzRepo
                     f.model_copy(
                         update={
                             "path": red_path,
+                            "mutation": red_mut,
+                            "field_path": red_field_path,
                             "message": red_msg,
                             "redacted_payload": red_payload,
                             "response_excerpt": red_excerpt,
@@ -330,9 +357,29 @@ def _sanitize_idempotency_reports(
     for rep in reports:
         red_path = _redact_url(rep.path)
         red_msg = _redact_inline_secrets(rep.message)
-        if red_path != rep.path or red_msg != rep.message:
+        red_key = (
+            _redact_inline_secrets(rep.idempotency_key)
+            if rep.idempotency_key is not None
+            else None
+        )
+        red_uids = [_redact_inline_secrets(uid) for uid in rep.unique_ids]
+        if (
+            red_path != rep.path
+            or red_msg != rep.message
+            or red_key != rep.idempotency_key
+            or red_uids != rep.unique_ids
+        ):
             changed = True
-            out.append(rep.model_copy(update={"path": red_path, "message": red_msg}))
+            out.append(
+                rep.model_copy(
+                    update={
+                        "path": red_path,
+                        "message": red_msg,
+                        "idempotency_key": red_key,
+                        "unique_ids": red_uids,
+                    }
+                )
+            )
         else:
             out.append(rep)
     return out, changed
@@ -344,10 +391,27 @@ def _sanitize_load_results(
     out: list[LoadTestResult] = []
     changed = False
     for res in results:
+        red_name = _redact_inline_secrets(res.name)
         red_viols = [_redact_inline_secrets(v) for v in res.sla_violations]
-        if red_viols != res.sla_violations:
+        red_buckets: dict[str, int] = {}
+        for k, count in res.error_buckets.items():
+            red_k = _redact_inline_secrets(k)
+            red_buckets[red_k] = red_buckets.get(red_k, 0) + count
+        if (
+            red_name != res.name
+            or red_viols != res.sla_violations
+            or red_buckets != res.error_buckets
+        ):
             changed = True
-            out.append(res.model_copy(update={"sla_violations": red_viols}))
+            out.append(
+                res.model_copy(
+                    update={
+                        "name": red_name,
+                        "sla_violations": red_viols,
+                        "error_buckets": red_buckets,
+                    }
+                )
+            )
         else:
             out.append(res)
     return out, changed
@@ -361,6 +425,7 @@ def _sanitize_cdc_contracts(
     for contract in contracts:
         red_consumer = _redact_inline_secrets(contract.consumer)
         red_provider = _redact_inline_secrets(contract.provider)
+        red_version = _redact_inline_secrets(contract.version)
         new_interactions = []
         inter_changed = False
         for inter in contract.interactions:
@@ -400,13 +465,19 @@ def _sanitize_cdc_contracts(
                 )
             else:
                 new_interactions.append(inter)
-        if red_consumer != contract.consumer or red_provider != contract.provider or inter_changed:
+        if (
+            red_consumer != contract.consumer
+            or red_provider != contract.provider
+            or red_version != contract.version
+            or inter_changed
+        ):
             changed = True
             out.append(
                 contract.model_copy(
                     update={
                         "consumer": red_consumer,
                         "provider": red_provider,
+                        "version": red_version,
                         "interactions": new_interactions,
                     }
                 )
@@ -479,6 +550,14 @@ def _sanitize_evidence_for_disk(
                 red_fail = _redact_inline_secrets(rec.failure_text)
                 if red_fail != rec.failure_text:
                     rec_updates["failure_text"] = red_fail
+            if rec.graphql_operation:
+                red_gql = _redact_inline_secrets(rec.graphql_operation)
+                if red_gql != rec.graphql_operation:
+                    rec_updates["graphql_operation"] = red_gql
+            if rec.trace_id:
+                red_trace = _redact_inline_secrets(rec.trace_id)
+                if red_trace != rec.trace_id:
+                    rec_updates["trace_id"] = red_trace
         if rec_updates:
             net_changed = True
             new_network.append(rec.model_copy(update=rec_updates))
@@ -496,18 +575,22 @@ def _sanitize_evidence_for_disk(
         outcome_updates: dict[str, Any] = {}
 
         if mask_sensitive:
+            step_context = f"{step.outcome.target_description} {step.action.reason} {step.goal}"
+            step_is_sensitive = _is_sensitive_field(step_context)
             if (
                 step.action.text
                 and step.action.text != "[REDACTED]"
-                and _SENSITIVE_STEP_RE.search(
-                    f"{step.outcome.target_description} {step.action.reason} {step.goal}"
-                )
+                and step_is_sensitive
             ):
                 action_updates["text"] = "[REDACTED]"
             elif step.action.text:
                 red_text = _redact_inline_secrets(step.action.text)
                 if red_text != step.action.text:
                     action_updates["text"] = red_text
+            if step.action.key:
+                red_key = _redact_inline_secrets(step.action.key)
+                if red_key != step.action.key:
+                    action_updates["key"] = red_key
             if step.action.url:
                 red_act_url = _redact_url(step.action.url)
                 if red_act_url != step.action.url:
@@ -516,6 +599,20 @@ def _sanitize_evidence_for_disk(
                 red_reason = _redact_inline_secrets(step.action.reason)
                 if red_reason != step.action.reason:
                     action_updates["reason"] = red_reason
+            if step.action.file_paths:
+                red_paths = [
+                    _redact_url(fp) if "://" in fp else _redact_inline_secrets(fp)
+                    for fp in step.action.file_paths
+                ]
+                if red_paths != step.action.file_paths:
+                    action_updates["file_paths"] = red_paths
+            if step.action.dialog_prompt_text:
+                if step.action.dialog_prompt_text != "[REDACTED]" and step_is_sensitive:
+                    action_updates["dialog_prompt_text"] = "[REDACTED]"
+                else:
+                    red_prompt = _redact_inline_secrets(step.action.dialog_prompt_text)
+                    if red_prompt != step.action.dialog_prompt_text:
+                        action_updates["dialog_prompt_text"] = red_prompt
             if step.url_before:
                 red_before = _redact_url(step.url_before)
                 if red_before != step.url_before:
@@ -646,12 +743,14 @@ def _sanitize_evidence_for_disk(
             for ext in working.extractions:
                 red_url = _redact_url(ext.url)
                 red_prompt = _redact_inline_secrets(ext.prompt)
+                red_schema = _redact_inline_secrets(ext.schema_name)
                 red_raw = _redact_body(ext.raw_output)
                 red_val = _redact_body(ext.validated_output)
                 red_err = _redact_inline_secrets(ext.error) if ext.error else ext.error
                 if (
                     red_url != ext.url
                     or red_prompt != ext.prompt
+                    or red_schema != ext.schema_name
                     or red_raw != ext.raw_output
                     or red_val != ext.validated_output
                     or red_err != ext.error
@@ -662,6 +761,7 @@ def _sanitize_evidence_for_disk(
                             update={
                                 "url": red_url,
                                 "prompt": red_prompt,
+                                "schema_name": red_schema,
                                 "raw_output": red_raw,
                                 "validated_output": red_val,
                                 "error": red_err,
@@ -749,10 +849,19 @@ def _sanitize_evidence_for_disk(
             )
             if comp_diff != diff.diff_image_b64:
                 diff_updates["diff_image_b64"] = comp_diff
-        if mask_sensitive and diff.message:
-            red_msg = _redact_inline_secrets(diff.message)
-            if red_msg != diff.message:
-                diff_updates["message"] = red_msg
+        if mask_sensitive:
+            if diff.name:
+                red_name = _redact_inline_secrets(diff.name)
+                if red_name != diff.name:
+                    diff_updates["name"] = red_name
+            if diff.baseline_path:
+                red_bp = _redact_inline_secrets(diff.baseline_path)
+                if red_bp != diff.baseline_path:
+                    diff_updates["baseline_path"] = red_bp
+            if diff.message:
+                red_msg = _redact_inline_secrets(diff.message)
+                if red_msg != diff.message:
+                    diff_updates["message"] = red_msg
         if diff_updates:
             diffs_changed = True
             new_visual_diffs.append(diff.model_copy(update=diff_updates))
@@ -779,10 +888,19 @@ def _sanitize_evidence_for_disk(
                     )
                     if comp_diff != diff.diff_image_b64:
                         diff_updates["diff_image_b64"] = comp_diff
-                if mask_sensitive and diff.message:
-                    red_msg = _redact_inline_secrets(diff.message)
-                    if red_msg != diff.message:
-                        diff_updates["message"] = red_msg
+                if mask_sensitive:
+                    if diff.name:
+                        red_name = _redact_inline_secrets(diff.name)
+                        if red_name != diff.name:
+                            diff_updates["name"] = red_name
+                    if diff.baseline_path:
+                        red_bp = _redact_inline_secrets(diff.baseline_path)
+                        if red_bp != diff.baseline_path:
+                            diff_updates["baseline_path"] = red_bp
+                    if diff.message:
+                        red_msg = _redact_inline_secrets(diff.message)
+                        if red_msg != diff.message:
+                            diff_updates["message"] = red_msg
                 if diff_updates:
                     ver_diffs_changed = True
                     ver_diffs.append(diff.model_copy(update=diff_updates))
@@ -880,6 +998,23 @@ def _sanitize_evidence_for_disk(
                 changed = True
                 ev_updates["cdc_contracts"] = red_cdc
 
+        if working.network_expectations:
+            new_exps = []
+            exps_changed = False
+            for exp in working.network_expectations:
+                red_desc = _redact_inline_secrets(exp.description)
+                red_pat = _redact_url(exp.url_pattern) if "://" in exp.url_pattern else _redact_inline_secrets(exp.url_pattern)
+                if red_desc != exp.description or red_pat != exp.url_pattern:
+                    exps_changed = True
+                    new_exps.append(
+                        exp.model_copy(update={"description": red_desc, "url_pattern": red_pat})
+                    )
+                else:
+                    new_exps.append(exp)
+            if exps_changed:
+                changed = True
+                ev_updates["network_expectations"] = new_exps
+
     if mask_sensitive and working.error_message:
         red_err = _redact_inline_secrets(working.error_message)
         if red_err != working.error_message:
@@ -906,9 +1041,16 @@ def _sanitize_evidence_for_disk(
         red_excerpt = (
             _redact_inline_secrets(event.prompt_excerpt) if mask_sensitive else event.prompt_excerpt
         )
-        if red_excerpt != event.prompt_excerpt:
+        red_suggestion = (
+            _redact_inline_secrets(event.suggestion) if mask_sensitive else event.suggestion
+        )
+        if red_excerpt != event.prompt_excerpt or red_suggestion != event.suggestion:
             oracle_changed = True
-            new_oracle_violations.append(event.model_copy(update={"prompt_excerpt": red_excerpt}))
+            new_oracle_violations.append(
+                event.model_copy(
+                    update={"prompt_excerpt": red_excerpt, "suggestion": red_suggestion}
+                )
+            )
         else:
             new_oracle_violations.append(event)
     if oracle_changed:
