@@ -332,34 +332,9 @@ class TestHarnessAndEvaluatorHardening:
             client.close()
 
     def test_simulate_network_tags_records_as_negative_probes(self) -> None:
-        class _FakePage:
-            def __init__(self) -> None:
-                self.routes: list[Any] = []
+        from tests.fakes import FakeDriverWrapper
 
-            def route(self, pattern: Any, handler: Any) -> None:
-                self.routes.append((pattern, handler))
-
-            def unroute(self, pattern: Any, handler: Any = None) -> None:
-                self.routes.clear()
-
-        class _FakeDriver:
-            def __init__(self) -> None:
-                self.page = _FakePage()
-                self._on_net: Any = None
-
-            def attach_observer(self, *, on_network: Any, **kwargs: Any) -> None:
-                self._on_net = on_network
-
-            def current_url(self) -> str:
-                return "https://app.test"
-
-            def cookies(self) -> list[dict[str, Any]]:
-                return []
-
-            def local_storage(self) -> dict[str, str]:
-                return {}
-
-        driver = _FakeDriver()
+        driver = FakeDriverWrapper(url="https://app.test")
         harness = AssertionHarness(driver, test_name="chaos_probe")  # type: ignore[arg-type]
         harness.invariants(no_5xx=True, max_failed_requests=0)
 
@@ -690,27 +665,12 @@ class TestPluginXdistAndMCPHardening:
     ) -> None:
         captured_context_kwargs: dict[str, Any] = {}
 
-        class _FakePage:
-            def on(self, event: str, handler: Any) -> None:
-                return None
-
-            def remove_listener(self, event: str, handler: Any) -> None:
-                return None
-
-            def close(self) -> None:
-                return None
-
-        class _FakeContext:
-            def new_page(self) -> _FakePage:
-                return _FakePage()
-
-            def close(self) -> None:
-                return None
+        from tests.fakes import FakeContext
 
         class _FakeBrowser:
-            def new_context(self, **kwargs: Any) -> _FakeContext:
+            def new_context(self, **kwargs: Any) -> FakeContext:
                 captured_context_kwargs.update(kwargs)
-                return _FakeContext()
+                return FakeContext()
 
             def close(self) -> None:
                 return None

@@ -43,6 +43,10 @@ from reinwright.types import (
     WebSocketMessageRecord,
 )
 from tests.conftest import FakeBrowserDriver
+from tests.fakes import FakePage as _FakePlaywrightPage
+from tests.fakes import FakeRequest as _BaseFakeRequest
+from tests.fakes import FakeResponse as _BaseFakeResponse
+from tests.fakes import FakeRoute as _FakeRoute
 
 # ---------------------------------------------------------------------------
 # 1. Providers fixes (P0 #11)
@@ -569,33 +573,17 @@ class TestAgentDataOracleGuard:
 # ---------------------------------------------------------------------------
 
 
-class _FakePlaywrightPage:
-    def __init__(self) -> None:
-        self.url = "https://app.example.test/live"
-        self.listeners: dict[str, list[Callable[..., Any]]] = {}
-        self.routes: list[tuple[Any, Callable[..., Any]]] = []
-
-    def on(self, event: str, handler: Callable[..., Any]) -> None:
-        self.listeners.setdefault(event, []).append(handler)
-
-    def emit(self, event: str, payload: Any) -> None:
-        for handler in list(self.listeners.get(event, [])):
-            handler(payload)
-
-    def route(self, pattern: Any, handler: Callable[..., Any]) -> None:
-        self.routes.append((pattern, handler))
-
-
-class _FakeRequest:
+class _FakeRequest(_BaseFakeRequest):
     def __init__(self, url: str, method: str = "GET") -> None:
-        self.url = url
-        self.method = method
-        self.resource_type = "eventsource"
-        self.headers = {"accept": "text/event-stream"}
-        self.post_data = None
+        super().__init__(
+            url=url,
+            method=method,
+            resource_type="eventsource",
+            headers={"accept": "text/event-stream"},
+        )
 
 
-class _FakeResponse:
+class _FakeResponse(_BaseFakeResponse):
     def __init__(
         self,
         *,
@@ -606,26 +594,14 @@ class _FakeResponse:
         raise_on_text: Exception | None = None,
         request: Any = None,
     ) -> None:
-        self.url = url
-        self.status = status
-        self.headers = headers or {}
-        self._body_text = body_text
-        self._raise_on_text = raise_on_text
-        self.request = request if request is not None else _FakeRequest(url)
-
-    def text(self) -> str:
-        if self._raise_on_text is not None:
-            raise self._raise_on_text
-        return self._body_text
-
-
-class _FakeRoute:
-    def __init__(self, request: _FakeRequest) -> None:
-        self.request = request
-        self.fulfilled: dict[str, Any] | None = None
-
-    def fulfill(self, **kwargs: Any) -> None:
-        self.fulfilled = kwargs
+        super().__init__(
+            request=request if request is not None else _FakeRequest(url),
+            url=url,
+            status=status,
+            headers=headers if headers is not None else {},
+            body_text=body_text,
+            raise_on_text=raise_on_text,
+        )
 
 
 class TestSSEParserAndDriverCapture:

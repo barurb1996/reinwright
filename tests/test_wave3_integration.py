@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
@@ -16,53 +15,7 @@ from reinwright.harness.assertions import AssertionHarness
 from reinwright.harness.cli import main as cli_main
 from reinwright.reporter.summary import save_evidence
 from reinwright.types import TestEvidence, TestStatus, TokenUsage
-
-
-class _FakeRoute:
-    def __init__(self, url: str) -> None:
-        self.request = type("_Req", (), {"url": url, "method": "GET"})()
-        self.fulfilled: list[dict[str, Any]] = []
-        self.continued = 0
-        self.aborted = 0
-
-    def fulfill(self, **kwargs: Any) -> None:
-        self.fulfilled.append(kwargs)
-
-    def continue_(self) -> None:
-        self.continued += 1
-
-    def abort(self, *_args: Any) -> None:
-        self.aborted += 1
-
-
-class _FakePage:
-    def __init__(self) -> None:
-        self.routes: list[tuple[Any, Any]] = []
-        self.unrouted: list[tuple[Any, Any]] = []
-
-    def route(self, pattern: Any, handler: Any) -> None:
-        self.routes.append((pattern, handler))
-
-    def unroute(self, pattern: Any, handler: Any) -> None:
-        self.unrouted.append((pattern, handler))
-        self.routes = [(p, h) for p, h in self.routes if not (p == pattern and h == handler)]
-
-
-class _FakeDriver:
-    def __init__(self) -> None:
-        self.page = _FakePage()
-
-    def attach_observer(self, **_kwargs: Any) -> None:
-        pass
-
-    def current_url(self) -> str:
-        return "https://example.test/"
-
-    def cookies(self) -> list[dict[str, Any]]:
-        return []
-
-    def local_storage(self) -> dict[str, str]:
-        return {}
+from tests.fakes import FakeDriverWrapper, FakeRoute
 
 
 class _OrderWebhook(BaseModel):
@@ -130,7 +83,7 @@ def test_harness_capture_webhooks_pass_and_fail() -> None:
 
 
 def test_harness_simulate_network_context_manager() -> None:
-    driver = _FakeDriver()
+    driver = FakeDriverWrapper(url="https://example.test/")
     harness = AssertionHarness(driver=driver, test_name="test_chaos_facade")
     with harness.simulate_network(
         profile="flaky_503",
@@ -140,10 +93,10 @@ def test_harness_simulate_network_context_manager() -> None:
     ) as ctrl:
         assert len(driver.page.routes) == 1
         _pat, handler = driver.page.routes[0]
-        route = _FakeRoute("https://example.test/api/orders")
+        route = FakeRoute("https://example.test/api/orders")
         handler(route)
-        assert len(route.fulfilled) == 1
-        assert route.fulfilled[0]["status"] == 503
+        assert len(route.fulfilled_calls) == 1
+        assert route.fulfilled_calls[0]["status"] == 503
         assert ctrl.failed_count == 1
 
     assert driver.page.routes == []

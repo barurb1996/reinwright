@@ -766,65 +766,41 @@ class TestMCPServerHardening:
         assert srv_optin.allow_private_network is True
 
     def test_ssrf_route_guard_attaches_to_context_route_protecting_popups(self) -> None:
-        context_routes: list[tuple[str, Any]] = []
-        page_routes: list[tuple[str, Any]] = []
+        from tests.fakes import FakeContext, FakeDriverWrapper, FakePage, FakeRoute
 
-        class _FakeContext:
-            def route(self, pattern: str, handler: Any) -> None:
-                context_routes.append((pattern, handler))
-
-        class _FakePage:
-            def __init__(self, ctx: _FakeContext) -> None:
-                self.context = ctx
-
-            def route(self, pattern: str, handler: Any) -> None:
-                page_routes.append((pattern, handler))
-
-        class _FakeDriver:
-            def __init__(self) -> None:
-                self._owned_context = _FakeContext()
-                self.page = _FakePage(self._owned_context)
-
-        class _FakeRoute:
-            def __init__(self, url: str) -> None:
-                self.request = type("_Req", (), {"url": url})()
-                self.aborted: str | None = None
-                self.continued = False
-
-            def abort(self, error_code: str = "failed") -> None:
-                self.aborted = error_code
-
-            def continue_(self) -> None:
-                self.continued = True
-
-        driver = _FakeDriver()
+        ctx = FakeContext()
+        page = FakePage(context=ctx)
+        driver = FakeDriverWrapper(page)
+        driver._owned_context = ctx  # type: ignore[attr-defined]
         blocked = _install_ssrf_route_guard(driver)
 
         # Must attach via context.route(...) and NOT page.route(...)
-        assert len(context_routes) == 1
-        assert context_routes[0][0] == "**/*"
-        assert page_routes == []
+        assert len(ctx.routes) == 1
+        assert ctx.routes[0][0] == "**/*"
+        assert page.routes == []
 
-        guard = context_routes[0][1]
+        guard = ctx.routes[0][1]
         # Popup navigation to RFC 1918 IP is blocked by context-level guard
-        r_priv = _FakeRoute("http://192.168.1.10/secret")
+        r_priv = FakeRoute("http://192.168.1.10/secret")
         guard(r_priv)
-        assert r_priv.aborted == "blockedbyclient"
+        assert r_priv.aborted is True
+        assert r_priv.abort_reason == "blockedbyclient"
         assert not r_priv.continued
         assert len(blocked) == 1
 
         # With allow_private_network=True, private subrequest is permitted while metadata is still blocked
-        context_routes.clear()
+        ctx.routes.clear()
         _install_ssrf_route_guard(driver, allow_private_network=True)
-        optin_guard = context_routes[0][1]
-        r_priv2 = _FakeRoute("http://192.168.1.10/secret")
+        optin_guard = ctx.routes[0][1]
+        r_priv2 = FakeRoute("http://192.168.1.10/secret")
         optin_guard(r_priv2)
         assert r_priv2.continued is True
-        assert r_priv2.aborted is None
+        assert r_priv2.aborted is False
 
-        r_meta = _FakeRoute("http://169.254.169.254/latest/meta-data/")
+        r_meta = FakeRoute("http://169.254.169.254/latest/meta-data/")
         optin_guard(r_meta)
-        assert r_meta.aborted == "blockedbyclient"
+        assert r_meta.aborted is True
+        assert r_meta.abort_reason == "blockedbyclient"
 
     def test_content_length_hard_limit_10mib_rejects_oversized_frames(self) -> None:
         assert MAX_CONTENT_LENGTH_BYTES == 10 * 1024 * 1024

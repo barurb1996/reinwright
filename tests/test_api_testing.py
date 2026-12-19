@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import ast
 import base64
 import json
-from pathlib import Path
 
 import httpx
 import pytest
@@ -43,28 +41,6 @@ def test_public_exports_and_protocols() -> None:
     transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"ok": True}))
     with ReinwrightAPIClient(base_url="https://api.example.com", transport=transport) as client:
         assert isinstance(client, APIClientProtocol)
-
-
-def test_zero_trust_and_acyclicity_in_api_package() -> None:
-    for forbidden in ("assert_that", "verify", "ai_assert"):
-        assert not hasattr(AIAPIExplorer, forbidden)
-
-    api_dir = Path(__file__).resolve().parents[1] / "src" / "reinwright" / "api"
-    forbidden_roots = {"core", "contracts", "perf", "audits", "reporter", "harness"}
-    for py_file in api_dir.glob("*.py"):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    parts = alias.name.split(".")
-                    if parts[0] == "reinwright" and len(parts) > 1:
-                        assert parts[1] not in forbidden_roots, (
-                            f"{py_file.name} imports {alias.name}"
-                        )
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                parts = node.module.split(".")
-                if parts[0] == "reinwright" and len(parts) > 1:
-                    assert parts[1] not in forbidden_roots, f"{py_file.name} imports {node.module}"
 
 
 def test_auth_helpers_and_secret_header_redaction() -> None:

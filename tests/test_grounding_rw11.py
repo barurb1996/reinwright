@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import io
-from typing import Any
 
 import pytest
 from PIL import Image
@@ -203,25 +202,20 @@ class TestOffscreenPromptFormatting:
             assert "IMMEDIATELY scroll down" in system_prompt
 
     def test_extract_page_snapshot_reads_offscreen_summary(self) -> None:
-        class _FakePage:
-            url = "https://shop.example.com"
+        from tests.fakes import FakePage
 
-            def title(self) -> str:
-                return "Shop"
-
-            def evaluate(self, _js: str, _arg: Any) -> dict[str, Any]:
-                return {
-                    "viewportWidth": 1280,
-                    "viewportHeight": 720,
-                    "textExcerpt": "Shop catalog",
-                    "elements": [],
-                    "offscreenSummary": [
-                        'OFF-SCREEN BELOW VIEWPORT: <button> [CTA] "Put in basket" (in: "Widget - $12.00")'
-                    ],
-                }
+        page = FakePage(
+            url="https://shop.example.com",
+            title="Shop",
+            body_text="Shop catalog",
+            elements=[],
+            offscreen_summary=[
+                'OFF-SCREEN BELOW VIEWPORT: <button> [CTA] "Put in basket" (in: "Widget - $12.00")'
+            ],
+        )
 
         snap = extract_page_snapshot(
-            _FakePage(),
+            page,
             include_screenshot=False,
             pierce_iframes=False,
         )

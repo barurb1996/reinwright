@@ -6,7 +6,6 @@ import http.server
 import json
 import re
 import threading
-from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -17,112 +16,16 @@ from reinwright.core.chaos import (
     NetworkChaosController,
     simulate_network,
 )
-
-
-@dataclass
-class FakeRequest:
-    url: str
-    method: str = "GET"
-
-
-@dataclass
-class FakeRoute:
-    request: FakeRequest
-    aborted: bool = False
-    abort_reason: str | None = None
-    continued: bool = False
-    fulfilled: dict[str, Any] | None = None
-
-    def abort(self, error_code: str = "failed") -> None:
-        self.aborted = True
-        self.abort_reason = error_code
-
-    def continue_(self) -> None:
-        self.continued = True
-
-    def fulfill(
-        self,
-        *,
-        status: int = 200,
-        content_type: str | None = None,
-        body: str | bytes = "",
-    ) -> None:
-        self.fulfilled = {
-            "status": status,
-            "content_type": content_type,
-            "body": body,
-        }
-
-
-class ZeroArgAbortRoute(FakeRoute):
-    """Route mock whose `abort()` accepts no arguments."""
-
-    def abort(self) -> None:  # type: ignore[override]
-        self.aborted = True
-        self.abort_reason = None
-
-
-class FakeCDPSession:
-    def __init__(self) -> None:
-        self.commands: list[tuple[str, dict[str, Any]]] = []
-        self.detached: bool = False
-
-    def send(self, method: str, params: dict[str, Any] | None = None) -> None:
-        self.commands.append((method, dict(params or {})))
-
-    def detach(self) -> None:
-        self.detached = True
-
-
-class FakeContext:
-    def __init__(self, cdp_session: FakeCDPSession | None = None, *, fail_cdp: bool = False) -> None:
-        self._cdp_session = cdp_session
-        self._fail_cdp = fail_cdp
-        self.cdp_requests: list[Any] = []
-
-    def new_cdp_session(self, page: Any) -> FakeCDPSession:
-        self.cdp_requests.append(page)
-        if self._fail_cdp or self._cdp_session is None:
-            raise RuntimeError("CDP unavailable")
-        return self._cdp_session
-
-
-@dataclass
-class FakePage:
-    context: Any = None
-    routes: list[tuple[Any, Any]] = field(default_factory=list)
-    unrouted: list[tuple[Any, Any]] = field(default_factory=list)
-
-    def route(self, pattern: Any, handler: Any) -> None:
-        self.routes.append((pattern, handler))
-
-    def unroute(self, pattern: Any, handler: Any = None) -> None:
-        self.unrouted.append((pattern, handler))
-        self.routes = [
-            (p, h) for (p, h) in self.routes if not (p == pattern and (handler is None or h is handler))
-        ]
-
-    def dispatch(self, route: FakeRoute) -> None:
-        """Invoke the most recently registered route handler (LIFO like Playwright)."""
-        if not self.routes:
-            return
-        _pattern, handler = self.routes[-1]
-        handler(route)
-
-
-class FakeDriver:
-    """Minimal BrowserDriver-like wrapper exposing `.page`."""
-
-    def __init__(self, page: FakePage) -> None:
-        self.page = page
-
-
-class PrivatePageDriver:
-    """Minimal driver wrapper exposing only `._page`."""
-
-    def __init__(self, page: FakePage) -> None:
-        self._page = page
-
+from tests.fakes import (
+    FakeCDPSession,
+    FakeContext,
+    FakePage,
+    FakeRequest,
+    FakeRoute,
+    ZeroArgAbortRoute,
+)
+from tests.fakes import FakeDriverWrapper as FakeDriver
+from tests.fakes import PrivatePageDriverWrapper as PrivatePageDriver
 
 # ---------------------------------------------------------------------------
 # Offline profile & lifecycle tests

@@ -311,46 +311,9 @@ def test_ollama_provider_normalizes_schemeless_host(monkeypatch: pytest.MonkeyPa
 
 
 def test_playwright_driver_redacts_headers_and_deduplicates_mock_route() -> None:
-    class _FakeReq:
-        url = "https://app.example.test/api/me"
-        method = "GET"
-        resource_type = "fetch"
-        headers = {
-            "Authorization": "Bearer topsecret",
-            "Cookie": "sid=abc",
-            "Accept": "application/json",
-        }
-        post_data = None
+    from tests.fakes import FakePage, FakeRequest, FakeResponse, FakeRoute
 
-    class _FakeRoute:
-        def __init__(self, req: Any) -> None:
-            self.request = req
-
-        def fulfill(self, **kwargs: Any) -> None:
-            return None
-
-    class _FakeResp:
-        def __init__(self, req: Any) -> None:
-            self.request = req
-            self.url = req.url
-            self.status = 200
-            self.headers = {"set-cookie": "sid=xyz", "content-type": "application/json"}
-
-        def text(self) -> str:
-            return '{"ok":true}'
-
-    class _FakePage:
-        def __init__(self) -> None:
-            self.routes: list[tuple[Any, Any]] = []
-            self.listeners: dict[str, list[Any]] = {}
-
-        def on(self, event: str, handler: Any) -> None:
-            self.listeners.setdefault(event, []).append(handler)
-
-        def route(self, pattern: Any, handler: Any) -> None:
-            self.routes.append((pattern, handler))
-
-    page = _FakePage()
+    page = FakePage()
     driver = PlaywrightDriver(page, include_screenshots=False)
     records: list[NetworkRecord] = []
     driver.attach_observer(on_network=records.append)
@@ -363,12 +326,29 @@ def test_playwright_driver_redacts_headers_and_deduplicates_mock_route() -> None
             json_body={"user": "alice"},
         )
     )
-    req = _FakeReq()
+    req = FakeRequest(
+        url="https://app.example.test/api/me",
+        method="GET",
+        resource_type="fetch",
+        headers={
+            "Authorization": "Bearer topsecret",
+            "Cookie": "sid=abc",
+            "Accept": "application/json",
+        },
+        post_data=None,
+    )
     _, handler = page.routes[0]
-    handler(_FakeRoute(req))
+    handler(FakeRoute(req))
     # Simulate Playwright also firing page.on("response") for the mocked request.
     for cb in page.listeners["response"]:
-        cb(_FakeResp(req))
+        cb(
+            FakeResponse(
+                req,
+                status=200,
+                headers={"set-cookie": "sid=xyz", "content-type": "application/json"},
+                body='{"ok":true}',
+            )
+        )
 
     assert len(records) == 1
     assert records[0].source == "mock"

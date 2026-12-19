@@ -1,25 +1,30 @@
-"""AST Architecture Guard & Zero-Bloat / Zero-Trust Verification for Reinwright v1.8.0.
+"""AST Architecture Guard & Zero-Bloat / Zero-Trust Verification for Reinwright.
 
 Enforces:
 1. Foundation isolation (`__init__.py` top-level, `types.py`, `protocols.py`, `exceptions.py`,
    `oracle_guard.py`, `redaction.py`, `xml_safe.py`).
 2. Strict acyclicity across the 6 independent pillars (`core`, `api`, `contracts`, `perf`,
    `audits`, `reporter`) — none may import each other or `harness` anywhere in the AST,
-   including nested subpackages (e.g. `core/mobile/`, `reporter/sections/`).
+   including nested subpackages (e.g. `core/mobile/`, `reporter/sections/`) and dynamic
+   `importlib.import_module(...)` / `__import__(...)` calls.
 3. Zero-Trust separation of powers — `core/` and `api/` (including `AIDriver` and
    `AIAPIExplorer`) MUST NOT define `assert_that`, `verify`, `ai_assert`, `judge`,
-   `check_that`, `assert_page`, or `llm_judge`.
-4. Zero-Bloat packaging — `pyproject.toml` pins `version = "1.8.0"`, core dependencies
-   contain ONLY `playwright`, `pydantic`, `httpx`, `pillow`, and `pyyaml` lives strictly
+   `check_that`, `assert_page`, or `llm_judge`; `contracts/` MUST remain zero-LLM
+   and never reference `assert_that`.
+4. Zero-Bloat packaging — `reinwright.__version__` matches `pyproject.toml`'s
+   `[project].version` (a valid semver string), core dependencies contain ONLY
+   `playwright`, `pydantic`, `httpx`, `pillow`, and `pyyaml` lives strictly
    in `[project.optional-dependencies]`.
 """
 
 from __future__ import annotations
 
 import ast
+import importlib.util
 import re
 import sys
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 
 import reinwright
@@ -46,6 +51,7 @@ FORBIDDEN_ZERO_TRUST_NAMES = frozenset(
     }
 )
 EXPECTED_CORE_DEPS = frozenset({"playwright", "pydantic", "httpx", "pillow"})
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
 
 def _module_parts_for_file(py_file: Path) -> list[str]:
@@ -59,16 +65,21 @@ def _module_parts_for_file(py_file: Path) -> list[str]:
     return ["reinwright", *parts]
 
 
+def _package_parts_for_file(py_file: Path) -> list[str]:
+    """Return dotted package path segments for *py_file* (empty if outside ``SRC_ROOT``)."""
+    try:
+        file_parts = _module_parts_for_file(py_file)
+    except ValueError:
+        return []
+    return file_parts if py_file.name == "__init__.py" else file_parts[:-1]
+
+
 def _resolve_import_from(py_file: Path, node: ast.ImportFrom) -> list[str]:
     """Resolve an `ast.ImportFrom` node into fully-qualified module names."""
     if node.level == 0:
         return [node.module] if node.module else []
 
-    file_parts = _module_parts_for_file(py_file)
-    # Package parts for relative resolution:
-    # For `reinwright/foo/bar.py`, package is `["reinwright", "foo"]`.
-    # For `reinwright/foo/__init__.py`, package is `["reinwright", "foo"]`.
-    pkg_parts = file_parts if py_file.name == "__init__.py" else file_parts[:-1]
+    pkg_parts = _package_parts_for_file(py_file)
     up = node.level - 1
     if up > len(pkg_parts):
         base_parts: list[str] = []
@@ -80,9 +91,136 @@ def _resolve_import_from(py_file: Path, node: ast.ImportFrom) -> list[str]:
     return [".".join([*base_parts, alias.name]) for alias in node.names]
 
 
-def _collect_all_imports(py_file: Path) -> list[tuple[int, str]]:
-    """Return `(lineno, imported_module)` pairs for every import in *py_file*."""
-    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+def _collect_dynamic_import_aliases(tree: ast.AST) -> tuple[set[str], set[str], set[str]]:
+    """Return ``(importlib_aliases, import_module_aliases, builtins_aliases)`` in *tree*."""
+    importlib_aliases: set[str] = {"importlib"}
+    import_module_aliases: set[str] = set()
+    builtins_aliases: set[str] = {"builtins"}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if alias.name == "importlib":
+                    importlib_aliases.add(bound)
+                elif alias.name == "builtins":
+                    builtins_aliases.add(bound)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        import_module_aliases.add(alias.asname or alias.name)
+            elif node.module == "builtins":
+                for alias in node.names:
+                    if alias.name == "__import__":
+                        builtins_aliases.add(alias.asname or alias.name)
+    return importlib_aliases, import_module_aliases, builtins_aliases
+
+
+def _string_literal(expr: ast.expr | None) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    return None
+
+
+def _int_literal(expr: ast.expr | None) -> int | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, int) and not isinstance(expr.value, bool):
+        return expr.value
+    return None
+
+
+def _keyword_arg(call: ast.Call, name: str) -> ast.expr | None:
+    for kw in call.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
+
+
+def _resolve_relative_module_name(py_file: Path, name: str, package_expr: ast.expr | None) -> list[str]:
+    """Resolve a relative module name like ``'.sub'`` given *package_expr* or *py_file*."""
+    pkg: str | None = _string_literal(package_expr)
+    if pkg is None and isinstance(package_expr, ast.Name) and package_expr.id == "__package__":
+        pkg_parts = _package_parts_for_file(py_file)
+        pkg = ".".join(pkg_parts) if pkg_parts else None
+    if not pkg:
+        return []
+    try:
+        return [importlib.util.resolve_name(name, pkg)]
+    except ValueError:
+        return []
+
+
+def _resolve_dynamic_import_call(
+    py_file: Path,
+    call: ast.Call,
+    importlib_aliases: set[str],
+    import_module_aliases: set[str],
+    builtins_aliases: set[str],
+) -> list[str]:
+    """Resolve ``importlib.import_module(...)`` and ``__import__(...)`` calls with literal names."""
+    func = call.func
+    is_import_module = (
+        isinstance(func, ast.Attribute)
+        and func.attr == "import_module"
+        and isinstance(func.value, ast.Name)
+        and func.value.id in importlib_aliases
+    ) or (isinstance(func, ast.Name) and func.id in import_module_aliases)
+
+    if is_import_module:
+        name_expr = call.args[0] if call.args else _keyword_arg(call, "name")
+        name = _string_literal(name_expr)
+        if not name:
+            return []
+        if not name.startswith("."):
+            return [name]
+        pkg_expr = call.args[1] if len(call.args) > 1 else _keyword_arg(call, "package")
+        return _resolve_relative_module_name(py_file, name, pkg_expr)
+
+    is_dunder_import = (isinstance(func, ast.Name) and func.id == "__import__") or (
+        isinstance(func, ast.Attribute)
+        and func.attr == "__import__"
+        and isinstance(func.value, ast.Name)
+        and func.value.id in builtins_aliases
+    )
+    if is_dunder_import:
+        name_expr = call.args[0] if call.args else _keyword_arg(call, "name")
+        name = _string_literal(name_expr)
+        if name is None:
+            return []
+        fromlist_expr = call.args[3] if len(call.args) > 3 else _keyword_arg(call, "fromlist")
+        level_expr = call.args[4] if len(call.args) > 4 else _keyword_arg(call, "level")
+        level = _int_literal(level_expr) or 0
+
+        from_names: list[str] = []
+        if isinstance(fromlist_expr, (ast.Tuple, ast.List)):
+            for elt in fromlist_expr.elts:
+                lit = _string_literal(elt)
+                if lit:
+                    from_names.append(lit)
+
+        if level > 0:
+            synthetic = ast.ImportFrom(
+                module=name or None,
+                names=[ast.alias(name=item) for item in (from_names or [""])],
+                level=level,
+            )
+            resolved = [m.rstrip(".") for m in _resolve_import_from(py_file, synthetic) if m.rstrip(".")]
+            return resolved
+
+        if not name:
+            return []
+        results = [name]
+        for item in from_names:
+            results.append(f"{name}.{item}")
+        return results
+
+    return []
+
+
+def _collect_all_imports_from_source(source: str, py_file: Path) -> list[tuple[int, str]]:
+    """Return ``(lineno, imported_module)`` pairs for all static and dynamic imports in *source*."""
+    tree = ast.parse(source, filename=str(py_file))
+    importlib_aliases, import_module_aliases, builtins_aliases = _collect_dynamic_import_aliases(tree)
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -91,7 +229,17 @@ def _collect_all_imports(py_file: Path) -> list[tuple[int, str]]:
         elif isinstance(node, ast.ImportFrom):
             for mod in _resolve_import_from(py_file, node):
                 found.append((node.lineno, mod))
+        elif isinstance(node, ast.Call):
+            for mod in _resolve_dynamic_import_call(
+                py_file, node, importlib_aliases, import_module_aliases, builtins_aliases
+            ):
+                found.append((node.lineno, mod))
     return found
+
+
+def _collect_all_imports(py_file: Path) -> list[tuple[int, str]]:
+    """Return `(lineno, imported_module)` pairs for every import in *py_file*."""
+    return _collect_all_imports_from_source(py_file.read_text(encoding="utf-8"), py_file)
 
 
 def _is_type_checking_guard(test: ast.expr) -> bool:
@@ -102,10 +250,30 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
     return False
 
 
-def _collect_top_level_runtime_imports(py_file: Path) -> list[tuple[int, str]]:
-    """Collect module-level imports excluding `if TYPE_CHECKING:` blocks."""
-    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+def _iter_immediate_calls(node: ast.AST) -> Iterator[ast.Call]:
+    """Yield ``ast.Call`` nodes evaluated immediately inside *node* (skipping defs/classes/lambdas)."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(child, ast.Call):
+            yield child
+        yield from _iter_immediate_calls(child)
+
+
+def _collect_top_level_runtime_imports_from_source(
+    source: str, py_file: Path
+) -> list[tuple[int, str]]:
+    """Collect module-level runtime imports (static & dynamic) excluding ``if TYPE_CHECKING:``."""
+    tree = ast.parse(source, filename=str(py_file))
+    importlib_aliases, import_module_aliases, builtins_aliases = _collect_dynamic_import_aliases(tree)
     found: list[tuple[int, str]] = []
+
+    def _scan_stmt_calls(stmt: ast.stmt) -> None:
+        for call in _iter_immediate_calls(stmt):
+            for mod in _resolve_dynamic_import_call(
+                py_file, call, importlib_aliases, import_module_aliases, builtins_aliases
+            ):
+                found.append((call.lineno, mod))
 
     def _visit(stmts: list[ast.stmt]) -> None:
         for stmt in stmts:
@@ -113,6 +281,15 @@ def _collect_top_level_runtime_imports(py_file: Path) -> list[tuple[int, str]]:
                 if _is_type_checking_guard(stmt.test):
                     _visit(stmt.orelse)
                 else:
+                    for call in _iter_immediate_calls(stmt.test):
+                        for mod in _resolve_dynamic_import_call(
+                            py_file,
+                            call,
+                            importlib_aliases,
+                            import_module_aliases,
+                            builtins_aliases,
+                        ):
+                            found.append((call.lineno, mod))
                     _visit(stmt.body)
                     _visit(stmt.orelse)
             elif isinstance(stmt, ast.Import):
@@ -127,9 +304,20 @@ def _collect_top_level_runtime_imports(py_file: Path) -> list[tuple[int, str]]:
                 _visit(getattr(stmt, "finalbody", []))
                 for handler in getattr(stmt, "handlers", []):
                     _visit(handler.body)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            else:
+                _scan_stmt_calls(stmt)
 
     _visit(tree.body)
     return found
+
+
+def _collect_top_level_runtime_imports(py_file: Path) -> list[tuple[int, str]]:
+    """Collect module-level imports excluding `if TYPE_CHECKING:` blocks."""
+    return _collect_top_level_runtime_imports_from_source(
+        py_file.read_text(encoding="utf-8"), py_file
+    )
 
 
 def _normalize_pkg_name(requirement: str) -> str:
@@ -214,13 +402,29 @@ def test_zero_trust_no_oracle_methods_in_core_or_api() -> None:
             )
 
 
+def test_contracts_package_remains_zero_llm_without_assert_that() -> None:
+    """`contracts/` must stay 100% deterministic and never reference `assert_that`."""
+    contracts_dir = SRC_ROOT / "contracts"
+    py_files = sorted(contracts_dir.rglob("*.py"))
+    assert py_files, "Expected Python files under src/reinwright/contracts"
+    for py_file in py_files:
+        source = py_file.read_text(encoding="utf-8")
+        assert "assert_that" not in source, (
+            f"{py_file.relative_to(REPO_ROOT)} references forbidden 'assert_that'"
+        )
+
+
 def test_zero_bloat_pyproject_dependencies_and_version() -> None:
     """`pyproject.toml` and `reinwright.__version__` must stay in sync with strictly 4 core dependencies."""
     data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
     project = data["project"]
 
-    assert project["version"] == "1.8.1"
-    assert reinwright.__version__ == project["version"]
+    version = project["version"]
+    assert isinstance(version, str) and version.strip() != ""
+    assert SEMVER_RE.fullmatch(version) is not None, (
+        f"Expected valid semver-like version string in pyproject.toml, got {version!r}"
+    )
+    assert reinwright.__version__ == version
 
     raw_deps: list[str] = project["dependencies"]
     normalized_deps = {_normalize_pkg_name(dep) for dep in raw_deps}
@@ -268,3 +472,85 @@ def test_recursive_subpackage_relative_import_resolution() -> None:
     assert _resolve_import_from(nested_init, node_init_local) == [
         "reinwright.core.mobile.appium_driver"
     ]
+
+
+def test_dynamic_importlib_import_module_detection() -> None:
+    """`importlib.import_module(...)` and aliased `import_module(...)` calls are detected."""
+    fake_file = SRC_ROOT / "core" / "agent.py"
+    source = """
+import importlib
+import importlib as il
+from importlib import import_module
+from importlib import import_module as load_mod
+
+m1 = importlib.import_module("reinwright.harness.assertions")
+m2 = il.import_module(name="reinwright.perf.load_runner")
+
+def _lazy():
+    m3 = import_module("reinwright.core.driver")
+    m4 = load_mod("reinwright.audits.security")
+    return m3, m4
+"""
+    all_mods = {mod for _ln, mod in _collect_all_imports_from_source(source, fake_file)}
+    assert "reinwright.harness.assertions" in all_mods
+    assert "reinwright.perf.load_runner" in all_mods
+    assert "reinwright.core.driver" in all_mods
+    assert "reinwright.audits.security" in all_mods
+
+    top_level_mods = {
+        mod for _ln, mod in _collect_top_level_runtime_imports_from_source(source, fake_file)
+    }
+    assert "reinwright.harness.assertions" in top_level_mods
+    assert "reinwright.perf.load_runner" in top_level_mods
+    # Function-scoped dynamic imports are NOT eagerly executed at module import time
+    assert "reinwright.core.driver" not in top_level_mods
+    assert "reinwright.audits.security" not in top_level_mods
+
+
+def test_dynamic_relative_import_module_resolution() -> None:
+    """Relative `importlib.import_module('.sub', package=...)` resolves to fully-qualified paths."""
+    fake_file = SRC_ROOT / "core" / "mobile" / "appium_driver.py"
+    source = """
+import importlib
+from importlib import import_module
+
+a = importlib.import_module(".sub", package="reinwright.core")
+b = importlib.import_module(".gestures", __package__)
+c = import_module("..harness.assertions", "reinwright.core")
+"""
+    mods = [mod for _ln, mod in _collect_all_imports_from_source(source, fake_file)]
+    assert "reinwright.core.sub" in mods
+    assert "reinwright.core.mobile.gestures" in mods
+    assert "reinwright.harness.assertions" in mods
+
+
+def test_dynamic_dunder_import_detection() -> None:
+    """`__import__(...)` and `builtins.__import__(...)` calls are detected accurately."""
+    fake_file = SRC_ROOT / "api" / "client.py"
+    source = """
+import builtins
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    _ignored = __import__("reinwright.harness.assertions")
+
+a = __import__("reinwright.contracts.openapi")
+b = builtins.__import__("reinwright", fromlist=("reporter",))
+
+def _helper():
+    return __import__("perf.sla", globals(), locals(), (), 2)
+"""
+    all_mods = {mod for _ln, mod in _collect_all_imports_from_source(source, fake_file)}
+    assert "reinwright.harness.assertions" in all_mods
+    assert "reinwright.contracts.openapi" in all_mods
+    assert "reinwright.reporter" in all_mods
+    assert "reinwright.perf.sla" in all_mods
+
+    top_level_mods = {
+        mod for _ln, mod in _collect_top_level_runtime_imports_from_source(source, fake_file)
+    }
+    assert "reinwright.contracts.openapi" in top_level_mods
+    assert "reinwright.reporter" in top_level_mods
+    # Inside `if TYPE_CHECKING:` or `def _helper():` must be excluded from top-level runtime imports
+    assert "reinwright.harness.assertions" not in top_level_mods
+    assert "reinwright.perf.sla" not in top_level_mods

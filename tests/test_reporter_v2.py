@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -535,31 +534,3 @@ class TestXdistMergeAndSummary:
         assert reinwright.JUnitXMLSink is JUnitXMLSink
         assert reinwright.SARIFSink is SARIFSink
         assert reinwright.merge_evidences is merge_evidences
-
-
-class TestReporterAcyclicity:
-    def test_reporter_has_no_forbidden_pillar_or_harness_imports(self) -> None:
-        reporter_dir = Path(__file__).resolve().parent.parent / "src" / "reinwright" / "reporter"
-        forbidden_prefixes = (
-            "reinwright.core",
-            "reinwright.api",
-            "reinwright.contracts",
-            "reinwright.perf",
-            "reinwright.audits",
-            "reinwright.harness",
-        )
-        py_files = sorted(reporter_dir.rglob("*.py"))
-        assert len(py_files) >= 9
-
-        for py_file in py_files:
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        assert not alias.name.startswith(forbidden_prefixes), (
-                            f"{py_file.name} imports forbidden module {alias.name}"
-                        )
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    assert not node.module.startswith(forbidden_prefixes), (
-                        f"{py_file.name} imports forbidden module {node.module}"
-                    )

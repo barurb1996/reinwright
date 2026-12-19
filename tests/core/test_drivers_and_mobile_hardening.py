@@ -34,95 +34,22 @@ from tests.conftest import make_png_bytes
 # ---------------------------------------------------------------------------
 # Minimal offline Playwright fakes
 # ---------------------------------------------------------------------------
+from tests.fakes import (
+    FakeContext,
+    FakeRoute,
+)
+from tests.fakes import FakeFrame as _FakeFrame
+from tests.fakes import FakePage as _BaseFakePage
+from tests.fakes import FakeRequest as _FakeRequest
+from tests.fakes import FakeResponse as _FakeResponse
 
 
-class _FakeLocator:
-    def __init__(self, selector: str, owner: _FakePage) -> None:
-        self.selector = selector
-        self.owner = owner
-
-    @property
-    def first(self) -> _FakeLocator:
-        return self
-
-    def set_input_files(self, files: list[str]) -> None:
-        self.owner.uploaded_files.append((self.selector, list(files)))
-
-
-class _FakeRouteObj:
+class _FakeRouteObj(FakeRoute):
     def __init__(self, method: str, url: str) -> None:
-        self.request = _FakeRequest(method=method, url=url)
-        self.fulfilled: dict[str, Any] | None = None
-        self.aborted = False
-        self.abort_reason: str | None = None
-        self.continued = False
-        self.fell_back = False
-
-    def fulfill(
-        self,
-        *,
-        status: int = 200,
-        headers: dict[str, str] | None = None,
-        content_type: str | None = None,
-        body: str | bytes = "",
-    ) -> None:
-        self.fulfilled = {
-            "status": status,
-            "headers": headers or {},
-            "content_type": content_type,
-            "body": body,
-        }
-
-    def abort(self, reason: str = "failed") -> None:
-        self.aborted = True
-        self.abort_reason = reason
-
-    def continue_(self) -> None:
-        self.continued = True
-
-    def fallback(self) -> None:
-        self.fell_back = True
+        super().__init__(url, method=method)
 
 
-class _FakeRequest:
-    def __init__(
-        self,
-        *,
-        method: str = "GET",
-        url: str = "https://app.example.test/api/items",
-        resource_type: str = "fetch",
-        headers: dict[str, str] | None = None,
-        post_data: str | None = None,
-        failure: str | None = None,
-    ) -> None:
-        self.method = method
-        self.url = url
-        self.resource_type = resource_type
-        self.headers = headers or {}
-        self.post_data = post_data
-        self.failure = failure
-
-
-class _FakeResponse:
-    def __init__(
-        self,
-        request: Any,
-        *,
-        status: int = 200,
-        headers: dict[str, str] | None = None,
-        body: str = '{"ok": true}',
-    ) -> None:
-        self.request = request
-        self.url = getattr(request, "url", "https://app.example.test/api/items")
-        self.status = status
-        self.headers = headers or {"content-type": "application/json"}
-        self._body = body
-
-    def text(self) -> str:
-        return self._body
-
-
-class _FakePage:
+class _FakePage(_BaseFakePage):
     def __init__(
         self,
         *,
@@ -132,118 +59,13 @@ class _FakePage:
         text_excerpt: str = "Main page body",
         has_unroute: bool = True,
     ) -> None:
-        self.url = url
-        self._title = title
-        self._elements = elements or []
-        self._text_excerpt = text_excerpt
-        self.main_frame = self
-        self.frames: list[Any] = [self]
-        self.viewport_size = {"width": 1280, "height": 720}
-        self.uploaded_files: list[tuple[str, list[str]]] = []
-        self.routes: list[tuple[Any, Callable[..., None]]] = []
-        self.unrouted: list[tuple[Any, Any]] = []
-        self.unroute_all_calls = 0
-        self.listeners: dict[str, list[Callable[..., None]]] = {}
-        self._default_timeout = 10_000
-        if not has_unroute:
-            # Shadow unroute lookup cleanly on instances configured without unroute
-            self._disable_unroute = True
-        else:
-            self._disable_unroute = False
-
-    def __getattribute__(self, name: str) -> Any:
-        if name == "unroute" and object.__getattribute__(self, "_disable_unroute"):
-            raise AttributeError("unroute not supported on this fake page")
-        return object.__getattribute__(self, name)
-
-    def title(self) -> str:
-        return self._title
-
-    def set_default_timeout(self, ms: int) -> None:
-        self._default_timeout = ms
-
-    def evaluate(self, script: str, arg: Any = None) -> dict[str, Any]:
-        return {
-            "viewportWidth": 1280,
-            "viewportHeight": 720,
-            "textExcerpt": self._text_excerpt,
-            "elements": list(self._elements),
-        }
-
-    def screenshot(self, *, type: str = "png") -> bytes:
-        return make_png_bytes(width=1280, height=720)
-
-    def locator(self, selector: str) -> _FakeLocator:
-        return _FakeLocator(selector, self)
-
-    def on(self, event: str, handler: Callable[..., None]) -> None:
-        self.listeners.setdefault(event, []).append(handler)
-
-    def emit(self, event: str, *args: Any) -> None:
-        for handler in list(self.listeners.get(event, [])):
-            handler(*args)
-
-    def route(self, pattern: Any, handler: Callable[..., None]) -> None:
-        self.routes.append((pattern, handler))
-
-    def unroute(self, pattern: Any, handler: Any = None) -> None:
-        self.unrouted.append((pattern, handler))
-        self.routes = [
-            (p, h)
-            for (p, h) in self.routes
-            if not (p == pattern and (handler is None or h is handler))
-        ]
-
-    def unroute_all(self, *, behavior: str = "ignoreErrors") -> None:
-        self.unroute_all_calls += 1
-        self.routes.clear()
-
-    def close(self) -> None:
-        return None
-
-
-class _FakeFrameElement:
-    def __init__(self, x: float, y: float) -> None:
-        self._box = {"x": x, "y": y, "width": 400.0, "height": 300.0}
-
-    def bounding_box(self) -> dict[str, float]:
-        return dict(self._box)
-
-
-class _FakeFrame:
-    def __init__(
-        self,
-        *,
-        name: str,
-        url: str,
-        text_excerpt: str = "",
-        elements: list[dict[str, Any]] | None = None,
-        offset: tuple[float, float] = (0.0, 0.0),
-        parent_frame: Any = None,
-        fail_evaluate: bool = False,
-    ) -> None:
-        self.name = name
-        self.url = url
-        self._text_excerpt = text_excerpt
-        self._elements = elements or []
-        self._offset = offset
-        self.parent_frame = parent_frame
-        self._fail_evaluate = fail_evaluate
-        self.evaluate_calls: list[Any] = []
-
-    def frame_element(self) -> _FakeFrameElement:
-        return _FakeFrameElement(self._offset[0], self._offset[1])
-
-    def evaluate(self, script: str, arg: Any = None) -> dict[str, Any]:
-        self.evaluate_calls.append(arg)
-        if self._fail_evaluate:
-            raise RuntimeError("Cross-origin frame evaluation failed")
-        return {
-            "viewportWidth": 400,
-            "viewportHeight": 300,
-            "textExcerpt": self._text_excerpt,
-            "elements": list(self._elements),
-        }
+        super().__init__(
+            url=url,
+            title=title,
+            elements=elements,
+            body_text=text_excerpt,
+            has_unroute=has_unroute,
+        )
 
 
 def _file_input_mark() -> list[ElementMark]:
@@ -273,16 +95,17 @@ class TestPlaywrightDriverUploadHardening:
         fake_page = _FakePage()
         closed_resources: list[str] = []
 
-        class _FakeContext:
+        class _TrackingContext(FakeContext):
             def new_page(self) -> _FakePage:
                 return fake_page
 
             def close(self) -> None:
+                super().close()
                 closed_resources.append("context")
 
         class _FakeBrowser:
-            def new_context(self, **kwargs: Any) -> _FakeContext:
-                return _FakeContext()
+            def new_context(self, **kwargs: Any) -> _TrackingContext:
+                return _TrackingContext()
 
             def close(self) -> None:
                 closed_resources.append("browser")

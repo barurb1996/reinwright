@@ -48,6 +48,9 @@ from reinwright.types import (
     WebSocketMessageRecord,
 )
 from tests.conftest import make_png_bytes
+from tests.fakes import FakeDialog as _FakeDialog
+from tests.fakes import FakePage as _FakePage
+from tests.fakes import FakeRoute as _FakeRouteObj
 
 # ---------------------------------------------------------------------------
 # 1. Mobile Grounding (`reinwright.core.mobile.grounding`)
@@ -379,143 +382,6 @@ class TestAppiumW3CDriverP0Hardening:
 # ---------------------------------------------------------------------------
 # 3. PlaywrightDriver & NetworkChaosController (`driver.py` & `chaos.py`)
 # ---------------------------------------------------------------------------
-
-
-class _FakeMouse:
-    def __init__(self, *, fail_click: bool = False) -> None:
-        self.fail_click = fail_click
-        self.events: list[tuple[Any, ...]] = []
-
-    def click(self, x: float, y: float, **kwargs: Any) -> None:
-        if self.fail_click:
-            raise TimeoutError("click timed out")
-        self.events.append(("click", x, y, kwargs))
-
-
-class _FakeLocator:
-    def __init__(self, selector: str, owner: _FakePage) -> None:
-        self.selector = selector
-        self.owner = owner
-
-    @property
-    def first(self) -> _FakeLocator:
-        return self
-
-    def set_input_files(self, files: list[str]) -> None:
-        self.owner.uploaded_files.append((self.selector, list(files)))
-
-    def select_option(
-        self,
-        *,
-        label: str | None = None,
-        value: str | None = None,
-        timeout: int | None = None,
-    ) -> None:
-        self.owner.select_calls.append(
-            (self.selector, {"label": label, "value": value, "timeout": timeout})
-        )
-        if label is not None and label in self.owner.fail_select_labels:
-            raise TimeoutError(f"label {label!r} not found")
-
-
-class _FakeDialog:
-    def __init__(self) -> None:
-        self.accepted = 0
-        self.dismissed = 0
-        self.prompt_text: str | None = None
-
-    def accept(self, prompt_text: str | None = None) -> None:
-        self.accepted += 1
-        self.prompt_text = prompt_text
-
-    def dismiss(self) -> None:
-        self.dismissed += 1
-
-
-class _FakePage:
-    def __init__(self, *, fail_click: bool = False) -> None:
-        self.url = "https://app.example.test/"
-        self.mouse = _FakeMouse(fail_click=fail_click)
-        self.listeners: dict[str, list[Callable[..., None]]] = {}
-        self.once_listeners: dict[str, list[Callable[..., None]]] = {}
-        self.removed_listeners: list[tuple[str, Callable[..., None]]] = []
-        self.routes: list[tuple[Any, Callable[..., None]]] = []
-        self.uploaded_files: list[tuple[str, list[str]]] = []
-        self.select_calls: list[tuple[str, dict[str, Any]]] = []
-        self.fail_select_labels: set[str] = set()
-
-    def title(self) -> str:
-        return "App"
-
-    def wait_for_load_state(self, state: str, *, timeout: int = 2000) -> None:
-        return None
-
-    def locator(self, selector: str) -> _FakeLocator:
-        return _FakeLocator(selector, self)
-
-    def on(self, event: str, handler: Callable[..., None]) -> None:
-        self.listeners.setdefault(event, []).append(handler)
-
-    def once(self, event: str, handler: Callable[..., None]) -> None:
-        self.once_listeners.setdefault(event, []).append(handler)
-
-    def remove_listener(self, event: str, handler: Callable[..., None]) -> None:
-        self.removed_listeners.append((event, handler))
-        if event in self.listeners:
-            self.listeners[event] = [h for h in self.listeners[event] if h != handler]
-        if event in self.once_listeners:
-            self.once_listeners[event] = [h for h in self.once_listeners[event] if h != handler]
-
-    def emit(self, event: str, *args: Any) -> None:
-        for handler in list(self.listeners.get(event, [])):
-            handler(*args)
-        once_list = self.once_listeners.pop(event, [])
-        for handler in once_list:
-            handler(*args)
-
-    def route(self, pattern: Any, handler: Callable[..., None]) -> None:
-        self.routes.append((pattern, handler))
-
-    def unroute(self, pattern: Any, handler: Any = None) -> None:
-        self.routes = [
-            (p, h)
-            for (p, h) in self.routes
-            if not (p == pattern and (handler is None or h is handler))
-        ]
-
-    def close(self) -> None:
-        return None
-
-
-class _FakeRouteObj:
-    def __init__(self, url: str, method: str = "GET") -> None:
-        self.request = type(
-            "FakeReq",
-            (),
-            {
-                "url": url,
-                "method": method,
-                "headers": {},
-                "post_data": None,
-                "resource_type": "fetch",
-            },
-        )()
-        self.aborted = False
-        self.continued = False
-        self.fell_back = False
-        self.fulfilled: dict[str, Any] | None = None
-
-    def abort(self, _reason: str = "failed") -> None:
-        self.aborted = True
-
-    def continue_(self) -> None:
-        self.continued = True
-
-    def fallback(self) -> None:
-        self.fell_back = True
-
-    def fulfill(self, **kwargs: Any) -> None:
-        self.fulfilled = kwargs
 
 
 class TestDriverAndChaosP0Hardening:
