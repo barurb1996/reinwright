@@ -31,10 +31,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Install package, dev, and contracts dependencies
+      - name: Install package, dev, and all optional extras
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,contracts]"
+          pip install -e ".[dev,all]"
 
       - name: Lint with Ruff
         run: ruff check src tests examples benchmarks
@@ -277,6 +277,63 @@ jobs:
           print(summary)
           PY
 
+  core-only-install:
+    name: Core-Only Install (No Optional Extras)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install core package and dev tools only (no optional extras)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Verify core imports without optional extras
+        run: |
+          python - <<'PY'
+          import importlib.util
+          import reinwright
+          from reinwright import (
+              AIOracleForbiddenError,
+              APIResponse,
+              AssertionHarness,
+              AsyncAssertionHarness,
+              AsyncReinwrightAPIClient,
+              ReinwrightAPIClient,
+              ReinwrightError,
+              ZeroTrustEvaluator,
+              ZeroTrustViolationError,
+          )
+
+          for opt in ("playwright", "PIL", "axe_playwright_python", "jsonschema", "yaml", "mcp"):
+              assert importlib.util.find_spec(opt) is None, (
+                  f"Optional extra {opt!r} should not be installed in core-only job"
+              )
+
+          harness = AssertionHarness(test_name="core_only_smoke")
+          assert harness.verify().passed is True
+          assert reinwright.__version__
+          PY
+
+      - name: Run core-only test suite
+        run: |
+          pytest \
+            tests/test_architecture_imports.py \
+            tests/harness/test_lazy_subsystems.py \
+            tests/test_oracle_guard.py \
+            tests/test_api_testing.py \
+            tests/test_zero_trust_harness.py \
+            tests/core/test_foundation_types_and_protocols.py \
+            -v
+
   browser-integration:
     name: Browser Integration (Headless Chromium)
     runs-on: ubuntu-latest
@@ -291,13 +348,13 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Install package, dev, and contracts dependencies
+      - name: Install package, dev, and all optional extras
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,contracts]"
+          pip install -e ".[dev,all]"
 
       - name: Install Playwright Chromium
         run: playwright install --with-deps chromium
 
-      - name: Run headless Chromium browser E2E suite
-        run: pytest tests/browser_e2e -m browser -v
+      - name: Run headless Chromium browser test suite
+        run: pytest -m browser -v
