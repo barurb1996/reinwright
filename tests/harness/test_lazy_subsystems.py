@@ -51,7 +51,7 @@ from reinwright.types import (
 )
 from tests.conftest import FakeBrowserDriver
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SRC_ROOT = REPO_ROOT / "src"
 
 

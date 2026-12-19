@@ -1102,3 +1102,67 @@ class TestBaseHTTPProviderThreadSafety:
         assert tot.total_tokens == total_calls * 20
         assert provider.last_token_usage is not None
         assert provider.last_token_usage.prompt_tokens == 10
+
+
+class TestProviderConfigPricingOverrides:
+    def test_provider_config_pricing_overrides_and_env_end_to_end(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        sample_snapshot: PageSnapshot,
+    ) -> None:
+        from reinwright.core.providers.base import (
+            PRICING_FILE_ENV_VAR,
+            PRICING_OVERRIDES_ENV_VAR,
+            estimate_cost_usd,
+        )
+
+        # 1. ProviderConfig.pricing_overrides applies end-to-end in BaseHTTPProvider._record_usage
+        def _ok_handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": json.dumps({"action": "done"})}}],
+                    "usage": {"prompt_tokens": 100_000, "completion_tokens": 50_000},
+                },
+            )
+
+        cfg = ProviderConfig(
+            provider=ProviderName.OPENAI,
+            model="custom-enterprise-model-v2",
+            api_key="sk-test",
+            pricing_overrides={"custom-enterprise-model-v2": (10.0, 20.0)},
+        )
+        provider = OpenAIProvider(cfg, transport=httpx.MockTransport(_ok_handler))
+        provider.decide_action(goal="Finish", snapshot=sample_snapshot, history=[])
+        # (100_000 * 10 + 50_000 * 20) / 1_000_000 = 1.0 + 1.0 = 2.0
+        assert provider.total_token_usage.cost_usd == pytest.approx(2.0)
+
+        # 2. ProviderConfig.pricing_file accepts Path or str and overrides env/defaults
+        pricing_json = tmp_path / "custom_pricing.json"
+        pricing_json.write_text(
+            json.dumps({"file-only-model": {"input": 4.0, "output": 8.0}}),
+            encoding="utf-8",
+        )
+        cfg_file = ProviderConfig(
+            provider=ProviderName.OPENAI,
+            model="file-only-model",
+            api_key="sk-test",
+            pricing_file=pricing_json,
+        )
+        assert estimate_cost_usd("file-only-model", 500_000, 250_000, config=cfg_file) == pytest.approx(4.0)
+
+        # 3. REINWRIGHT_PRICING_OVERRIDES env var works end-to-end and is overridden by config
+        monkeypatch.delenv(PRICING_FILE_ENV_VAR, raising=False)
+        monkeypatch.setenv(
+            PRICING_OVERRIDES_ENV_VAR,
+            json.dumps({"env-model-x": [3.0, 6.0], "custom-enterprise-model-v2": [99.0, 99.0]}),
+        )
+        assert estimate_cost_usd("env-model-x", 1_000_000, 500_000) == pytest.approx(6.0)
+        # Config pricing_overrides takes precedence over env var
+        assert estimate_cost_usd("custom-enterprise-model-v2", 100_000, 50_000, config=cfg) == pytest.approx(2.0)
+        # Explicit pricing_per_1m takes precedence over pricing_overrides
+        cfg_explicit = cfg.model_copy(update={"pricing_per_1m": (1.0, 2.0)})
+        assert estimate_cost_usd(
+            "custom-enterprise-model-v2", 1_000_000, 500_000, config=cfg_explicit
+        ) == pytest.approx(2.0)

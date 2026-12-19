@@ -185,8 +185,11 @@ class TestPlaywrightZeroTrustBridge:
         assert evidence.token_usage is None
 
         # Detaching removes Reinwright listeners and NEVER closes user's page/context
-        harness.playwright_bridge.detach()
-        assert harness.playwright_bridge.attached is False
+        bridge = harness.playwright_bridge
+        assert bridge is not None
+        bridge.detach()
+        assert bridge.attached is False
+        assert harness.playwright_bridge is None
         assert page.closed is False
         assert page.context.closed is False
         assert all(len(handlers) == 0 for handlers in page.listeners.values())
@@ -597,8 +600,11 @@ def test_live_playwright_page_bridge_clean_and_broken_zero_cost(
         assert clean_harness.token_usage is None
 
         # Detach must leave the user's real Playwright page open
-        assert clean_harness.playwright_bridge is not None
-        clean_harness.playwright_bridge.detach()
+        clean_bridge = clean_harness.playwright_bridge
+        assert clean_bridge is not None
+        clean_bridge.detach()
+        assert clean_bridge.attached is False
+        assert clean_harness.playwright_bridge is None
         assert page.is_closed() is False
 
         # 2. Broken page: catches HTTP 500 + uncaught window.onload JS exception at $0.00
@@ -619,8 +625,11 @@ def test_live_playwright_page_bridge_clean_and_broken_zero_cost(
         assert "no_page_errors" in violated_rules
         assert broken_harness.token_usage is None
 
-        assert broken_harness.playwright_bridge is not None
-        broken_harness.playwright_bridge.detach()
+        broken_bridge = broken_harness.playwright_bridge
+        assert broken_bridge is not None
+        broken_bridge.detach()
+        assert broken_bridge.attached is False
+        assert broken_harness.playwright_bridge is None
         assert page.is_closed() is False
     finally:
         if browser is not None:

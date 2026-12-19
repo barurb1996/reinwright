@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
@@ -145,6 +146,8 @@ class ProviderConfig(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1024, gt=0)
     pricing_per_1m: tuple[float, float] | None = None
+    pricing_overrides: dict[str, tuple[float, float] | dict[str, float]] | None = None
+    pricing_file: str | Path | None = None
     compress_vision_jpeg: bool | Literal["auto"] = "auto"
     vision_max_width: int = Field(default=960, ge=64)
     vision_jpeg_quality: int = Field(default=75, ge=1, le=100)
