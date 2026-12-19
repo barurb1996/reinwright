@@ -38,7 +38,10 @@ def test_orders_zero_trust_backend(harness: AssertionHarness, tmp_path):
             # 5. Breaking Schema Drift Gate (update via --reinwright-update-contracts)
             harness.expect_schema_snapshot("contracts/orders_snapshot.json")`,
 
-  dropin: `def test_existing_playwright_with_zero_trust(page, harness):
+  dropin: `# Zero-config drop-in on any existing pytest-playwright test (sync or async):
+#   pytest --reinwright-zero-trust
+
+def test_existing_playwright_with_zero_trust(page, harness):
     """Drop-in 1-line Zero-Trust guard on existing Playwright tests ($0.00, +1.5 ms overhead)."""
     harness.attach(page).invariants(
         no_5xx=True,
@@ -49,8 +52,8 @@ def test_orders_zero_trust_backend(harness: AssertionHarness, tmp_path):
 
     page.goto("https://your-app.example.com/checkout")
     page.get_by_role("button", name="Pay Now").click()
-    # Even if the UI says "Checkout Successful", background 500s, uncaught TypeErrors,
-    # and leaked secrets automatically fail verification and populate report.html + SARIF 2.1.0!`,
+    # Async tests also supported via async_harness (AsyncAssertionHarness):
+    #   await async_harness.attach(async_page)`,
 
   e2e: `from pydantic import BaseModel
 
@@ -97,20 +100,23 @@ provider = OllamaProvider(
 # Grammar-constrained JSON Schema in /api/chat "format" (auto-fallback to "json" on HTTP 400)
 # Full multi-action form batching via provider.decide_actions(...)`,
 
-  cli: `# 1. Block breaking API contract drift in CI (exit 1 on removed field / type change / removed status)
+  cli: `# 1. Zero-config drop-in on any existing Playwright suite (sync or async)
+pytest --reinwright-zero-trust
+
+# 2. Eject recorded replay caches into standalone Playwright tests (sync or --async, --no-harness)
+reinwright eject .reinwright-cache/ -o tests/test_ejected.py --check
+
+# 3. Block breaking API contract drift in CI (exit 1 on removed field / type change / removed status)
 reinwright api-diff contracts/baseline.json .reinwright-report/evidence.json --fail-on-breaking
 
-# 2. Update committed traffic schema snapshots intentionally
-pytest --reinwright-update-contracts tests/api/
-
-# 3. Track flakiness & LLM cost regressions across runs (offline HTML5 + SVG dashboard)
+# 4. Track flakiness & LLM cost regressions across runs (offline HTML5 + SVG dashboard)
 reinwright trends --history reports/*/evidence.json --format html -o trends.html --fail-on-flaky
 
-# 4. Emit GitHub PR Markdown summary & SARIF 2.1.0 Code Scanning report
+# 5. Emit GitHub PR Markdown summary & SARIF 2.1.0 Code Scanning report
 pytest --reinwright-sarif=results.sarif --reinwright-junit=junit.xml
 reinwright summary --format markdown --output "$GITHUB_STEP_SUMMARY"
 
-# 5. Start Zero-Dependency MCP Server for Claude Code / Cursor / Antigravity
+# 6. Start MCP Server (official mcp SDK via reinwright[mcp] or stdlib JSON-RPC 2.0 fallback; 8 tools)
 reinwright mcp`
 };
 
@@ -155,7 +161,8 @@ async function init() {
 
   // Copy buttons
   document.getElementById("copy-install").addEventListener("click", (e) => {
-    copyText("uv add --dev reinwright", e.currentTarget);
+    const cmd = document.querySelector(".install-box code")?.textContent?.trim() || 'uv add --dev "reinwright[all]"';
+    copyText(cmd, e.currentTarget);
   });
   document.getElementById("copy-code").addEventListener("click", (e) => {
     copyText(document.getElementById("code-display").textContent, e.currentTarget);
@@ -192,10 +199,17 @@ function renderApiChart(contenders, metric) {
     let barClass = c.highlight ? "rw" : "mid";
 
     if (metric === "bugs") {
-      val = c.bugs_caught;
-      maxVal = 5;
-      label = `${c.bugs_caught} / 5 (${Math.round((c.bugs_caught / 5) * 100)}%)`;
-      barClass = c.highlight ? "rw" : c.bugs_caught > 0 ? "warn" : "muted";
+      if (c.suite_scope === "happy_path" || c.bugs_caught === null || c.bugs_caught === undefined) {
+        val = 0;
+        maxVal = 5;
+        label = "N/A (happy-path)";
+        barClass = "muted";
+      } else {
+        val = c.bugs_caught;
+        maxVal = 5;
+        label = `${c.bugs_caught} / 5 built-in`;
+        barClass = c.highlight ? "rw" : "warn";
+      }
     } else if (metric === "wall") {
       val = c.wall_ms;
       maxVal = Math.max(...contenders.map((x) => x.wall_ms));
@@ -241,22 +255,44 @@ function renderApiTable(contenders, defects) {
       <th>Runtime / Footprint</th>
       <th>Clean Wall / Inner</th>
       ${defects.map((d) => `<th>${escapeHtml(d.short)}</th>`).join("")}
-      <th>Total Caught</th>
-      <th>Silent FP</th>
+      <th>Out-of-the-Box Gates</th>
+      <th>Suite Scope</th>
     </tr>`;
+
+  const neutralBadgeStyle =
+    "background:rgba(148,163,184,0.14);color:var(--text-muted);border:1px solid var(--border)";
 
   tbody.innerHTML = contenders
     .map((c) => {
-      const badgeCls = c.bugs_caught === 5 ? "badge-pass" : c.bugs_caught > 0 ? "badge-warn" : "badge-fail";
-      const fpCls = c.silent_fp_pct === 0 ? "badge-pass" : c.silent_fp_pct < 100 ? "badge-warn" : "badge-fail";
+      const isHappyPath = c.suite_scope === "happy_path" || c.bugs_caught === null || c.bugs_caught === undefined;
+      const gatesBadge = isHappyPath
+        ? `<span class="badge" style="${neutralBadgeStyle}">${escapeHtml(c.gates_status || "N/A (not tested in happy-path suite)")}</span>`
+        : c.bugs_caught === 5
+          ? `<span class="badge badge-pass">${escapeHtml(c.gates_status || "5/5 built-in")}</span>`
+          : `<span class="badge badge-warn">${escapeHtml(c.gates_status || `${c.bugs_caught}/5 built-in`)}</span>`;
+      const scopeBadge = isHappyPath
+        ? `<span class="badge" style="${neutralBadgeStyle}">${escapeHtml(c.scope_label || "Happy-path baseline")}</span>`
+        : c.bugs_caught === 5
+          ? `<span class="badge badge-pass">${escapeHtml(c.scope_label || "Zero-Trust (all 5 gates)")}</span>`
+          : `<span class="badge badge-warn">${escapeHtml(c.scope_label || "Partial built-in")}</span>`;
+
       return `
         <tr class="${c.highlight ? "highlight-row" : ""}">
           <td><strong>${escapeHtml(c.name)}</strong></td>
           <td>${escapeHtml(c.footprint_label)}</td>
           <td style="font-family:var(--mono)">${c.wall_ms.toFixed(0)} ms <span style="color:var(--text-muted)">/ ${c.inner_ms.toFixed(0)} ms</span></td>
-          ${defects.map((d) => `<td style="text-align:center">${c.defects[d.id] ? "✅" : "❌"}</td>`).join("")}
-          <td><span class="badge ${badgeCls}">${c.bugs_caught}/5</span></td>
-          <td><span class="badge ${fpCls}">${c.silent_fp_pct}%</span></td>
+          ${defects
+            .map((d) => {
+              const v = c.defects[d.id];
+              if (v === true) {
+                return '<td style="text-align:center" title="Caught out-of-the-box">✅</td>';
+              }
+              const tip = v === null ? "Not tested in happy-path baseline suite" : "Requires custom code / external tool";
+              return `<td style="text-align:center;color:var(--text-muted)" title="${tip}">—</td>`;
+            })
+            .join("")}
+          <td>${gatesBadge}</td>
+          <td>${scopeBadge}</td>
         </tr>`;
     })
     .join("");
