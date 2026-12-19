@@ -13,8 +13,10 @@ Provides:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
+import inspect
 import os
 import re
 from collections.abc import Callable, Generator, Mapping
@@ -41,9 +43,11 @@ from reinwright.types import (
 if TYPE_CHECKING:
     import httpx
 
+    from reinwright.api.async_client import AsyncReinwrightAPIClient
     from reinwright.api.client import ReinwrightAPIClient
     from reinwright.api.explorer import AIAPIExplorer
     from reinwright.core.agent import AIDriver
+    from reinwright.harness.async_harness import AsyncAssertionHarness
     from reinwright.protocols import BrowserDriver, LLMProvider, MobileDriver
 
 _T = TypeVar("_T")
@@ -65,6 +69,8 @@ _STASH_TRACE_STOPPER: pytest.StashKey[_TraceStopper | None] = pytest.StashKey()
 _STASH_TRACE_REL_PATH: pytest.StashKey[str | None] = pytest.StashKey()
 _STASH_POST_EVIDENCE_CLEANUPS: pytest.StashKey[list[Callable[[], None]]] = pytest.StashKey()
 _STASH_DROPIN_MODE: pytest.StashKey[bool] = pytest.StashKey()
+_STASH_ZERO_TRUST_AUTO_BRIDGE: pytest.StashKey[Any | None] = pytest.StashKey()
+_STASH_ZERO_TRUST_OWNED_HARNESS: pytest.StashKey[bool] = pytest.StashKey()
 _STASH_REP_SETUP: pytest.StashKey[pytest.TestReport | None] = pytest.StashKey()
 _STASH_REP_CALL: pytest.StashKey[pytest.TestReport | None] = pytest.StashKey()
 _STASH_REP_TEARDOWN: pytest.StashKey[pytest.TestReport | None] = pytest.StashKey()
@@ -241,6 +247,25 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Directory for evidence.json and standalone HTML report (default: .reinwright-report).",
     )
     group.addoption(
+        "--reinwright-report",
+        action="store",
+        default=None,
+        help=(
+            "Optional output path for standalone HTML report (e.g. report.html); "
+            "complements --reinwright-report-dir."
+        ),
+    )
+    group.addoption(
+        "--reinwright-zero-trust",
+        action="store_true",
+        default=False,
+        help=(
+            "Automatically attach Zero-Trust runtime invariants (no 5xx, no console.error, "
+            "no pageerror) to any test using the standard `page` fixture without modifying "
+            "test code (env: REINWRIGHT_ZERO_TRUST=1)."
+        ),
+    )
+    group.addoption(
         "--reinwright-junit",
         action="store",
         default=None,
@@ -407,6 +432,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addini(
         "reinwright_udid",
         "Default mobile device/emulator UDID.",
+        default="",
+    )
+    parser.addini(
+        "reinwright_zero_trust",
+        "Enable automatic Zero-Trust drop-in monitoring for all `page` fixture tests.",
         default="",
     )
 
@@ -669,13 +699,121 @@ def _finalize_trace_recording(
     return None
 
 
+def _resolve_report_html_path(config: pytest.Config) -> Path | None:
+    try:
+        raw = config.getoption("--reinwright-report")
+    except (ValueError, KeyError, AttributeError):
+        return None
+    if isinstance(raw, (str, Path)):
+        cleaned = str(raw).strip()
+        if cleaned:
+            return Path(cleaned)
+    return None
+
+
 def _resolve_report_dir(config: pytest.Config) -> Path:
     raw = (
         config.getoption("--reinwright-report-dir")
         or _get_ini_str(config, "reinwright_report_dir")
-        or ".reinwright-report"
     )
-    return Path(str(raw))
+    if isinstance(raw, (str, Path)) and str(raw).strip():
+        return Path(str(raw))
+    report_opt = _resolve_report_html_path(config)
+    if report_opt is not None:
+        if report_opt.suffix.lower() in {".html", ".htm"}:
+            return report_opt.parent
+        return report_opt
+    return Path(".reinwright-report")
+
+
+def _resolve_zero_trust_enabled(config: pytest.Config) -> bool:
+    """Return True when ``--reinwright-zero-trust`` (or ``REINWRIGHT_ZERO_TRUST=1``) is active."""
+    try:
+        if bool(config.getoption("--reinwright-zero-trust")):
+            return True
+    except (ValueError, KeyError, AttributeError):
+        pass
+    env_raw = os.environ.get("REINWRIGHT_ZERO_TRUST", "").strip().lower()
+    if env_raw in {"1", "true", "yes", "on"}:
+        return True
+    ini_raw = _get_ini_str(config, "reinwright_zero_trust").lower()
+    return ini_raw in {"1", "true", "yes", "on"}
+
+
+def _is_async_playwright_page(page: Any) -> bool:
+    """Duck-type detect ``playwright.async_api.Page`` without eagerly importing ``playwright``."""
+    mod = getattr(type(page), "__module__", "")
+    if isinstance(mod, str) and mod.startswith("playwright.async_api"):
+        return True
+    for attr in ("goto", "evaluate", "title", "content", "wait_for_selector", "close"):
+        fn = getattr(page, attr, None)
+        if inspect.iscoroutinefunction(fn):
+            return True
+    return False
+
+
+def _enable_zero_trust_redaction(active_harness: AssertionHarness) -> None:
+    """Wrap telemetry recording on an auto-created zero-trust harness to redact secrets eagerly."""
+    if getattr(active_harness, "_reinwright_zt_redaction_wrapped", False):
+        return
+
+    from reinwright.redaction import (
+        redact_body,
+        redact_headers,
+        redact_inline_secrets,
+        redact_text,
+        redact_url,
+    )
+
+    orig_network = active_harness.record_network
+    orig_console = active_harness.record_console_error
+    orig_page_error = active_harness.record_page_error
+
+    def _redacted_network(record: Any) -> None:
+        redacted = record.model_copy(
+            update={
+                "url": redact_url(record.url),
+                "request_headers": redact_headers(record.request_headers),
+                "response_headers": redact_headers(record.response_headers),
+                "request_body": redact_body(record.request_body),
+                "response_body": redact_body(record.response_body),
+                "failure_text": redact_text(record.failure_text)
+                if record.failure_text is not None
+                else None,
+            }
+        )
+        orig_network(redacted)
+
+    def _redacted_console(message: str) -> None:
+        orig_console(redact_inline_secrets(message))
+
+    def _redacted_page_error(message: str) -> None:
+        orig_page_error(redact_inline_secrets(message))
+
+    active_harness.record_network = _redacted_network  # type: ignore[method-assign]
+    active_harness.record_console_error = _redacted_console  # type: ignore[method-assign]
+    active_harness.record_page_error = _redacted_page_error  # type: ignore[method-assign]
+    active_harness._reinwright_zt_redaction_wrapped = True  # type: ignore[attr-defined]
+
+
+def _attach_zero_trust_page_bridge(page: Any, active_harness: AssertionHarness) -> Any:
+    """Attach sync or async Zero-Trust bridge with default runtime invariants and redaction enabled."""
+    _enable_zero_trust_redaction(active_harness)
+    if _is_async_playwright_page(page):
+        from reinwright.harness.async_playwright_bridge import attach_async_playwright_page
+
+        return attach_async_playwright_page(
+            page,
+            active_harness,
+            default_invariants=True,
+        )
+    from reinwright.harness.playwright_bridge import attach_playwright_page
+
+    return attach_playwright_page(
+        page,
+        active_harness,
+        default_invariants=True,
+    )
 
 
 def _resolve_junit_path(config: pytest.Config) -> Path | None:
@@ -806,6 +944,55 @@ def _build_mobile_device_config(
 
 
 @pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_setup(item: pytest.Item) -> Generator[None, Any, None]:
+    """Attach Zero-Trust observers automatically to any ``page`` fixture when ``--reinwright-zero-trust`` is enabled."""
+    outcome = yield
+    if outcome.excinfo is not None:
+        return
+    if not _resolve_zero_trust_enabled(item.config):
+        return
+
+    funcargs = getattr(item, "funcargs", None)
+    if not isinstance(funcargs, Mapping) or "page" not in funcargs:
+        return
+    page = funcargs.get("page")
+    if page is None or not callable(getattr(page, "on", None)):
+        return
+
+    existing_harness = _stash_get(
+        item,
+        _STASH_HARNESS,
+        None,
+        legacy_attr="_reinwright_harness",
+    )
+    if existing_harness is not None:
+        existing_bridge = existing_harness.get_playwright_bridge()
+        if existing_bridge is not None and getattr(existing_bridge, "page", None) is page:
+            return
+        bridge = _attach_zero_trust_page_bridge(page, existing_harness)
+        _stash_set(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, bridge)
+        _stash_set(item, _STASH_ZERO_TRUST_OWNED_HARNESS, False)
+        _stash_set(item, _STASH_DROPIN_MODE, True, legacy_attr="_reinwright_dropin_mode")
+        return
+
+    update_baselines = bool(item.config.getoption("--reinwright-update-baselines"))
+    update_contracts = bool(item.config.getoption("--reinwright-update-contracts"))
+    active_harness = AssertionHarness(
+        driver=None,
+        test_name=item.nodeid,
+        update_visual_baselines=update_baselines,
+        update_contract_baselines=update_contracts,
+    )
+    bridge = _attach_zero_trust_page_bridge(page, active_harness)
+    _stash_set(item, _STASH_HARNESS, active_harness, legacy_attr="_reinwright_harness")
+    _stash_set(item, _STASH_VERIFIED_IN_CALL, False, legacy_attr="_reinwright_verified_in_call")
+    _stash_set(item, _STASH_CALL_ERROR, None, legacy_attr="_reinwright_call_error")
+    _stash_set(item, _STASH_DROPIN_MODE, True, legacy_attr="_reinwright_dropin_mode")
+    _stash_set(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, bridge)
+    _stash_set(item, _STASH_ZERO_TRUST_OWNED_HARNESS, True)
+
+
+@pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
     """Automatically run Zero-Trust verification at the end of passing test calls."""
     outcome = yield
@@ -839,6 +1026,162 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
             legacy_attr="_reinwright_call_error",
         )
         outcome.force_exception(exc)
+
+
+def _finalize_zero_trust_item_evidence(
+    item: pytest.Item,
+    active_harness: AssertionHarness,
+    *,
+    page_ref: Any = None,
+) -> ZeroTrustViolationError | None:
+    """Build and append session ``TestEvidence`` for an auto-attached Zero-Trust harness."""
+    rep_setup = _stash_get(
+        item,
+        _STASH_REP_SETUP,
+        None,
+        legacy_attr="_reinwright_rep_setup",
+    )
+    rep_call = _stash_get(
+        item,
+        _STASH_REP_CALL,
+        None,
+        legacy_attr="_reinwright_rep_call",
+    )
+    setup_failed = rep_setup is not None and rep_setup.failed
+    setup_skipped = rep_setup is not None and rep_setup.skipped
+    call_failed = rep_call is not None and rep_call.failed
+    call_skipped = rep_call is not None and rep_call.skipped
+    verified_in_call = bool(
+        _stash_get(
+            item,
+            _STASH_VERIFIED_IN_CALL,
+            False,
+            legacy_attr="_reinwright_verified_in_call",
+        )
+    )
+    no_auto_verify = bool(item.config.getoption("--reinwright-no-auto-verify"))
+    call_error = _stash_get(
+        item,
+        _STASH_CALL_ERROR,
+        None,
+        legacy_attr="_reinwright_call_error",
+    )
+    cached_report = active_harness._last_report if verified_in_call else None
+
+    teardown_error: ZeroTrustViolationError | None = None
+    if (
+        not setup_failed
+        and not setup_skipped
+        and not call_failed
+        and not call_skipped
+        and not verified_in_call
+        and not no_auto_verify
+    ):
+        try:
+            active_harness.verify()
+        except ZeroTrustViolationError as exc:
+            teardown_error = exc
+        if active_harness._last_report is not None:
+            cached_report = active_harness._last_report
+
+    status: TestStatus | None = None
+    error_message: str | None = None
+    skip_reason: str | None = None
+    if setup_failed:
+        status = TestStatus.ERROR
+        if rep_setup is not None:
+            error_message = _extract_failure_message(rep_setup)
+    elif setup_skipped or call_skipped:
+        status = TestStatus.SKIPPED
+        skip_reason = _extract_skip_reason(rep_setup if setup_skipped else rep_call)
+    elif call_failed:
+        status = TestStatus.FAILED
+        if call_error is not None:
+            error_message = str(call_error)
+        elif rep_call is not None:
+            error_message = _extract_failure_message(rep_call)
+    elif teardown_error is not None:
+        status = TestStatus.FAILED
+        error_message = str(teardown_error)
+
+    platform = _resolve_platform(item.config)
+    device = _resolve_device(item.config)
+    metadata: dict[str, Any] = {
+        "nodeid": item.nodeid,
+        "provider": "none",
+        "browser": _resolve_browser(item.config),
+        "platform": platform.value,
+        "mode": "drop-in-zero-trust",
+    }
+    if device:
+        metadata["device"] = device
+    if skip_reason:
+        metadata["skip_reason"] = skip_reason
+    if page_ref is not None:
+        vp = getattr(page_ref, "viewport_size", None)
+        if isinstance(vp, Mapping) and vp.get("width") and vp.get("height"):
+            metadata["viewport_width"] = int(vp["width"])
+            metadata["viewport_height"] = int(vp["height"])
+
+    evidence = _build_evidence_with_cached_report(
+        active_harness,
+        cached_report=cached_report,
+        status=status,
+        error_message=error_message,
+        metadata=metadata,
+    )
+    evidences = _stash_get(
+        item.config,
+        _STASH_EVIDENCES,
+        None,
+        legacy_attr=_EVIDENCES_KEY,
+    )
+    if evidences is None:
+        evidences = []
+        _stash_set(
+            item.config,
+            _STASH_EVIDENCES,
+            evidences,
+            legacy_attr=_EVIDENCES_KEY,
+        )
+    evidences.append(evidence)
+    return teardown_error
+
+
+@pytest.hookimpl(tryfirst=True, hookwrapper=True)
+def pytest_runtest_teardown(
+    item: pytest.Item,
+    nextitem: pytest.Item | None,
+) -> Generator[None, Any, None]:
+    """Detach auto-attached ``--reinwright-zero-trust`` bridges and record session evidence."""
+    bridge = _stash_get(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, None)
+    owned_harness = bool(_stash_get(item, _STASH_ZERO_TRUST_OWNED_HARNESS, False))
+    _stash_set(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, None)
+    _stash_set(item, _STASH_ZERO_TRUST_OWNED_HARNESS, False)
+
+    page_ref = getattr(bridge, "page", None) if bridge is not None else None
+    if bridge is not None:
+        with contextlib.suppress(Exception):
+            bridge.detach()
+
+    teardown_error: ZeroTrustViolationError | None = None
+    if owned_harness:
+        active_harness = _stash_get(
+            item,
+            _STASH_HARNESS,
+            None,
+            legacy_attr="_reinwright_harness",
+        )
+        if active_harness is not None:
+            teardown_error = _finalize_zero_trust_item_evidence(
+                item,
+                active_harness,
+                page_ref=page_ref,
+            )
+
+    outcome = yield
+    if teardown_error is not None and outcome.excinfo is None:
+        outcome.force_exception(teardown_error)
 
 
 @pytest.hookimpl(tryfirst=True, hookwrapper=True)
@@ -985,6 +1328,12 @@ def reinwright_provider(
 @pytest.fixture
 def reinwright_api_transport() -> httpx.BaseTransport | None:
     """Optional `httpx.BaseTransport` override for offline `api` / `ai_api` tests."""
+    return None
+
+
+@pytest.fixture
+def reinwright_async_api_transport() -> httpx.AsyncBaseTransport | None:
+    """Optional `httpx.AsyncBaseTransport` override for offline `async_api_client` tests."""
     return None
 
 
@@ -1645,6 +1994,79 @@ def api(
 
 
 @pytest.fixture
+def async_harness(
+    request: pytest.FixtureRequest,
+    harness: AssertionHarness,
+) -> Generator[AsyncAssertionHarness, None, None]:
+    """Async Zero-Trust assertion harness composing the per-test ``harness``.
+
+    Defined as a standard pytest generator fixture so it works seamlessly both
+    with ``pytest-asyncio`` / ``anyio`` (in ``async def`` tests) and without
+    ``pytest-asyncio`` installed (in ``asyncio.run(...)`` tests or collection).
+    """
+    from reinwright.harness.async_harness import AsyncAssertionHarness
+
+    wrapped = AsyncAssertionHarness(
+        test_name=request.node.nodeid,
+        sync_harness=harness,
+    )
+    try:
+        yield wrapped
+    finally:
+        wrapped._detach_sync()
+
+
+@pytest.fixture
+def async_api_client(
+    request: pytest.FixtureRequest,
+    harness: AssertionHarness,
+    reinwright_async_api_transport: httpx.AsyncBaseTransport | None,
+    reinwright_asgi_app: Any,
+) -> Generator[AsyncReinwrightAPIClient, None, None]:
+    """Native async HTTP/GraphQL/SSE API client wired to ``harness`` telemetry.
+
+    Works seamlessly with ``async with async_api_client as client:`` or direct
+    ``await async_api_client.get(...)`` calls, both with and without
+    ``pytest-asyncio`` installed.
+    """
+    from reinwright.api.async_client import AsyncReinwrightAPIClient
+
+    base_url = _resolve_api_base_url(request.config)
+    if reinwright_async_api_transport is not None:
+        client = AsyncReinwrightAPIClient(
+            base_url=base_url,
+            transport=reinwright_async_api_transport,
+            on_record=harness.record_network,
+            on_assertion=harness.record_assertion_result,
+        )
+    elif reinwright_asgi_app is not None:
+        client = AsyncReinwrightAPIClient.from_asgi(
+            reinwright_asgi_app,
+            base_url=base_url or "http://testserver",
+            on_record=harness.record_network,
+            on_assertion=harness.record_assertion_result,
+        )
+    else:
+        client = AsyncReinwrightAPIClient(
+            base_url=base_url,
+            on_record=harness.record_network,
+            on_assertion=harness.record_assertion_result,
+        )
+    try:
+        yield client
+    finally:
+        if not client.closed:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                with contextlib.suppress(Exception):
+                    asyncio.run(client.aclose())
+            else:
+                with contextlib.suppress(Exception):
+                    loop.create_task(client.aclose())
+
+
+@pytest.fixture
 def ai_api(
     request: pytest.FixtureRequest,
     api: ReinwrightAPIClient,
@@ -1711,6 +2133,22 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     )
     if not merged_evidences:
         return
+
+    custom_html_path = _resolve_report_html_path(session.config)
+    if (
+        custom_html_path is not None
+        and custom_html_path.suffix.lower() in {".html", ".htm"}
+        and custom_html_path.resolve() != report_paths[1].resolve()
+    ):
+        from reinwright.reporter.html_report import generate_html_report
+
+        written_custom = generate_html_report(
+            merged_evidences,
+            custom_html_path,
+            external_assets=(screenshot_mode == "external"),
+            screenshot_mode=screenshot_mode,
+        )
+        report_paths = (report_paths[0], written_custom, report_paths[2], report_paths[3])
 
     _stash_set(
         session.config,
