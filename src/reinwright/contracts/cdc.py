@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -52,7 +52,49 @@ _VOLATILE_RESPONSE_HEADERS = frozenset(
 )
 
 _REDACTED_SENTINELS = frozenset({"[REDACTED]", "[REDACTED_EMAIL]"})
+_REDACTED_PLACEHOLDER_LITERALS = frozenset({"[REDACTED]", "[REDACTED_EMAIL]", "<REDACTED>"})
 _NOT_FOUND: Any = object()
+
+
+def _is_redacted_placeholder(value: Any) -> bool:
+    """Return True if *value* is a redaction sentinel such as ``[REDACTED]``, ``<REDACTED>``, or ``***``."""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if not stripped:
+        return False
+    if stripped.upper() in _REDACTED_PLACEHOLDER_LITERALS:
+        return True
+    return len(stripped) >= 3 and set(stripped) == {"*"}
+
+
+def _expected_type_label(expected: Any) -> str:
+    if expected is None:
+        return "null"
+    if isinstance(expected, dict):
+        return "object"
+    if isinstance(expected, list):
+        return "array"
+    if isinstance(expected, bool):
+        return "boolean"
+    if isinstance(expected, int):
+        return "integer"
+    if isinstance(expected, float):
+        return "number"
+    if isinstance(expected, str):
+        if _is_redacted_placeholder(expected):
+            return "non-empty string"
+        return "string"
+    return type(expected).__name__
+
+
+def _is_nullable_path(json_path: str, nullable_paths: frozenset[str]) -> bool:
+    if not nullable_paths:
+        return False
+    if json_path in nullable_paths:
+        return True
+    stripped = json_path.removeprefix("responseBody.")
+    return stripped in nullable_paths
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -205,21 +247,91 @@ def _compare_contract_body(
     endpoint: str,
     method: str,
     json_path: str,
+    allow_empty_lists: bool = False,
+    nullable_paths: Collection[str] | None = None,
 ) -> list[ContractViolation]:
-    if expected is None:
-        return []
+    nullable_set = (
+        nullable_paths
+        if isinstance(nullable_paths, frozenset)
+        else frozenset(nullable_paths or ())
+    )
 
-    if isinstance(expected, str) and expected in {"[REDACTED]", "[REDACTED_EMAIL]"}:
-        if actual is None:
+    if expected is None:
+        if actual is None or _is_nullable_path(json_path, nullable_set):
+            return []
+        return [
+            ContractViolation(
+                kind="cdc_type_mismatch",
+                endpoint=endpoint,
+                method=method,
+                path=json_path,
+                message=f"Expected null at {json_path}, got {type(actual).__name__}.",
+                expected="null",
+                actual=type(actual).__name__,
+            )
+        ]
+
+    if actual is None:
+        if _is_nullable_path(json_path, nullable_set):
+            return []
+        exp_label = _expected_type_label(expected)
+        return [
+            ContractViolation(
+                kind="cdc_type_mismatch",
+                endpoint=endpoint,
+                method=method,
+                path=json_path,
+                message=f"Expected {exp_label} at {json_path}, got None.",
+                expected=exp_label,
+                actual=None,
+            )
+        ]
+
+    if _is_redacted_placeholder(expected):
+        if not isinstance(actual, str):
             return [
                 ContractViolation(
                     kind="cdc_type_mismatch",
                     endpoint=endpoint,
                     method=method,
                     path=json_path,
-                    message=f"Expected non-null value at {json_path}, got None.",
-                    expected="non-null string",
-                    actual=None,
+                    message=(
+                        f"Expected non-empty string for redacted field at {json_path}, "
+                        f"got {type(actual).__name__}."
+                    ),
+                    expected="non-empty string",
+                    actual=type(actual).__name__,
+                )
+            ]
+        if not actual.strip():
+            return [
+                ContractViolation(
+                    kind="cdc_type_mismatch",
+                    endpoint=endpoint,
+                    method=method,
+                    path=json_path,
+                    message=(
+                        f"Expected non-empty string for redacted field at {json_path}, "
+                        "got empty string."
+                    ),
+                    expected="non-empty string",
+                    actual="",
+                )
+            ]
+        if (
+            str(expected).strip().upper() == "[REDACTED_EMAIL]"
+            and actual.strip().upper() != "[REDACTED_EMAIL]"
+            and _EMAIL_RE.search(actual) is None
+        ):
+            return [
+                ContractViolation(
+                    kind="cdc_type_mismatch",
+                    endpoint=endpoint,
+                    method=method,
+                    path=json_path,
+                    message=f"Expected email string at {json_path}, got non-email string.",
+                    expected="email string",
+                    actual="str",
                 )
             ]
         return []
@@ -260,6 +372,8 @@ def _compare_contract_body(
                     endpoint=endpoint,
                     method=method,
                     json_path=child_path,
+                    allow_empty_lists=allow_empty_lists,
+                    nullable_paths=nullable_set,
                 )
             )
         return violations
@@ -277,9 +391,26 @@ def _compare_contract_body(
                     actual=type(actual).__name__,
                 )
             ]
-        if expected and actual:
+        if expected:
+            if not actual:
+                if allow_empty_lists:
+                    return []
+                return [
+                    ContractViolation(
+                        kind="cdc_empty_array",
+                        endpoint=endpoint,
+                        method=method,
+                        path=json_path,
+                        message=(
+                            f"Expected non-empty array at {json_path} "
+                            "(contract specifies element shape), got empty list []."
+                        ),
+                        expected="non-empty array",
+                        actual=[],
+                    )
+                ]
             violations = []
-            sample_expected = expected[0]
+            sample_expected = next((item for item in expected if item is not None), expected[0])
             for idx, elem in enumerate(actual):
                 violations.extend(
                     _compare_contract_body(
@@ -288,6 +419,8 @@ def _compare_contract_body(
                         endpoint=endpoint,
                         method=method,
                         json_path=f"{json_path}[{idx}]",
+                        allow_empty_lists=allow_empty_lists,
+                        nullable_paths=nullable_set,
                     )
                 )
             return violations
@@ -338,18 +471,34 @@ def _compare_contract_body(
             ]
         return []
 
-    if isinstance(expected, str) and not isinstance(actual, str):
-        return [
-            ContractViolation(
-                kind="cdc_type_mismatch",
-                endpoint=endpoint,
-                method=method,
-                path=json_path,
-                message=f"Expected string at {json_path}, got {type(actual).__name__}.",
-                expected="string",
-                actual=type(actual).__name__,
-            )
-        ]
+    if isinstance(expected, str):
+        if not isinstance(actual, str):
+            return [
+                ContractViolation(
+                    kind="cdc_type_mismatch",
+                    endpoint=endpoint,
+                    method=method,
+                    path=json_path,
+                    message=f"Expected string at {json_path}, got {type(actual).__name__}.",
+                    expected="string",
+                    actual=type(actual).__name__,
+                )
+            ]
+        if _is_redacted_placeholder(actual) and not _contains_redacted_placeholder(expected):
+            return [
+                ContractViolation(
+                    kind="cdc_redacted_value",
+                    endpoint=endpoint,
+                    method=method,
+                    path=json_path,
+                    message=(
+                        f"Unexpected redacted placeholder {actual!r} at {json_path} where a "
+                        "non-redacted string was expected."
+                    ),
+                    expected="string",
+                    actual=actual,
+                )
+            ]
 
     return []
 
@@ -567,7 +716,7 @@ def _verify_response_headers(
 
         actual_val = actual_lower[lower_name]
         if "[REDACTED" in exp_val:
-            if not actual_val:
+            if not actual_val.strip():
                 violations.append(
                     ContractViolation(
                         kind="cdc_header_mismatch",
@@ -641,6 +790,8 @@ class ContractVerifier:
         headers: dict[str, str] | None = None,
         replacements: dict[str, Any] | None = None,
         verify_response_headers: bool = True,
+        allow_empty_lists: bool = False,
+        nullable_paths: Collection[str] | None = None,
     ) -> list[ContractViolation]:
         """Replay every interaction in `contract` against `base_url` and collect violations."""
         loaded = (
@@ -792,6 +943,8 @@ class ContractVerifier:
                             endpoint=interaction.path,
                             method=interaction.method,
                             json_path="responseBody",
+                            allow_empty_lists=allow_empty_lists,
+                            nullable_paths=nullable_paths,
                         )
                     )
 

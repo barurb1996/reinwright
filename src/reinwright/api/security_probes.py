@@ -155,11 +155,132 @@ def _invoke_client_factory(
     return factory(), False
 
 
+def _count_positional_params(fn: Callable[..., Any]) -> tuple[int, bool] | None:
+    """Return ``(positional_count, has_var_positional)`` for *fn*, or ``None`` if uninspectable."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    positional_count = 0
+    has_var_positional = False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            has_var_positional = True
+        elif param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional_count += 1
+    return positional_count, has_var_positional
+
+
+def _resolve_mapping_predicate(
+    mapping: Mapping[Any, Any],
+    *,
+    case: AuthMatrixCase,
+    case_name: str,
+    role: str,
+) -> Callable[..., Any] | None:
+    """Look up a body predicate callable in *mapping* by ``(case_name, role)``, ``case_name``, or ``role``."""
+    keys: list[Any] = [(case_name, role)]
+    if case.name and case.name != case_name:
+        keys.append((case.name, role))
+    keys.append(case_name)
+    if case.name and case.name != case_name:
+        keys.append(case.name)
+    keys.append(role)
+
+    for key in keys:
+        if key not in mapping:
+            continue
+        entry = mapping[key]
+        if callable(entry):
+            return entry
+        if isinstance(entry, Mapping) and role in entry and callable(entry[role]):
+            return entry[role]
+    return None
+
+
+def _resolve_body_predicates(
+    case: AuthMatrixCase,
+    *,
+    case_name: str,
+    role: str,
+    body_predicate: Any,
+) -> list[tuple[Callable[..., Any], bool]]:
+    """Collect ``(predicate_fn, from_mapping)`` pairs attached to *case* and *body_predicate*."""
+    predicates: list[tuple[Callable[..., Any], bool]] = []
+
+    case_pred = getattr(case, "body_predicate", None)
+    if callable(case_pred):
+        predicates.append((case_pred, False))
+    elif isinstance(case_pred, Mapping):
+        matched_case = _resolve_mapping_predicate(
+            case_pred,
+            case=case,
+            case_name=case_name,
+            role=role,
+        )
+        if matched_case is not None:
+            predicates.append((matched_case, True))
+
+    if callable(body_predicate):
+        predicates.append((body_predicate, False))
+    elif isinstance(body_predicate, Mapping):
+        matched_global = _resolve_mapping_predicate(
+            body_predicate,
+            case=case,
+            case_name=case_name,
+            role=role,
+        )
+        if matched_global is not None:
+            predicates.append((matched_global, True))
+
+    return predicates
+
+
+def _invoke_body_predicate(
+    predicate: Callable[..., Any],
+    *,
+    case: AuthMatrixCase,
+    role: str,
+    response: Any,
+    from_mapping: bool,
+) -> tuple[bool, str]:
+    """Invoke a body predicate with 1, 2, or 3 positional arguments and normalize its verdict."""
+    sig_info = _count_positional_params(predicate)
+    if sig_info is None:
+        outcome = predicate(response) if from_mapping else predicate(case, role, response)
+    else:
+        positional_count, has_var_positional = sig_info
+        if has_var_positional:
+            outcome = predicate(response) if from_mapping else predicate(case, role, response)
+        elif positional_count == 1:
+            outcome = predicate(response)
+        elif positional_count == 2:
+            outcome = predicate(role, response)
+        else:
+            outcome = predicate(case, role, response)
+
+    if isinstance(outcome, tuple) and len(outcome) == 2:
+        return bool(outcome[0]), str(outcome[1])
+    return bool(outcome), ""
+
+
 def run_auth_matrix(
     client_factory_or_client: ReinwrightAPIClient | Callable[..., ReinwrightAPIClient],
     *,
     roles: Mapping[str, Mapping[str, str]],
     cases: Sequence[AuthMatrixCase],
+    body_predicate: (
+        Callable[..., bool | tuple[bool, str]]
+        | Mapping[
+            Any,
+            Callable[..., bool | tuple[bool, str]]
+            | Mapping[str, Callable[..., bool | tuple[bool, str]]],
+        ]
+        | None
+    ) = None,
 ) -> AuthMatrixReport:
     """Execute a deterministic OWASP API #1 (BOLA/IDOR) authorization matrix probe.
 
@@ -175,6 +296,13 @@ def run_auth_matrix(
     cases:
         Ordered sequence of ``AuthMatrixCase`` definitions specifying endpoints
         and expected HTTP status codes per role.
+    body_predicate:
+        Optional deterministic response-body authorization check for GraphQL/RPC
+        APIs that return HTTP 200 with error payloads. Accepts either a callable
+        ``(case, role, response) -> bool | tuple[bool, str]`` or a mapping keyed
+        by ``(case_name, role)``, ``case_name``, or ``role`` to
+        ``(response) -> bool | tuple[bool, str]``. Subclasses of
+        ``AuthMatrixCase`` may also attach a ``body_predicate`` attribute.
     """
     start = time.perf_counter()
 
@@ -233,6 +361,7 @@ def run_auth_matrix(
 
                 actual_status: int | None = None
                 passed = False
+                predicate_failure_detail: str | None = None
                 redacted_req_headers: dict[str, str] = redact_headers(
                     merged_headers,
                     extra_secret_names=all_role_header_keys,
@@ -271,10 +400,41 @@ def run_auth_matrix(
                             extra_secret_names=all_role_header_keys,
                         )
                         if passed:
-                            message = (
-                                f"Role '{role}' received allowed status {actual_status} for "
-                                f"{method} {case.path} (expected one of {expected_sorted})."
+                            predicates = _resolve_body_predicates(
+                                case,
+                                case_name=case_name,
+                                role=role,
+                                body_predicate=body_predicate,
                             )
+                            for pred_fn, from_mapping in predicates:
+                                pred_ok, pred_reason = _invoke_body_predicate(
+                                    pred_fn,
+                                    case=case,
+                                    role=role,
+                                    response=response,
+                                    from_mapping=from_mapping,
+                                )
+                                if not pred_ok:
+                                    passed = False
+                                    safe_reason = (
+                                        redact_text(
+                                            _scrub_secret_values(pred_reason, all_secret_values)
+                                        )
+                                        if pred_reason
+                                        else "body_predicate returned False"
+                                    )
+                                    predicate_failure_detail = safe_reason
+                                    message = (
+                                        f"Authorization body predicate violation for role '{role}' "
+                                        f"on {method} {case.path} (status {actual_status}): "
+                                        f"{safe_reason}."
+                                    )
+                                    break
+                            else:
+                                message = (
+                                    f"Role '{role}' received allowed status {actual_status} for "
+                                    f"{method} {case.path} (expected one of {expected_sorted})."
+                                )
                         else:
                             message = (
                                 f"Authorization violation for role '{role}' on {method} "
@@ -301,6 +461,10 @@ def run_auth_matrix(
                         f"role={role}; expected={expected_sorted}; actual={actual_status}; "
                         f"headers={json.dumps(redacted_req_headers, sort_keys=True)}"
                     )
+                    if predicate_failure_detail:
+                        redacted_evidence = (
+                            f"{redacted_evidence}; body_predicate={predicate_failure_detail}"
+                        )
                     security_findings.append(
                         SecurityFinding(
                             rule_id="bola-idor-access-violation",
@@ -453,6 +617,23 @@ def run_idempotency_probe(
             f"Duplicate resource IDs created across {concurrency} concurrent requests: "
             f"{unique_ids}"
         )
+    unverifiable_idempotency = (
+        success_count > 1
+        and len(unique_ids) == 0
+        and (bool(id_json_path) or state_check is None)
+    )
+    if unverifiable_idempotency:
+        if id_json_path:
+            failure_reasons.append(
+                f"Idempotency could not be verified: {success_count} concurrent 2xx responses "
+                f"succeeded but no resource IDs were extracted via id_json_path={id_json_path!r} "
+                f"(unique_ids is empty)"
+            )
+        else:
+            failure_reasons.append(
+                f"Idempotency could not be verified: {success_count} concurrent 2xx responses "
+                "succeeded with no id_json_path and no state_check configured"
+            )
     if state_check_passed is False:
         failure_reasons.append("Post-probe state_check returned False.")
     if disallowed_statuses and allowed_statuses is not None:
