@@ -56,10 +56,13 @@ uv run ruff check src tests examples benchmarks
 uv run mypy src/reinwright
 
 # 3. Run the full offline test suite (includes AST Architecture Guard & cross-pillar E2E)
-uv run pytest
+uv run pytest -m "not browser"
 
 # 4. Run real Chromium browser E2E tests (requires `uv run playwright install chromium`)
-uv run pytest tests/browser_e2e
+uv run pytest tests/browser_e2e -m browser -v
+
+# Or run everything (offline + real Chromium browser E2E) together
+uv run pytest
 
 # 5. Verify environment diagnostics (Python, required deps, Chromium binary, .env, optional mobile tools)
 uv run reinwright doctor

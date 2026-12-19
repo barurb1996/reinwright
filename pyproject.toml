@@ -95,3 +95,6 @@ pretty = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "browser: real headless Chromium browser integration tests",
+]

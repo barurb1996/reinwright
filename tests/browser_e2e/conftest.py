@@ -561,7 +561,7 @@ class _DeterministicHandler(http.server.BaseHTTPRequestHandler):
         self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="package")
 def local_test_server() -> Generator[str, None, None]:
     """Start a deterministic local ThreadingHTTPServer on an ephemeral port."""
     server = _DeterministicTestServer(("127.0.0.1", 0))
@@ -584,9 +584,14 @@ def local_test_server() -> Generator[str, None, None]:
         thread.join(timeout=3.0)
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="package")
 def chromium_browser() -> Generator[Browser, None, None]:
-    """Launch a real headless Chromium browser shared across the browser_e2e session."""
+    """Launch a real headless Chromium browser shared across the browser_e2e package.
+
+    Package scope ensures ``pw.stop()`` tears down Playwright's internal asyncio
+    event loop as soon as ``tests/browser_e2e`` finishes, preventing collisions
+    with ``asyncio.run()`` or ``sync_playwright()`` in subsequent test modules.
+    """
     pw = sync_playwright().start()
     browser: Browser | None = None
     try:
