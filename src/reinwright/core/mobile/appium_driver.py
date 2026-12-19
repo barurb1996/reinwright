@@ -13,6 +13,7 @@ import io
 import logging
 import re
 import time
+import warnings
 from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import urlparse
@@ -649,16 +650,27 @@ class AppiumW3CDriver:
         distance: int = 120,
         duration_ms: int = 400,
     ) -> None:
-        cx, cy = int(round(center_x)), int(round(center_y))
+        vw, vh = self._last_viewport
+        max_x = max(0, int(vw) - 1)
+        max_y = max(0, int(vh) - 1)
+
+        def _clamp_x(val: int) -> int:
+            return max(0, min(max_x, val))
+
+        def _clamp_y(val: int) -> int:
+            return max(0, min(max_y, val))
+
+        cx = _clamp_x(int(round(center_x)))
+        cy = _clamp_y(int(round(center_y)))
         near = 20
         far = max(near + 20, int(distance))
         dur = max(50, int(duration_ms))
         if zoom_in:
-            f1_start, f1_end = cx - near, cx - far
-            f2_start, f2_end = cx + near, cx + far
+            f1_start, f1_end = _clamp_x(cx - near), _clamp_x(cx - far)
+            f2_start, f2_end = _clamp_x(cx + near), _clamp_x(cx + far)
         else:
-            f1_start, f1_end = cx - far, cx - near
-            f2_start, f2_end = cx + far, cx + near
+            f1_start, f1_end = _clamp_x(cx - far), _clamp_x(cx - near)
+            f2_start, f2_end = _clamp_x(cx + far), _clamp_x(cx + near)
 
         self._perform_w3c_actions(
             [
@@ -687,8 +699,37 @@ class AppiumW3CDriver:
             ]
         )
 
+    def _clear_active_element(self) -> bool:
+        """Attempt native W3C active-element clear (`GET /element/active` -> `POST /element/{id}/clear`)."""
+        sid = self._ensure_session()
+        try:
+            resp = self._client.get(f"/session/{sid}/element/active")
+        except httpx.HTTPError:
+            return False
+        if resp.status_code != 200 or not resp.content:
+            return False
+        try:
+            body = resp.json()
+        except ValueError:
+            return False
+        val = body.get("value") if isinstance(body, dict) else None
+        eid: str | None = None
+        if isinstance(val, dict):
+            raw_eid = val.get(_W3C_ELEMENT_KEY) or val.get("ELEMENT")
+            if isinstance(raw_eid, str) and raw_eid:
+                eid = raw_eid
+        if eid is None:
+            return False
+        try:
+            clear_resp = self._client.post(f"/session/{sid}/element/{eid}/clear", json={})
+        except httpx.HTTPError:
+            return False
+        return clear_resp.status_code == 200
+
     def _w3c_clear_focused_input(self) -> None:
-        """Clear existing text in the focused input via W3C select-all + backspace key actions."""
+        """Clear existing text in the focused input using native element `/clear` with key fallback."""
+        if self._clear_active_element():
+            return
         modifier = _W3C_KEY_META if self._config.platform == MobilePlatform.IOS else _W3C_KEY_CONTROL
         backspace = _W3C_KEY_CODES["backspace"]
         self._perform_w3c_actions(
@@ -1164,6 +1205,7 @@ class AppiumW3CDriver:
         sid = self._ensure_session()
         log_type = "syslog" if self._config.platform == MobilePlatform.IOS else "logcat"
         fetched: list[AppLogRecord] = []
+        fetch_ok = False
         try:
             resp = self._client.post(f"/session/{sid}/se/log", json={"type": log_type})
             if resp.status_code not in (404, 405, 501) and resp.status_code < 400:
@@ -1171,10 +1213,11 @@ class AppiumW3CDriver:
                 entries = body.get("value") if isinstance(body, dict) else body
                 if isinstance(entries, list):
                     fetched = [_parse_log_entry(entry, self._config.platform) for entry in entries]
+                    fetch_ok = True
         except (httpx.HTTPError, ValueError):
             fetched = []
 
-        if fetched:
+        if fetch_ok:
             batch_seen: dict[tuple[str, str, str, str], int] = {}
             for rec in fetched:
                 key = (rec.timestamp, rec.level, rec.tag, rec.message)
@@ -1183,10 +1226,13 @@ class AppiumW3CDriver:
                 prev_seen = self._seen_log_counts.get(key, 0)
                 if count_in_batch > prev_seen:
                     self._log_buffer.append(rec)
-                    self._seen_log_counts[key] = count_in_batch
-            while len(self._seen_log_counts) > 10_000:
-                oldest = next(iter(self._seen_log_counts))
-                self._seen_log_counts.pop(oldest, None)
+            # Replace _seen_log_counts with the current poll's counts so when Appium drains
+            # /se/log (returning [] or only newly emitted lines), previously drained entries
+            # are forgotten and repeated identical log lines on later polls are never dropped.
+            while len(batch_seen) > 10_000:
+                oldest = next(iter(batch_seen))
+                batch_seen.pop(oldest, None)
+            self._seen_log_counts = batch_seen
 
         out = list(self._log_buffer)
         if clear:
@@ -1265,13 +1311,26 @@ class AppiumW3CDriver:
         on_console_error: Callable[[str], None] | None = None,
         on_page_error: Callable[[str], None] | None = None,
     ) -> None:
-        """Register deterministic runtime observers (no-op for pure native transport)."""
+        """Register runtime observers and emit a warning because native Appium transport does not stream browser events."""
+        attached: list[str] = []
         if on_network is not None:
             self._network_callbacks.append(on_network)
+            attached.append("on_network")
         if on_console_error is not None:
             self._console_callbacks.append(on_console_error)
+            attached.append("on_console_error")
         if on_page_error is not None:
             self._page_error_callbacks.append(on_page_error)
+            attached.append("on_page_error")
+
+        hooks = ", ".join(attached) if attached else "runtime observers"
+        msg = (
+            f"AppiumW3CDriver.attach_observer() does not capture live native {hooks}; "
+            "callbacks will not fire over pure W3C Appium transport (use device_logs() "
+            "or a network proxy for native mobile telemetry)."
+        )
+        logging.getLogger(__name__).warning("%s", msg)
+        warnings.warn(msg, UserWarning, stacklevel=2)
 
     def close(self) -> None:
         """Delete the active Appium session (`DELETE /session/{id}`) and close HTTP client."""
