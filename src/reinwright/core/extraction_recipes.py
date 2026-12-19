@@ -22,9 +22,9 @@ _FLOAT_VALUE_PATTERN = (
     r"|\d+(?:[.,]\d+)?"
     r"))(?!\d)"
 )
-_SPACE_GROUPED_FLOAT_RE = re.compile(r"^\d{1,3}(?: \d{3})+(?:[.,]\d+)?$")
-_US_THOUSANDS_INT_RE = re.compile(r"^\d{1,3}(?:,\d{3})+$")
-_EU_THOUSANDS_INT_RE = re.compile(r"^\d{1,3}(?:\.\d{3})+$")
+_SPACE_GROUPED_FLOAT_RE = re.compile(r"^[1-9]\d{0,2}(?: \d{3})+(?:[.,]\d+)?$")
+_US_THOUSANDS_INT_RE = re.compile(r"^[1-9]\d{0,2}(?:,\d{3})+$")
+_EU_THOUSANDS_INT_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3})+$")
 
 
 def normalize_lines(text: str) -> str:
@@ -93,8 +93,13 @@ def value_regex_for_kind(kind: str, matched_needle: str, has_suffix: bool) -> st
     return r"([^\n]+)"
 
 
-def coerce_float_string(raw_text: str) -> float:
-    """Parse US/EU/space-grouped floats and currency strings cleanly without corruption."""
+def coerce_float_string(raw_text: str, *, decimal_sep: str | None = None) -> float:
+    """Parse US/EU/space-grouped floats and currency strings cleanly without corruption.
+
+    When *decimal_sep* is provided (``"."`` or ``","``), single-separator values with
+    3 trailing digits (such as ``"1,234"`` in EU decimal format or ``"1.234"`` in EU
+    thousands format) are disambiguated deterministically without 1000x corruption.
+    """
     cleaned = (
         raw_text.replace("\u00a0", " ")
         .replace("\u202f", " ")
@@ -154,31 +159,94 @@ def coerce_float_string(raw_text: str) -> float:
         else:
             int_part, frac_part = cleaned.split(",", 1)
             if (
-                int_part.isdigit()
+                decimal_sep != ","
+                and int_part.isdigit()
                 and frac_part.isdigit()
                 and len(frac_part) == 3
                 and 1 <= len(int_part) <= 3
-                and int_part != "0"
+                and not int_part.startswith("0")
             ):
                 # Grouped thousands integer such as "1,234"
                 cleaned = f"{int_part}{frac_part}"
             else:
                 cleaned = f"{int_part}.{frac_part}"
-    elif has_dot and cleaned.count(".") > 1:
-        if not _EU_THOUSANDS_INT_RE.fullmatch(cleaned):
-            raise ValueError(f"Cannot coerce {raw_text!r} to float")
-        cleaned = cleaned.replace(".", "")
+    elif has_dot:
+        if cleaned.count(".") > 1:
+            if not _EU_THOUSANDS_INT_RE.fullmatch(cleaned):
+                raise ValueError(f"Cannot coerce {raw_text!r} to float")
+            cleaned = cleaned.replace(".", "")
+        elif decimal_sep == "," and _EU_THOUSANDS_INT_RE.fullmatch(cleaned):
+            cleaned = cleaned.replace(".", "")
 
     return float(f"{sign}{cleaned}")
 
 
-def coerce_extracted_scalar(raw_text: str, kind: str) -> Any:
+def _infer_float_decimal_sep(matched_text: str, expected_val: float) -> str | None:
+    """Infer the decimal separator (``"."`` or ``","``) from a recorded float token."""
+    cleaned = (
+        matched_text.replace("\u00a0", " ")
+        .replace("\u202f", " ")
+        .replace("\u2009", " ")
+        .strip()
+        .lstrip("+-")
+        .strip(_CURRENCY_SYMBOLS + " \t")
+    )
+    if not cleaned:
+        return None
+    has_comma = "," in cleaned
+    has_dot = "." in cleaned
+    if has_comma and has_dot:
+        return "." if cleaned.rfind(".") > cleaned.rfind(",") else ","
+    if has_comma:
+        if cleaned.count(",") > 1:
+            return "."
+        try:
+            eu_val = coerce_float_string(matched_text, decimal_sep=",")
+        except ValueError:
+            eu_val = None
+        try:
+            us_val = coerce_float_string(matched_text, decimal_sep=".")
+        except ValueError:
+            us_val = None
+        eu_ok = eu_val is not None and abs(eu_val - expected_val) <= 1e-9
+        us_ok = us_val is not None and abs(us_val - expected_val) <= 1e-9
+        if eu_ok and not us_ok:
+            return ","
+        if us_ok and not eu_ok:
+            return "."
+        _, frac = cleaned.split(",", 1)
+        return "," if len(frac) != 3 else None
+    if has_dot:
+        if cleaned.count(".") > 1:
+            return ","
+        try:
+            eu_val = coerce_float_string(matched_text, decimal_sep=",")
+        except ValueError:
+            eu_val = None
+        try:
+            us_val = coerce_float_string(matched_text, decimal_sep=".")
+        except ValueError:
+            us_val = None
+        if eu_val is not None and abs(eu_val - expected_val) <= 1e-9 and not (
+            us_val is not None and abs(us_val - expected_val) <= 1e-9
+        ):
+            return ","
+        return "."
+    return None
+
+
+def coerce_extracted_scalar(
+    raw_text: str,
+    kind: str,
+    *,
+    decimal_sep: str | None = None,
+) -> Any:
     """Coerce a captured regex group string into the target scalar Python type."""
     cleaned = raw_text.strip()
     if kind == "int":
         return int(cleaned.replace(",", ""))
     if kind == "float":
-        return coerce_float_string(cleaned)
+        return coerce_float_string(cleaned, decimal_sep=decimal_sep)
     if kind == "bool":
         low = cleaned.lower()
         if low in ("true", "yes", "1"):
@@ -266,7 +334,7 @@ def anchor_in_text(
 
             if match_anchored_text(norm, {**spec, "kind": kind}) == needle:
                 return spec
-            return spec
+            start = idx + 1
     return None
 
 
@@ -461,6 +529,20 @@ def synthesize_extraction_recipe(
             return None
 
         field_entry: dict[str, Any] = {"kind": kind}
+        if kind == "float" and isinstance(field_val, float):
+            sample_capture: str | None = None
+            if dom_spec is not None and dom_hit is not None:
+                sample_capture = match_anchored_text(
+                    str(dom_hit.get("txt") or ""), {**dom_spec, "kind": kind}
+                )
+            if sample_capture is None and text_anchor is not None:
+                sample_capture = match_anchored_text(
+                    snapshot.text_excerpt, {**text_anchor, "kind": kind}
+                )
+            if sample_capture is not None:
+                inferred_sep = _infer_float_decimal_sep(sample_capture, field_val)
+                if inferred_sep is not None:
+                    field_entry["decimal_sep"] = inferred_sep
         if dom_spec is not None:
             field_entry["dom"] = dom_spec
         if text_anchor is not None:
@@ -490,39 +572,62 @@ def execute_extraction_recipe(
         if not isinstance(field_spec, dict):
             raise ValueError(f"Invalid recipe spec for field {field_name!r}")
         kind = str(field_spec.get("kind") or "str")
+        raw_sep = field_spec.get("decimal_sep")
+        decimal_sep = raw_sep if raw_sep in (".", ",") else None
         dom_spec = field_spec.get("dom")
         text_spec = field_spec.get("text")
 
-        captured: str | None = None
-        used_dom = False
+        coerced: Any = None
+        has_value = False
+        dom_error: str | None = None
         if isinstance(dom_spec, dict) and dom_spec.get("selector") and page is not None:
             dom_supported, found, dom_text = query_dom_selector_via_page(
                 page, str(dom_spec["selector"])
             )
             if dom_supported:
-                used_dom = True
                 if not found:
-                    raise ValueError(
-                        f"Cached DOM selector {dom_spec['selector']!r} not found for field {field_name!r}"
+                    dom_error = (
+                        f"Cached DOM selector {dom_spec['selector']!r} not found "
+                        f"for field {field_name!r}"
                     )
-                captured = match_anchored_text(dom_text, {**dom_spec, "kind": kind})
-                if captured is None:
-                    raise ValueError(
-                        f"Cached DOM element text did not match expected pattern for field {field_name!r}"
-                    )
+                else:
+                    dom_captured = match_anchored_text(dom_text, {**dom_spec, "kind": kind})
+                    if dom_captured is None:
+                        dom_error = (
+                            f"Cached DOM element text did not match expected pattern "
+                            f"for field {field_name!r}"
+                        )
+                    else:
+                        try:
+                            coerced = coerce_extracted_scalar(
+                                dom_captured, kind, decimal_sep=decimal_sep
+                            )
+                            has_value = True
+                        except ValueError as exc:
+                            dom_error = str(exc)
 
-        if not used_dom:
-            if not isinstance(text_spec, dict):
-                raise ValueError(f"No live text fallback anchor available for field {field_name!r}")
-            captured = match_anchored_text(snapshot.text_excerpt, {**text_spec, "kind": kind})
-            if captured is None:
+        if not has_value:
+            if isinstance(text_spec, dict):
+                text_captured = match_anchored_text(
+                    snapshot.text_excerpt, {**text_spec, "kind": kind}
+                )
+                if text_captured is None:
+                    raise ValueError(
+                        dom_error
+                        or f"Live page text did not match anchored pattern for field {field_name!r}"
+                    )
+                coerced = coerce_extracted_scalar(
+                    text_captured, kind, decimal_sep=decimal_sep
+                )
+                has_value = True
+            elif dom_error is not None:
+                raise ValueError(dom_error)
+            else:
                 raise ValueError(
-                    f"Live page text did not match anchored pattern for field {field_name!r}"
+                    f"No live text fallback anchor available for field {field_name!r}"
                 )
 
-        if captured is None:
-            raise ValueError(f"Could not extract value for field {field_name!r}")
-        extracted[field_name] = coerce_extracted_scalar(captured, kind)
+        extracted[field_name] = coerced
 
     if recipe.get("wrapped"):
         return extracted.get("value")

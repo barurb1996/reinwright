@@ -235,6 +235,27 @@ _OPENAI_BATCH_ACTION_SCHEMA: dict[str, Any] = {
 }
 
 
+_OPENAI_SCHEMA_ERROR_MARKERS: tuple[str, ...] = (
+    "response_format",
+    "json_schema",
+    "json schema",
+    "structured output",
+    "structured_output",
+    "invalid schema",
+    "schema is invalid",
+    "unsupported schema",
+    "schema validation",
+    "strict mode",
+    "additionalproperties",
+)
+
+
+def _is_schema_format_error(exc: ProviderError) -> bool:
+    """Return True only when *exc* indicates a rejected `response_format` / `json_schema`."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _OPENAI_SCHEMA_ERROR_MARKERS)
+
+
 class OpenAIProvider(BaseHTTPProvider):
     """Native OpenAI REST adapter implementing `LLMProvider`."""
 
@@ -323,6 +344,7 @@ class OpenAIProvider(BaseHTTPProvider):
             if (
                 exc.status_code in (400, 422)
                 and payload["response_format"].get("type") == "json_schema"
+                and _is_schema_format_error(exc)
             ):
                 fallback_payload = dict(payload)
                 fallback_payload["response_format"] = {"type": "json_object"}

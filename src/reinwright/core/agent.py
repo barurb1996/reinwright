@@ -119,8 +119,17 @@ _FORBIDDEN_DEEP_LINK_SCHEMES: frozenset[str] = frozenset(
 )
 
 
+_IMPLICIT_REGEX_META_RE = re.compile(r"[\^$*+{}\[\]|()\\]")
+
+
 def _url_matches(url: str, pattern: str) -> bool:
-    """Return True if *url* matches *pattern* by substring or regex."""
+    """Return True if *url* matches *pattern* by substring or regex.
+
+    Plain substrings containing ``.`` (e.g. ``"example.com"``) or ``?`` are
+    matched literally rather than treated as regex wildcards; use the explicit
+    ``"regex:"`` prefix (or standard regex operators like ``^``, ``$``, ``(a|b)``)
+    for regular-expression matching.
+    """
     if not pattern:
         return False
     if pattern.startswith("regex:"):
@@ -130,6 +139,8 @@ def _url_matches(url: str, pattern: str) -> bool:
             return False
     if pattern in url:
         return True
+    if not _IMPLICIT_REGEX_META_RE.search(pattern):
+        return False
     try:
         return bool(re.search(pattern, url))
     except re.error:
@@ -398,6 +409,8 @@ class _ReplayStepResult:
     plan: _StepPlan | None = None
     early_result: GoalResult | None = None
     is_heal_llm: bool = False
+    failed_attempts: list[StepRecord] = field(default_factory=list)
+    refreshed_snapshot: PageSnapshot | None = None
 
 
 class AIDriver:
@@ -899,6 +912,36 @@ class AIDriver:
                 data=state.data,
             )
 
+    def _lookup_cached_action_with_source(
+        self,
+        state: _AchieveState,
+        *,
+        cache_key: str,
+        url: str,
+        step_index: int,
+        marks: Sequence[Any],
+    ) -> tuple[AgentAction | None, bool]:
+        """Look up an action by exact key or fuzzy mark match, returning ``(action, was_fuzzy)``."""
+        if state.cache_store is None:
+            return None, False
+        cached_action = state.cache_store.get_action(self._test_name, cache_key)
+        if cached_action is not None:
+            return cached_action, False
+        fuzzy_fn = getattr(state.cache_store, "find_fuzzy_action", None)
+        if callable(fuzzy_fn):
+            fuzzy_action = fuzzy_fn(
+                self._test_name,
+                goal=state.goal,
+                url=url,
+                step_index=step_index,
+                marks=marks,
+                context=state.context,
+                data=state.data,
+            )
+            if fuzzy_action is not None:
+                return fuzzy_action, True
+        return None, False
+
     def _lookup_cached_action(
         self,
         state: _AchieveState,
@@ -909,21 +952,13 @@ class AIDriver:
         marks: Sequence[Any],
     ) -> AgentAction | None:
         """Look up an action by exact cache key, falling back to fuzzy mark matching."""
-        if state.cache_store is None:
-            return None
-        cached_action = state.cache_store.get_action(self._test_name, cache_key)
-        if cached_action is None:
-            fuzzy_fn = getattr(state.cache_store, "find_fuzzy_action", None)
-            if callable(fuzzy_fn):
-                cached_action = fuzzy_fn(
-                    self._test_name,
-                    goal=state.goal,
-                    url=url,
-                    step_index=step_index,
-                    marks=marks,
-                    context=state.context,
-                    data=state.data,
-                )
+        cached_action, _ = self._lookup_cached_action_with_source(
+            state,
+            cache_key=cache_key,
+            url=url,
+            step_index=step_index,
+            marks=marks,
+        )
         return cached_action
 
     def _check_stop_conditions(
@@ -975,39 +1010,39 @@ class AIDriver:
         if not state.pending_batch:
             return None, None
 
-        refreshed_snapshot: PageSnapshot | None = None
-        if state.cache_mode in (CacheMode.RECORD, CacheMode.HEAL):
-            snapshot = self._take_snapshot()
-            refreshed_snapshot = snapshot
-            url_before = snapshot.url
-        else:
-            snapshot = (
-                state.batch_snapshot if state.batch_snapshot is not None else self._take_snapshot()
-            )
-            url_before = self.driver.current_url() or state.batch_url_before
+        snapshot = self._take_snapshot()
+        refreshed_snapshot: PageSnapshot | None = snapshot
+        url_before = snapshot.url
 
         if url_before != state.batch_url_before:
             state.pending_batch.clear()
             return None, refreshed_snapshot
 
         candidate = state.pending_batch[0]
-        if (
-            refreshed_snapshot is not None
-            and candidate.mark_id is not None
-            and state.batch_snapshot is not None
-        ):
+        if candidate.mark_id is not None and state.batch_snapshot is not None:
             orig_mark = next(
                 (m for m in state.batch_snapshot.marks if m.mark_id == candidate.mark_id),
                 None,
             )
             cur_mark = next(
-                (m for m in refreshed_snapshot.marks if m.mark_id == candidate.mark_id),
+                (m for m in snapshot.marks if m.mark_id == candidate.mark_id),
                 None,
             )
             if (
                 orig_mark is None
                 or cur_mark is None
-                or (cur_mark.tag, cur_mark.selector) != (orig_mark.tag, orig_mark.selector)
+                or (
+                    cur_mark.tag,
+                    cur_mark.selector,
+                    cur_mark.accessibility_id,
+                    cur_mark.resource_id,
+                )
+                != (
+                    orig_mark.tag,
+                    orig_mark.selector,
+                    orig_mark.accessibility_id,
+                    orig_mark.resource_id,
+                )
             ):
                 state.pending_batch.clear()
                 return None, refreshed_snapshot
@@ -1112,8 +1147,6 @@ class AIDriver:
                         break
 
             if cached_action is None:
-                if state.turbo_replay_active and self.config.include_screenshots:
-                    self._take_snapshot(include_screenshot=True, annotate_som=False)
                 self._notify_goal_end(
                     goal=state.goal,
                     completed=False,
@@ -1147,7 +1180,7 @@ class AIDriver:
             and state.cache_store is not None
             and cache_key is not None
         ):
-            cached_action = self._lookup_cached_action(
+            cached_action, was_fuzzy = self._lookup_cached_action_with_source(
                 state,
                 cache_key=cache_key,
                 url=url_before,
@@ -1165,38 +1198,78 @@ class AIDriver:
                         url_before=url_before,
                         cache_key=cache_key,
                         from_cache=True,
+                        should_cache=was_fuzzy,
                         token_usage=step_token_usage,
                     )
                 )
+            failed_attempts: list[StepRecord] = []
             if cached_action is not None and cached_action.action != ActionType.FAIL:
+                was_remapped = was_fuzzy
                 candidate_outcome = self._execute_with_guardrails(
                     cached_action, snapshot, url_before
                 )
-                if not candidate_outcome.success and cached_action.mark_id is not None:
-                    meta_fn = getattr(state.cache_store, "get_entry_meta", None)
-                    entry_meta = (
-                        meta_fn(self._test_name, cache_key) if callable(meta_fn) else None
+                if not candidate_outcome.success:
+                    failed_attempts.append(
+                        StepRecord(
+                            step_index=step_index,
+                            goal=state.goal,
+                            url_before=url_before,
+                            url_after=(
+                                candidate_outcome.url_after
+                                or self.driver.current_url()
+                                or url_before
+                            ),
+                            action=cached_action,
+                            outcome=candidate_outcome,
+                            duration_ms=candidate_outcome.duration_ms,
+                            from_cache=True,
+                            healed=False,
+                        )
                     )
-                    target_fp = (
-                        entry_meta.get("target_fingerprint")
-                        if isinstance(entry_meta, Mapping)
-                        else None
-                    )
-                    if isinstance(target_fp, Mapping) and target_fp:
-                        matched_mark = find_matching_mark(target_fp, snapshot.marks)
-                        if (
-                            matched_mark is not None
-                            and matched_mark.mark_id != cached_action.mark_id
-                        ):
-                            remapped = cached_action.model_copy(
-                                update={"mark_id": matched_mark.mark_id}
-                            )
-                            remapped_outcome = self._execute_with_guardrails(
-                                remapped, snapshot, url_before
-                            )
-                            if remapped_outcome.success:
-                                cached_action = remapped
-                                candidate_outcome = remapped_outcome
+                    if cached_action.mark_id is not None:
+                        meta_fn = getattr(state.cache_store, "get_entry_meta", None)
+                        entry_meta = (
+                            meta_fn(self._test_name, cache_key) if callable(meta_fn) else None
+                        )
+                        target_fp = (
+                            entry_meta.get("target_fingerprint")
+                            if isinstance(entry_meta, Mapping)
+                            else None
+                        )
+                        if isinstance(target_fp, Mapping) and target_fp:
+                            matched_mark = find_matching_mark(target_fp, snapshot.marks)
+                            if (
+                                matched_mark is not None
+                                and matched_mark.mark_id != cached_action.mark_id
+                            ):
+                                remapped = cached_action.model_copy(
+                                    update={"mark_id": matched_mark.mark_id}
+                                )
+                                remapped_outcome = self._execute_with_guardrails(
+                                    remapped, snapshot, url_before
+                                )
+                                if remapped_outcome.success:
+                                    cached_action = remapped
+                                    candidate_outcome = remapped_outcome
+                                    was_remapped = True
+                                else:
+                                    failed_attempts.append(
+                                        StepRecord(
+                                            step_index=step_index,
+                                            goal=state.goal,
+                                            url_before=url_before,
+                                            url_after=(
+                                                remapped_outcome.url_after
+                                                or self.driver.current_url()
+                                                or url_before
+                                            ),
+                                            action=remapped,
+                                            outcome=remapped_outcome,
+                                            duration_ms=remapped_outcome.duration_ms,
+                                            from_cache=True,
+                                            healed=False,
+                                        )
+                                    )
                 if candidate_outcome.success:
                     state.cache_hits += 1
                     step_token_usage = TokenUsage(cached=True)
@@ -1208,11 +1281,17 @@ class AIDriver:
                             url_before=url_before,
                             cache_key=cache_key,
                             from_cache=True,
+                            should_cache=was_remapped,
                             pre_outcome=candidate_outcome,
                             token_usage=step_token_usage,
                         )
                     )
-            return _ReplayStepResult(is_heal_llm=True)
+            fresh_snapshot = self._take_snapshot() if failed_attempts else None
+            return _ReplayStepResult(
+                is_heal_llm=True,
+                failed_attempts=failed_attempts,
+                refreshed_snapshot=fresh_snapshot,
+            )
 
         return _ReplayStepResult(is_heal_llm=False)
 
@@ -1224,10 +1303,14 @@ class AIDriver:
         url_before: str,
         cache_key: str | None,
         is_heal_llm: bool,
+        extra_history: Sequence[StepRecord] = (),
     ) -> _StepPlan:
         """Query the LLM provider (with loop guard and optional multi-action batching)."""
+        combined_history: Sequence[StepRecord] = (
+            [*state.steps, *extra_history] if extra_history else state.steps
+        )
         step_context, step_history = apply_loop_guard(
-            state.steps,
+            combined_history,
             url_before=url_before,
             context=state.effective_context,
         )
@@ -1525,13 +1608,19 @@ class AIDriver:
                 )
                 if replay.early_result is not None:
                     return replay.early_result
-                plan = replay.plan or self._plan_llm_step(
-                    state,
-                    snapshot=snapshot,
-                    url_before=url_before,
-                    cache_key=cache_key,
-                    is_heal_llm=replay.is_heal_llm,
-                )
+                if replay.plan is not None:
+                    plan = replay.plan
+                else:
+                    llm_snapshot = replay.refreshed_snapshot or snapshot
+                    llm_url_before = llm_snapshot.url or url_before
+                    plan = self._plan_llm_step(
+                        state,
+                        snapshot=llm_snapshot,
+                        url_before=llm_url_before,
+                        cache_key=cache_key,
+                        is_heal_llm=replay.is_heal_llm,
+                        extra_history=replay.failed_attempts,
+                    )
 
             if plan.action.action in (ActionType.DONE, ActionType.FAIL):
                 return self._handle_terminal_action(
