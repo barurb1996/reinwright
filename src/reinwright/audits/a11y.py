@@ -1,10 +1,16 @@
-"""Deterministic WCAG 2.1 Level A/AA accessibility audits for Reinwright.
+"""Deterministic WCAG 2.0/2.1/2.2 accessibility audits powered by axe-core.
 
-Evaluates real DOM state (including open Shadow DOM trees and accessible
-same-origin ``<iframe>`` documents) via :data:`A11Y_AUDIT_JS`, supports
-deterministic Python evaluation over collected DOM metadata snapshots via
-:func:`evaluate_a11y_snapshot`, and filters findings deterministically by
-:class:`reinwright.types.A11yImpact` threshold without using any LLM oracle.
+By default, :func:`run_a11y_audit` executes the real ``axe-core`` engine via
+``axe-playwright-python`` (lazily imported from the optional ``reinwright[a11y]``
+extra), providing 90+ deterministic WCAG 2.0/2.1/2.2 & best-practice rules,
+modern CSS color space support (``oklch()``, ``lab()``, ``color()``), proper
+``:disabled`` exclusion, open Shadow DOM traversal, and same-origin ``<iframe>``
+evaluation.
+
+An explicit opt-in ``engine="minimal"`` mode is also available to execute the
+bundled lightweight JavaScript subset (:data:`A11Y_AUDIT_JS`) without installing
+``axe-playwright-python``. Neither engine ever returns a silent false-pass when
+live DOM evaluation (``page.evaluate``) is unavailable.
 """
 
 from __future__ import annotations
@@ -13,12 +19,13 @@ import contextlib
 import functools
 import importlib.resources
 import logging
-import math
-import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
+from reinwright.exceptions import ReinwrightError
 from reinwright.types import A11yImpact, A11yReport, A11yViolation
+
+A11yEngine = Literal["axe", "minimal"]
 
 CHECKED_A11Y_RULES: tuple[str, ...] = (
     "img-alt",
@@ -75,61 +82,33 @@ _RULE_HELP_URLS: dict[str, str] = {
     "aria-valid-attr-value": "https://dequeuniversity.com/rules/axe/4.9/aria-valid-attr-value",
 }
 
-_ARIA_ALLOWED_VALUES: dict[str, frozenset[str]] = {
-    "aria-hidden": frozenset({"true", "false"}),
-    "aria-disabled": frozenset({"true", "false"}),
-    "aria-expanded": frozenset({"true", "false"}),
-    "aria-selected": frozenset({"true", "false"}),
-    "aria-required": frozenset({"true", "false"}),
-    "aria-readonly": frozenset({"true", "false"}),
-    "aria-multiline": frozenset({"true", "false"}),
-    "aria-multiselectable": frozenset({"true", "false"}),
-    "aria-modal": frozenset({"true", "false"}),
-    "aria-busy": frozenset({"true", "false"}),
-    "aria-atomic": frozenset({"true", "false"}),
-    "aria-checked": frozenset({"true", "false", "mixed"}),
-    "aria-pressed": frozenset({"true", "false", "mixed"}),
-    "aria-invalid": frozenset({"true", "false", "grammar", "spelling"}),
-    "aria-live": frozenset({"off", "polite", "assertive"}),
-    "aria-orientation": frozenset({"horizontal", "vertical"}),
-    "aria-haspopup": frozenset({"true", "false", "menu", "listbox", "tree", "grid", "dialog"}),
-    "aria-autocomplete": frozenset({"none", "inline", "list", "both"}),
-    "aria-current": frozenset({"page", "step", "location", "date", "time", "true", "false"}),
-    "aria-sort": frozenset({"none", "ascending", "descending", "other"}),
-}
-
-_ARIA_NUMERIC_ATTRS: frozenset[str] = frozenset(
-    {
-        "aria-valuenow",
-        "aria-valuemin",
-        "aria-valuemax",
-        "aria-level",
-        "aria-posinset",
-        "aria-setsize",
-    }
+_AXE_TAG_TO_WCAG: tuple[tuple[str, str], ...] = (
+    ("wcag22aaa", "2.2-AAA"),
+    ("wcag22aa", "2.2-AA"),
+    ("wcag22a", "2.2-A"),
+    ("wcag21aaa", "2.1-AAA"),
+    ("wcag21aa", "2.1-AA"),
+    ("wcag21a", "2.1-A"),
+    ("wcag2aaa", "2.0-AAA"),
+    ("wcag2aa", "2.0-AA"),
+    ("wcag2a", "2.0-A"),
+    ("wcag2a-obsolete", "2.0-A"),
+    ("best-practice", "best-practice"),
+    ("experimental", "experimental"),
 )
 
-_REQUIRED_ARIA_ATTRS_BY_ROLE: dict[str, tuple[str, ...]] = {
-    "checkbox": ("aria-checked",),
-    "switch": ("aria-checked",),
-    "radio": ("aria-checked",),
-    "slider": ("aria-valuenow",),
-    "progressbar": ("aria-valuenow",),
-    "scrollbar": ("aria-valuenow",),
-    "meter": ("aria-valuenow",),
-    "combobox": ("aria-expanded",),
-    "heading": ("aria-level",),
-}
-
-_SNAPSHOT_META_KEYS: frozenset[str] = frozenset(
-    {"title", "document_title", "html_lang", "lang", "meta_viewports", "frames", "elements"}
+_AXE_INSTALL_HINT = (
+    "axe-core accessibility audits require the optional 'axe-playwright-python' package. "
+    'Install it with: pip install "reinwright[a11y]" '
+    '(or pass engine="minimal" to run the built-in lightweight JS subset).'
 )
 
-_HEADING_TAG_RE = re.compile(r"^h([1-6])$")
+_LOGGER = logging.getLogger(__name__)
+
 
 @functools.lru_cache(maxsize=1)
 def _load_a11y_audit_js() -> str:
-    """Load the WCAG 2.1 accessibility audit script from package assets."""
+    """Load the minimal WCAG 2.1 accessibility audit script from package assets."""
     return (
         importlib.resources.files("reinwright.audits")
         .joinpath("assets/a11y_audit.js")
@@ -139,6 +118,15 @@ def _load_a11y_audit_js() -> str:
 
 
 A11Y_AUDIT_JS: str = _load_a11y_audit_js()
+
+
+def _load_axe_class() -> type[Any]:
+    """Lazily import ``Axe`` from ``axe_playwright_python.sync_playwright``."""
+    try:
+        from axe_playwright_python.sync_playwright import Axe
+    except ImportError as exc:
+        raise ImportError(_AXE_INSTALL_HINT) from exc
+    return Axe
 
 
 def _normalize_impact(value: Any) -> A11yImpact:
@@ -151,48 +139,194 @@ def _normalize_impact(value: Any) -> A11yImpact:
         return A11yImpact.SERIOUS
 
 
-def _check_meta_viewport_content(content: str) -> str | None:
-    """Return a failure reason if a viewport meta content string disables/restricts zoom."""
-    if not content:
-        return None
-    for raw_part in re.split(r"[,;]", content):
-        piece = raw_part.strip()
-        if not piece or "=" not in piece:
+def _map_axe_tags_to_wcag(tags: Any, rule_id: str = "") -> str:
+    """Map axe-core rule ``tags`` (e.g. ``wcag21aa``, ``wcag22aa``) to a WCAG label."""
+    if isinstance(tags, Sequence) and not isinstance(tags, (str, bytes, bytearray)):
+        normalized = {str(tag).strip().lower() for tag in tags if str(tag).strip()}
+        for axe_tag, wcag_label in _AXE_TAG_TO_WCAG:
+            if axe_tag in normalized:
+                return wcag_label
+    return _RULE_WCAG.get(rule_id, "best-practice")
+
+
+def _flatten_axe_target(target: Any) -> str:
+    """Flatten an axe-core node ``target`` selector (including Shadow DOM & iframe lists)."""
+    if target is None:
+        return ""
+    if isinstance(target, str):
+        return target.strip()
+
+    parts: list[str] = []
+
+    def _walk(item: Any) -> None:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned:
+                parts.append(cleaned)
+        elif isinstance(item, Sequence) and not isinstance(item, (bytes, bytearray)):
+            for child in item:
+                _walk(child)
+
+    _walk(target)
+    return " >>> ".join(parts)
+
+
+def _format_axe_node_message(
+    violation: Mapping[str, Any],
+    node: Mapping[str, Any] | None,
+) -> str:
+    """Combine axe-core violation help/description with node-level failure diagnostics."""
+    help_text = str(violation.get("help") or "").strip()
+    description = str(violation.get("description") or "").strip()
+    header = help_text or description
+    if help_text and description and description != help_text and help_text not in description:
+        header = f"{help_text}: {description}"
+
+    detail = ""
+    if node is not None:
+        failure_summary = str(node.get("failureSummary") or "").strip()
+        if failure_summary:
+            lines = [line.strip() for line in failure_summary.splitlines() if line.strip()]
+            detail = " ".join(lines)
+        else:
+            check_msgs: list[str] = []
+            for bucket in ("all", "any", "none"):
+                checks = node.get(bucket)
+                if isinstance(checks, Sequence) and not isinstance(checks, (str, bytes, bytearray)):
+                    for chk in checks:
+                        if isinstance(chk, Mapping):
+                            msg = str(chk.get("message") or "").strip()
+                            if msg and msg not in check_msgs:
+                                check_msgs.append(msg)
+            if check_msgs:
+                detail = "; ".join(check_msgs)
+
+    if header and detail:
+        return f"{header} — {detail}"
+    if detail:
+        return detail
+    if header:
+        return header
+    rule_id = str(violation.get("id") or "unknown")
+    return f"Accessibility rule {rule_id!r} violated."
+
+
+def _build_axe_options(
+    *,
+    tags: Sequence[str] | None = None,
+    options: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build axe-core ``options`` dict ensuring ``violations`` and ``passes`` are collected."""
+    resolved: dict[str, Any] = dict(options) if options is not None else {}
+
+    raw_result_types = resolved.get("resultTypes")
+    if isinstance(raw_result_types, Sequence) and not isinstance(
+        raw_result_types, (str, bytes, bytearray)
+    ):
+        result_types = [str(rt) for rt in raw_result_types if str(rt).strip()]
+    else:
+        result_types = []
+    for required_type in ("violations", "passes"):
+        if required_type not in result_types:
+            result_types.append(required_type)
+    resolved["resultTypes"] = result_types
+
+    if tags is not None:
+        cleaned_tags = [str(tag).strip() for tag in tags if str(tag).strip()]
+        if cleaned_tags and "runOnly" not in resolved:
+            resolved["runOnly"] = {"type": "tag", "values": cleaned_tags}
+
+    return resolved
+
+
+def evaluate_axe_results(
+    axe_results: Any,
+    *,
+    url: str = "",
+    min_impact: A11yImpact = A11yImpact.SERIOUS,
+) -> A11yReport:
+    """Map raw ``axe-core`` output (or ``AxeResults``) 1:1 onto :class:`A11yReport`.
+
+    Severity order: ``minor < moderate < serious < critical``.
+    ``checked_rules`` contains the deduplicated, sorted union of violated and
+    passed rule IDs reported by ``axe-core``.
+    """
+    payload = getattr(axe_results, "response", axe_results)
+    if not isinstance(payload, Mapping):
+        raise ReinwrightError(
+            f"axe-core returned an unexpected result type: {type(payload).__name__!r}."
+        )
+    raw_violations = payload.get("violations")
+    if not isinstance(raw_violations, Sequence) or isinstance(
+        raw_violations, (str, bytes, bytearray)
+    ):
+        raise ReinwrightError(
+            "axe-core returned an invalid payload missing a 'violations' list. "
+            "Refusing to return a silent false-pass accessibility report."
+        )
+
+    resolved_min = _normalize_impact(min_impact)
+    threshold_rank = _IMPACT_ORDER[resolved_min]
+    resolved_url = url or str(payload.get("url") or "")
+
+    checked_rule_ids: set[str] = set()
+    raw_passes = payload.get("passes")
+    if isinstance(raw_passes, Sequence) and not isinstance(raw_passes, (str, bytes, bytearray)):
+        for passed_rule in raw_passes:
+            if isinstance(passed_rule, Mapping):
+                rid = str(passed_rule.get("id") or "").strip()
+                if rid:
+                    checked_rule_ids.add(rid)
+
+    violations: list[A11yViolation] = []
+    for raw_violation in raw_violations:
+        if not isinstance(raw_violation, Mapping):
             continue
-        key, val = piece.split("=", 1)
-        key_norm = key.strip().lower()
-        val_norm = val.strip().lower()
-        if key_norm == "user-scalable" and val_norm in ("no", "0", "false"):
-            return f"user-scalable={val_norm} disables zoom"
-        if key_norm == "maximum-scale":
-            try:
-                parsed = float(val_norm)
-            except ValueError:
+        rule_id = str(raw_violation.get("id") or "unknown").strip() or "unknown"
+        checked_rule_ids.add(rule_id)
+        wcag = _map_axe_tags_to_wcag(raw_violation.get("tags"), rule_id)
+        help_url = str(
+            raw_violation.get("helpUrl")
+            or raw_violation.get("help_url")
+            or _RULE_HELP_URLS.get(rule_id, "")
+        )
+
+        raw_nodes = raw_violation.get("nodes")
+        node_entries: list[Mapping[str, Any] | None] = []
+        if isinstance(raw_nodes, Sequence) and not isinstance(
+            raw_nodes, (str, bytes, bytearray)
+        ):
+            node_entries = [n for n in raw_nodes if isinstance(n, Mapping)]
+        if not node_entries:
+            node_entries = [None]
+
+        for node in node_entries:
+            node_impact = node.get("impact") if node is not None else None
+            impact = _normalize_impact(node_impact or raw_violation.get("impact"))
+            if _IMPACT_ORDER[impact] < threshold_rank:
                 continue
-            if math.isfinite(parsed) and parsed < 2.0:
-                return f"maximum-scale={val_norm} restricts zoom below 2x"
-    return None
+            selector = _flatten_axe_target(node.get("target")) if node is not None else ""
+            html_snippet = str((node.get("html") if node is not None else "") or "")[:250]
+            message = _format_axe_node_message(raw_violation, node)
+            violations.append(
+                A11yViolation(
+                    rule_id=rule_id,
+                    wcag=wcag,
+                    impact=impact,
+                    selector=selector,
+                    html_snippet=html_snippet,
+                    message=message,
+                    help_url=help_url,
+                )
+            )
 
-
-def _is_snapshot_element_focusable(tag: str, attrs: Mapping[str, str], visible: bool) -> bool:
-    if not visible:
-        return False
-    if "disabled" in attrs or "inert" in attrs or "hidden" in attrs:
-        return False
-    if "tabindex" in attrs:
-        try:
-            return int(attrs["tabindex"].strip()) >= 0
-        except ValueError:
-            pass
-    if tag in ("a", "area") and "href" in attrs:
-        return True
-    if tag in ("button", "select", "textarea", "summary"):
-        return True
-    if tag == "input":
-        return attrs.get("type", "text").strip().lower() != "hidden"
-    if "contenteditable" in attrs:
-        return attrs["contenteditable"].strip().lower() in ("", "true")
-    return False
+    return A11yReport(
+        url=resolved_url,
+        violations=violations,
+        min_impact=resolved_min,
+        passed=len(violations) == 0,
+        checked_rules=sorted(checked_rule_ids),
+    )
 
 
 def _prefix_selector(prefix: str, selector: str) -> str:
@@ -204,417 +338,6 @@ def _prefix_selector(prefix: str, selector: str) -> str:
         return selector
     sep = " " if prefix.endswith(">>>") else " > "
     return f"{prefix}{sep}{selector}"
-
-
-def _evaluate_single_snapshot(
-    snapshot: Mapping[str, Any],
-    *,
-    prefix: str = "",
-    is_top_document: bool = True,
-    out_findings: list[dict[str, Any]],
-) -> None:
-    """Deterministically evaluate WCAG 2.1 A/AA rules on a single DOM metadata snapshot."""
-    frame_prefix = str(snapshot.get("frame_prefix") or prefix or "").strip()
-    top_doc = bool(snapshot.get("is_top_document", is_top_document))
-
-    def _emit(
-        rule_id: str,
-        impact: str,
-        selector: str,
-        message: str,
-        html_snippet: str = "",
-    ) -> None:
-        out_findings.append(
-            {
-                "rule_id": rule_id,
-                "wcag": _RULE_WCAG.get(rule_id, "2.1-A"),
-                "impact": impact,
-                "selector": _prefix_selector(frame_prefix, selector),
-                "html_snippet": html_snippet,
-                "message": message,
-            }
-        )
-
-    # Carry forward any pre-collected JS findings present in the snapshot.
-    raw_findings = snapshot.get("findings")
-    if isinstance(raw_findings, Sequence) and not isinstance(raw_findings, (str, bytes)):
-        for item in raw_findings:
-            if isinstance(item, Mapping):
-                copied = dict(item)
-                if frame_prefix:
-                    copied["selector"] = _prefix_selector(
-                        frame_prefix, str(copied.get("selector") or "")
-                    )
-                out_findings.append(copied)
-
-    # html-has-lang (only if explicitly provided in snapshot)
-    if top_doc and ("html_lang" in snapshot or "lang" in snapshot):
-        lang_val = snapshot.get("html_lang") if "html_lang" in snapshot else snapshot.get("lang")
-        if not str(lang_val or "").strip():
-            _emit(
-                "html-has-lang",
-                "serious",
-                "html",
-                "<html> element must have a non-empty lang attribute.",
-                "<html>",
-            )
-
-    # document-title (WCAG 2.4.2 A, checked on top-level document when title metadata is present)
-    if top_doc and ("title" in snapshot or "document_title" in snapshot):
-        title_val = (
-            snapshot.get("title") if "title" in snapshot else snapshot.get("document_title")
-        )
-        if not str(title_val or "").strip():
-            _emit(
-                "document-title",
-                "serious",
-                "head > title",
-                "Document must have a non-empty <title> element (WCAG 2.4.2 A).",
-                "<title></title>",
-            )
-
-    # meta-viewport (WCAG 1.4.4 AA)
-    meta_viewports = snapshot.get("meta_viewports")
-    if isinstance(meta_viewports, Sequence) and not isinstance(meta_viewports, (str, bytes)):
-        for idx, entry in enumerate(meta_viewports):
-            if isinstance(entry, str):
-                content = entry
-                sel = f'meta[name="viewport"]:nth-of-type({idx + 1})'
-                snippet = f'<meta name="viewport" content="{content}">'
-            elif isinstance(entry, Mapping):
-                content = str(entry.get("content") or "")
-                sel = str(entry.get("selector") or 'meta[name="viewport"]')
-                snippet = str(
-                    entry.get("html_snippet") or f'<meta name="viewport" content="{content}">'
-                )
-            else:
-                continue
-            reason = _check_meta_viewport_content(content)
-            if reason is not None:
-                _emit(
-                    "meta-viewport",
-                    "critical",
-                    sel,
-                    f'<meta name="viewport"> disables or restricts zoom ({reason}, WCAG 1.4.4 AA).',
-                    snippet,
-                )
-
-    # frames / iframes metadata (frame-title + recursive same-origin evaluation)
-    frames = snapshot.get("frames")
-    if isinstance(frames, Sequence) and not isinstance(frames, (str, bytes)):
-        for idx, frame in enumerate(frames):
-            if not isinstance(frame, Mapping):
-                continue
-            f_tag = str(frame.get("tag") or "iframe").strip().lower()
-            f_sel = str(frame.get("selector") or f"{f_tag}:nth-of-type({idx + 1})")
-            f_snippet = str(frame.get("html_snippet") or f"<{f_tag}>")
-            f_attrs_raw = frame.get("attrs") or {}
-            f_attrs = {
-                str(k).lower(): str(v) for k, v in f_attrs_raw.items() if v is not None
-            } if isinstance(f_attrs_raw, Mapping) else {}
-
-            aria_hidden = bool(frame.get("aria_hidden", False)) or (
-                f_attrs.get("aria-hidden", "").strip().lower() == "true"
-            )
-            tabindex = frame.get("tabindex", f_attrs.get("tabindex"))
-            role = str(frame.get("role") or f_attrs.get("role") or "").strip().lower()
-            visible = bool(frame.get("visible", True))
-            decorative = (
-                aria_hidden
-                or str(tabindex or "").strip() == "-1"
-                or role in ("presentation", "none")
-                or not visible
-            )
-            if not decorative:
-                f_title = str(frame.get("title") or f_attrs.get("title") or "").strip()
-                f_aria_label = str(
-                    frame.get("aria_label") or f_attrs.get("aria-label") or ""
-                ).strip()
-                f_labelledby = str(frame.get("aria_labelledby_text") or "").strip()
-                if not f_title and not f_aria_label and not f_labelledby:
-                    _emit(
-                        "frame-title",
-                        "serious",
-                        f_sel,
-                        f"<{f_tag}> element must have a non-empty title, aria-label, "
-                        "or aria-labelledby attribute (WCAG 4.1.2 A).",
-                        f_snippet,
-                    )
-
-            child_doc = frame.get("document") or frame.get("snapshot")
-            if isinstance(child_doc, Mapping):
-                child_prefix = f"{_prefix_selector(frame_prefix, f_sel)} >>>"
-                _evaluate_single_snapshot(
-                    child_doc,
-                    prefix=child_prefix,
-                    is_top_document=False,
-                    out_findings=out_findings,
-                )
-
-    # Elements evaluation (including Shadow DOM children)
-    seen_ids: set[str] = set()
-    prev_heading_level = 0
-    elements = snapshot.get("elements")
-    if isinstance(elements, Sequence) and not isinstance(elements, (str, bytes)):
-        for idx, el in enumerate(elements):
-            if not isinstance(el, Mapping):
-                continue
-            tag = str(el.get("tag") or "").strip().lower()
-            raw_attrs = el.get("attrs") or {}
-            attrs: dict[str, str] = (
-                {str(k).lower(): str(v) for k, v in raw_attrs.items() if v is not None}
-                if isinstance(raw_attrs, Mapping)
-                else {}
-            )
-            sel = str(el.get("selector") or f"{tag or 'node'}:nth-of-type({idx + 1})")
-            snippet = str(el.get("html_snippet") or (f"<{tag}>" if tag else ""))
-            visible = bool(el.get("visible", True))
-            self_aria_hidden = attrs.get("aria-hidden", "").strip().lower() == "true"
-            aria_hidden_ancestor = bool(el.get("aria_hidden_ancestor", False))
-            effective_aria_hidden = aria_hidden_ancestor or self_aria_hidden
-            role_raw = attrs.get("role", "").strip().lower()
-            primary_role = role_raw.split()[0] if role_raw else ""
-
-            # meta-viewport in elements list
-            if tag == "meta" and attrs.get("name", "").strip().lower() == "viewport":
-                reason = _check_meta_viewport_content(attrs.get("content", ""))
-                if reason is not None:
-                    _emit(
-                        "meta-viewport",
-                        "critical",
-                        sel,
-                        f'<meta name="viewport"> disables or restricts zoom '
-                        f"({reason}, WCAG 1.4.4 AA).",
-                        snippet,
-                    )
-
-            # frame-title in elements list
-            if tag in ("iframe", "frame"):
-                decorative = (
-                    effective_aria_hidden
-                    or attrs.get("tabindex", "").strip() == "-1"
-                    or primary_role in ("presentation", "none")
-                    or not visible
-                )
-                if not decorative:
-                    f_title = attrs.get("title", "").strip()
-                    f_aria_label = attrs.get("aria-label", "").strip()
-                    f_labelledby = str(el.get("aria_labelledby_text") or "").strip()
-                    if not f_title and not f_aria_label and not f_labelledby:
-                        _emit(
-                            "frame-title",
-                            "serious",
-                            sel,
-                            f"<{tag}> element must have a non-empty title, aria-label, "
-                            "or aria-labelledby attribute (WCAG 4.1.2 A).",
-                            snippet,
-                        )
-
-            # duplicate-id
-            el_id = attrs.get("id", "").strip()
-            if el_id:
-                if el_id in seen_ids:
-                    _emit(
-                        "duplicate-id",
-                        "moderate",
-                        sel,
-                        f'Duplicate id attribute value "{el_id}" found in document.',
-                        snippet,
-                    )
-                else:
-                    seen_ids.add(el_id)
-
-            # aria-hidden-focus (WCAG 4.1.2 A)
-            if effective_aria_hidden and _is_snapshot_element_focusable(tag, attrs, visible):
-                _emit(
-                    "aria-hidden-focus",
-                    "serious",
-                    sel,
-                    'Focusable element must not be inside or marked with aria-hidden="true" '
-                    "(WCAG 4.1.2 A).",
-                    snippet,
-                )
-
-            # aria-valid-attr-value (invalid values)
-            for attr_name, attr_val in attrs.items():
-                if not attr_name.startswith("aria-"):
-                    continue
-                stripped = attr_val.strip()
-                lowered = stripped.lower()
-                if attr_name in _ARIA_ALLOWED_VALUES:
-                    if lowered not in _ARIA_ALLOWED_VALUES[attr_name]:
-                        _emit(
-                            "aria-valid-attr-value",
-                            "critical",
-                            sel,
-                            f'Invalid value "{attr_val}" for ARIA attribute "{attr_name}" '
-                            "(WCAG 4.1.2 A).",
-                            snippet,
-                        )
-                elif attr_name in _ARIA_NUMERIC_ATTRS:
-                    try:
-                        parsed_num = float(stripped)
-                        valid_num = bool(stripped) and math.isfinite(parsed_num)
-                    except ValueError:
-                        valid_num = False
-                    if not valid_num:
-                        _emit(
-                            "aria-valid-attr-value",
-                            "critical",
-                            sel,
-                            f'Invalid numeric value "{attr_val}" for ARIA attribute '
-                            f'"{attr_name}" (WCAG 4.1.2 A).',
-                            snippet,
-                        )
-
-            # aria-valid-attr-value (missing required ARIA attributes for key roles)
-            if (
-                primary_role in _REQUIRED_ARIA_ATTRS_BY_ROLE
-                and visible
-                and not effective_aria_hidden
-            ):
-                input_type = attrs.get("type", "text").strip().lower() if tag == "input" else ""
-                native_ok = (
-                    (primary_role in ("checkbox", "switch") and tag == "input" and input_type == "checkbox")
-                    or (primary_role == "radio" and tag == "input" and input_type == "radio")
-                    or (primary_role == "slider" and tag == "input" and input_type == "range")
-                    or (primary_role == "progressbar" and tag == "progress")
-                    or (primary_role == "meter" and tag == "meter")
-                    or (primary_role == "heading" and _HEADING_TAG_RE.match(tag) is not None)
-                )
-                if not native_ok:
-                    for req_attr in _REQUIRED_ARIA_ATTRS_BY_ROLE[primary_role]:
-                        if not attrs.get(req_attr, "").strip():
-                            _emit(
-                                "aria-valid-attr-value",
-                                "critical",
-                                sel,
-                                f'Element with role="{primary_role}" is missing required '
-                                f'attribute "{req_attr}" (WCAG 4.1.2 A).',
-                                snippet,
-                            )
-
-            # img-alt (WCAG 1.1.1 A) — skip hidden images
-            if (
-                visible
-                and tag == "img"
-                and not effective_aria_hidden
-                and primary_role
-                not in (
-                    "presentation",
-                    "none",
-                )
-            ):
-                has_alt = "alt" in attrs
-                has_aria = bool(
-                    attrs.get("aria-label", "").strip()
-                    or str(el.get("aria_labelledby_text") or "").strip()
-                )
-                if not has_alt and not has_aria:
-                    _emit(
-                        "img-alt",
-                        "critical",
-                        sel,
-                        "<img> element is missing an alt attribute.",
-                        snippet,
-                    )
-
-            # button-name (WCAG 4.1.2 A) — text content takes precedence over title
-            if visible and not effective_aria_hidden:
-                input_type = attrs.get("type", "").strip().lower() if tag == "input" else ""
-                is_button = (
-                    tag == "button"
-                    or primary_role == "button"
-                    or (tag == "input" and input_type in ("submit", "button", "reset"))
-                )
-                if is_button:
-                    acc_name = str(
-                        el.get("accessible_name")
-                        or el.get("aria_labelledby_text")
-                        or attrs.get("aria-label")
-                        or el.get("text")
-                        or (attrs.get("value") if tag == "input" else "")
-                        or attrs.get("title")
-                        or ""
-                    ).strip()
-                    if not acc_name and tag == "input" and input_type in ("submit", "reset") and "value" not in attrs:
-                        acc_name = input_type
-                    if not acc_name:
-                        _emit(
-                            "button-name",
-                            "critical",
-                            sel,
-                            "Button element must have discernible text or an accessible label.",
-                            snippet,
-                        )
-
-            # link-name (WCAG 2.4.4 A) — text content takes precedence over title
-            if (
-                visible
-                and not effective_aria_hidden
-                and ((tag == "a" and "href" in attrs) or primary_role == "link")
-            ):
-                acc_name = str(
-                    el.get("accessible_name")
-                    or el.get("aria_labelledby_text")
-                    or attrs.get("aria-label")
-                    or el.get("text")
-                    or attrs.get("title")
-                    or ""
-                ).strip()
-                if not acc_name:
-                    _emit(
-                        "link-name",
-                        "serious",
-                        sel,
-                        "Link element must have discernible text or an accessible label.",
-                        snippet,
-                    )
-
-            # heading-order (WCAG 1.3.1 AA)
-            if visible and not effective_aria_hidden:
-                level = 0
-                h_match = _HEADING_TAG_RE.match(tag)
-                if h_match is not None:
-                    level = int(h_match.group(1))
-                elif primary_role == "heading" and "aria-level" in attrs:
-                    try:
-                        parsed_lvl = int(attrs["aria-level"].strip())
-                        if 1 <= parsed_lvl <= 6:
-                            level = parsed_lvl
-                    except ValueError:
-                        level = 0
-                if level > 0:
-                    if prev_heading_level > 0 and level > prev_heading_level + 1:
-                        _emit(
-                            "heading-order",
-                            "moderate",
-                            sel,
-                            f"Heading level skipped from h{prev_heading_level} to h{level}.",
-                            snippet,
-                        )
-                    prev_heading_level = level
-
-            # Nested Shadow DOM snapshot on this host element
-            shadow_root = el.get("shadow_root")
-            if isinstance(shadow_root, Mapping):
-                shadow_prefix = f"{_prefix_selector(frame_prefix, sel)} >> shadow-root"
-                shadow_copy = dict(shadow_root)
-                shadow_copy.setdefault("is_top_document", False)
-                if effective_aria_hidden and isinstance(shadow_copy.get("elements"), Sequence):
-                    propagated = []
-                    for child in shadow_copy["elements"]:
-                        if isinstance(child, Mapping):
-                            c_copy = dict(child)
-                            c_copy["aria_hidden_ancestor"] = True
-                            propagated.append(c_copy)
-                    shadow_copy["elements"] = propagated
-                _evaluate_single_snapshot(
-                    shadow_copy,
-                    prefix=shadow_prefix,
-                    is_top_document=False,
-                    out_findings=out_findings,
-                )
 
 
 def _dedupe_raw_findings(raw_findings: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -635,50 +358,14 @@ def _dedupe_raw_findings(raw_findings: Sequence[Mapping[str, Any]]) -> list[dict
     return deduped
 
 
-def evaluate_a11y_snapshot(
-    snapshot: Mapping[str, Any] | Sequence[Mapping[str, Any]],
-    *,
-    url: str = "",
-    min_impact: A11yImpact = A11yImpact.SERIOUS,
-) -> A11yReport:
-    """Deterministically evaluate WCAG 2.1 A/AA rules on collected DOM metadata snapshot(s).
-
-    Accepts either a single page snapshot mapping or a sequence of multi-frame
-    snapshot mappings (e.g. collected across Playwright frames / shadow roots).
-    """
-    collected: list[dict[str, Any]] = []
-    resolved_url = url
-
-    if isinstance(snapshot, Mapping):
-        if not resolved_url:
-            resolved_url = str(snapshot.get("url") or "")
-        _evaluate_single_snapshot(snapshot, is_top_document=True, out_findings=collected)
-    elif isinstance(snapshot, Sequence) and not isinstance(snapshot, (str, bytes)):
-        for idx, frame_snap in enumerate(snapshot):
-            if not isinstance(frame_snap, Mapping):
-                continue
-            if not resolved_url and idx == 0:
-                resolved_url = str(frame_snap.get("url") or "")
-            _evaluate_single_snapshot(
-                frame_snap,
-                is_top_document=(idx == 0),
-                out_findings=collected,
-            )
-
-    return evaluate_a11y_findings(
-        _dedupe_raw_findings(collected),
-        url=resolved_url,
-        min_impact=min_impact,
-    )
-
-
 def evaluate_a11y_findings(
-    raw_findings: Sequence[dict[str, Any]],
+    raw_findings: Sequence[Mapping[str, Any]],
     *,
     url: str = "",
     min_impact: A11yImpact = A11yImpact.SERIOUS,
+    checked_rules: Sequence[str] | None = None,
 ) -> A11yReport:
-    """Filter raw accessibility findings deterministically by `min_impact` severity.
+    """Filter raw accessibility findings deterministically by ``min_impact`` severity.
 
     Severity order: ``minor < moderate < serious < critical``.
     ``passed`` is ``True`` only when zero violations meet or exceed ``min_impact``.
@@ -688,7 +375,7 @@ def evaluate_a11y_findings(
 
     violations: list[A11yViolation] = []
     for item in raw_findings:
-        if not isinstance(item, dict):
+        if not isinstance(item, Mapping):
             continue
         rule_id = str(item.get("rule_id") or item.get("id") or "unknown")
         impact = _normalize_impact(item.get("impact"))
@@ -716,7 +403,9 @@ def evaluate_a11y_findings(
         violations=violations,
         min_impact=resolved_min,
         passed=len(violations) == 0,
-        checked_rules=list(CHECKED_A11Y_RULES),
+        checked_rules=(
+            list(checked_rules) if checked_rules is not None else list(CHECKED_A11Y_RULES)
+        ),
     )
 
 
@@ -724,35 +413,25 @@ def _extract_findings_from_payload(
     raw_result: Any,
     *,
     frame_prefix: str = "",
-    is_top_document: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
     url = ""
     extracted: list[dict[str, Any]] = []
 
     if isinstance(raw_result, Mapping):
         url = str(raw_result.get("url") or "")
-        has_snapshot_meta = any(k in raw_result for k in _SNAPSHOT_META_KEYS)
-        if has_snapshot_meta:
-            _evaluate_single_snapshot(
-                raw_result,
-                prefix=frame_prefix,
-                is_top_document=is_top_document,
-                out_findings=extracted,
-            )
-        else:
-            candidate = raw_result.get("findings")
-            if candidate is None:
-                candidate = raw_result.get("violations", [])
-            if isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes)):
-                for item in candidate:
-                    if isinstance(item, Mapping):
-                        copied = dict(item)
-                        if frame_prefix:
-                            copied["selector"] = _prefix_selector(
-                                frame_prefix, str(copied.get("selector") or "")
-                            )
-                        extracted.append(copied)
-    elif isinstance(raw_result, Sequence) and not isinstance(raw_result, (str, bytes)):
+        candidate = raw_result.get("findings")
+        if candidate is None:
+            candidate = raw_result.get("violations", [])
+        if isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes, bytearray)):
+            for item in candidate:
+                if isinstance(item, Mapping):
+                    copied = dict(item)
+                    if frame_prefix:
+                        copied["selector"] = _prefix_selector(
+                            frame_prefix, str(copied.get("selector") or "")
+                        )
+                    extracted.append(copied)
+    elif isinstance(raw_result, Sequence) and not isinstance(raw_result, (str, bytes, bytearray)):
         for item in raw_result:
             if isinstance(item, Mapping):
                 copied = dict(item)
@@ -771,7 +450,7 @@ def merge_frame_a11y_results(
     url: str = "",
     min_impact: A11yImpact = A11yImpact.SERIOUS,
 ) -> A11yReport:
-    """Merge multi-frame Playwright a11y evaluation outputs or DOM snapshots into one report."""
+    """Merge multi-frame raw accessibility finding payloads into a single report."""
     resolved_url = url
     combined: list[dict[str, Any]] = []
 
@@ -787,7 +466,6 @@ def merge_frame_a11y_results(
         payload_url, items = _extract_findings_from_payload(
             frame_payload,
             frame_prefix=frame_prefix,
-            is_top_document=(idx == 0),
         )
         if not resolved_url and idx == 0 and payload_url:
             resolved_url = payload_url
@@ -798,9 +476,6 @@ def merge_frame_a11y_results(
         url=resolved_url,
         min_impact=min_impact,
     )
-
-
-_LOGGER = logging.getLogger(__name__)
 
 
 def _extract_url(page_or_driver: Any, target: Any) -> str:
@@ -822,10 +497,48 @@ def _extract_url(page_or_driver: Any, target: Any) -> str:
     return ""
 
 
-def _collect_playwright_child_frames(target: Any) -> list[dict[str, Any]]:
-    """Safely evaluate :data:`A11Y_AUDIT_JS` on detached/cross-origin Playwright child frames."""
+def _resolve_eval_target(page_or_driver: Any) -> Any:
+    """Resolve a Playwright-compatible page exposing ``.evaluate()`` or raise ``ReinwrightError``."""
+    if page_or_driver is None:
+        raise ReinwrightError(
+            "run_a11y_audit requires a Playwright Page or a BrowserDriver exposing "
+            ".page with .evaluate(); got None."
+        )
+    inner_page = getattr(page_or_driver, "page", None)
+    if inner_page is not None and callable(getattr(inner_page, "evaluate", None)):
+        return inner_page
+    if callable(getattr(page_or_driver, "evaluate", None)):
+        return page_or_driver
+    raise ReinwrightError(
+        f"run_a11y_audit requires a Playwright Page or a BrowserDriver exposing .page "
+        f"with .evaluate() (got {type(page_or_driver).__name__!r}). Refusing to return "
+        "a silent false-pass accessibility report without live DOM evaluation."
+    )
+
+
+def _inject_axe_into_child_frames(target: Any, axe_script: str) -> None:
+    """Inject axe-core into accessible child frames so ``axe.run()`` audits same-origin iframes."""
     frames_attr = getattr(target, "frames", None)
-    if not isinstance(frames_attr, Sequence) or isinstance(frames_attr, (str, bytes)):
+    if not isinstance(frames_attr, Sequence) or isinstance(frames_attr, (str, bytes, bytearray)):
+        return
+
+    main_frame = getattr(target, "main_frame", None)
+    for idx, frame in enumerate(frames_attr):
+        if frame is None or frame is target or frame is main_frame:
+            continue
+        evaluate_fn = getattr(frame, "evaluate", None)
+        if not callable(evaluate_fn):
+            continue
+        try:
+            evaluate_fn(axe_script)
+        except Exception as exc:
+            _LOGGER.debug("Skipping child frame #%d during axe-core injection: %s", idx, exc)
+
+
+def _collect_playwright_child_frames(target: Any) -> list[dict[str, Any]]:
+    """Safely evaluate :data:`A11Y_AUDIT_JS` on accessible Playwright child frames."""
+    frames_attr = getattr(target, "frames", None)
+    if not isinstance(frames_attr, Sequence) or isinstance(frames_attr, (str, bytes, bytearray)):
         return []
 
     main_frame = getattr(target, "main_frame", None)
@@ -839,7 +552,7 @@ def _collect_playwright_child_frames(target: Any) -> list[dict[str, Any]]:
         try:
             raw_frame_result = frame.evaluate(A11Y_AUDIT_JS)
         except Exception as exc:
-            _LOGGER.debug("Skipping child frame #%d during a11y audit: %s", idx, exc)
+            _LOGGER.debug("Skipping child frame #%d during minimal a11y audit: %s", idx, exc)
             continue
 
         frame_name = ""
@@ -858,49 +571,49 @@ def _collect_playwright_child_frames(target: Any) -> list[dict[str, Any]]:
         _, items = _extract_findings_from_payload(
             raw_frame_result,
             frame_prefix=prefix,
-            is_top_document=False,
         )
         child_findings.extend(items)
 
     return child_findings
 
 
-def run_a11y_audit(
-    page_or_driver: Any = None,
+def _run_axe_audit(
+    page_or_driver: Any,
     *,
-    min_impact: A11yImpact = A11yImpact.SERIOUS,
-    frame_results: Sequence[Mapping[str, Any] | Sequence[dict[str, Any]]] | None = None,
-    include_frames: bool = True,
+    min_impact: A11yImpact,
+    tags: Sequence[str] | None,
+    context: str | list[Any] | dict[str, Any] | None,
+    options: Mapping[str, Any] | None,
+    include_frames: bool,
 ) -> A11yReport:
-    """Execute :data:`A11Y_AUDIT_JS` on a Playwright Page, driver, or evaluator object.
+    axe_cls = _load_axe_class()
+    target = _resolve_eval_target(page_or_driver)
 
-    Optionally accepts pre-collected multi-frame results via ``frame_results``
-    (or automatically evaluates child frames when a Playwright Page exposes
-    ``.frames`` and ``include_frames=True``).
-    """
-    if page_or_driver is None and frame_results is not None:
-        return merge_frame_a11y_results(frame_results, min_impact=min_impact)
+    axe = axe_cls()
+    if include_frames:
+        axe_script = getattr(axe, "axe_script", None)
+        if isinstance(axe_script, str) and axe_script:
+            _inject_axe_into_child_frames(target, axe_script)
 
-    target: Any = None
-    inner_page = getattr(page_or_driver, "page", None)
-    if inner_page is not None and callable(getattr(inner_page, "evaluate", None)):
-        target = inner_page
-    elif callable(getattr(page_or_driver, "evaluate", None)):
-        target = page_or_driver
-    elif callable(getattr(page_or_driver, "current_url", None)):
-        # Offline BrowserDriver without JS evaluation capability (e.g. FakeBrowserDriver).
-        url = _extract_url(page_or_driver, None)
-        if frame_results is not None:
-            return merge_frame_a11y_results(frame_results, url=url, min_impact=min_impact)
-        return evaluate_a11y_findings([], url=url, min_impact=min_impact)
-    else:
-        raise TypeError(
-            "run_a11y_audit requires a Playwright Page, a driver with .page, "
-            "or an object exposing .evaluate(js)."
-        )
+    axe_options = _build_axe_options(tags=tags, options=options)
+    axe_results = axe.run(target, context=context, options=axe_options)
+    fallback_url = _extract_url(page_or_driver, target)
+    report = evaluate_axe_results(axe_results, min_impact=min_impact)
+    if not report.url and fallback_url:
+        report = report.model_copy(update={"url": fallback_url})
+    return report
 
+
+def _run_minimal_audit(
+    page_or_driver: Any,
+    *,
+    min_impact: A11yImpact,
+    frame_results: Sequence[Mapping[str, Any] | Sequence[dict[str, Any]]] | None,
+    include_frames: bool,
+) -> A11yReport:
+    target = _resolve_eval_target(page_or_driver)
     raw_result = target.evaluate(A11Y_AUDIT_JS)
-    url, combined_findings = _extract_findings_from_payload(raw_result, is_top_document=True)
+    url, combined_findings = _extract_findings_from_payload(raw_result)
 
     if include_frames:
         combined_findings.extend(_collect_playwright_child_frames(target))
@@ -915,7 +628,6 @@ def run_a11y_audit(
             _, extra_items = _extract_findings_from_payload(
                 extra_payload,
                 frame_prefix=extra_prefix,
-                is_top_document=False,
             )
             combined_findings.extend(extra_items)
 
@@ -929,17 +641,84 @@ def run_a11y_audit(
     )
 
 
+def run_a11y_audit(
+    page_or_driver: Any = None,
+    *,
+    min_impact: A11yImpact = A11yImpact.SERIOUS,
+    engine: A11yEngine = "axe",
+    tags: Sequence[str] | None = None,
+    context: str | list[Any] | dict[str, Any] | None = None,
+    options: Mapping[str, Any] | None = None,
+    frame_results: Sequence[Mapping[str, Any] | Sequence[dict[str, Any]]] | None = None,
+    include_frames: bool = True,
+) -> A11yReport:
+    """Run a deterministic accessibility audit on a Playwright Page or BrowserDriver.
+
+    Args:
+        page_or_driver: A Playwright ``Page`` (exposing ``.evaluate``) or a
+            Reinwright ``BrowserDriver`` exposing ``.page``.
+        min_impact: Minimum violation impact severity required to fail the audit.
+        engine: ``"axe"`` (default) executes real ``axe-core`` via
+            ``axe-playwright-python``; ``"minimal"`` executes the bundled
+            13-rule JS subset (:data:`A11Y_AUDIT_JS`) without external extras.
+        tags: Optional axe-core standard tags (e.g. ``["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]``)
+            forwarded to ``axe.run`` via ``options["runOnly"]``.
+        context: Optional axe-core context selector/object (include/exclude).
+        options: Optional raw axe-core ``options`` mapping.
+        frame_results: Optional pre-collected raw finding payloads (used when
+            ``page_or_driver is None`` or merged under ``engine="minimal"``).
+        include_frames: When ``True`` (default), injects/evaluates accessible
+            child frames as well.
+
+    Raises:
+        ImportError: When ``engine="axe"`` and ``axe-playwright-python`` is not installed.
+        ReinwrightError: When ``page_or_driver`` does not expose a live Playwright
+            page with ``.evaluate()``.
+        ValueError: When ``engine`` is not ``"axe"`` or ``"minimal"``.
+    """
+    if engine not in ("axe", "minimal"):
+        raise ValueError(f"Unsupported a11y engine {engine!r}; expected 'axe' or 'minimal'.")
+
+    if page_or_driver is None and frame_results is not None:
+        return merge_frame_a11y_results(frame_results, min_impact=min_impact)
+
+    if engine == "axe":
+        return _run_axe_audit(
+            page_or_driver,
+            min_impact=min_impact,
+            tags=tags,
+            context=context,
+            options=options,
+            include_frames=include_frames,
+        )
+
+    return _run_minimal_audit(
+        page_or_driver,
+        min_impact=min_impact,
+        frame_results=frame_results,
+        include_frames=include_frames,
+    )
+
+
 def audit_accessibility(
     page_or_driver: Any = None,
     *,
     min_impact: A11yImpact = A11yImpact.SERIOUS,
+    engine: A11yEngine = "axe",
+    tags: Sequence[str] | None = None,
+    context: str | list[Any] | dict[str, Any] | None = None,
+    options: Mapping[str, Any] | None = None,
     frame_results: Sequence[Mapping[str, Any] | Sequence[dict[str, Any]]] | None = None,
     include_frames: bool = True,
 ) -> A11yReport:
-    """Alias for :func:`run_a11y_audit` supporting single-page and multi-frame audits."""
+    """Alias for :func:`run_a11y_audit`."""
     return run_a11y_audit(
         page_or_driver,
         min_impact=min_impact,
+        engine=engine,
+        tags=tags,
+        context=context,
+        options=options,
         frame_results=frame_results,
         include_frames=include_frames,
     )
@@ -948,9 +727,10 @@ def audit_accessibility(
 __all__ = [
     "A11Y_AUDIT_JS",
     "CHECKED_A11Y_RULES",
+    "A11yEngine",
     "audit_accessibility",
     "evaluate_a11y_findings",
-    "evaluate_a11y_snapshot",
+    "evaluate_axe_results",
     "merge_frame_a11y_results",
     "run_a11y_audit",
 ]
