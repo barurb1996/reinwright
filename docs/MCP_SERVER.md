@@ -4,7 +4,18 @@ Reinwright ships a deterministic **Model Context Protocol (MCP) Verification Gat
 
 ---
 
-## Transport Architecture & Protocol Negotiation
+## Package & Transport Architecture
+
+Reinwright's MCP server is organized under `src/reinwright/harness/mcp/` (with `src/reinwright/harness/mcp_server.py` preserved as a thin backward-compatible facade for imports and `python -m reinwright.harness.mcp_server`):
+
+| Module | Responsibility |
+| --- | --- |
+| `mcp/server.py` | `ReinwrightMCPServer`, official `mcp` SDK transport (with `asyncio.to_thread` offload for sync Playwright/subprocess tools and thread-local `stdout` -> `stderr` isolation), stdlib JSON-RPC 2.0 stdio loop, and CLI parser. |
+| `mcp/ssrf.py` | SSRF URL/IP/DNS validation (fail-closed DNS, hop-by-hop HTTP redirect guard), `REINWRIGHT_MCP_ROOT` workspace confinement, pytest flag allowlisting, and secret/PII redaction. |
+| `mcp/framing.py` | MCP protocol negotiation, `Content-Length`/NDJSON framing (`10 MiB` body cap, `64`-line header cap, strict UTF-8 byte boundary checks), and JSON Schema argument validation (`type`, `enum`, `minimum`, finite numbers rejecting `NaN`/`Inf`). |
+| `mcp/tools_verify.py` | `verify_url`, `probe_url_zero_trust`, `verify_flow`, and `run_zero_trust_tests`. |
+| `mcp/tools_diff.py` | `diff_api_contract` (OpenAPI spec-vs-spec including `requestBody` & `parameters`, spec-vs-traffic, and traffic snapshot vs spec/traffic). |
+| `mcp/tools_diagnose.py` | `inspect_failure`, `inspect_evidence`, and `summarize_evidence`. |
 
 Reinwright supports **two stdio transports** sharing one canonical tool registry (`ReinwrightMCPServer`):
 
@@ -15,7 +26,7 @@ Reinwright supports **two stdio transports** sharing one canonical tool registry
    pip install "reinwright[mcp]"
    ```
 
-   When installed, `reinwright mcp` automatically uses the official `mcp` SDK (`mcp.server.lowlevel.Server` + `mcp.server.stdio.stdio_server`) lazily imported at runtime so Reinwright's core stays zero-bloat (`pydantic` + `httpx` only).
+   When installed, `reinwright mcp` automatically uses the official `mcp` SDK (`mcp.server.lowlevel.Server` + `mcp.server.stdio.stdio_server`) lazily imported at runtime so Reinwright's core stays zero-bloat (`pydantic` + `httpx` only). All synchronous tool handlers execute off the event loop via `await asyncio.to_thread(...)`, preventing `Playwright Sync API inside the asyncio loop` crashes and keeping the event loop responsive during `subprocess.run` pytest runs.
 
 2. **Zero-Dependency Stdlib JSON-RPC 2.0 Fallback:**
    If `reinwright[mcp]` is not installed (or when `--transport stdlib` is selected, or when custom streams are passed programmatically to `run_stdio_server` / `serve_stdio`), Reinwright falls back cleanly to its hardened Python stdlib JSON-RPC 2.0 transport supporting both NDJSON and `Content-Length` framing.
@@ -52,11 +63,11 @@ python -m reinwright.harness.mcp_server --transport sdk
 # Force built-in zero-dependency stdlib JSON-RPC 2.0 transport
 python -m reinwright.harness.mcp_server --transport stdlib
 
-# Opt in to RFC 1918 private network probing (cloud metadata remains blocked)
+# Opt in to RFC 1918 / loopback / CGNAT private network probing (metadata/multicast/reserved remain blocked)
 python -m reinwright.harness.mcp_server --allow-private-network
 ```
 
-> **Stdio Discipline:** All server diagnostics and captured tool `stdout` are redirected strictly to `sys.stderr`. `sys.stdout` is reserved exclusively for MCP JSON-RPC frames.
+> **Stdio Discipline:** All server diagnostics and per-thread captured tool `stdout` are routed strictly to `sys.stderr` via a thread-local proxy (never mutating global `sys.stdout` unsafely across worker threads). `sys.stdout` is reserved exclusively for MCP JSON-RPC frames.
 
 ---
 
@@ -165,7 +176,9 @@ Use Reinwright's 4 **Verification Gate** tools to build a deterministic edit-ver
 
 ### 1. `verify_url`
 
-Fast deterministic verification gate for coding agents at **`$0.00` LLM cost** (`llm_cost_usd: 0.0`). Checks HTTP 4xx/5xx & failed requests, `console.error`, uncaught `pageerror`, `axe-core` WCAG 2.1 A/AA accessibility (gracefully falling back to Reinwright's built-in minimal engine if `reinwright[a11y]` is not installed), security headers & hygiene, and Core Web Vitals with optional `max_lcp_ms` / `max_cls` ceilings.
+Fast deterministic verification gate for coding agents at **`$0.00` LLM cost** (`llm_cost_usd: 0.0`). Checks HTTP 4xx/5xx, transport/connection failures (`network_failure`, never misclassified as `http_4xx`), `console.error`, uncaught `pageerror`, `axe-core` WCAG 2.1 A/AA accessibility (gracefully falling back to Reinwright's built-in minimal engine if `reinwright[a11y]` is not installed), security headers & hygiene, and Core Web Vitals with optional `max_lcp_ms` / `max_cls` ceilings.
+
+> **Fail-Closed Audits:** If `audit_a11y`, `audit_security`, or `collect_web_vitals` raises an error while its `check_*` flag is enabled, `verify_url` (and `probe_url_zero_trust`) fails closed (`gate_status: "FAIL"`, `passed: false`) with an `audit_error` description rather than silently returning `PASS`.
 
 #### Parameters
 
@@ -180,7 +193,7 @@ Fast deterministic verification gate for coding agents at **`$0.00` LLM cost** (
 | `check_4xx` | `boolean` | No | `true` | Fail the verification gate on HTTP 4xx responses. |
 | `max_lcp_ms` | `number` | No | `null` | Optional LCP threshold ceiling in milliseconds. |
 | `max_cls` | `number` | No | `null` | Optional CLS threshold ceiling. |
-| `allow_private_hosts` | `boolean` | No | `false` | Permit RFC 1918 hosts (requires starting the MCP server with `--allow-private-network`; cloud metadata is always blocked). |
+| `allow_private_hosts` | `boolean` | No | `false` | Permit RFC 1918 / loopback / CGNAT hosts (requires starting the MCP server with `--allow-private-network`; explicit `false` always fails closed even on an opt-in server; cloud metadata, multicast, and reserved ranges are always blocked). |
 
 #### Example Response
 
@@ -261,7 +274,10 @@ Fast deterministic verification gate for coding agents at **`$0.00` LLM cost** (
 
 ### 2. `verify_flow`
 
-Executes a specific pytest test target (`tests/test_checkout.py::test_pay`) OR validates/replays a recorded `.reinwright-cache/*.json` flow with strict workspace confinement, allowlisted arguments, replay-first defaults (`--reinwright-cache=replay`), and automatic Playwright Trace `.zip` path discovery.
+Executes a specific pytest test target (`tests/test_checkout.py::test_pay`) OR schema-validates/replays a recorded `.reinwright-cache/*.json` flow with strict workspace confinement, allowlisted arguments, replay-first defaults (`--reinwright-cache=replay`), and automatic Playwright Trace `.zip` path discovery.
+
+- **Pytest mode:** Purges stale `evidence.json` and `*.zip` trace files in `evidence_dir` *before* launching `pytest` (so collection errors never report stale artifacts from an earlier run) and evaluates `ev.error_message` per failing test.
+- **Replay cache JSON mode:** Without a custom `replay_runner`, returns `mode: "schema_validation_only"`, `browser_replayed: false`, `passed: false`, and `gate_status: "SCHEMA_VALID_ONLY"` (when valid) or `"FAIL"` — never faking a browser `PASS`. Pass a pytest target to run a real browser replay.
 
 #### Parameters
 
@@ -306,7 +322,7 @@ Executes a specific pytest test target (`tests/test_checkout.py::test_pay`) OR v
 
 ### 3. `diff_api_contract`
 
-Compares captured API traffic (`evidence_path` or explicit `records`) or a current OpenAPI 3.x spec (`current_spec_path` / `current_spec`) against a baseline OpenAPI 3.x spec (`baseline_spec_path` / `baseline_spec`) or baseline traffic snapshot (`baseline_snapshot_path`). Reuses `reinwright.contracts.openapi.OpenAPIValidator` and `reinwright.contracts.snapshot` to categorize **breaking** vs **non-breaking** API contract drift with full secret redaction.
+Compares captured API traffic (`evidence_path` or explicit `records`) or a current OpenAPI 3.x spec (`current_spec_path` / `current_spec`) against a baseline OpenAPI 3.x spec (`baseline_spec_path` / `baseline_spec`) or baseline traffic snapshot (`baseline_snapshot_path`, compatible with both traffic and `current_spec_path`/`current_spec`). Reuses `reinwright.contracts.openapi.OpenAPIValidator` and `reinwright.contracts.snapshot` to categorize **breaking** vs **non-breaking** API contract drift — including `requestBody` schemas, `parameters` (`query`/`header`/`path`/`cookie`), response schema removal, and `additionalProperties: false` enforcement — with full secret redaction.
 
 #### Parameters
 
@@ -381,7 +397,9 @@ Transforms Reinwright `evidence.json` (or an evidence directory) into compact, c
 
 #### Failure Categories (`primary_category`)
 
-`backend_5xx`, `frontend_page_error`, `contract_violation`, `security_header`, `http_4xx`, `console_error`, `a11y_violation`, `perf_budget`, `assertion_failure`, `unknown`.
+`backend_5xx`, `auth_matrix_violation`, `frontend_page_error`, `fuzz_finding`, `idempotency_violation`, `contract_violation`, `security_header`, `network_failure`, `network_assertion`, `http_4xx`, `console_error`, `a11y_violation`, `mobile_a11y_violation`, `visual_regression`, `perf_budget`, `assertion_failure`, `unknown`.
+
+`inspect_failure` deduplicates SLA violations across `load_results` and `verification.sla_results`, covers all Reinwright verification pillars (`network_results`, `visual_diffs`, `mobile_a11y_reports`, `auth_matrix_reports`, `fuzz_reports`, `idempotency_reports`), and skips intentional 4xx traffic (`is_negative_probe=True`, `no_4xx=False`, and `ignore_http_urls`).
 
 #### Example Response
 
@@ -442,8 +460,10 @@ All v1.x Zero-Trust MCP tools remain fully supported alongside the v2.0 Verifica
 1. **$0.00 Deterministic Verification:** `verify_url` and `probe_url_zero_trust` never instantiate or call an LLM (`llm_cost_usd: 0.0`).
 2. **SSRF Defense-in-Depth:**
    - Strictly allows `http://` and `https://` URLs; rejects `file://`, `javascript:`, `data:`, and malformed schemes.
-   - Unconditionally blocks cloud metadata & link-local addresses (`169.254.0.0/16`, `100.100.100.200`, `fe80::/10`, `fd00:ec2::254`, `metadata.google.internal`, wildcard DNS metadata domains, DNS rebinding, and Playwright context-level redirect/popup route guards).
-   - Blocks RFC 1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `0.0.0.0/8`, `fc00::/7`) by default; an MCP client cannot escalate `allow_private_hosts=True` unless the server operator explicitly passed `--allow-private-network`.
-3. **Workspace Confinement (`REINWRIGHT_MCP_ROOT`):** All evidence paths, OpenAPI spec paths, replay cache files, report directories, and pytest targets are resolved and confined strictly within `REINWRIGHT_MCP_ROOT` (defaults to `cwd`), blocking `..` traversal, out-of-root absolute paths, and escaping symlinks.
-4. **Strict Secret & PII Redaction:** Sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`), inline API keys, Bearer JWTs, database URIs, PEM blocks, passwords, session cookies, and email addresses are redacted before returning any MCP response.
-5. **Hardened Subprocess Execution:** `verify_flow` and `run_zero_trust_tests` invoke `subprocess.run(..., shell=False)` with a strict pytest flag allowlist — dangerous flags (`-c`, `-o`, `--confcutdir`, `--rootdir`, `-p`) and shell metacharacters are unconditionally rejected.
+   - Unconditionally blocks cloud metadata, link-local, multicast, and reserved ranges (`169.254.0.0/16`, `100.100.100.200/32`, `224.0.0.0/4`, `240.0.0.0/4`, `fe80::/10`, `fd00:ec2::254`, `ff00::/8`, `metadata.google.internal`, wildcard DNS metadata domains, and DNS rebinding).
+   - **Fail-Closed DNS & Hop-by-Hop Redirect Guard:** Unresolvable hostnames (`socket.getaddrinfo` `OSError`) fail closed; Playwright `context.route("**/*")` intercepts HTTP `301`/`302`/`303`/`307`/`308` redirects with `route.fetch(max_redirects=0)` and validates every `Location` hop against SSRF policy before connecting.
+   - Blocks loopback, RFC 1918, CGNAT, and private NAT64 ranges (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `0.0.0.0/8`, `fc00::/7`, `64:ff9b:1::/48`) by default; an MCP client cannot escalate `allow_private_hosts=True` unless the server operator explicitly passed `--allow-private-network`, and passing `allow_private_hosts=False` always fails closed.
+3. **Framing & Schema Hardening:** Enforces a `10 MiB` message limit, `64`-line header cap (anti-header-flood DoS), strict UTF-8 byte boundary verification in text streams, and JSON Schema `type` / `enum` / `minimum` / finite-number (`NaN`/`Infinity` rejected) validation.
+4. **Workspace Confinement (`REINWRIGHT_MCP_ROOT`):** All evidence paths, OpenAPI spec paths, replay cache files, report directories, and pytest targets are resolved and confined strictly within `REINWRIGHT_MCP_ROOT` (defaults to `cwd`), blocking `..` traversal, out-of-root absolute paths, and escaping symlinks.
+5. **Strict Secret & PII Redaction:** Sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`), inline API keys, Bearer JWTs, database URIs, PEM blocks, passwords, session cookies, and email addresses are redacted before returning any MCP response.
+6. **Hardened Subprocess Execution:** `verify_flow` and `run_zero_trust_tests` invoke `subprocess.run(..., shell=False)` with a strict pytest flag allowlist — dangerous flags (`-c`, `-o`, `--confcutdir`, `--rootdir`, `-p`) and shell metacharacters are unconditionally rejected.
