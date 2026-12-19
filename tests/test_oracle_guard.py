@@ -8,14 +8,16 @@ with zero network calls and `$0.00` LLM cost on blocked calls.
 
 from __future__ import annotations
 
+import enum
 import warnings
 from collections.abc import Sequence
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional, Union
 
 import httpx
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 
+import reinwright.api.explorer as explorer_mod
 from reinwright.api.client import ReinwrightAPIClient
 from reinwright.api.explorer import AIAPIExplorer
 from reinwright.core.agent import AIDriver
@@ -78,6 +80,53 @@ class StockInfo(BaseModel):
     has_discount: bool
 
 
+class LoanStatus(enum.Enum):
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class LoanApplication(BaseModel):
+    applicant_id: str
+    status: LoanStatus
+    is_verified: bool
+    confirmed: bool
+
+
+class UserAccountFlags(BaseModel):
+    email: str
+    is_verified: bool
+    valid: bool
+    confirmed: bool
+    failed: bool
+    is_active: bool
+
+
+class FeatureFlagsModel(BaseModel):
+    feature_flags: dict[str, bool]
+
+
+class MixedValueModel(BaseModel):
+    raw_value: str | int | bool
+
+
+class WidgetStateModel(BaseModel):
+    state: Literal["loading", "ready", "error"]
+
+
+class SurveyAnswerModel(BaseModel):
+    answer: Literal["yes", "no", "maybe"]
+
+
+class ExamScoreModel(BaseModel):
+    student_name: str
+    score: int
+    passed: bool
+
+
+class BoolRootSubclass(RootModel[bool]):
+    pass
+
+
 class InnerVerdictModel(BaseModel):
     passed: bool
 
@@ -137,10 +186,20 @@ def test_read_blocks_verdict_prompt_with_zero_llm_cost() -> None:
         bool | None,
         Optional[bool],  # noqa: UP045
         Annotated[bool, "verdict"],
+        Literal[True, False],
+        RootModel[bool],
+        BoolRootSubclass,
+        RootModel[bool | None],
+        Optional[RootModel[bool]],  # noqa: UP045
+        RootModel[tuple[str, bool]],
         list[bool],
         Optional[list[bool]],  # noqa: UP045
         list[bool] | None,
         tuple[bool, ...],
+        tuple[str, bool],
+        tuple[bool, str],
+        Optional[tuple[str, bool]],  # noqa: UP045
+        tuple[str, bool | None],
         set[bool],
         Sequence[bool],
     ],
@@ -166,15 +225,16 @@ def test_read_blocks_bare_and_wrapped_bool_schemas(bool_schema: Any) -> None:
     "field_name",
     [
         "passed",
+        "is_passed",
+        "is_passing",
         "test_passed",
-        "verified",
-        "is_verified",
-        "is_valid",
-        "valid",
+        "test_failed",
+        "test_ok",
         "verdict",
         "assertion_passed",
-        "succeeded",
-        "ok",
+        "assertion_ok",
+        "check_passed",
+        "checks_passed",
     ],
 )
 def test_read_blocks_verdict_model_bool_fields(field_name: str) -> None:
@@ -191,6 +251,28 @@ def test_read_blocks_verdict_model_bool_fields(field_name: str) -> None:
     assert err.matched_rule == f"schema_verdict_field:{field_name}"
     assert err.prompt_excerpt == "Read status"
     assert err.suggestion.strip()
+    assert len(provider.extract_calls) == 0
+    assert driver.snapshot_calls == 0
+
+
+@pytest.mark.parametrize(
+    "verdict_prompt",
+    [
+        "Did the test pass? Return true or false",
+        "Judge whether the checkout succeeded",
+        "Pass or fail: did login work?",
+    ],
+)
+def test_read_blocks_explicit_pass_fail_verdict_prompts(verdict_prompt: str) -> None:
+    driver = CountingFakeDriver()
+    provider = MockProvider(extractions=[{"value": "ok"}])
+    ai = AIDriver(driver, provider)
+
+    with pytest.raises(AIOracleForbiddenError) as exc_info:
+        ai.read(verdict_prompt, str)
+
+    assert exc_info.value.entrypoint == "ai.read"
+    assert exc_info.value.matched_rule.startswith("prompt_verdict_")
     assert len(provider.extract_calls) == 0
     assert driver.snapshot_calls == 0
 
@@ -348,6 +430,11 @@ def test_polish_verdict_prompts_blocked_across_entrypoints(
     "safe_goal",
     [
         "Click the 'Verify' button",
+        "Click the blue 'Verify' button",
+        "Read the 'Verify your email' banner",
+        "Open the Judge profile page",
+        "Click the blue Verify button",
+        "Read the Verify your email banner",
         "Click 'Don't verify' button",
         "Don't click 'Verify' button",
         'Click "Verify email" link',
@@ -360,9 +447,12 @@ def test_achieve_zero_false_positives_on_quoted_labels_and_urls(safe_goal: str) 
     provider = MockProvider(actions=[AgentAction(action=ActionType.DONE, reason="Clicked")])
     ai = AIDriver(driver, provider)
 
-    result = ai.achieve(safe_goal)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = ai.achieve(safe_goal)
     assert result.completed is True
     assert len(provider.action_calls) == 1
+    assert caught == []
 
 
 def test_read_zero_false_positives_for_factual_schemas() -> None:
@@ -385,6 +475,67 @@ def test_read_zero_false_positives_for_factual_schemas() -> None:
     stock = ai.read("Read product availability", StockInfo)
     assert stock == StockInfo(in_stock=True, is_out_of_stock=False, has_discount=True)
     assert len(provider.extract_calls) == 3
+
+
+@pytest.mark.parametrize(
+    ("prompt", "schema", "payload"),
+    [
+        ("Read loan decision status", LoanStatus, {"value": "approved"}),
+        (
+            "Read loan application summary",
+            LoanApplication,
+            {
+                "applicant_id": "app-42",
+                "status": "rejected",
+                "is_verified": True,
+                "confirmed": False,
+            },
+        ),
+        ("Read loader state", Literal["loading", "ready", "error"], {"value": "ready"}),
+        ("Read widget state", WidgetStateModel, {"state": "loading"}),
+        ("Read RSVP answer", Literal["yes", "no", "maybe"], {"value": "maybe"}),
+        ("Read survey answer", SurveyAnswerModel, {"answer": "yes"}),
+        (
+            "Read user account flags",
+            UserAccountFlags,
+            {
+                "email": "ada@example.test",
+                "is_verified": True,
+                "valid": True,
+                "confirmed": True,
+                "failed": False,
+                "is_active": True,
+            },
+        ),
+        ("Read feature flags", dict[str, bool], {"dark_mode": True, "beta": False}),
+        ("Read feature flags config", FeatureFlagsModel, {"feature_flags": {"dark_mode": True}}),
+        ("Read dynamic cell value", str | int | bool, {"value": 42}),
+        ("Read union scalar value", Union[str, int, bool], {"value": "active"}),  # noqa: UP007
+        ("Read mixed field model", MixedValueModel, {"raw_value": True}),
+        (
+            "Read exam score row",
+            ExamScoreModel,
+            {"student_name": "Ada", "score": 95, "passed": True},
+        ),
+        ("Read the 'Verify your email' banner", str, {"value": "Verify your email"}),
+        ("Open the Judge profile page", str, {"value": "Judge Judy"}),
+    ],
+)
+def test_realistic_domain_models_and_ui_prompts_have_zero_false_positives(
+    prompt: str,
+    schema: Any,
+    payload: dict[str, Any],
+) -> None:
+    driver = FakeBrowserDriver()
+    provider = MockProvider(extractions=[payload])
+    ai = AIDriver(driver, provider)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ai.read(prompt, schema)
+
+    assert len(provider.extract_calls) == 1
+    assert caught == []
 
 
 def test_api_explorer_zero_false_positives_for_verify_url_path() -> None:
@@ -452,6 +603,46 @@ def test_warn_mode_emits_user_warning_and_proceeds_on_all_entrypoints() -> None:
     assert len(events) == 3
     assert [ev.entrypoint for ev in events] == ["ai.achieve", "ai.read", "ai_api.explore"]
     assert all(ev.mode == "warn" for ev in events)
+
+
+def test_api_explorer_warn_mode_invokes_validate_no_ai_oracle_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_validate = explorer_mod.validate_no_ai_oracle
+    call_count = 0
+
+    def _counting_validate(*args: Any, **kwargs: Any) -> Any:
+        nonlocal call_count
+        call_count += 1
+        return original_validate(*args, **kwargs)
+
+    monkeypatch.setattr(explorer_mod, "validate_no_ai_oracle", _counting_validate)
+
+    dispatched: list[str] = []
+    provider = MockProvider(extractions=[{"done": True, "reason": "done"}])
+    events: list[OracleGuardEvent] = []
+
+    with _make_api_client(dispatched) as client:
+        explorer = AIAPIExplorer(
+            client,
+            provider,
+            oracle_guard_mode="warn",
+            on_oracle_event=events.append,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            report = explorer.explore(
+                "Verify /orders returns valid statuses",
+                seed_context="Assert every order is non-empty",
+            )
+
+    assert report.stopped_reason == "done"
+    assert call_count == 1
+    assert len(events) == 1
+    assert events[0].mode == "warn"
+    assert events[0].entrypoint == "ai_api.explore"
+    user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert len(user_warnings) == 1
 
 
 def test_off_mode_neither_warns_nor_raises_on_all_entrypoints() -> None:
