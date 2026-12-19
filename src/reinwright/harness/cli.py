@@ -1,4 +1,4 @@
-"""CLI for Reinwright (`init`, `report`, `summary`, `trends`, `verify-contract`, `api-diff`, `perf-compare`, `doctor`, `mcp`)."""
+"""CLI for Reinwright (`init`, `report`, `summary`, `trends`, `eject`, `verify-contract`, `api-diff`, `perf-compare`, `doctor`, `mcp`)."""
 
 from __future__ import annotations
 
@@ -1438,6 +1438,82 @@ def _cmd_api_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_eject(args: argparse.Namespace) -> int:
+    from reinwright.core.compiler import EjectOptions, compile_cache_to_playwright
+    from reinwright.exceptions import ReplayCacheError
+
+    source_path = Path(args.source)
+    if not source_path.exists():
+        print(f"Error: cache source path does not exist: {source_path}", file=sys.stderr)
+        return 2
+
+    options = EjectOptions(
+        include_harness=not bool(getattr(args, "no_harness", False)),
+        async_mode=bool(getattr(args, "async_mode", False)),
+        base_url=getattr(args, "base_url", None),
+        redact_sensitive_fills=not bool(getattr(args, "no_redact", False)),
+    )
+
+    output_opt: str | None = getattr(args, "output", None)
+    check_only = bool(getattr(args, "check", False))
+    write_to_disk = bool(output_opt and output_opt != "-" and not check_only)
+
+    try:
+        result = compile_cache_to_playwright(
+            source_path,
+            output_path=Path(output_opt) if write_to_disk and output_opt is not None else None,
+            options=options,
+        )
+    except (
+        FileNotFoundError,
+        OSError,
+        ValueError,
+        TypeError,
+        json.JSONDecodeError,
+        ValidationError,
+        ReplayCacheError,
+    ) as exc:
+        print(f"Error: failed to eject Playwright tests from {source_path}: {exc}", file=sys.stderr)
+        return 2
+
+    if not result.test_names or result.step_count == 0:
+        print(f"Error: no recorded steps found in {source_path}.", file=sys.stderr)
+        return 2
+
+    locator_summary = (
+        ", ".join(f"{strategy}={count}" for strategy, count in sorted(result.locator_stats.items()))
+        if result.locator_stats
+        else "none"
+    )
+    ast_status = "OK" if result.ast_valid else "FAILED"
+
+    if check_only:
+        print("Eject Check Summary:")
+        print(f"  Tests      : {len(result.test_names)} ({', '.join(result.test_names)})")
+        print(f"  Steps      : {result.step_count}")
+        print(f"  Locators   : {locator_summary}")
+        print(f"  AST Check  : {ast_status}")
+        for warning in result.warnings:
+            print(f"  Warning    : {warning}")
+        return 0 if result.ast_valid else 1
+
+    if not output_opt or output_opt == "-":
+        sys.stdout.write(result.code)
+        for warning in result.warnings:
+            print(f"Warning: {warning}", file=sys.stderr)
+        return 0
+
+    print("Ejected Playwright Tests:")
+    print(f"  Tests      : {len(result.test_names)} ({', '.join(result.test_names)})")
+    print(f"  Steps      : {result.step_count}")
+    print(f"  Locators   : {locator_summary}")
+    print(f"  AST Check  : {ast_status}")
+    print(f"  Output     : {result.output_path or output_opt}")
+    for warning in result.warnings:
+        print(f"  Warning    : {warning}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level Reinwright CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -1746,6 +1822,57 @@ def build_parser() -> argparse.ArgumentParser:
     )
     trends_parser.set_defaults(handler=_cmd_trends)
 
+    # reinwright eject
+    eject_parser = subparsers.add_parser(
+        "eject",
+        help="Compile recorded Reinwright replay cache(s) into standalone idiomatic Playwright tests.",
+    )
+    eject_parser.add_argument(
+        "source",
+        help="Path to a .json replay cache / TestEvidence file or a directory of .json cache files.",
+    )
+    eject_parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Destination Python file path (omit or pass '-' to print generated code to stdout).",
+    )
+    eject_parser.add_argument(
+        "--async",
+        "--async-mode",
+        dest="async_mode",
+        action="store_true",
+        default=False,
+        help="Generate async Playwright tests (`async def` + `await` with `playwright.async_api`).",
+    )
+    eject_parser.add_argument(
+        "--no-harness",
+        dest="no_harness",
+        action="store_true",
+        default=False,
+        help="Omit Reinwright Zero-Trust `AssertionHarness` guards and emit pure Playwright code.",
+    )
+    eject_parser.add_argument(
+        "--base-url",
+        dest="base_url",
+        default=None,
+        help="Optional base URL prefix to resolve relative paths or rewrite recorded hosts.",
+    )
+    eject_parser.add_argument(
+        "--no-redact",
+        dest="no_redact",
+        action="store_true",
+        default=False,
+        help="Disable automatic replacement of sensitive fill values with `os.environ.get(...)` placeholders.",
+    )
+    eject_parser.add_argument(
+        "--check",
+        action="store_true",
+        default=False,
+        help="Validate compilation and AST without writing any files to disk.",
+    )
+    eject_parser.set_defaults(handler=_cmd_eject)
+
     for subparser in (
         init_parser,
         report_parser,
@@ -1756,6 +1883,7 @@ def build_parser() -> argparse.ArgumentParser:
         doctor_parser,
         mcp_parser,
         trends_parser,
+        eject_parser,
     ):
         subparser.add_argument(
             "--no-dotenv",
