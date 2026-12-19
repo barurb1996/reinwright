@@ -69,6 +69,21 @@ DEVICE_PROFILES: dict[str, DeviceProfile] = {
         ),
         locale="en-US",
     ),
+    "Pixel 7": DeviceProfile(
+        name="Pixel 7",
+        platform=MobilePlatform.ANDROID,
+        viewport_width=412,
+        viewport_height=915,
+        device_scale_factor=2.625,
+        is_mobile=True,
+        has_touch=True,
+        user_agent=(
+            "Mozilla/5.0 (Linux; Android 14; Pixel 7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 "
+            "Mobile Safari/537.36"
+        ),
+        locale="en-US",
+    ),
     "Pixel 8": DeviceProfile(
         name="Pixel 8",
         platform=MobilePlatform.ANDROID,

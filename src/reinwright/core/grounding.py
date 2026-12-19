@@ -686,6 +686,7 @@ def encode_compressed_screenshot(
     fmt: str = "jpeg",
     quality: int = 72,
     max_width: int | None = 960,
+    max_height: int | None = None,
 ) -> str:
     """Resize (optionally) and compress raw screenshot bytes to a base64 ASCII string."""
     normalized_fmt = fmt.strip().lower()
@@ -694,10 +695,15 @@ def encode_compressed_screenshot(
 
     with Image.open(io.BytesIO(raw_png)) as img:
         working: Image.Image = img
+        scale = 1.0
         if max_width is not None and max_width > 0 and working.width > max_width:
-            ratio = max_width / float(working.width)
-            new_height = max(1, int(round(working.height * ratio)))
-            working = working.resize((max_width, new_height), Image.Resampling.LANCZOS)
+            scale = min(scale, max_width / float(working.width))
+        if max_height is not None and max_height > 0 and working.height > max_height:
+            scale = min(scale, max_height / float(working.height))
+        if scale < 1.0:
+            new_width = max(1, int(round(working.width * scale)))
+            new_height = max(1, int(round(working.height * scale)))
+            working = working.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
         out = io.BytesIO()
         if normalized_fmt == "jpeg":
@@ -724,29 +730,38 @@ def compress_vision_screenshot_b64(
     b64_data: str | None,
     *,
     max_width: int = 960,
+    max_height: int | None = None,
     quality: int = 75,
     min_bytes: int | None = None,
 ) -> str | None:
     """Decode a base64 screenshot and re-encode it as a compact JPEG for vision LLM payloads.
 
-    When `min_bytes` is set, images smaller than `min_bytes` bytes whose width is
-    already at most `max_width` are returned untouched (preserving small PNGs).
+    Caps both width (`max_width`) and height (`max_height`, defaulting to `max_width`)
+    so tall portrait mobile screenshots (e.g. `1080x2400`) are bounded on their longest
+    edge (`432x960`) instead of ballooning vision token counts and latency.
+
+    When `min_bytes` is set, images smaller than `min_bytes` bytes whose dimensions are
+    already within `max_width` x `max_height` are returned untouched.
     Falls back gracefully to the original `b64_data` if Pillow is unavailable or
     decoding/compression fails (for example on synthetic dummy strings in tests).
     """
     if not b64_data:
         return b64_data
+    effective_max_height = max_width if max_height is None else max_height
     try:
         raw_bytes = base64.b64decode(b64_data)
         if min_bytes is not None and len(raw_bytes) < min_bytes:
             with Image.open(io.BytesIO(raw_bytes)) as img:
-                if img.width <= max_width:
+                within_w = img.width <= max_width
+                within_h = effective_max_height <= 0 or img.height <= effective_max_height
+                if within_w and within_h:
                     return b64_data
         return encode_compressed_screenshot(
             raw_bytes,
             fmt="jpeg",
             quality=quality,
             max_width=max_width,
+            max_height=effective_max_height if effective_max_height > 0 else None,
         )
     except Exception:
         return b64_data
@@ -1043,6 +1058,22 @@ def extract_page_snapshot(
                     annotated_b64 = PageSnapshot.encode_png(annotated_png)
                 except Exception:
                     annotated_b64 = screenshot_b64
+
+    # Refresh URL/title after DOM evaluation & screenshot so an in-flight navigation
+    # (e.g. slow HTTP 302 form submit redirect) never produces a torn snapshot with
+    # post-navigation DOM marks paired with a stale pre-navigation URL.
+    try:
+        latest_url = str(page.url or "")
+        if latest_url:
+            raw_url = latest_url
+    except Exception:
+        pass
+    try:
+        latest_title = str(page.title() or "")
+        if latest_title:
+            raw_title = latest_title
+    except Exception:
+        pass
 
     return PageSnapshot(
         url=raw_url,

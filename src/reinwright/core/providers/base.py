@@ -268,8 +268,9 @@ Rules:
 MOBILE_ACTION_PROMPT_ADDENDUM = """Mobile App Actions:
 - You are driving a native mobile screen (Android/iOS).
 - Use `tap` (with `mark_id` or fallback `x`/`y`) for standard touch interactions and `long_press` (with optional `duration_ms`) for context menus or press-and-hold gestures.
-- Use `swipe` (`direction`: `"up"` | `"down"` | `"left"` | `"right"`, optional `amount`) to scroll lists or carousels, and `pinch` (`direction`: `"in"` | `"out"`) for zoom gestures.
+- Use `swipe` (prefer `swipe` over `scroll` on mobile) with `direction`: `"up"` | `"down"` | `"left"` | `"right"` and optional `amount`. `direction` is the **finger gesture direction**: `"up"` drags the finger upward to scroll content DOWN (revealing items below the screen), `"down"` drags the finger downward to scroll content UP (revealing items above the screen). Use `pinch` (`direction`: `"in"` | `"out"`) for zoom gestures.
 - Use `hide_keyboard` if the on-screen keyboard obscures controls after `fill`/`type`.
+- For `<input>` text fields on native mobile forms (including fields like Country, State, or Expiration Date), always use `fill` (not `select`).
 - Use `press_back` for native back navigation, `deep_link` (with `url`) to open an app deep link, and `background_app` (with optional `duration_ms`) to background and resume the app.
 """
 

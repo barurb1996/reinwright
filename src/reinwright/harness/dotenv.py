@@ -76,7 +76,8 @@ def _parse_unquoted(raw: str) -> str:
 def parse_dotenv(text: str) -> dict[str, str]:
     """Parse `.env` file text into an ordered ``dict[str, str]``."""
     parsed: dict[str, str] = {}
-    for raw_line in text.splitlines():
+    cleaned_text = text.removeprefix("\ufeff")
+    for raw_line in cleaned_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -114,7 +115,7 @@ def load_dotenv(
     if not target.is_file():
         return None
     try:
-        text = target.read_text(encoding="utf-8")
+        text = target.read_text(encoding="utf-8-sig")
     except OSError:
         return None
 

@@ -229,15 +229,44 @@ def anchor_in_text(
                 line_end = len(norm)
             prefix = norm[max(line_start, idx - 24) : idx]
             suffix = norm[end : min(line_end, end + 16)]
-            # Keep suffix compact when prefix is already informative.
-            if prefix and kind in ("int", "float", "bool"):
+            # Keep suffix compact when prefix already has an alphanumeric label.
+            has_label_prefix = any(ch.isalnum() for ch in prefix)
+            if has_label_prefix and kind in ("int", "float", "bool"):
                 suffix = ""
             pattern = value_regex_for_kind(kind, needle, bool(suffix))
-            return {
+            spec = {
                 "prefix": prefix,
                 "suffix": suffix,
                 "pattern": pattern,
             }
+            if has_label_prefix and match_anchored_text(norm, {**spec, "kind": kind}) == needle:
+                return spec
+
+            # On stacked mobile layouts (Android TextView / iOS StaticText), labels typically
+            # sit on the line immediately preceding the value (e.g. "DHL Standard Delivery\n$5.99").
+            # Expand prefix up to 2 preceding lines when the single-line anchor lacks label context
+            # or matches an earlier occurrence ambiguously.
+            prev_anchor_start = line_start
+            for _ in range(2):
+                if prev_anchor_start <= 0:
+                    break
+                prev_nl = norm.rfind("\n", 0, prev_anchor_start - 1)
+                prev_anchor_start = prev_nl + 1 if prev_nl >= 0 else 0
+                cand_prefix = norm[max(prev_anchor_start, idx - 64) : idx]
+                cand_has_label = any(ch.isalnum() for ch in cand_prefix)
+                cand_suffix = "" if cand_has_label and kind in ("int", "float", "bool") else suffix
+                cand_pattern = value_regex_for_kind(kind, needle, bool(cand_suffix))
+                cand_spec = {
+                    "prefix": cand_prefix,
+                    "suffix": cand_suffix,
+                    "pattern": cand_pattern,
+                }
+                if match_anchored_text(norm, {**cand_spec, "kind": kind}) == needle:
+                    return cand_spec
+
+            if match_anchored_text(norm, {**spec, "kind": kind}) == needle:
+                return spec
+            return spec
     return None
 
 

@@ -180,7 +180,7 @@ class AppiumW3CDriver:
         config: MobileDeviceConfig,
         *,
         transport: httpx.BaseTransport | None = None,
-        timeout: float = 30.0,
+        timeout: float = 60.0,
         auto_start: bool = True,
         annotate_som: bool = True,
         include_screenshots: bool = True,
@@ -201,6 +201,11 @@ class AppiumW3CDriver:
         self._session_id: str | None = None
         self._closed = False
         self._current_context = "NATIVE_APP"
+        self._resolved_app_package: str | None = config.app_package
+        self._resolved_app_activity: str | None = config.app_activity
+        self._resolved_bundle_id: str | None = config.bundle_id
+        self._display_density: float | None = None
+        self._display_density_probed: bool = False
         self._last_url = self._default_app_url()
         self._last_source = ""
         self._last_viewport: tuple[int, int] = (
@@ -218,11 +223,49 @@ class AppiumW3CDriver:
 
     def _default_app_url(self) -> str:
         if self._config.platform == MobilePlatform.IOS:
-            app_ref = self._config.bundle_id or self._config.device_name or "app"
+            app_ref = self._resolved_bundle_id or self._config.bundle_id or self._config.device_name or "app"
             return f"ios://{app_ref}"
-        pkg = self._config.app_package or self._config.device_name or "app"
-        act = f"/{self._config.app_activity.lstrip('/')}" if self._config.app_activity else ""
+        pkg = self._resolved_app_package or self._config.app_package or self._config.device_name or "app"
+        act_raw = self._resolved_app_activity or self._config.app_activity
+        act = f"/{act_raw.lstrip('/')}" if act_raw else ""
         return f"android://{pkg}{act}"
+
+    @property
+    def viewport_size(self) -> dict[str, int]:
+        """Logical viewport dimensions `{"width": w, "height": h}` matching Playwright's shape."""
+        return {"width": int(self._last_viewport[0]), "height": int(self._last_viewport[1])}
+
+    @property
+    def display_density(self) -> float | None:
+        """Display density multiplier (`px / density = dp`), auto-probed once on Android."""
+        if self._display_density_probed:
+            return self._display_density
+        self._display_density_probed = True
+        if self._config.platform != MobilePlatform.ANDROID or self._session_id is None:
+            return None
+        raw_dpi: float | None = None
+        with contextlib.suppress(Exception):
+            resp = self._client.get(f"/session/{self._session_id}/appium/device/display_density")
+            if resp.status_code == 200 and resp.content:
+                body = resp.json()
+                val = body.get("value") if isinstance(body, dict) else body
+                if isinstance(val, (int, float)) and val > 0:
+                    raw_dpi = float(val)
+        if raw_dpi is None:
+            with contextlib.suppress(Exception):
+                info = self._request_json(
+                    "POST",
+                    f"/session/{self._session_id}/execute/sync",
+                    json_body={"script": "mobile: deviceInfo", "args": []},
+                )
+                if isinstance(info, dict):
+                    val = info.get("displayDensity")
+                    if isinstance(val, (int, float)) and val > 0:
+                        raw_dpi = float(val)
+        if raw_dpi is not None:
+            # Android reports DPI (e.g. 420 -> 2.625x); treat values <= 10 as already a density factor.
+            self._display_density = raw_dpi / 160.0 if raw_dpi > 10.0 else raw_dpi
+        return self._display_density
 
     @property
     def platform(self) -> MobilePlatform:
@@ -271,13 +314,36 @@ class AppiumW3CDriver:
             always_match.update(self._config.capabilities_extra)
         return {"capabilities": {"alwaysMatch": always_match}}
 
+    @staticmethod
+    def _raise_for_w3c_status(resp: httpx.Response) -> None:
+        if resp.is_success:
+            return
+        detail = ""
+        with contextlib.suppress(Exception):
+            body = resp.json()
+            val = body.get("value") if isinstance(body, dict) else None
+            if isinstance(val, dict):
+                err = str(val.get("error") or "").strip()
+                msg = str(val.get("message") or "").strip()
+                if err and msg:
+                    detail = f" [W3C {err}: {msg}]"
+                elif msg or err:
+                    detail = f" [W3C {msg or err}]"
+        if detail:
+            raise httpx.HTTPStatusError(
+                f"Appium HTTP {resp.status_code} for {resp.request.method} {resp.request.url}{detail}",
+                request=resp.request,
+                response=resp,
+            )
+        resp.raise_for_status()
+
     def start_session(self) -> str:
         """Create a new W3C Appium session via `POST /session` and return its session ID."""
         if self._session_id is not None:
             return self._session_id
         payload = self._build_capabilities()
         resp = self._client.post("/session", json=payload)
-        resp.raise_for_status()
+        self._raise_for_w3c_status(resp)
         body = resp.json()
         value = body.get("value") if isinstance(body, dict) else None
         sid = (
@@ -288,6 +354,31 @@ class AppiumW3CDriver:
             raise RuntimeError(f"Appium POST /session response missing sessionId: {body!r}")
         self._session_id = sid
         self._closed = False
+        caps = value.get("capabilities") if isinstance(value, dict) else None
+        if isinstance(caps, dict):
+            cap_pkg = caps.get("appPackage") or caps.get("appium:appPackage")
+            cap_act = caps.get("appActivity") or caps.get("appium:appActivity")
+            cap_bundle = caps.get("bundleId") or caps.get("appium:bundleId")
+            if not self._resolved_app_package and isinstance(cap_pkg, str) and cap_pkg.strip():
+                self._resolved_app_package = cap_pkg.strip()
+            if not self._resolved_app_activity and isinstance(cap_act, str) and cap_act.strip():
+                self._resolved_app_activity = cap_act.strip()
+            if not self._resolved_bundle_id and isinstance(cap_bundle, str) and cap_bundle.strip():
+                self._resolved_bundle_id = cap_bundle.strip()
+            cap_density = caps.get("pixelRatio") or caps.get("deviceDensity")
+            if isinstance(cap_density, (int, float)) and cap_density > 0:
+                self._display_density = (
+                    float(cap_density) / 160.0 if float(cap_density) > 10.0 else float(cap_density)
+                )
+                self._display_density_probed = True
+            cap_screen_size = caps.get("deviceScreenSize")
+            if isinstance(cap_screen_size, str) and "x" in cap_screen_size.lower():
+                parts = cap_screen_size.lower().split("x", 1)
+                with contextlib.suppress(ValueError):
+                    sw, sh = int(parts[0].strip()), int(parts[1].strip())
+                    if sw > 0 and sh > 0:
+                        self._last_viewport = (sw, sh)
+            self._last_url = self._default_app_url()
         return sid
 
     def _ensure_session(self) -> str:
@@ -305,7 +396,7 @@ class AppiumW3CDriver:
         json_body: dict[str, Any] | None = None,
     ) -> Any:
         resp = self._client.request(method, path, json=json_body)
-        resp.raise_for_status()
+        self._raise_for_w3c_status(resp)
         if not resp.content:
             return None
         try:
@@ -827,6 +918,74 @@ class AppiumW3CDriver:
                         self._w3c_clear_focused_input()
                     self._w3c_send_keys(text)
 
+            elif action.action == ActionType.SELECT:
+                option_text = "" if action.text is None else action.text
+                if (
+                    self._is_webview_context()
+                    and mark is not None
+                    and mark.tag.lower() == "select"
+                    and mark.selector
+                ):
+                    self._request_json(
+                        "POST",
+                        f"/session/{sid}/execute/sync",
+                        json_body={
+                            "script": (
+                                "const el = document.querySelector(arguments[0]);"
+                                "const wanted = String(arguments[1] || '').trim();"
+                                "if (!el) return false;"
+                                "const opts = Array.from(el.options || []);"
+                                "const match = opts.find(o => o.text.trim() === wanted || o.value === wanted)"
+                                "  || opts.find(o => o.text.trim().toLowerCase() === wanted.toLowerCase());"
+                                "if (match) { el.value = match.value; }"
+                                "else { el.value = wanted; }"
+                                "el.dispatchEvent(new Event('input', {bubbles: true}));"
+                                "el.dispatchEvent(new Event('change', {bubbles: true}));"
+                                "return true;"
+                            ),
+                            "args": [mark.selector, option_text],
+                        },
+                    )
+                else:
+                    # On native mobile (Android EditText / iOS TextField), forms frequently
+                    # use plain text inputs for fields like Country/State where LLMs may
+                    # emit `select`. Handle text-input marks identically to FILL; for native
+                    # pickers/spinners, tap to open.
+                    eid = self._find_element(mark) if mark is not None else None
+                    is_text_input = mark is None or (
+                        mark.tag.lower() in ("input", "textarea")
+                        or (mark.element_class or "")
+                        .lower()
+                        .endswith(("edittext", "textfield", "securetextfield", "searchfield"))
+                    )
+                    if is_text_input and option_text:
+                        if eid is not None:
+                            with contextlib.suppress(httpx.HTTPError):
+                                self._client.post(f"/session/{sid}/element/{eid}/clear", json={})
+                            self._request_json(
+                                "POST",
+                                f"/session/{sid}/element/{eid}/value",
+                                json_body={"text": option_text, "value": list(option_text)},
+                            )
+                        else:
+                            if target_x is not None and target_y is not None:
+                                self._w3c_tap(target_x, target_y)
+                            self._w3c_clear_focused_input()
+                            self._w3c_send_keys(option_text)
+                    else:
+                        if eid is not None:
+                            self._request_json(
+                                "POST",
+                                f"/session/{sid}/element/{eid}/click",
+                                json_body={},
+                            )
+                        elif target_x is not None and target_y is not None:
+                            self._w3c_tap(target_x, target_y)
+                        else:
+                            raise ValueError(
+                                "SELECT action requires a valid mark_id or (x, y) coordinates"
+                            )
+
             elif action.action == ActionType.PRESS:
                 raw_key = (action.key or "Enter").strip()
                 mapped = _W3C_KEY_CODES.get(raw_key.lower(), raw_key)
@@ -916,16 +1075,17 @@ class AppiumW3CDriver:
             self._last_url = validated_url
             return
 
-        if self._config.platform == MobilePlatform.ANDROID and self._config.app_package:
+        resolved_pkg = self._resolved_app_package or self._config.app_package
+        if self._config.platform == MobilePlatform.ANDROID and resolved_pkg:
             resp = self._client.post(
                 f"/session/{sid}/execute/sync",
                 json={
                     "script": "mobile: deepLink",
-                    "args": [{"url": validated_url, "package": self._config.app_package}],
+                    "args": [{"url": validated_url, "package": resolved_pkg}],
                 },
             )
             if resp.status_code not in (404, 405, 501):
-                resp.raise_for_status()
+                self._raise_for_w3c_status(resp)
                 self._last_url = validated_url
                 return
 
@@ -949,11 +1109,19 @@ class AppiumW3CDriver:
         sid = self._ensure_session()
         self._request_json("POST", f"/session/{sid}/context", json_body={"name": context_name})
         self._current_context = context_name
+        if not context_name.upper().startswith("WEBVIEW"):
+            self._last_url = self._default_app_url()
 
     def launch_app(self, app_id: str | None = None) -> None:
         """Activate / foreground the application via `mobile: activateApp`."""
         sid = self._ensure_session()
-        target = app_id or self._config.app_package or self._config.bundle_id
+        target = (
+            app_id
+            or self._resolved_app_package
+            or self._config.app_package
+            or self._resolved_bundle_id
+            or self._config.bundle_id
+        )
         if not target:
             raise ValueError(
                 "launch_app requires `app_id`, `config.app_package`, or `config.bundle_id`"
@@ -968,7 +1136,13 @@ class AppiumW3CDriver:
     def terminate_app(self, app_id: str | None = None) -> None:
         """Terminate the application via `mobile: terminateApp`."""
         sid = self._ensure_session()
-        target = app_id or self._config.app_package or self._config.bundle_id
+        target = (
+            app_id
+            or self._resolved_app_package
+            or self._config.app_package
+            or self._resolved_bundle_id
+            or self._config.bundle_id
+        )
         if not target:
             raise ValueError(
                 "terminate_app requires `app_id`, `config.app_package`, or `config.bundle_id`"
@@ -1035,7 +1209,14 @@ class AppiumW3CDriver:
                 val = self._request_json("GET", f"/session/{self._session_id}/title")
                 if val:
                     return str(val)
-        return self._config.app_activity or self._config.bundle_id or self._config.device_name or ""
+        return (
+            self._resolved_app_activity
+            or self._config.app_activity
+            or self._resolved_bundle_id
+            or self._config.bundle_id
+            or self._config.device_name
+            or ""
+        )
 
     def page_text(self) -> str:
         """Return visible screen text from WebView DOM or native XML hierarchy."""
@@ -1281,6 +1462,10 @@ class FakeMobileDriver:
     @property
     def current_context(self) -> str:
         return self._current_context
+
+    @property
+    def viewport_size(self) -> dict[str, int]:
+        return {"width": int(self._viewport_width), "height": int(self._viewport_height)}
 
     def goto(self, url: str) -> None:
         self._url = url

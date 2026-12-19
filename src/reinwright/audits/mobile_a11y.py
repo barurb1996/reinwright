@@ -491,14 +491,17 @@ class MobileA11yAuditor:
         self,
         *,
         min_impact: A11yImpact | str = A11yImpact.MODERATE,
-        density: float = 1.0,
+        density: float | None = None,
         scale: float | None = None,
         rules: Collection[str] | None = None,
         android_min_target_dp: float = ANDROID_MIN_TOUCH_TARGET_DP,
         ios_min_target_pt: float = IOS_MIN_TOUCH_TARGET_PT,
     ) -> None:
         self.min_impact: A11yImpact = _normalize_impact(min_impact)
-        self.density: float = _validate_positive_scale(density, "density")
+        self._density_explicit: bool = density is not None
+        self.density: float = (
+            _validate_positive_scale(density, "density") if density is not None else 1.0
+        )
         self.scale: float | None = (
             _validate_positive_scale(scale, "scale") if scale is not None else None
         )
@@ -780,12 +783,17 @@ class MobileA11yAuditor:
                     val = current_url_fn()
                     if isinstance(val, str):
                         resolved_screen = val
+        resolved_density = density
+        if resolved_density is None and not self._density_explicit:
+            raw_driver_density = getattr(driver, "display_density", None)
+            if isinstance(raw_driver_density, (int, float)) and raw_driver_density > 0:
+                resolved_density = float(raw_driver_density)
         return self.audit_xml(
             xml_source,
             platform=driver_platform,
             screen=resolved_screen,
             min_impact=min_impact,
-            density=density,
+            density=resolved_density,
             scale=scale,
             rules=rules,
         )

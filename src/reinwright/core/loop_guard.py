@@ -5,16 +5,28 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from reinwright.types import StepRecord
+from reinwright.types import ActionType, StepRecord
+
+_NON_TEXT_ACTIONS: frozenset[ActionType] = frozenset(
+    {
+        ActionType.CLICK,
+        ActionType.TAP,
+        ActionType.LONG_PRESS,
+        ActionType.HOVER,
+        ActionType.DOUBLE_CLICK,
+        ActionType.RIGHT_CLICK,
+    }
+)
 
 
 def step_repeat_signature(step: StepRecord) -> tuple[Any, ...]:
     """Return a canonical signature used by the consecutive-repeat loop detector."""
+    sig_text = None if step.action.action in _NON_TEXT_ACTIONS else step.action.text
     return (
         step.url_before,
         step.action.action,
         step.action.mark_id,
-        step.action.text,
+        sig_text,
         step.action.x,
         step.action.y,
     )

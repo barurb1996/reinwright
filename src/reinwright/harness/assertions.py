@@ -1471,7 +1471,7 @@ class AssertionHarness:
         platform: MobilePlatform | str | None = None,
         screen: str = "",
         min_impact: A11yImpact | str = A11yImpact.MODERATE,
-        density: float = 1.0,
+        density: float | None = None,
         scale: float | None = None,
         rules: Collection[str] | None = None,
         fail_on_violation: bool = True,
@@ -1501,12 +1501,17 @@ class AssertionHarness:
                 if not resolved_screen and callable(getattr(target, "current_url", None)):
                     with contextlib.suppress(Exception):
                         resolved_screen = str(target.current_url() or "")
+                resolved_density = density
+                if resolved_density is None:
+                    raw_driver_density = getattr(target, "display_density", None)
+                    if isinstance(raw_driver_density, (int, float)) and raw_driver_density > 0:
+                        resolved_density = float(raw_driver_density)
                 report = auditor.audit_xml(
                     xml_source,
                     platform=platform,
                     screen=resolved_screen,
                     min_impact=min_impact,
-                    density=density,
+                    density=resolved_density,
                     scale=scale,
                     rules=rules,
                 )

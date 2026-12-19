@@ -74,6 +74,7 @@ from reinwright.core.loop_guard import (
     _step_repeat_signature as _step_repeat_signature,
 )
 from reinwright.core.loop_guard import apply_loop_guard
+from reinwright.core.providers.base import is_mobile_snapshot
 from reinwright.core.replay_cache import ReplayCacheStore, find_matching_mark
 from reinwright.exceptions import (
     ActionExecutionError,
@@ -1249,11 +1250,16 @@ class AIDriver:
             if batched:
                 chosen_action = batched[0]
                 step_token_usage = batch_usage
+                mobile_screen = is_mobile_snapshot(snapshot)
                 if (
                     len(batched) > 1
                     and chosen_action.action in _BATCHABLE_ACTIONS
                     and chosen_action.action
                     not in (ActionType.DONE, ActionType.FAIL, ActionType.SELECT)
+                    and not (
+                        mobile_screen
+                        and chosen_action.action in (ActionType.CLICK, ActionType.TAP)
+                    )
                 ):
                     safe_tail: list[AgentAction] = []
                     for next_act in batched[1:]:
@@ -1261,6 +1267,11 @@ class AIDriver:
                             break
                         safe_tail.append(next_act)
                         if next_act.action == ActionType.DONE:
+                            break
+                        if mobile_screen and next_act.action in (
+                            ActionType.CLICK,
+                            ActionType.TAP,
+                        ):
                             break
                     if safe_tail:
                         state.pending_batch = deque(safe_tail)
@@ -1555,6 +1566,10 @@ class AIDriver:
                 not outcome.success
                 or url_after != plan.url_before
                 or plan.action.action == ActionType.SELECT
+                or (
+                    is_mobile_snapshot(plan.snapshot)
+                    and plan.action.action in (ActionType.CLICK, ActionType.TAP)
+                )
             ):
                 state.pending_batch.clear()
 

@@ -832,14 +832,46 @@ def reinwright_agent_config(request: pytest.FixtureRequest) -> AgentConfig:
     )
 
 
+class _ReplayOnlyProvider:
+    """Zero-secret fallback provider used in `--reinwright-cache=replay` when no LLM API key is set."""
+
+    name = "replay-only"
+    provider_name = "replay-only"
+    model = "replay-cache"
+
+    def decide_action(self, **kwargs: Any) -> Any:
+        from reinwright.exceptions import ReplayCacheError
+
+        raise ReplayCacheError(
+            "No LLM API key configured in `--reinwright-cache=replay` mode; "
+            "all actions must be served from the replay cache."
+        )
+
+    def extract(self, **kwargs: Any) -> Any:
+        from reinwright.exceptions import ReplayCacheError
+
+        raise ReplayCacheError(
+            "No LLM API key configured in `--reinwright-cache=replay` mode; "
+            "all extractions must be served from the replay cache."
+        )
+
+
 @pytest.fixture
 def reinwright_provider(
     reinwright_provider_config: ProviderConfig,
+    reinwright_agent_config: AgentConfig,
 ) -> Generator[LLMProvider, None, None]:
     """Instantiate the configured :class:`LLMProvider` (overrideable in offline tests)."""
     from reinwright.core.providers import create_provider
+    from reinwright.exceptions import ProviderError
 
-    provider = create_provider(reinwright_provider_config)
+    try:
+        provider: LLMProvider = create_provider(reinwright_provider_config)
+    except ProviderError:
+        if reinwright_agent_config.cache_mode == CacheMode.REPLAY:
+            provider = _ReplayOnlyProvider()
+        else:
+            raise
     try:
         yield provider
     finally:
@@ -1066,6 +1098,8 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
             active_driver = active_harness._driver
             page = getattr(active_driver, "page", None) or getattr(active_driver, "_page", None)
             vp = getattr(page, "viewport_size", None) if page is not None else None
+            if not (isinstance(vp, Mapping) and vp.get("width") and vp.get("height")):
+                vp = getattr(active_driver, "viewport_size", None)
             if isinstance(vp, Mapping) and vp.get("width") and vp.get("height"):
                 metadata["viewport_width"] = int(vp["width"])
                 metadata["viewport_height"] = int(vp["height"])

@@ -5,6 +5,32 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-12-19
+
+### Fixed — Live Mobile (Android / Appium 2 / UIAutomator2), Replay Cache, Web & Contracts (20 Fixes)
+- **Native Mobile & Appium W3C Driver (`reinwright.core.mobile`, `audits.mobile_a11y`, `harness.invariants.mobile`)**:
+  - Exposed `viewport_size` on `AppiumW3CDriver` and `FakeMobileDriver` (and wired `plugin.py` to read it) so portrait mobile screens (`1080x2400`) render accurate vertical SVG overlays in `report.html` instead of hardcoded `1280x720`.
+  - Auto-probed device `display_density` via Appium (`/appium/device/display_density` and `mobile: deviceInfo`) in `audit_mobile_a11y(density=None)` so high-DPI screens (e.g. Pixel 7 `420dpi = 2.625`) accurately catch `touch-target-size` violations without false negatives.
+  - Added `_raise_for_w3c_status()` to surface W3C JSON `value.error` and `value.message` on Appium HTTP 4xx/5xx errors.
+  - Captured returned `appPackage`, `appActivity`, `bundleId`, and `deviceScreenSize` from `POST /session` capabilities so `launch_app()`, `terminate_app()`, and `current_url()` work cleanly with `--reinwright-app`.
+  - Restored `_default_app_url()` when switching from `WEBVIEW_*` back to `NATIVE_APP`, raised default Appium timeout from `30s` to `60s`, added `"Pixel 7"` to `DEVICE_PROFILES`, and clarified finger swipe direction in `MOBILE_ACTION_PROMPT_ADDENDUM`.
+  - Fixed Android `EditText` placeholder detection using authoritative `showing-hint` (API 26+) with legacy fallback so empty inputs report `placeholder` + `value=""` while user-entered values matching placeholder text preserve `value`.
+  - Added `ActionType.SELECT` support on `AppiumW3CDriver` for native `EditText`/`TextField` inputs (clear+fill), native pickers (tap), and `WEBVIEW_*` `<select>` elements (`execute/sync` JS).
+  - Filtered benign Android `ActivityManager` LMKD cached-process evictions (`has died: cch+N CEM`, `prev`, `svcb`, `prcp`, `btop`) from `no_app_crashes` and HTML crash badges while continuing to flag real foreground crashes, `FATAL EXCEPTION`, `SIGSEGV`/`SIGABRT`, and ANRs.
+- **AI Grounding, Loop Guard & `$0.00` Replay Cache (`reinwright.core`, `harness.plugin`)**:
+  - Capped portrait vision screenshots on the longest edge (`max_height` defaulting to `max_width` in `compress_vision_screenshot_b64`, scaling `1080x2400` → `432x960` for 4–5× faster local/cloud vision inference without affecting desktop `1280x720`).
+  - Normalized spurious `text` on non-text actions (`CLICK`/`TAP`) in `LoopGuard` and cleared `pending_batch` after `CLICK`/`TAP` on single-Activity native mobile snapshots.
+  - Extended `anchor_in_text()` in `core/extraction_recipes.py` with multi-line preceding-label context (1–2 lines) so stacked native Android/iOS `TextView`/`StaticText` layouts synthesize deterministic `$0.00` live extraction recipes for `ai.read()`.
+  - Refreshed `page.url` and `page.title()` after `page.evaluate()` and `page.screenshot()` in `extract_page_snapshot()` to eliminate torn snapshots during slow HTTP 302 redirects (e.g. `until_url` form submissions).
+  - Allowed `--reinwright-cache=replay` to run on zero-secret PR CI runners with no LLM API keys configured via a strict `_ReplayOnlyProvider` fallback (which still raises `ReplayCacheError` on any cache miss).
+- **Contracts, `.env` & HTML Reporting (`reinwright.contracts.cdc`, `harness.dotenv`, `reporter.sections.mobile`)**:
+  - Deduplicated versioned `base_url` path prefixes (e.g. `/api/v3`) in `ContractVerifier.verify()` so CDC replay against versioned APIs (such as Swagger Petstore v3) no longer produces doubled `/api/v3/api/v3/...` 404 paths.
+  - Stripped UTF-8 BOM (`\ufeff`) when parsing `.env` files in `harness/dotenv.py` and `reinwright doctor`.
+  - Capped rendered routine Android `logcat` rows in `report.html` to 250 with an omitted-count badge while always retaining 100% of crash and ANR rows.
+
+### Added
+- Added offline regression suite `tests/test_v180_live_mobile_regressions.py` (19 deterministic tests covering all v1.8.1 fixes) and live S11 Android + Mobile Web benchmark suite in `benchmarks/mobile_suite/`.
+
 ## [1.8.0] - 2026-12-17
 
 ### Security & P0 Fixes

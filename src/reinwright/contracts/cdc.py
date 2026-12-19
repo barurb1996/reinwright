@@ -650,6 +650,8 @@ class ContractVerifier:
         )
         violations: list[ContractViolation] = []
 
+        base_path = urlsplit(base_url.strip()).path.rstrip("/")
+
         with httpx.Client(
             base_url=base_url,
             transport=self._transport,
@@ -667,6 +669,14 @@ class ContractVerifier:
                         f"CDC interaction path must be a relative path starting with '/', "
                         f"got {interaction.path!r}"
                     )
+
+                # Prevent double base-path joining (e.g. base_url="https://host/api/v3"
+                # + recorded path="/api/v3/store/inventory" -> "/api/v3/api/v3/store/inventory").
+                request_path = interaction.path
+                if base_path and (
+                    request_path == base_path or request_path.startswith(f"{base_path}/")
+                ):
+                    request_path = request_path[len(base_path) :] or "/"
 
                 # Case-insensitive header override (omitting unreplaced redacted headers)
                 header_map: dict[str, tuple[str, str]] = {}
@@ -687,7 +697,7 @@ class ContractVerifier:
 
                 request_kwargs: dict[str, Any] = {
                     "method": interaction.method,
-                    "url": interaction.path,
+                    "url": request_path,
                     "headers": req_headers or None,
                     "params": resolved_query or None,
                 }

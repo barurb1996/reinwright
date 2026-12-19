@@ -1200,7 +1200,7 @@ def _check_dotenv_status(
     candidate = loaded_path if loaded_path is not None else (cwd or Path.cwd()) / ".env"
     if candidate.is_file():
         try:
-            key_count = len(parse_dotenv(candidate.read_text(encoding="utf-8")))
+            key_count = len(parse_dotenv(candidate.read_text(encoding="utf-8-sig")))
         except OSError:
             return f"unreadable ({candidate.resolve()})"
         return f"loaded ({candidate.resolve()}, {key_count} key(s))"

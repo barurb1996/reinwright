@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 from reinwright.redaction import redact_inline_secrets
@@ -42,10 +43,21 @@ def _redact_mobile_log_text(text: str) -> str:
     return redact_inline_secrets(text)
 
 
+_ANDROID_BENIGN_EVICTION_RE = re.compile(
+    r"has died\s*:\s*(?:cch(?:\+\d+)?|prev|svcb|prcp|btop)\b",
+    re.IGNORECASE,
+)
+
+
 def _match_app_log_marker(record: AppLogRecord, markers: Sequence[str]) -> str | None:
     haystack = f"{record.tag} {record.message}".lower()
     for marker in markers:
         if marker.lower() in haystack:
+            # Android ActivityManager routinely logs LMKD cached/background process eviction
+            # (e.g. `Process com.google.android.gms (pid 5479) has died: cch+5 CEM`).
+            # That is normal OS memory reclamation, NOT an application crash.
+            if marker.lower() == "has died" and _ANDROID_BENIGN_EVICTION_RE.search(haystack):
+                continue
             return marker
     return None
 

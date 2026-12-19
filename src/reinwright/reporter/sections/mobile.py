@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 from reinwright.reporter.sections.common import (
@@ -34,10 +35,19 @@ _MOBILE_ANR_MARKERS_LOWER: tuple[str, ...] = (
 )
 
 
+_ANDROID_BENIGN_EVICTION_RE = re.compile(
+    r"has died\s*:\s*(?:cch(?:\+\d+)?|prev|svcb|prcp|btop)\b",
+    re.IGNORECASE,
+)
+
+
 def _classify_mobile_log(log: AppLogRecord) -> str | None:
     haystack = f"{log.tag} {log.message}".lower()
-    if any(marker in haystack for marker in _MOBILE_CRASH_MARKERS_LOWER):
-        return "CRASH"
+    for marker in _MOBILE_CRASH_MARKERS_LOWER:
+        if marker in haystack:
+            if marker == "has died" and _ANDROID_BENIGN_EVICTION_RE.search(haystack):
+                continue
+            return "CRASH"
     if any(marker in haystack for marker in _MOBILE_ANR_MARKERS_LOWER):
         return "ANR"
     return None
@@ -48,15 +58,32 @@ def _collect_mobile_a11y_reports(ev: TestEvidence) -> list[MobileA11yReport]:
     return _dedup_models(ev.mobile_a11y_reports, extra)
 
 
+_MAX_RENDERED_MOBILE_LOG_ROWS = 250
+
+
 def _render_mobile_logs_section(ev: TestEvidence) -> str:
     if not ev.app_logs:
         return ""
-    rows: list[str] = []
-    incident_count = 0
+    incident_logs: list[tuple[AppLogRecord, str]] = []
+    routine_logs: list[AppLogRecord] = []
     for log in ev.app_logs:
         kind = _classify_mobile_log(log)
         if kind is not None:
-            incident_count += 1
+            incident_logs.append((log, kind))
+        else:
+            routine_logs.append(log)
+
+    incident_count = len(incident_logs)
+    routine_budget = max(0, _MAX_RENDERED_MOBILE_LOG_ROWS - incident_count)
+    omitted_routine = max(0, len(routine_logs) - routine_budget)
+    displayed: list[tuple[AppLogRecord, str | None]] = [
+        *incident_logs,
+        *((log, None) for log in (routine_logs[-routine_budget:] if routine_budget > 0 else [])),
+    ]
+
+    rows: list[str] = []
+    for log, kind in displayed:
+        if kind is not None:
             row_cls = "row-fail"
             status_badge = f'<span class="badge badge-fail">{esc(kind)}</span>'
         else:
@@ -74,11 +101,16 @@ def _render_mobile_logs_section(ev: TestEvidence) -> str:
             f'<td class="mono small">{esc(log.timestamp or "—")}</td>'
             "</tr>"
         )
+    omitted_note = (
+        f" (showing {len(displayed)} of {len(ev.app_logs)}; {omitted_routine} older routine log(s) omitted)"
+        if omitted_routine > 0
+        else ""
+    )
     meta_html = (
         f'<span class="section-meta badge badge-fail">{incident_count} crash/ANR · '
-        f"{len(ev.app_logs)} log(s)</span>"
+        f"{len(ev.app_logs)} log(s){esc(omitted_note)}</span>"
         if incident_count
-        else f'<span class="section-meta">{len(ev.app_logs)} log(s)</span>'
+        else f'<span class="section-meta">{len(ev.app_logs)} log(s){esc(omitted_note)}</span>'
     )
     return (
         '<section class="evidence-section">'

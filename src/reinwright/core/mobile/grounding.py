@@ -282,7 +282,16 @@ def _parse_android_tree(root: ET.Element, *, max_elements: int) -> list[ElementM
 
                 resource_id = (attrs.get("resource-id") or "").strip() or None
                 content_desc = (attrs.get("content-desc") or "").strip() or None
-                text = (attrs.get("text") or "").strip()
+                raw_text = (attrs.get("text") or "").strip()
+                raw_hint = (attrs.get("hint") or "").strip()
+                showing_hint_flag = _bool_attr(attrs, "showing-hint") or (
+                    raw_hint.lower() in ("true", "1", "yes")
+                )
+                hint_label = (
+                    ""
+                    if raw_hint.lower() in ("", "true", "false", "1", "0", "yes", "no")
+                    else raw_hint
+                )
 
                 is_known_widget = short_cls in _ANDROID_INTERACTIVE_CLASSES
                 is_container = short_cls in _ANDROID_CONTAINER_CLASSES
@@ -295,26 +304,48 @@ def _parse_android_tree(root: ET.Element, *, max_elements: int) -> list[ElementM
                     or (
                         focusable
                         and not is_container
-                        and bool(text or content_desc or resource_id)
+                        and bool(raw_text or content_desc or resource_id or hint_label)
                     )
                 )
 
                 if is_interactive:
+                    text = raw_text
                     if not text and not content_desc and is_container:
                         text = _collect_descendant_text_android(elem)
                     tag, role, input_type = _map_android_tag_role(
                         short_cls, clickable=clickable, password=password
                     )
+                    placeholder = ""
+                    value = ""
+                    if tag == "input":
+                        # Android UIAutomator2 populates `text` with the placeholder string when
+                        # an EditText is empty and showing its hint. When `showing-hint` is present
+                        # (Android API 26+), it is authoritative — allowing user-entered values that
+                        # happen to equal the hint string (`showing-hint="false"`) to still be
+                        # reported as filled `value`.
+                        if "showing-hint" in attrs:
+                            is_placeholder_text = _bool_attr(attrs, "showing-hint")
+                        else:
+                            is_placeholder_text = showing_hint_flag or (
+                                bool(hint_label) and text == hint_label
+                            )
+                        if is_placeholder_text:
+                            placeholder = (hint_label or text)[:120]
+                            text = ""
+                            value = ""
+                        else:
+                            if hint_label:
+                                placeholder = hint_label[:120]
+                            if not password:
+                                value = text[:120]
+
                     res_tail = resource_id.rsplit("/", 1)[-1] if resource_id else ""
-                    accessible_name = (content_desc or text or res_tail)[:120]
+                    accessible_name = (content_desc or text or placeholder or res_tail)[:120]
                     selector = (
                         f"~{content_desc}"
                         if content_desc
                         else (f"id={resource_id}" if resource_id else xpath)
                     )
-                    value = ""
-                    if tag == "input" and not password:
-                        value = text[:120]
 
                     marks.append(
                         ElementMark(
@@ -323,6 +354,7 @@ def _parse_android_tree(root: ET.Element, *, max_elements: int) -> list[ElementM
                             role=role,
                             name=accessible_name,
                             text=text[:120],
+                            placeholder=placeholder,
                             aria_label=(content_desc or "")[:120],
                             input_type=input_type,
                             value=value,
