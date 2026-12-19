@@ -1297,7 +1297,9 @@ def _cmd_doctor(
 def _cmd_mcp(args: argparse.Namespace) -> int:
     from reinwright.harness.mcp_server import run_stdio_server
 
-    run_stdio_server()
+    run_stdio_server(
+        allow_private_network=bool(getattr(args, "allow_private_network", False))
+    )
     return 0
 
 
@@ -1682,6 +1684,16 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_parser = subparsers.add_parser(
         "mcp",
         help="Start Reinwright's Zero-Dependency MCP server over stdio (JSON-RPC 2.0).",
+    )
+    mcp_parser.add_argument(
+        "--allow-private-network",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt in to allow probing RFC 1918 / private network targets "
+            "(10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 0.0.0.0/8, fc00::/7). "
+            "Cloud metadata and link-local addresses remain blocked."
+        ),
     )
     mcp_parser.set_defaults(handler=_cmd_mcp)
 

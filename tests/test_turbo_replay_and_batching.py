@@ -336,7 +336,7 @@ class TestTurboReplayFastPath:
     ) -> None:
         cache_dir = tmp_path / "turbo-errors"
 
-        # 1. Cache miss captures on-demand screenshot before raising ReplayCacheError
+        # 1. Cache miss raises ReplayCacheError without taking a redundant discarded screenshot
         miss_driver = _SpyBrowserDriver(url="https://shop.example.com/login")
         miss_ai = AIDriver(
             miss_driver,
@@ -354,7 +354,6 @@ class TestTurboReplayFastPath:
 
         assert miss_driver.snapshot_calls == [
             {"include_screenshot": False, "annotate_som": False},
-            {"include_screenshot": True, "annotate_som": False},
         ]
 
         # 2. Failed action on cache hit captures on-demand failure screenshot

@@ -1005,3 +1005,21 @@ class TestGitHubActionsWorkflowSecurity:
         # Direct interpolation of inputs.test_path inside run: MUST NOT exist
         assert "inputs.test_path" not in run_script
         assert '"$TEST_PATH"' in run_script
+
+
+class TestCliMcpAllowPrivateNetworkFlag:
+    def test_cli_mcp_forwards_allow_private_network_flag(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from reinwright.harness.cli import main as cli_main
+
+        recorded: list[bool] = []
+
+        def _fake_run_stdio_server(*, allow_private_network: bool = False, **kwargs: Any) -> None:
+            recorded.append(allow_private_network)
+
+        monkeypatch.setattr(mcp_server, "run_stdio_server", _fake_run_stdio_server)
+
+        assert cli_main(["mcp", "--no-dotenv"]) == 0
+        assert cli_main(["mcp", "--no-dotenv", "--allow-private-network"]) == 0
+        assert recorded == [False, True]

@@ -528,6 +528,7 @@ class TestOraclesHardening:
             expected={"status": "done"},
             timeout_s=1.0,
             poll_interval_ms=10,
+            rollback_on_retry=True,
         )
         assert res.passed is True
         assert fake_pg.rollbacks >= 2

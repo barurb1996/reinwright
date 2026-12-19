@@ -291,6 +291,13 @@ class TestMCPJsonRpcProtocol:
         # Unknown notification (no id) -> no response
         assert server.handle_message({"jsonrpc": "2.0", "method": "notifications/custom"}) is None
 
+        # Initialize server before testing tools/call parameter validation
+        init_resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}
+        )
+        assert init_resp is not None
+        assert "result" in init_resp
+
         # -32602 Invalid params: missing params on tools/call
         missing_params = server.handle_message({"jsonrpc": "2.0", "id": 12, "method": "tools/call"})
         assert missing_params is not None
@@ -420,6 +427,7 @@ class TestEvidenceMCPTools:
 
         # Dispatch through MCP tools/call
         server = ReinwrightMCPServer()
+        server.handle_message({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
         resp = server.handle_message(
             {
                 "jsonrpc": "2.0",
@@ -571,6 +579,7 @@ class TestProbeUrlZeroTrustTool:
             probe_url_zero_trust(bad_url)
 
         server = ReinwrightMCPServer()
+        server.handle_message({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
         resp = server.handle_message(
             {
                 "jsonrpc": "2.0",
@@ -723,6 +732,7 @@ class TestProbeUrlZeroTrustTool:
             probe_url_zero_trust("https://example.com")
 
         server = ReinwrightMCPServer()
+        server.handle_message({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
         resp = server.handle_message(
             {
                 "jsonrpc": "2.0",
@@ -797,12 +807,14 @@ class TestCLIMcpSubcommand:
         assert args.command == "mcp"
         assert args.handler is _cmd_mcp
 
-        called = {"count": 0}
+        called: dict[str, Any] = {"count": 0, "allow_private_network": None}
 
-        def _fake_stdio_server() -> None:
+        def _fake_stdio_server(*, allow_private_network: bool = False) -> None:
             called["count"] += 1
+            called["allow_private_network"] = allow_private_network
 
         monkeypatch.setattr(mcp_server, "run_stdio_server", _fake_stdio_server)
         rc = cli_main(["mcp"])
         assert rc == 0
         assert called["count"] == 1
+        assert called["allow_private_network"] is False

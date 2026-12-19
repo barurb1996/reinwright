@@ -625,7 +625,7 @@ class TestPlaywrightDriverUIPro:
         )
         assert outcome.success
         assert named_frame.selected_options == [
-            ("#country", {"label": "Poland", "value": None, "timeout": 10_000})
+            ("#country", {"label": "Poland", "value": None, "timeout": 2_000})
         ]
         assert page.selected_options == []
         assert page.evaluate_calls == []
@@ -648,7 +648,7 @@ class TestPlaywrightDriverUIPro:
         assert outcome_main.success
         assert len(page.evaluate_calls) == 1
         assert page.selected_options == [
-            ("#currency", {"label": "EUR", "value": None, "timeout": 10_000})
+            ("#currency", {"label": "EUR", "value": None, "timeout": 2_000})
         ]
 
 
