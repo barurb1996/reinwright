@@ -1,21 +1,39 @@
-"""Regression tests for MCP SSRF DNS rebinding and Playwright route/redirect guard."""
+"""Regression tests for MCP SSRF IP/DNS/redirect hardening and private-network consistency."""
 
 from __future__ import annotations
 
+import socket
 from typing import Any
 
 import pytest
 
-from tests.fakes import FakeDriverWrapper, FakePage, FakeRoute
+from reinwright.harness.mcp_server import (
+    ReinwrightMCPServer,
+    _install_ssrf_route_guard,
+    _validate_http_url,
+    probe_url_zero_trust,
+    verify_url,
+)
+from tests.fakes import FakeDriverWrapper, FakePage, FakeResponse, FakeRoute
+
+
+class _FetchableFakeRoute(FakeRoute):
+    """FakeRoute supporting Playwright's ``route.fetch(max_redirects=0)`` for redirect tests."""
+
+    def __init__(self, url: str, responses_by_url: dict[str, FakeResponse], method: str = "GET") -> None:
+        super().__init__(url, method=method)
+        self._responses = responses_by_url
+        self.fetch_calls: list[dict[str, Any]] = []
+
+    def fetch(self, **kwargs: Any) -> FakeResponse:
+        self.fetch_calls.append(dict(kwargs))
+        target_url = str(kwargs.get("url") or self.request.url)
+        return self._responses[target_url]
 
 
 def test_p1_mcp_ssrf_blocks_dns_rebinding_and_wildcard_metadata_domains(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import socket
-
-    from reinwright.harness.mcp_server import _validate_http_url
-
     # 1. Wildcard metadata DNS hostnames blocked even offline
     for host in (
         "http://169.254.169.254.nip.io/latest/meta-data/",
@@ -45,20 +63,81 @@ def test_p1_mcp_ssrf_blocks_dns_rebinding_and_wildcard_metadata_domains(
     with pytest.raises(ValueError, match="Blocked DNS resolution.*fd00:ec2::254"):
         _validate_http_url("http://ipv6-rebind.attacker.test/meta")
 
-    # Localhost and safe public IPs remain allowed
-    assert _validate_http_url("http://localhost:3000/app") == "http://localhost:3000/app"
-    assert _validate_http_url("http://127.0.0.1:8080/health") == "http://127.0.0.1:8080/health"
-    assert _validate_http_url("http://[::1]:8080/health") == "http://[::1]:8080/health"
+    # Localhost and loopback are blocked by default (allow_private_network=False)
+    for local_url in (
+        "http://localhost:3000/app",
+        "http://sub.localhost:3000/app",
+        "http://127.0.0.1:8080/health",
+        "http://[::1]:8080/health",
+    ):
+        with pytest.raises(ValueError, match="SSRF|Blocked"):
+            _validate_http_url(local_url)
+        assert _validate_http_url(local_url, allow_private_network=True) == local_url
+
+    # Safe public IPs remain allowed
     assert _validate_http_url("https://safe.public.test/home") == "https://safe.public.test/home"
+
+
+@pytest.mark.parametrize(
+    "blocked_private_url",
+    [
+        "http://100.64.0.1/eks",  # CGNAT / EKS / Tailscale
+        "http://100.127.255.254/tailscale",
+        "http://[64:ff9b:1::10.0.0.1]/nat64",  # IPv6 private NAT64
+        "http://[64:ff9b:1::1]/nat64",
+        "http://localhost:8000/",
+        "http://api.localhost:8000/",
+        "http://127.0.0.1:9222/json",
+        "http://[::1]:8080/",
+    ],
+)
+def test_p0_ssrf_blocks_cgnat_private_nat64_and_localhost_by_default(
+    blocked_private_url: str,
+) -> None:
+    with pytest.raises(ValueError, match="SSRF|Blocked"):
+        _validate_http_url(blocked_private_url, allow_private_network=False)
+    # Permitted only with explicit opt-in
+    assert _validate_http_url(blocked_private_url, allow_private_network=True) == blocked_private_url
+
+
+@pytest.mark.parametrize(
+    "unconditionally_blocked_url",
+    [
+        "http://224.0.0.1/multicast",
+        "http://239.255.255.250/ssdp",
+        "http://240.0.0.1/reserved",
+        "http://255.255.255.255/broadcast",
+        "http://[ff02::1]/ipv6-multicast",
+        "http://[64:ff9b:1::169.254.169.254]/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+    ],
+)
+def test_p0_ssrf_unconditionally_blocks_multicast_reserved_and_embedded_metadata(
+    unconditionally_blocked_url: str,
+) -> None:
+    with pytest.raises(ValueError, match="SSRF|Blocked"):
+        _validate_http_url(unconditionally_blocked_url, allow_private_network=False)
+    with pytest.raises(ValueError, match="SSRF|Blocked"):
+        _validate_http_url(unconditionally_blocked_url, allow_private_network=True)
+
+
+def test_p0_ssrf_dns_resolution_oserror_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _failing_dns(host: str, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        raise socket.gaierror(8, "nodename nor servname provided")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _failing_dns)
+
+    with pytest.raises(ValueError, match="DNS resolution failed.*SSRF"):
+        _validate_http_url("https://unresolvable.invalid/path")
+    with pytest.raises(ValueError, match="DNS resolution failed.*SSRF"):
+        _validate_http_url("https://unresolvable.invalid/path", allow_private_network=True)
 
 
 def test_p1_mcp_ssrf_playwright_route_guard_blocks_redirects_and_subrequests(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import socket
-
-    from reinwright.harness.mcp_server import _install_ssrf_route_guard
-
     def fake_getaddrinfo(
         host: str, port: Any, *args: Any, **kwargs: Any
     ) -> list[tuple[Any, ...]]:
@@ -96,14 +175,94 @@ def test_p1_mcp_ssrf_playwright_route_guard_blocks_redirects_and_subrequests(
     assert r_file.abort_reason == "blockedbyclient"
     assert not r_file.continued
 
-    # 4. Safe public URL and localhost are allowed through
+    # 4. Loopback is aborted when allow_private_network=False
+    r_local_blocked = FakeRoute("http://127.0.0.1:8000/app.js")
+    guard(r_local_blocked)
+    assert r_local_blocked.aborted is True
+    assert not r_local_blocked.continued
+
+    # 5. Safe public URL is allowed through
     r_ok = FakeRoute("https://safe.example.test/api/data")
     guard(r_ok)
     assert r_ok.continued is True
     assert r_ok.aborted is False
+    assert len(blocked_log) == 4
 
-    r_local = FakeRoute("http://127.0.0.1:8000/app.js")
-    guard(r_local)
-    assert r_local.continued is True
-    assert r_local.aborted is False
-    assert len(blocked_log) == 3
+
+@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+def test_p0_ssrf_route_guard_validates_http_redirects_hop_by_hop(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    def fake_getaddrinfo(
+        host: str, port: Any, *args: Any, **kwargs: Any
+    ) -> list[tuple[Any, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    page = FakePage()
+    driver = FakeDriverWrapper(page)
+    blocked_log = _install_ssrf_route_guard(driver, allow_private_network=False)
+    guard = page.routes[0][1]
+
+    # Hop 1 -> Hop 2 (safe) -> Hop 3 (AWS metadata) MUST abort before touching metadata
+    responses = {
+        "https://public.example.test/start": FakeResponse(
+            status=status_code, headers={"Location": "https://public.example.test/hop2"}
+        ),
+        "https://public.example.test/hop2": FakeResponse(
+            status=status_code, headers={"Location": "http://169.254.169.254/latest/meta-data/"}
+        ),
+    }
+    route_evil = _FetchableFakeRoute("https://public.example.test/start", responses)
+    guard(route_evil)
+    assert route_evil.aborted is True
+    assert route_evil.abort_reason == "blockedbyclient"
+    assert route_evil.fulfilled is None
+    assert all(call.get("max_redirects") == 0 for call in route_evil.fetch_calls)
+    assert len(route_evil.fetch_calls) == 2
+    assert any("169.254.169.254" in u for u in blocked_log)
+
+    # Safe redirect chain fulfills cleanly with final response
+    final_resp = FakeResponse(status=200, body='{"ok": true}')
+    safe_responses = {
+        "https://public.example.test/go": FakeResponse(
+            status=status_code, headers={"Location": "/final"}
+        ),
+        "https://public.example.test/final": final_resp,
+    }
+    route_safe = _FetchableFakeRoute("https://public.example.test/go", safe_responses)
+    guard(route_safe)
+    assert route_safe.aborted is False
+    assert route_safe.fulfilled == {"response": final_resp}
+
+
+def test_p0_ssrf_allow_private_hosts_false_overrides_allow_private_network_fail_closed() -> None:
+    # Direct Python calls: any explicit False must fail-closed
+    with pytest.raises(ValueError, match="SSRF|Blocked"):
+        verify_url("http://192.168.1.50/admin", allow_private_hosts=False, allow_private_network=True)
+    with pytest.raises(ValueError, match="SSRF|Blocked"):
+        verify_url("http://192.168.1.50/admin", allow_private_hosts=True, allow_private_network=False)
+    with pytest.raises(ValueError, match="SSRF|Blocked"):
+        probe_url_zero_trust(
+            "http://192.168.1.50/admin", allow_private_hosts=False, allow_private_network=True
+        )
+
+    # MCP server started with allow_private_network=True, caller explicitly sets allow_private_hosts=False
+    srv = ReinwrightMCPServer(allow_private_network=True)
+    srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    resp = srv.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_url",
+                "arguments": {"url": "http://192.168.1.50/admin", "allow_private_hosts": False},
+            },
+        }
+    )
+    assert resp is not None
+    assert resp["result"]["isError"] is True
+    assert "SSRF" in resp["result"]["content"][0]["text"] or "Blocked" in resp["result"]["content"][0]["text"]

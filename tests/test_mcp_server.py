@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.server
 import io
 import json
+import socket
 import subprocess
 import sys
 import threading
@@ -345,6 +346,81 @@ class TestMCPJsonRpcProtocol:
         )
         assert wrong_type is not None
         assert wrong_type["error"]["code"] == JSONRPC_INVALID_PARAMS
+
+        # -32602 Invalid params: enum violation
+        bad_enum = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": {
+                    "name": "summarize_evidence",
+                    "arguments": {"format": "xml"},
+                },
+            }
+        )
+        assert bad_enum is not None
+        assert bad_enum["error"]["code"] == JSONRPC_INVALID_PARAMS
+
+        # -32602 Invalid params: minimum violation
+        below_min = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "tools/call",
+                "params": {
+                    "name": "probe_url_zero_trust",
+                    "arguments": {"url": "https://example.com", "timeout_ms": 0},
+                },
+            }
+        )
+        assert below_min is not None
+        assert below_min["error"]["code"] == JSONRPC_INVALID_PARAMS
+
+        # -32602 Invalid params: NaN / Inf floats rejected in numeric fields
+        for bad_num in (float("nan"), float("inf"), float("-inf")):
+            non_finite = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 18,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "verify_url",
+                        "arguments": {"url": "https://example.com", "timeout_s": bad_num},
+                    },
+                }
+            )
+            assert non_finite is not None
+            assert non_finite["error"]["code"] == JSONRPC_INVALID_PARAMS
+
+        # -32700 Parse error: raw JSON NaN/Infinity tokens rejected
+        raw_nan = server.handle_message(
+            '{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"verify_url","arguments":{"url":"https://example.com","timeout_s":NaN}}}'
+        )
+        assert raw_nan is not None
+        assert raw_nan["error"]["code"] == JSONRPC_PARSE_ERROR
+
+    def test_header_line_limit_and_utf8_byte_overshoot_protection(self) -> None:
+        # 1. Header-flood DoS rejected cleanly
+        flood_headers = "Content-Length: 2\r\n" + "".join(
+            f"X-Pad-{i}: val\r\n" for i in range(mcp_server.MAX_HEADER_LINES + 5)
+        ) + "\r\n{}"
+        with pytest.raises(ValueError, match="Header line count exceeds"):
+            mcp_server._read_next_message(io.BytesIO(flood_headers.encode("ascii")))
+        with pytest.raises(ValueError, match="Header line count exceeds"):
+            mcp_server._read_next_message(io.StringIO(flood_headers))
+
+        # 2. UTF-8 byte overshoot bug fix: Content-Length splitting a multi-byte char fails closed
+        #    and rewinds seekable stream without consuming the overshooting character
+        txt = io.StringIO("a✅b")  # 'a' (1B) + '✅' (3B) + 'b' (1B) = 5B
+        with pytest.raises(ValueError, match="UTF-8|overshoots"):
+            mcp_server._read_exact_utf8_bytes(txt, 2)
+        assert txt.read() == "✅b"
+
+        # Valid exact multi-byte UTF-8 boundary still succeeds cleanly
+        txt_ok = io.StringIO("a✅b")
+        assert mcp_server._read_exact_utf8_bytes(txt_ok, 4) == "a✅"
+        assert txt_ok.read() == "b"
 
 
 class TestEvidenceMCPTools:
@@ -689,6 +765,11 @@ class TestProbeUrlZeroTrustTool:
             launch_calls.append(kwargs)
             return fake_driver
 
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))],
+        )
         monkeypatch.setattr(mcp_server.PlaywrightDriver, "launch", staticmethod(_fake_launch))
 
         result = probe_url_zero_trust(
@@ -730,6 +811,11 @@ class TestProbeUrlZeroTrustTool:
         def _broken_launch(**kwargs: Any) -> Any:
             raise OSError("Executable doesn't exist at chromium")
 
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))],
+        )
         monkeypatch.setattr(mcp_server.PlaywrightDriver, "launch", staticmethod(_broken_launch))
 
         with pytest.raises(RuntimeError, match="Unable to launch Playwright Chromium"):
@@ -785,6 +871,7 @@ class TestProbeUrlZeroTrustTool:
                     check_security=True,
                     check_web_vitals=True,
                     timeout_ms=10000,
+                    allow_private_network=True,
                 )
             except RuntimeError as exc:
                 pytest.skip(f"Playwright Chromium unavailable in test environment: {exc}")
