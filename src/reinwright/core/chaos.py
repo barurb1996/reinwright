@@ -177,6 +177,13 @@ class NetworkChaosController:
         cfg = self._config
 
         def _handle_route(route: Any, request: Any = None) -> None:
+            if not self.active:
+                fallback = getattr(route, "fallback", None)
+                if callable(fallback):
+                    fallback()
+                else:
+                    route.continue_()
+                return
             req = request if request is not None else getattr(route, "request", None)
             req_url = str(
                 getattr(req, "url", "")
@@ -316,10 +323,9 @@ class NetworkChaosController:
             unroute = getattr(self._page, "unroute", None)
             if callable(unroute):
                 try:
+                    # Only unroute the specific chaos handler so unrelated mock_route
+                    # handlers registered for the same URL pattern remain intact.
                     unroute(self._pattern, handler)
-                except TypeError:
-                    with contextlib.suppress(Exception):
-                        unroute(self._pattern)
                 except Exception as exc:
                     logging.getLogger(__name__).debug(
                         "Ignoring error while unrouting chaos handler for %r: %s",

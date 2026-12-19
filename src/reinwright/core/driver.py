@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import re
 import tempfile
 import time
@@ -227,6 +228,12 @@ _LOCAL_STORAGE_JS = """() => {
 _PAGE_TEXT_JS = "() => (document.body && document.body.innerText) ? document.body.innerText : ''"
 
 
+MAX_RESPONSE_BODY_BYTES: int = 1024 * 1024  # 1 MiB hard cap for NetworkRecord body capture
+
+_SENSITIVE_UPLOAD_PARTS: frozenset[str] = frozenset({".ssh", ".aws", ".gnupg", ".kube"})
+_SENSITIVE_UPLOAD_FILENAMES: frozenset[str] = frozenset({"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"})
+
+
 def _safe_parse_json(raw: str | None) -> Any:
     """Attempt to decode JSON text, falling back to the raw string."""
     if raw is None or raw == "":
@@ -237,13 +244,26 @@ def _safe_parse_json(raw: str | None) -> Any:
         return raw[:4000]
 
 
-def _extract_request_body(request: Any) -> Any:
+def _extract_request_body(
+    request: Any,
+    *,
+    max_bytes: int = MAX_RESPONSE_BODY_BYTES,
+) -> Any:
     """Safely read and parse an outgoing Playwright request's post body."""
     try:
         post_data = request.post_data
     except Exception:
         return None
     if post_data is None:
+        return None
+    if isinstance(post_data, (bytes, bytearray)):
+        if len(post_data) > max_bytes:
+            return None
+        post_data = bytes(post_data).decode("utf-8", errors="replace")
+    elif isinstance(post_data, str) and (
+        len(post_data) > max_bytes
+        or (len(post_data) * 4 > max_bytes and len(post_data.encode("utf-8")) > max_bytes)
+    ):
         return None
     headers = _safe_headers(request)
     content_type = headers.get("content-type", "").lower()
@@ -383,23 +403,87 @@ def parse_sse_frames(raw_text: str) -> list[SSEFrame]:
     return frames
 
 
-def _read_response_text_safely(response: Any) -> str | None:
-    """Safely read text from a Playwright response without ever raising."""
+def _is_open_sse_response(response: Any, resp_headers: Mapping[str, str]) -> bool:
+    """Return True if a `text/event-stream` response appears to be an open/unfinished stream.
+
+    Calling `response.text()` on an open Playwright SSE response blocks indefinitely
+    waiting for EOF. We detect open streams via Playwright's internal `_finished_promise`,
+    Playwright-shaped `.finished()` methods prior to `requestfinished`, explicit stream
+    flags, or chunked transfer-encoding without `Content-Length`.
+    """
+    impl = getattr(response, "_impl_obj", None)
+    if impl is not None:
+        finished_promise = getattr(impl, "_finished_promise", None)
+        done_fn = getattr(finished_promise, "done", None)
+        if callable(done_fn):
+            return not bool(done_fn())
+        return True
+
+    if getattr(response, "is_open", False) or getattr(response, "streaming", False):
+        return True
+
+    if callable(getattr(response, "finished", None)) and not getattr(
+        response, "_reinwright_finished", False
+    ):
+        return True
+
+    transfer_encoding = resp_headers.get("transfer-encoding", "").lower()
+    return "chunked" in transfer_encoding and "content-length" not in resp_headers
+
+
+def _exceeds_byte_limit(raw: str | bytes | bytearray, max_bytes: int) -> bool:
+    """Return True if *raw* exceeds *max_bytes* when encoded as UTF-8."""
+    if max_bytes <= 0:
+        return True
+    if isinstance(raw, (bytes, bytearray)):
+        return len(raw) > max_bytes
+    if len(raw) > max_bytes:
+        return True
+    if len(raw) * 4 <= max_bytes:
+        return False
+    return len(raw.encode("utf-8")) > max_bytes
+
+
+def _read_response_text_safely(
+    response: Any,
+    *,
+    resp_headers: Mapping[str, str] | None = None,
+    max_bytes: int = MAX_RESPONSE_BODY_BYTES,
+) -> str | None:
+    """Safely read text from a Playwright response up to `max_bytes` without ever raising."""
+    if resp_headers is not None:
+        raw_cl = resp_headers.get("content-length", "").strip()
+        if raw_cl.isdigit() and int(raw_cl) > max_bytes:
+            _LOGGER.debug(
+                "Skipping response body capture for %s: Content-Length %s exceeds %d-byte limit",
+                getattr(response, "url", ""),
+                raw_cl,
+                max_bytes,
+            )
+            return None
     try:
         text_fn = getattr(response, "text", None)
         if callable(text_fn):
             raw = text_fn()
             if isinstance(raw, (bytes, bytearray)):
+                if _exceeds_byte_limit(raw, max_bytes):
+                    return None
                 return bytes(raw).decode("utf-8", errors="replace")
             if isinstance(raw, str):
+                if _exceeds_byte_limit(raw, max_bytes):
+                    return None
                 return raw
             return None
         body_fn = getattr(response, "body", None)
         if callable(body_fn):
             raw_bytes = body_fn()
             if isinstance(raw_bytes, (bytes, bytearray)):
+                if _exceeds_byte_limit(raw_bytes, max_bytes):
+                    return None
                 return bytes(raw_bytes).decode("utf-8", errors="replace")
             if isinstance(raw_bytes, str):
+                if _exceeds_byte_limit(raw_bytes, max_bytes):
+                    return None
                 return raw_bytes
     except Exception:
         return None
@@ -412,14 +496,41 @@ def _redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 
 def _default_upload_roots() -> tuple[Path, ...]:
-    """Return default safe upload roots (`cwd` and tempdir) when no explicit allowlist is set."""
+    """Return default safe upload roots (`cwd`, system tempdir, and POSIX `/tmp`) when no explicit allowlist is set."""
+    home_resolved: Path | None = None
+    with contextlib.suppress(Exception):
+        home_resolved = Path.home().resolve()
+
+    candidates: list[Path] = [Path.cwd(), Path(tempfile.gettempdir())]
+    if os.name == "posix":
+        posix_tmp = Path("/tmp")
+        with contextlib.suppress(Exception):
+            if posix_tmp.is_dir():
+                candidates.append(posix_tmp)
+
     roots: list[Path] = []
-    for candidate in (Path.cwd(), Path(tempfile.gettempdir())):
+    for candidate in candidates:
         with contextlib.suppress(Exception):
             resolved = candidate.resolve()
+            # Never allow filesystem root (/) or user home directory as a default upload root.
+            if resolved == resolved.parent:
+                continue
+            if home_resolved is not None and resolved == home_resolved:
+                continue
             if resolved not in roots:
                 roots.append(resolved)
     return tuple(roots)
+
+
+def _is_sensitive_default_upload_path(resolved: Path) -> bool:
+    """Return True if *resolved* points to a sensitive credential/secret file or directory."""
+    parts_lower = {part.lower() for part in resolved.parts}
+    if parts_lower & _SENSITIVE_UPLOAD_PARTS:
+        return True
+    name_lower = resolved.name.lower()
+    if name_lower in _SENSITIVE_UPLOAD_FILENAMES:
+        return True
+    return name_lower == ".env" or name_lower.startswith(".env.")
 
 
 def _validate_upload_paths(
@@ -442,7 +553,9 @@ def _validate_upload_paths(
     for raw in file_paths:
         if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
             raise ValueError(f"Invalid upload file path: {raw!r}")
-        p = Path(raw)
+        if ".." in raw.replace("\\", "/").split("/"):
+            raise ValueError(f"Path traversal ('..') is forbidden in UPLOAD_FILE: {raw!r}")
+        p = Path(raw).expanduser()
         if ".." in p.parts:
             raise ValueError(f"Path traversal ('..') is forbidden in UPLOAD_FILE: {raw!r}")
         resolved = p.resolve()
@@ -453,6 +566,11 @@ def _validate_upload_paths(
                 )
             raise ValueError(
                 f"UPLOAD_FILE path {raw!r} is outside default allowed upload directories "
+                "(configure `allowed_upload_dirs` explicitly to permit custom locations)"
+            )
+        if not explicit_allowlist and _is_sensitive_default_upload_path(resolved):
+            raise ValueError(
+                f"UPLOAD_FILE path {raw!r} points to a sensitive file or directory "
                 "(configure `allowed_upload_dirs` explicitly to permit custom locations)"
             )
         if explicit_allowlist:
@@ -532,6 +650,7 @@ class PlaywrightDriver:
         pierce_iframes: bool = True,
         allowed_upload_dirs: Sequence[str | Path] | None = None,
         device_profile: DeviceProfile | None = None,
+        max_response_body_bytes: int = MAX_RESPONSE_BODY_BYTES,
         _owned_context: Any | None = None,
         _owned_browser: Any | None = None,
         _owned_playwright: Any | None = None,
@@ -545,6 +664,7 @@ class PlaywrightDriver:
         self._pierce_shadow_dom = pierce_shadow_dom
         self._pierce_iframes = pierce_iframes
         self._device_profile = device_profile
+        self._max_response_body_bytes = max(1, int(max_response_body_bytes))
         self._allowed_upload_dirs: tuple[Path, ...] | None = (
             tuple(Path(d) for d in allowed_upload_dirs) if allowed_upload_dirs is not None else None
         )
@@ -573,6 +693,13 @@ class PlaywrightDriver:
         self._request_start_times_fallback: dict[int, tuple[Any, float]] = {}
         self._mocked_requests: weakref.WeakSet[Any] = weakref.WeakSet()
         self._mocked_requests_fallback: dict[int, Any] = {}
+        self._pending_sse_responses: weakref.WeakKeyDictionary[Any, Any] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._pending_sse_responses_fallback: dict[int, tuple[Any, Any]] = {}
+        self._sse_finish_listener_pages: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._sse_finish_listener_pages_fallback: dict[int, Any] = {}
+        self._pending_dialog_listener: tuple[Any, Callable[[Any], None], list[bool]] | None = None
         self._registered_routes: list[tuple[Any, Any]] = []
         self._registered_route_targets: list[tuple[Any, Any, Any]] = []
 
@@ -767,6 +894,7 @@ class PlaywrightDriver:
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
 
+        prior_dialog_listener = self._pending_dialog_listener
         try:
             if action.action == ActionType.CLICK:
                 if target_x is None or target_y is None:
@@ -903,8 +1031,20 @@ class PlaywrightDriver:
                         "expected 'accept' or 'dismiss'"
                     )
                 prompt_text = action.dialog_prompt_text
+                # Clean up any previously armed but unfired dialog listener to prevent leaks/collisions.
+                self._clear_pending_dialog_listener()
+                dialog_page = self._page
+                cancelled = [False]
 
                 def _on_dialog(dialog: Any) -> None:
+                    if cancelled[0]:
+                        return
+                    cancelled[0] = True
+                    if (
+                        self._pending_dialog_listener is not None
+                        and self._pending_dialog_listener[1] is _on_dialog
+                    ):
+                        self._pending_dialog_listener = None
                     if dialog_action == "accept":
                         if prompt_text is not None:
                             dialog.accept(prompt_text)
@@ -913,7 +1053,8 @@ class PlaywrightDriver:
                     else:
                         dialog.dismiss()
 
-                self._page.once("dialog", _on_dialog)
+                self._pending_dialog_listener = (dialog_page, _on_dialog, cancelled)
+                dialog_page.once("dialog", _on_dialog)
                 target_desc = target_desc or f"handle_dialog:{dialog_action}"
 
             elif action.action == ActionType.SWITCH_TAB:
@@ -1073,6 +1214,13 @@ class PlaywrightDriver:
                 duration_ms=(time.perf_counter() - start) * 1000.0,
                 screenshot_b64=shot,
             )
+        finally:
+            if (
+                action.action != ActionType.HANDLE_DIALOG
+                and prior_dialog_listener is not None
+                and self._pending_dialog_listener is prior_dialog_listener
+            ):
+                self._clear_pending_dialog_listener()
 
         shot = (
             None
@@ -1139,10 +1287,11 @@ class PlaywrightDriver:
         *,
         frame_path: Sequence[str] | None = None,
     ) -> None:
-        """Select an option on a `<select>` element by label or value."""
+        """Select an option on a `<select>` element by label (short probe timeout) or value."""
         loc = self._resolve_locator(selector, frame_path)
+        label_timeout_ms = min(self._action_timeout_ms, 2_000)
         try:
-            loc.select_option(label=option, timeout=self._action_timeout_ms)
+            loc.select_option(label=option, timeout=label_timeout_ms)
         except Exception:
             loc.select_option(value=option, timeout=self._action_timeout_ms)
 
@@ -1409,6 +1558,76 @@ class PlaywrightDriver:
                 return True
             return False
 
+    def _clear_pending_dialog_listener(self) -> None:
+        """Detach and cancel any armed `HANDLE_DIALOG` listener so it cannot leak across actions."""
+        pending = self._pending_dialog_listener
+        self._pending_dialog_listener = None
+        if pending is None:
+            return
+        dialog_page, handler, cancelled = pending
+        cancelled[0] = True
+        remove_fn = getattr(dialog_page, "remove_listener", None) or getattr(
+            dialog_page, "off", None
+        )
+        if callable(remove_fn):
+            with contextlib.suppress(Exception):
+                remove_fn("dialog", handler)
+
+    def _ensure_sse_finish_listener(self, page: Any) -> None:
+        """Lazily attach a `requestfinished` listener only when an open SSE stream is tracked."""
+        if page is None or not callable(getattr(page, "on", None)):
+            return
+        if self._mark_observed(
+            page,
+            self._sse_finish_listener_pages,
+            self._sse_finish_listener_pages_fallback,
+        ):
+            page.on("requestfinished", self._handle_request_finished)
+
+    def _detach_sse_finish_listeners(self) -> None:
+        """Detach lazy `requestfinished` listeners when no open SSE streams remain."""
+        pages = list(self._sse_finish_listener_pages) + list(
+            self._sse_finish_listener_pages_fallback.values()
+        )
+        self._sse_finish_listener_pages.clear()
+        self._sse_finish_listener_pages_fallback.clear()
+        for page in pages:
+            remove_fn = getattr(page, "remove_listener", None) or getattr(page, "off", None)
+            if callable(remove_fn):
+                with contextlib.suppress(Exception):
+                    remove_fn("requestfinished", self._handle_request_finished)
+
+    def _track_pending_sse_response(self, request: Any, response: Any) -> None:
+        """Remember an open SSE response until `requestfinished` fires."""
+        if request is None:
+            return
+        try:
+            self._pending_sse_responses[request] = response
+        except TypeError:
+            if len(self._pending_sse_responses_fallback) >= 2000:
+                oldest_key = next(iter(self._pending_sse_responses_fallback))
+                self._pending_sse_responses_fallback.pop(oldest_key, None)
+            self._pending_sse_responses_fallback[id(request)] = (request, response)
+        if self._ws_callbacks:
+            self._ensure_sse_finish_listener(self._page)
+
+    def _pop_pending_sse_response(self, request: Any) -> Any | None:
+        """Retrieve and remove a tracked open SSE response."""
+        if request is None:
+            return None
+        try:
+            res = self._pending_sse_responses.pop(request, None)
+        except TypeError:
+            entry = self._pending_sse_responses_fallback.get(id(request))
+            if entry is not None and entry[0] is request:
+                self._pending_sse_responses_fallback.pop(id(request), None)
+                res = entry[1]
+            else:
+                res = None
+        if not self._pending_sse_responses and not self._pending_sse_responses_fallback:
+            self._detach_sse_finish_listeners()
+        return res
+
     def _attach_page_listeners(self, page: Any) -> None:
         """Attach Playwright page event handlers once per page object."""
         if not self._mark_observed(page, self._observed_pages, self._observed_pages_fallback):
@@ -1422,6 +1641,24 @@ class PlaywrightDriver:
 
     def _handle_request(self, request: Any) -> None:
         self._record_request_start(request, time.perf_counter())
+
+    def _handle_request_finished(self, request: Any) -> None:
+        """Parse deferred SSE frames once a streaming `text/event-stream` response closes."""
+        response = self._pop_pending_sse_response(request)
+        if response is None or not self._ws_callbacks:
+            return
+        try:
+            resp_headers = _safe_headers(response)
+            resp_url = str(getattr(response, "url", "") or getattr(request, "url", "") or "")
+            sse_raw_text = _read_response_text_safely(
+                response,
+                resp_headers=resp_headers,
+                max_bytes=self._max_response_body_bytes,
+            )
+            if sse_raw_text:
+                self._emit_sse_frames(resp_url, sse_raw_text)
+        except Exception:
+            return
 
     def _emit_sse_frames(self, url: str, raw_text: str) -> None:
         """Parse an SSE stream body and forward each frame to realtime observers."""
@@ -1455,9 +1692,18 @@ class PlaywrightDriver:
 
             sse_raw_text: str | None = None
             if is_sse and status not in (204, 301, 302, 303, 304, 307, 308):
-                sse_raw_text = _read_response_text_safely(response)
-                if sse_raw_text and self._ws_callbacks:
-                    self._emit_sse_frames(resp_url, sse_raw_text)
+                if _is_open_sse_response(response, resp_headers):
+                    # Never call response.text() on an open SSE stream (blocks until EOF).
+                    # Defer frame extraction to requestfinished if/when the stream closes.
+                    self._track_pending_sse_response(request, response)
+                else:
+                    sse_raw_text = _read_response_text_safely(
+                        response,
+                        resp_headers=resp_headers,
+                        max_bytes=self._max_response_body_bytes,
+                    )
+                    if sse_raw_text and self._ws_callbacks:
+                        self._emit_sse_frames(resp_url, sse_raw_text)
 
             if not self._network_callbacks:
                 return
@@ -1477,14 +1723,22 @@ class PlaywrightDriver:
             elif status not in (204, 301, 302, 303, 304, 307, 308) and (
                 "json" in content_type or "text/plain" in content_type
             ):
-                raw_text = _read_response_text_safely(response)
+                raw_text = _read_response_text_safely(
+                    response,
+                    resp_headers=resp_headers,
+                    max_bytes=self._max_response_body_bytes,
+                )
                 if raw_text is not None:
                     if "json" in content_type or raw_text.lstrip().startswith(("{", "[")):
                         response_body = _safe_parse_json(raw_text)
                     else:
                         response_body = raw_text[:4000]
 
-            req_body = _extract_request_body(request) if request is not None else None
+            req_body = (
+                _extract_request_body(request, max_bytes=self._max_response_body_bytes)
+                if request is not None
+                else None
+            )
             record = NetworkRecord(
                 method=str(getattr(request, "method", "GET") or "GET").upper(),
                 url=resp_url,
@@ -1508,6 +1762,7 @@ class PlaywrightDriver:
             cb(record)
 
     def _handle_request_failed(self, request: Any) -> None:
+        self._pop_pending_sse_response(request)
         if not self._network_callbacks:
             return
         try:
@@ -1645,6 +1900,8 @@ class PlaywrightDriver:
         if self._closed:
             return
         self._closed = True
+        self._clear_pending_dialog_listener()
+        self._detach_sse_finish_listeners()
         if self._tracing_active:
             self.stop_tracing(None)
 

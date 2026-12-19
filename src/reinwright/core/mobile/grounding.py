@@ -257,7 +257,68 @@ def _has_interactive_ios_descendant(elem: ET.Element) -> bool:
     return False
 
 
-def _parse_android_tree(root: ET.Element, *, max_elements: int) -> list[ElementMark]:
+def _is_bbox_in_viewport(
+    bbox: BoundingBox,
+    viewport_width: int | None,
+    viewport_height: int | None,
+) -> bool:
+    """Return True when `bbox` intersects the visible viewport `[0, 0, vw, vh]`."""
+    if bbox.x + bbox.width <= 0.0 or bbox.y + bbox.height <= 0.0:
+        return False
+    if viewport_width is not None and viewport_width > 0 and bbox.x >= viewport_width:
+        return False
+    return not (viewport_height is not None and viewport_height > 0 and bbox.y >= viewport_height)
+
+
+def _infer_window_viewport_from_root(
+    root: ET.Element,
+    platform: MobilePlatform,
+) -> tuple[int, int] | None:
+    """Infer root window bounds for offscreen filtering when explicit viewport is omitted."""
+    if platform == MobilePlatform.IOS:
+        max_w = 0
+        max_h = 0
+        for elem in root.iter():
+            elem_type = (elem.attrib.get("type") or elem.tag or "").strip()
+            if elem_type in ("XCUIElementTypeApplication", "XCUIElementTypeWindow"):
+                x = _float_attr(elem.attrib, "x", 0.0)
+                y = _float_attr(elem.attrib, "y", 0.0)
+                w = _float_attr(elem.attrib, "width", 0.0)
+                h = _float_attr(elem.attrib, "height", 0.0)
+                if w > 0.0 and h > 0.0:
+                    max_w = max(max_w, int(round(x + w)))
+                    max_h = max(max_h, int(round(y + h)))
+        if max_w >= 50 and max_h >= 50:
+            return max_w, max_h
+        return None
+
+    if root.tag == "hierarchy":
+        max_w = 0
+        max_h = 0
+        container_count = 0
+        for child in root:
+            elem_class = (child.attrib.get("class") or child.tag or "").strip()
+            short_cls = _short_class_name(elem_class)
+            bbox = parse_android_bounds(child.attrib.get("bounds", ""))
+            if bbox is None:
+                continue
+            if short_cls not in _ANDROID_CONTAINER_CLASSES:
+                return None
+            container_count += 1
+            max_w = max(max_w, int(round(bbox.x + bbox.width)))
+            max_h = max(max_h, int(round(bbox.y + bbox.height)))
+        if container_count > 0 and max_w >= 200 and max_h >= 200:
+            return max_w, max_h
+    return None
+
+
+def _parse_android_tree(
+    root: ET.Element,
+    *,
+    max_elements: int,
+    viewport_width: int | None = None,
+    viewport_height: int | None = None,
+) -> list[ElementMark]:
     marks: list[ElementMark] = []
 
     def _visit(elem: ET.Element, xpath: str) -> None:
@@ -272,7 +333,7 @@ def _parse_android_tree(root: ET.Element, *, max_elements: int) -> list[ElementM
 
         if elem.tag != "hierarchy":
             bbox = parse_android_bounds(attrs.get("bounds", ""))
-            if bbox is not None:
+            if bbox is not None and _is_bbox_in_viewport(bbox, viewport_width, viewport_height):
                 clickable = _bool_attr(attrs, "clickable")
                 checkable = _bool_attr(attrs, "checkable")
                 long_clickable = _bool_attr(attrs, "long-clickable")
@@ -380,7 +441,13 @@ def _parse_android_tree(root: ET.Element, *, max_elements: int) -> list[ElementM
     return marks
 
 
-def _parse_ios_tree(root: ET.Element, *, max_elements: int) -> list[ElementMark]:
+def _parse_ios_tree(
+    root: ET.Element,
+    *,
+    max_elements: int,
+    viewport_width: int | None = None,
+    viewport_height: int | None = None,
+) -> list[ElementMark]:
     marks: list[ElementMark] = []
 
     def _visit(elem: ET.Element, xpath: str) -> None:
@@ -401,7 +468,12 @@ def _parse_ios_tree(root: ET.Element, *, max_elements: int) -> list[ElementMark]
             y = _float_attr(attrs, "y", 0.0)
             width = _float_attr(attrs, "width", 0.0)
             height = _float_attr(attrs, "height", 0.0)
-            if width >= 2.0 and height >= 2.0:
+            bbox = (
+                BoundingBox(x=x, y=y, width=width, height=height)
+                if width >= 2.0 and height >= 2.0
+                else None
+            )
+            if bbox is not None and _is_bbox_in_viewport(bbox, viewport_width, viewport_height):
                 enabled = _bool_attr(attrs, "enabled", default=True)
                 accessible = _bool_attr(attrs, "accessible", default=False)
                 name_attr = (attrs.get("name") or "").strip()
@@ -436,7 +508,7 @@ def _parse_ios_tree(root: ET.Element, *, max_elements: int) -> list[ElementMark]
                             input_type=input_type,
                             value=safe_value,
                             selector=selector,
-                            bbox=BoundingBox(x=x, y=y, width=width, height=height),
+                            bbox=bbox,
                             disabled=not enabled,
                             visible=True,
                             accessibility_id=accessibility_id,
@@ -462,6 +534,8 @@ def parse_mobile_xml(
     *,
     platform: MobilePlatform | None = None,
     max_elements: int = 120,
+    viewport_width: int | None = None,
+    viewport_height: int | None = None,
 ) -> list[ElementMark]:
     """Parse Android UIAutomator2 or iOS XCUITest XML into numbered `ElementMark`s."""
     if not xml_source or not xml_source.strip():
@@ -472,10 +546,27 @@ def parse_mobile_xml(
         raise ValueError(f"Invalid mobile XML view hierarchy: {exc}") from exc
 
     resolved_platform = platform if platform is not None else detect_mobile_platform(xml_source)
+    vw, vh = viewport_width, viewport_height
+    if vw is None or vh is None:
+        win_vp = _infer_window_viewport_from_root(root, resolved_platform)
+        if win_vp is not None:
+            vw = vw if vw is not None else win_vp[0]
+            vh = vh if vh is not None else win_vp[1]
+
     limit = max(1, int(max_elements))
     if resolved_platform == MobilePlatform.IOS:
-        return _parse_ios_tree(root, max_elements=limit)
-    return _parse_android_tree(root, max_elements=limit)
+        return _parse_ios_tree(
+            root,
+            max_elements=limit,
+            viewport_width=vw,
+            viewport_height=vh,
+        )
+    return _parse_android_tree(
+        root,
+        max_elements=limit,
+        viewport_width=vw,
+        viewport_height=vh,
+    )
 
 
 def extract_page_text_from_xml(
@@ -562,7 +653,7 @@ def _infer_viewport_from_xml(
     xml_source: str,
     platform: MobilePlatform,
 ) -> tuple[int, int] | None:
-    """Infer logical screen `(width, height)` from root/window XML attributes if available."""
+    """Infer logical screen `(width, height)` by computing `max(x + w)` and `max(y + h)` across the XML tree."""
     if not xml_source or not xml_source.strip():
         return None
     try:
@@ -571,19 +662,93 @@ def _infer_viewport_from_xml(
         return None
 
     if platform == MobilePlatform.IOS:
+        win_w = 0
+        win_h = 0
+        all_w = 0
+        all_h = 0
         for elem in root.iter():
-            elem_type = (elem.attrib.get("type") or elem.tag or "").strip()
+            attrs = elem.attrib
+            x = _float_attr(attrs, "x", 0.0)
+            y = _float_attr(attrs, "y", 0.0)
+            w = _float_attr(attrs, "width", 0.0)
+            h = _float_attr(attrs, "height", 0.0)
+            if w <= 0.0 or h <= 0.0:
+                continue
+            right = int(round(x + w))
+            bottom = int(round(y + h))
+            elem_type = (attrs.get("type") or elem.tag or "").strip()
             if elem_type in ("XCUIElementTypeApplication", "XCUIElementTypeWindow"):
-                w = int(round(_float_attr(elem.attrib, "width", 0.0)))
-                h = int(round(_float_attr(elem.attrib, "height", 0.0)))
-                if w >= 50 and h >= 50:
-                    return w, h
+                if right > win_w:
+                    win_w = right
+                if bottom > win_h:
+                    win_h = bottom
+            if right > all_w:
+                all_w = right
+            if bottom > all_h:
+                all_h = bottom
+        if win_w >= 50 and win_h >= 50:
+            return win_w, win_h
+        if all_w >= 50 and all_h >= 50:
+            return all_w, all_h
         return None
 
+    max_w = 0
+    max_h = 0
     for elem in root.iter():
         bbox = parse_android_bounds(elem.attrib.get("bounds", ""))
-        if bbox is not None and bbox.width >= 50 and bbox.height >= 50:
-            return int(round(bbox.x + bbox.width)), int(round(bbox.y + bbox.height))
+        if bbox is None:
+            continue
+        right = int(round(bbox.x + bbox.width))
+        bottom = int(round(bbox.y + bbox.height))
+        if right > max_w:
+            max_w = right
+        if bottom > max_h:
+            max_h = bottom
+    if max_w >= 50 and max_h >= 50:
+        return max_w, max_h
+    return None
+
+
+def _resolve_ios_logical_viewport(
+    *,
+    inferred_xml_vp: tuple[int, int] | None,
+    screenshot_size: tuple[int, int] | None,
+    scale_factor: float | None = None,
+) -> tuple[int, int] | None:
+    """Resolve iOS logical point viewport `(width, height)` reconciling XML points and Retina pixels."""
+    if screenshot_size is not None and scale_factor is not None and scale_factor > 0.0:
+        img_w, img_h = screenshot_size
+        return max(1, int(round(img_w / scale_factor))), max(1, int(round(img_h / scale_factor)))
+
+    if inferred_xml_vp is not None and screenshot_size is not None:
+        xml_w, xml_h = inferred_xml_vp
+        img_w, img_h = screenshot_size
+        rx = img_w / float(xml_w) if xml_w > 0 else 1.0
+        ry = img_h / float(xml_h) if xml_h > 0 else 1.0
+        # When XML aspect ratio aligns with screenshot pixels (e.g. 390x844 vs 1170x2532 -> 3x),
+        # the XML dimensions are the exact logical viewport in points.
+        if max(rx, ry) > 0 and abs(rx - ry) / max(rx, ry) <= 0.15:
+            return xml_w, xml_h
+        # Otherwise XML only had partial elements (no full Application/Window node): pick the
+        # largest standard iOS Retina scale factor (3x, 2x, 1x) whose logical screen fits them.
+        for candidate_scale in (3, 2, 1):
+            logical_w = int(round(img_w / candidate_scale))
+            logical_h = int(round(img_h / candidate_scale))
+            if logical_w >= xml_w and logical_h >= xml_h:
+                return logical_w, logical_h
+        return xml_w, xml_h
+
+    if inferred_xml_vp is not None:
+        return inferred_xml_vp
+
+    if screenshot_size is not None:
+        img_w, img_h = screenshot_size
+        if img_w >= 1080 and img_h >= 1920 and img_w % 3 == 0 and img_h % 3 == 0:
+            return img_w // 3, img_h // 3
+        if img_w >= 640 and img_h >= 960 and img_w % 2 == 0 and img_h % 2 == 0:
+            return img_w // 2, img_h // 2
+        return img_w, img_h
+
     return None
 
 
@@ -593,13 +758,19 @@ def annotate_mobile_screenshot(
     *,
     viewport_width: int | None = None,
     viewport_height: int | None = None,
+    scale_factor: float | None = None,
 ) -> bytes:
     """Overlay numbered Set-of-Mark boxes onto a mobile PNG screenshot via Pillow."""
+    vw, vh = viewport_width, viewport_height
+    if (vw is None or vh is None) and scale_factor is not None and scale_factor > 0.0:
+        with contextlib.suppress(Exception), Image.open(io.BytesIO(screenshot_png)) as img:
+            vw = vw if vw is not None else max(1, int(round(img.width / scale_factor)))
+            vh = vh if vh is not None else max(1, int(round(img.height / scale_factor)))
     return draw_som_overlay(
         screenshot_png,
         marks,
-        viewport_width=viewport_width,
-        viewport_height=viewport_height,
+        viewport_width=vw,
+        viewport_height=vh,
     )
 
 
@@ -620,10 +791,18 @@ class MobileGrounding:
         xml_source: str,
         *,
         platform: MobilePlatform | None = None,
+        viewport_width: int | None = None,
+        viewport_height: int | None = None,
     ) -> list[ElementMark]:
         """Parse `xml_source` into numbered `ElementMark` objects."""
         resolved = platform if platform is not None else self.platform
-        return parse_mobile_xml(xml_source, platform=resolved, max_elements=self.max_elements)
+        return parse_mobile_xml(
+            xml_source,
+            platform=resolved,
+            max_elements=self.max_elements,
+            viewport_width=viewport_width,
+            viewport_height=viewport_height,
+        )
 
     def extract_text(
         self,
@@ -646,6 +825,7 @@ class MobileGrounding:
         annotate_som: bool = True,
         viewport_width: int | None = None,
         viewport_height: int | None = None,
+        scale_factor: float | None = None,
     ) -> PageSnapshot:
         """Build a complete `PageSnapshot` from raw mobile XML and an optional PNG screenshot."""
         resolved_platform = (
@@ -653,25 +833,52 @@ class MobileGrounding:
             if platform is not None
             else (self.platform if self.platform is not None else detect_mobile_platform(xml_source))
         )
-        marks = self.parse_marks(xml_source, platform=resolved_platform)
         text_excerpt = self.extract_text(xml_source, platform=resolved_platform)
+
+        screenshot_size: tuple[int, int] | None = None
+        if screenshot_png:
+            with contextlib.suppress(Exception), Image.open(io.BytesIO(screenshot_png)) as img:
+                screenshot_size = (img.width, img.height)
 
         vw, vh = viewport_width, viewport_height
         if vw is None or vh is None:
             inferred = _infer_viewport_from_xml(xml_source, resolved_platform)
-            if inferred is not None:
-                vw = vw if vw is not None else inferred[0]
-                vh = vh if vh is not None else inferred[1]
+            if resolved_platform == MobilePlatform.IOS:
+                ios_vp = _resolve_ios_logical_viewport(
+                    inferred_xml_vp=inferred,
+                    screenshot_size=screenshot_size,
+                    scale_factor=scale_factor,
+                )
+                if ios_vp is not None:
+                    vw = vw if vw is not None else ios_vp[0]
+                    vh = vh if vh is not None else ios_vp[1]
+            else:
+                root_vp: tuple[int, int] | None = None
+                if xml_source and xml_source.strip():
+                    with contextlib.suppress(ET.ParseError):
+                        root_vp = _infer_window_viewport_from_root(
+                            safe_parse_xml(xml_source), resolved_platform
+                        )
+                chosen = root_vp or inferred
+                if chosen is not None:
+                    vw = vw if vw is not None else chosen[0]
+                    vh = vh if vh is not None else chosen[1]
 
-        if (vw is None or vh is None) and screenshot_png:
-            with contextlib.suppress(Exception), Image.open(io.BytesIO(screenshot_png)) as img:
-                vw = vw if vw is not None else img.width
-                vh = vh if vh is not None else img.height
+        if (vw is None or vh is None) and screenshot_size is not None:
+            vw = vw if vw is not None else screenshot_size[0]
+            vh = vh if vh is not None else screenshot_size[1]
 
         if vw is None or vh is None:
             default_w, default_h = (390, 844) if resolved_platform == MobilePlatform.IOS else (1080, 1920)
             vw = vw if vw is not None else default_w
             vh = vh if vh is not None else default_h
+
+        marks = self.parse_marks(
+            xml_source,
+            platform=resolved_platform,
+            viewport_width=int(vw),
+            viewport_height=int(vh),
+        )
 
         screenshot_b64 = PageSnapshot.encode_png(screenshot_png)
         annotated_b64: str | None = None
@@ -682,6 +889,7 @@ class MobileGrounding:
                     marks,
                     viewport_width=vw,
                     viewport_height=vh,
+                    scale_factor=scale_factor,
                 )
                 annotated_b64 = PageSnapshot.encode_png(annotated_png)
             else:

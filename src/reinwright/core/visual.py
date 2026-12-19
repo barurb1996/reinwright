@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
+import os
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -55,6 +58,49 @@ def default_mobile_mask_regions(
     return regions
 
 
+def _build_region_mask(
+    size: tuple[int, int],
+    mask_regions: Sequence[MaskRegion],
+) -> Image.Image | None:
+    """Build an `'L'` mask image (255 = masked, 0 = unmasked) for `mask_regions`."""
+    if not mask_regions:
+        return None
+    img_w, img_h = size
+    mask = Image.new("L", (img_w, img_h), 0)
+    draw = ImageDraw.Draw(mask)
+    has_any = False
+    for region in mask_regions:
+        x1 = max(0, min(img_w, int(region.x)))
+        y1 = max(0, min(img_h, int(region.y)))
+        x2 = max(0, min(img_w, int(region.x + region.width)))
+        y2 = max(0, min(img_h, int(region.y + region.height)))
+        if x2 > x1 and y2 > y1:
+            draw.rectangle([x1, y1, x2 - 1, y2 - 1], fill=255)
+            has_any = True
+    return mask if has_any else None
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically write *data* to *target* via a same-directory temp file and `os.replace`."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
 def _apply_masks(image: Image.Image, mask_regions: Sequence[MaskRegion]) -> Image.Image:
     """Return a copy of `image` with all `mask_regions` zeroed out."""
     masked = image.copy()
@@ -97,16 +143,21 @@ def compare_screenshots(
     threshold: float = 0.01,
     mask_regions: Sequence[MaskRegion] = (),
     update_baseline: bool = False,
+    channel_tolerance: int = 0,
 ) -> VisualDiffResult:
     """Compare `actual_png` bytes against `baseline_path` deterministically using Pillow."""
+    if channel_tolerance < 0 or channel_tolerance > 255:
+        raise ValueError(
+            f"channel_tolerance must be between 0 and 255, got {channel_tolerance}"
+        )
+
     baseline = Path(baseline_path)
 
     with Image.open(io.BytesIO(actual_png)) as opened_actual:
         actual_img = opened_actual.convert("RGBA")
 
     if update_baseline:
-        baseline.parent.mkdir(parents=True, exist_ok=True)
-        baseline.write_bytes(actual_png)
+        _atomic_write_bytes(baseline, actual_png)
         total_pixels = actual_img.width * actual_img.height
         return VisualDiffResult(
             name=name,
@@ -151,19 +202,21 @@ def compare_screenshots(
         base_canvas = base_img
         actual_canvas = actual_img
 
+    region_mask = _build_region_mask((canvas_w, canvas_h), mask_regions)
+    masked_pixels = int(region_mask.histogram()[255]) if region_mask is not None else 0
+
     base_masked = _apply_masks(base_canvas, mask_regions)
     actual_masked = _apply_masks(actual_canvas, mask_regions)
 
     diff = ImageChops.difference(base_masked, actual_masked)
     r, g, b, a = diff.split()
     max_diff = ImageChops.lighter(ImageChops.lighter(r, g), ImageChops.lighter(b, a))
-    binary_mask = max_diff.point(lambda v: 255 if v > 0 else 0)
+    tol = int(channel_tolerance)
+    binary_mask = max_diff.point(lambda v: 255 if v > tol else 0)
 
     diff_pixels = int(binary_mask.histogram()[255])
-    total_pixels = canvas_w * canvas_h
+    total_pixels = max(0, canvas_w * canvas_h - masked_pixels)
     mismatch_ratio = (diff_pixels / total_pixels) if total_pixels > 0 else 0.0
-
-    diff_image_b64 = _render_diff_png_b64(actual_canvas, binary_mask) if diff_pixels > 0 else None
 
     if size_mismatch:
         passed = False
@@ -181,6 +234,12 @@ def compare_screenshots(
                 f"Visual mismatch {mismatch_ratio:.2%} exceeds threshold {threshold:.2%} "
                 f"({diff_pixels}/{total_pixels} pixels)"
             )
+
+    diff_image_b64 = (
+        _render_diff_png_b64(actual_canvas, binary_mask)
+        if (not passed and (diff_pixels > 0 or size_mismatch))
+        else None
+    )
 
     return VisualDiffResult(
         name=name,
