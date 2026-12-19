@@ -230,6 +230,10 @@ class TestMCPJsonRpcProtocol:
             "run_zero_trust_tests",
             "inspect_evidence",
             "summarize_evidence",
+            "verify_url",
+            "verify_flow",
+            "diff_api_contract",
+            "inspect_failure",
         ]
         for tool in tools:
             assert tool["description"]
