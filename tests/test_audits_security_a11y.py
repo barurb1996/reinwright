@@ -152,7 +152,48 @@ def test_evaluate_a11y_findings_passes_when_below_threshold_or_empty() -> None:
 
 
 def test_run_a11y_audit_supports_page_driver_list_and_fake_driver() -> None:
-    payload = {
+    from reinwright.exceptions import ReinwrightError
+
+    axe_payload = {
+        "url": "https://app.example.com/checkout",
+        "violations": [
+            {
+                "id": "image-alt",
+                "impact": "critical",
+                "tags": ["wcag2a", "wcag111"],
+                "help": "Images must have alternate text",
+                "helpUrl": "https://dequeuniversity.com/rules/axe/4.10/image-alt",
+                "nodes": [
+                    {
+                        "target": ["img"],
+                        "html": '<img src="/logo.png">',
+                        "failureSummary": "Missing alt attribute",
+                    }
+                ],
+            },
+            {
+                "id": "duplicate-id",
+                "impact": "moderate",
+                "tags": ["wcag2a"],
+                "help": "IDs must be unique",
+                "nodes": [
+                    {
+                        "target": ["#item"],
+                        "html": '<div id="item"></div>',
+                        "failureSummary": "Duplicate id",
+                    }
+                ],
+            },
+        ],
+        "passes": [{"id": "document-title", "nodes": []}],
+    }
+    axe_page = FakePage(url="https://app.example.com/checkout", eval_result=axe_payload)
+    report_axe = run_a11y_audit(axe_page, min_impact=A11yImpact.SERIOUS)
+    assert report_axe.url == "https://app.example.com/checkout"
+    assert report_axe.passed is False
+    assert [v.rule_id for v in report_axe.violations] == ["image-alt"]
+
+    minimal_payload = {
         "url": "https://app.example.com/checkout",
         "findings": [
             {
@@ -171,26 +212,28 @@ def test_run_a11y_audit_supports_page_driver_list_and_fake_driver() -> None:
             },
         ],
     }
-    page = FakePage(url="https://app.example.com/checkout", eval_result=payload)
-    report_from_page = run_a11y_audit(page, min_impact=A11yImpact.SERIOUS)
+    page = FakePage(url="https://app.example.com/checkout", eval_result=minimal_payload)
+    report_from_page = run_a11y_audit(page, min_impact=A11yImpact.SERIOUS, engine="minimal")
     assert report_from_page.url == "https://app.example.com/checkout"
     assert report_from_page.passed is False
     assert [v.rule_id for v in report_from_page.violations] == ["img-alt"]
     assert page.evaluated_scripts == [A11Y_AUDIT_JS]
 
     driver_wrapper = FakeDriverWrapper(
-        FakePage(url="https://app.example.com/cart", eval_result=[payload["findings"][0]])
+        FakePage(url="https://app.example.com/cart", eval_result=[minimal_payload["findings"][0]])
     )
-    report_from_driver = run_a11y_audit(driver_wrapper, min_impact=A11yImpact.SERIOUS)
+    report_from_driver = run_a11y_audit(
+        driver_wrapper, min_impact=A11yImpact.SERIOUS, engine="minimal"
+    )
     assert report_from_driver.url == "https://app.example.com/cart"
     assert len(report_from_driver.violations) == 1
 
+    # Missing page.evaluate MUST NOT silently return passed=True
     fake_driver = FakeBrowserDriver(url="https://app.example.com/offline")
-    offline_report = run_a11y_audit(fake_driver)
-    assert offline_report.passed is True
-    assert offline_report.url == "https://app.example.com/offline"
+    with pytest.raises(ReinwrightError):
+        run_a11y_audit(fake_driver)
 
-    with pytest.raises(TypeError):
+    with pytest.raises(ReinwrightError):
         run_a11y_audit(12345)
 
 

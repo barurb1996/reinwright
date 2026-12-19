@@ -20,7 +20,6 @@ from typing import Any, ClassVar
 from urllib.parse import urlparse
 
 import httpx
-from PIL import Image
 
 from reinwright.core.grounding import (
     _DOM_EXTRACT_JS,
@@ -501,9 +500,12 @@ class AppiumW3CDriver:
         vw = raw_vw if raw_vw > 0 else 0
         vh = raw_vh if raw_vh > 0 else 0
         if (vw <= 0 or vh <= 0) and screenshot_png:
-            with contextlib.suppress(Exception), Image.open(io.BytesIO(screenshot_png)) as img:
-                vw = vw or img.width
-                vh = vh or img.height
+            with contextlib.suppress(Exception):
+                from PIL import Image
+
+                with Image.open(io.BytesIO(screenshot_png)) as img:
+                    vw = vw or img.width
+                    vh = vh or img.height
         if vw <= 0:
             vw = self._last_viewport[0]
         if vh <= 0:

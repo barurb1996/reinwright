@@ -72,17 +72,28 @@ def test_real_a11y_audit_js_and_wrapper_detect_all_defects(
     iframe_rules = {f["rule_id"] for f in iframe_findings}
     assert {"img-alt", "button-name", "color-contrast"}.issubset(iframe_rules)
 
-    # 2. Execute Python wrapper run_a11y_audit(page)
+    # 2. Execute Python wrapper run_a11y_audit(page) with default axe-core engine
     report = run_a11y_audit(browser_page, min_impact=A11yImpact.SERIOUS)
     assert report.passed is False
     assert report.url == url
 
     report_rules = {v.rule_id for v in report.violations}
-    assert {"img-alt", "color-contrast", "aria-hidden-focus", "button-name"}.issubset(
+    assert {"image-alt", "color-contrast", "aria-hidden-focus", "button-name"}.issubset(
         report_rules
     )
-    assert any(">> shadow-root" in v.selector for v in report.violations)
     assert any(">>>" in v.selector for v in report.violations)
+
+    # 3. Also verify opt-in minimal engine wrapper parity
+    minimal_report = run_a11y_audit(
+        browser_page, min_impact=A11yImpact.SERIOUS, engine="minimal"
+    )
+    assert minimal_report.passed is False
+    minimal_rules = {v.rule_id for v in minimal_report.violations}
+    assert {"img-alt", "color-contrast", "aria-hidden-focus", "button-name"}.issubset(
+        minimal_rules
+    )
+    assert any(">> shadow-root" in v.selector for v in minimal_report.violations)
+    assert any(">>>" in v.selector for v in minimal_report.violations)
 
 
 @pytest.mark.browser

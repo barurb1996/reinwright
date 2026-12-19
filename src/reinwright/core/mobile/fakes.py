@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import io
+import struct
+import zlib
 from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import urlparse
-
-from PIL import Image
 
 from reinwright.core.mobile.grounding import MobileGrounding, extract_page_text_from_xml
 from reinwright.types import (
@@ -29,10 +29,26 @@ _FORBIDDEN_DEEP_LINK_SCHEMES: frozenset[str] = frozenset(
 
 def _make_blank_png(width: int = 390, height: int = 844) -> bytes:
     """Create a minimal solid-color PNG buffer for offline fake mobile snapshots."""
-    image = Image.new("RGB", (width, height), color=(244, 246, 250))
-    buf = io.BytesIO()
-    image.save(buf, format="PNG")
-    return buf.getvalue()
+    try:
+        from PIL import Image
+
+        image = Image.new("RGB", (width, height), color=(244, 246, 250))
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        return buf.getvalue()
+    except ImportError:
+        def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+        row = b"\x00" + bytes((244, 246, 250)) * width
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(row * height))
+            + _chunk(b"IEND", b"")
+        )
 
 
 def _validate_deep_link_url(url: str) -> str:

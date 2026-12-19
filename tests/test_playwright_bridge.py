@@ -81,6 +81,29 @@ class _BridgeFakePage(FakePage):
     def _dispatch_eval(self, script: str, _arg: Any = None) -> Any:
         if script == WEB_VITALS_JS or "largest-contentful-paint" in script:
             return dict(self._vitals_payload)
+        if "axe.run(" in script:
+            violations = [
+                {
+                    "id": item.get("rule_id", "unknown"),
+                    "impact": item.get("impact", "serious"),
+                    "tags": ["wcag2a"],
+                    "help": item.get("message", "Accessibility violation"),
+                    "helpUrl": item.get("help_url", ""),
+                    "nodes": [
+                        {
+                            "target": [item.get("selector", "")],
+                            "html": item.get("html_snippet", ""),
+                            "failureSummary": item.get("message", ""),
+                        }
+                    ],
+                }
+                for item in self._a11y_findings
+            ]
+            return {
+                "url": self.url,
+                "violations": violations,
+                "passes": [{"id": "document-title", "nodes": []}],
+            }
         if script == A11Y_AUDIT_JS or "html-has-lang" in script:
             return {"url": self.url, "findings": list(self._a11y_findings)}
         if "window.localStorage" in script:
@@ -386,6 +409,12 @@ class TestZeroTrustPageFixture:
                 def evaluate(self, script, *_args):
                     if "largest-contentful-paint" in script:
                         return {"url": self.url, "lcp_ms": 500.0, "cls": 0.0, "dom_nodes": 12}
+                    if "axe.run(" in script:
+                        return {
+                            "url": self.url,
+                            "violations": [],
+                            "passes": [{"id": "document-title", "nodes": []}],
+                        }
                     if "html-has-lang" in script:
                         return {"url": self.url, "findings": []}
                     if "window.localStorage" in script:

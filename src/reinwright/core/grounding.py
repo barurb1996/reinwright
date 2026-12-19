@@ -13,11 +13,24 @@ import importlib.resources
 import io
 import logging
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from PIL import Image, ImageDraw, ImageFont
+if TYPE_CHECKING:
+    from PIL import ImageFont
 
 from reinwright.types import BoundingBox, ElementMark, PageSnapshot
+
+
+def _require_pillow() -> tuple[Any, Any, Any]:
+    """Lazily import Pillow modules or raise an actionable `ImportError`."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError as exc:
+        raise ImportError(
+            "Pillow is required for screenshot Set-of-Mark annotation and compression. "
+            'Install it with: pip install "reinwright[web]"'
+        ) from exc
+    return Image, ImageDraw, ImageFont
 
 _SOM_PALETTE: tuple[tuple[int, int, int], ...] = (
     (220, 38, 38),  # red
@@ -56,6 +69,7 @@ _DOM_EXTRACT_JS: str = _load_dom_extract_js()
 
 def _load_font(size: int = 12) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
     """Return a clean default Pillow font without relying on OS-specific paths."""
+    _, _, ImageFont = _require_pillow()
     try:
         return ImageFont.load_default(size=size)
     except TypeError:  # pragma: no cover - Pillow < 10.1 fallback
@@ -82,6 +96,7 @@ def draw_som_overlay(
     viewport_height: int | None = None,
 ) -> bytes:
     """Draw numbered Set-of-Mark bounding boxes and badges onto a PNG screenshot copy."""
+    Image, ImageDraw, _ = _require_pillow()
     with Image.open(io.BytesIO(screenshot_png)) as source:
         base = source.convert("RGBA")
 
@@ -142,6 +157,7 @@ def draw_action_marker(
     viewport_height: int | None = None,
 ) -> bytes:
     """Draw a high-visibility concentric target marker and optional pill label at `(x, y)`."""
+    Image, ImageDraw, _ = _require_pillow()
     with Image.open(io.BytesIO(screenshot_png)) as source:
         base = source.convert("RGBA")
 
@@ -223,8 +239,9 @@ def encode_compressed_screenshot(
     if normalized_fmt == "jpg":
         normalized_fmt = "jpeg"
 
-    with Image.open(io.BytesIO(raw_png)) as img:
-        working: Image.Image = img
+    pil_image, _, _ = _require_pillow()
+    with pil_image.open(io.BytesIO(raw_png)) as img:
+        working: Any = img
         scale = 1.0
         if max_width is not None and max_width > 0 and working.width > max_width:
             scale = min(scale, max_width / float(working.width))
@@ -233,13 +250,13 @@ def encode_compressed_screenshot(
         if scale < 1.0:
             new_width = max(1, int(round(working.width * scale)))
             new_height = max(1, int(round(working.height * scale)))
-            working = working.resize((new_width, new_height), Image.Resampling.LANCZOS)
+            working = working.resize((new_width, new_height), pil_image.Resampling.LANCZOS)
 
         out = io.BytesIO()
         if normalized_fmt == "jpeg":
             if working.mode in ("RGBA", "LA", "P"):
                 rgba = working.convert("RGBA")
-                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg = pil_image.new("RGB", rgba.size, (255, 255, 255))
                 bg.paste(rgba, mask=rgba.split()[3])
                 rgb = bg
             elif working.mode != "RGB":
@@ -281,6 +298,7 @@ def compress_vision_screenshot_b64(
     try:
         raw_bytes = base64.b64decode(b64_data)
         if min_bytes is not None and len(raw_bytes) < min_bytes:
+            Image, _, _ = _require_pillow()
             with Image.open(io.BytesIO(raw_bytes)) as img:
                 within_w = img.width <= max_width
                 within_h = effective_max_height <= 0 or img.height <= effective_max_height

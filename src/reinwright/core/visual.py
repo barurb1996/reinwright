@@ -9,10 +9,24 @@ import os
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from PIL import Image, ImageChops, ImageDraw
+if TYPE_CHECKING:
+    from PIL import Image
 
 from reinwright.types import MaskRegion, MobilePlatform, VisualDiffResult
+
+
+def _require_pillow() -> tuple[Any, Any, Any]:
+    """Lazily import Pillow modules or raise an actionable `ImportError`."""
+    try:
+        from PIL import Image, ImageChops, ImageDraw
+    except ImportError as exc:
+        raise ImportError(
+            "Pillow is required for visual screenshot comparison. "
+            'Install it with: pip install "reinwright[web]"'
+        ) from exc
+    return Image, ImageChops, ImageDraw
 
 
 def default_mobile_mask_regions(
@@ -65,6 +79,7 @@ def _build_region_mask(
     """Build an `'L'` mask image (255 = masked, 0 = unmasked) for `mask_regions`."""
     if not mask_regions:
         return None
+    Image, _, ImageDraw = _require_pillow()
     img_w, img_h = size
     mask = Image.new("L", (img_w, img_h), 0)
     draw = ImageDraw.Draw(mask)
@@ -106,6 +121,7 @@ def _apply_masks(image: Image.Image, mask_regions: Sequence[MaskRegion]) -> Imag
     masked = image.copy()
     if not mask_regions:
         return masked
+    _, _, ImageDraw = _require_pillow()
     draw = ImageDraw.Draw(masked)
     img_w, img_h = masked.size
     for region in mask_regions:
@@ -123,6 +139,7 @@ def _render_diff_png_b64(
     diff_mask: Image.Image,
 ) -> str:
     """Render an annotated diff PNG highlighting differing pixels in crimson."""
+    Image, _, _ = _require_pillow()
     dimmed = Image.blend(
         actual_canvas.convert("RGBA"),
         Image.new("RGBA", actual_canvas.size, (15, 23, 42, 255)),
@@ -151,6 +168,7 @@ def compare_screenshots(
             f"channel_tolerance must be between 0 and 255, got {channel_tolerance}"
         )
 
+    Image, ImageChops, _ = _require_pillow()
     baseline = Path(baseline_path)
 
     with Image.open(io.BytesIO(actual_png)) as opened_actual:

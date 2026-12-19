@@ -70,9 +70,9 @@ EXPECTED_OPTIONAL_GROUPS: dict[str, frozenset[str]] = {
     "dev": frozenset({"pytest", "ruff", "mypy"}),
 }
 LAZY_ONLY_OPTIONAL_MODULES = frozenset(
-    {"playwright", "axe_playwright_python", "jsonschema", "yaml", "mcp"}
+    {"playwright", "PIL", "axe_playwright_python", "jsonschema", "yaml", "mcp"}
 )
-INIT_FORBIDDEN_OPTIONAL_MODULES = LAZY_ONLY_OPTIONAL_MODULES | frozenset({"PIL"})
+INIT_FORBIDDEN_OPTIONAL_MODULES = LAZY_ONLY_OPTIONAL_MODULES
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
 

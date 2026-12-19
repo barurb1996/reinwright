@@ -11,7 +11,6 @@ from reinwright.audits.a11y import (
     CHECKED_A11Y_RULES,
     audit_accessibility,
     evaluate_a11y_findings,
-    evaluate_a11y_snapshot,
     merge_frame_a11y_results,
     run_a11y_audit,
 )
@@ -391,304 +390,21 @@ class TestA11yCollectorSourceAndRulesList:
         assert "catch (e)" in A11Y_AUDIT_JS
 
 
-class TestA11yNewWcagRulesDeterministic:
-    # 1. document-title (WCAG 2.4.2 A)
-    @pytest.mark.parametrize("bad_title", [None, "", "   \n\t  "])
-    def test_document_title_fails_when_missing_or_blank(self, bad_title: str | None) -> None:
-        report = evaluate_a11y_snapshot(
-            {"url": "https://app.example.com", "title": bad_title},
-            min_impact=A11yImpact.SERIOUS,
-        )
-        assert report.passed is False
-        assert [v.rule_id for v in report.violations] == ["document-title"]
-        assert report.violations[0].wcag == "2.1-A"
-        assert report.violations[0].impact == A11yImpact.SERIOUS
-
-    def test_document_title_passes_when_present(self) -> None:
-        report = evaluate_a11y_snapshot(
-            {"url": "https://app.example.com", "title": "Reinwright Dashboard"},
-            min_impact=A11yImpact.MINOR,
-        )
-        assert report.passed is True
-        assert report.violations == []
-
-    # 2. frame-title (WCAG 4.1.2 A)
-    def test_frame_title_fails_for_unlabeled_frames_and_passes_for_labeled_or_decorative(
-        self,
-    ) -> None:
-        failing_snap = {
-            "url": "https://app.example.com",
-            "title": "Checkout",
-            "frames": [
-                {"selector": "iframe#payment", "tag": "iframe", "title": ""},
-                {"selector": "frame#nav", "tag": "frame", "title": "   "},
-            ],
-        }
-        fail_report = evaluate_a11y_snapshot(failing_snap, min_impact=A11yImpact.SERIOUS)
-        assert fail_report.passed is False
-        assert [v.rule_id for v in fail_report.violations] == ["frame-title", "frame-title"]
-        assert {v.selector for v in fail_report.violations} == {"iframe#payment", "frame#nav"}
-
-        passing_snap = {
-            "url": "https://app.example.com",
-            "title": "Checkout",
-            "frames": [
-                {"selector": "iframe#pay", "title": "Payment Card Form"},
-                {"selector": "iframe#chat", "aria_label": "Support Chat"},
-                {"selector": "iframe#help", "aria_labelledby_text": "Help Panel"},
-                {"selector": "iframe#pixel", "aria_hidden": True},
-                {"selector": "iframe#hidden-tab", "tabindex": "-1"},
-                {"selector": "iframe#deco", "role": "presentation"},
-                {"selector": "iframe#invisible", "visible": False},
-            ],
-        }
-        pass_report = evaluate_a11y_snapshot(passing_snap, min_impact=A11yImpact.MINOR)
-        assert pass_report.passed is True
-        assert pass_report.violations == []
-
-    # 3. meta-viewport (WCAG 1.4.4 AA)
-    @pytest.mark.parametrize(
-        "bad_viewport",
-        [
-            "width=device-width, initial-scale=1, user-scalable=no",
-            "width=device-width, user-scalable=0",
-            "width=device-width, user-scalable=FALSE",
-            "width=device-width, initial-scale=1, maximum-scale=1.0",
-            "width=device-width; maximum-scale=1.5",
-        ],
-    )
-    def test_meta_viewport_fails_when_zoom_disabled_or_restricted(self, bad_viewport: str) -> None:
-        report = evaluate_a11y_snapshot(
-            {
-                "url": "https://app.example.com",
-                "title": "Mobile App",
-                "meta_viewports": [bad_viewport],
-            },
-            min_impact=A11yImpact.CRITICAL,
-        )
-        assert report.passed is False
-        assert [v.rule_id for v in report.violations] == ["meta-viewport"]
-        assert report.violations[0].wcag == "2.1-AA"
-        assert report.violations[0].impact == A11yImpact.CRITICAL
-
-    @pytest.mark.parametrize(
-        "good_viewport",
-        [
-            "width=device-width, initial-scale=1",
-            "width=device-width, initial-scale=1, user-scalable=yes",
-            "width=device-width, initial-scale=1, maximum-scale=2.0",
-            "width=device-width, maximum-scale=5",
-        ],
-    )
-    def test_meta_viewport_passes_when_zoom_allowed(self, good_viewport: str) -> None:
-        report = evaluate_a11y_snapshot(
-            {
-                "url": "https://app.example.com",
-                "title": "Mobile App",
-                "meta_viewports": [good_viewport],
-            },
-            min_impact=A11yImpact.MINOR,
-        )
-        assert report.passed is True
-
-    # 4. aria-hidden-focus (WCAG 4.1.2 A)
-    def test_aria_hidden_focus_detects_focusable_and_skips_non_focusable(self) -> None:
-        failing_snap = {
-            "url": "https://app.example.com",
-            "title": "Modal Page",
-            "elements": [
-                {
-                    "tag": "button",
-                    "selector": ".bg button",
-                    "text": "Cancel",
-                    "aria_hidden_ancestor": True,
-                },
-                {
-                    "tag": "a",
-                    "selector": ".bg a",
-                    "attrs": {"href": "/home"},
-                    "text": "Home",
-                    "aria_hidden_ancestor": True,
-                },
-                {
-                    "tag": "input",
-                    "selector": ".bg input",
-                    "attrs": {"type": "text"},
-                    "aria_hidden_ancestor": True,
-                },
-                {
-                    "tag": "div",
-                    "selector": "#self-hidden",
-                    "attrs": {"aria-hidden": "true", "tabindex": "0"},
-                },
-            ],
-        }
-        fail_report = evaluate_a11y_snapshot(failing_snap, min_impact=A11yImpact.SERIOUS)
-        assert fail_report.passed is False
-        assert [v.rule_id for v in fail_report.violations] == ["aria-hidden-focus"] * 4
-
-        passing_snap = {
-            "url": "https://app.example.com",
-            "title": "Modal Page",
-            "elements": [
-                {
-                    "tag": "button",
-                    "selector": ".bg button.disabled",
-                    "attrs": {"disabled": ""},
-                    "text": "Disabled",
-                    "aria_hidden_ancestor": True,
-                },
-                {
-                    "tag": "a",
-                    "selector": ".bg a.removed",
-                    "attrs": {"href": "/home", "tabindex": "-1"},
-                    "text": "Home",
-                    "aria_hidden_ancestor": True,
-                },
-                {
-                    "tag": "input",
-                    "selector": ".bg input.hidden",
-                    "attrs": {"type": "hidden"},
-                    "aria_hidden_ancestor": True,
-                },
-                {
-                    "tag": "span",
-                    "selector": ".bg span.icon",
-                    "text": "*",
-                    "aria_hidden_ancestor": True,
-                },
-                {
-                    "tag": "button",
-                    "selector": ".modal button",
-                    "text": "Confirm",
-                    "aria_hidden_ancestor": False,
-                },
-            ],
-        }
-        pass_report = evaluate_a11y_snapshot(passing_snap, min_impact=A11yImpact.MINOR)
-        assert pass_report.passed is True
-
-    # 5. aria-valid-attr-value & required ARIA attributes (WCAG 4.1.2 A)
-    def test_aria_valid_attr_value_flags_invalid_values_and_missing_required_attrs(self) -> None:
-        failing_snap = {
-            "url": "https://app.example.com",
-            "title": "ARIA Form",
-            "elements": [
-                {"tag": "div", "selector": "#e1", "attrs": {"aria-hidden": "yes"}},
-                {"tag": "button", "selector": "#e2", "text": "Menu", "attrs": {"aria-expanded": "maybe"}},
-                {"tag": "div", "selector": "#e3", "attrs": {"role": "checkbox", "aria-checked": "invalid"}},
-                {"tag": "div", "selector": "#e4", "attrs": {"role": "slider", "aria-valuenow": "fifty"}},
-                {"tag": "div", "selector": "#e5", "attrs": {"role": "checkbox"}},
-                {"tag": "div", "selector": "#e6", "attrs": {"role": "switch"}},
-                {"tag": "div", "selector": "#e7", "attrs": {"role": "slider"}},
-                {"tag": "div", "selector": "#e8", "attrs": {"role": "progressbar"}},
-                {"tag": "div", "selector": "#e9", "attrs": {"role": "scrollbar"}},
-                {"tag": "div", "selector": "#e10", "attrs": {"role": "combobox"}},
-            ],
-        }
-        report = evaluate_a11y_snapshot(failing_snap, min_impact=A11yImpact.CRITICAL)
-        assert report.passed is False
-        assert len(report.violations) == 10
-        assert all(v.rule_id == "aria-valid-attr-value" for v in report.violations)
-        assert all(v.wcag == "2.1-A" for v in report.violations)
-
-    def test_aria_valid_attr_value_passes_for_valid_values_and_native_elements(self) -> None:
-        passing_snap = {
-            "url": "https://app.example.com",
-            "title": "ARIA Form",
-            "elements": [
-                {"tag": "div", "selector": "#ok1", "attrs": {"aria-hidden": "false"}},
-                {"tag": "button", "selector": "#ok2", "text": "Menu", "attrs": {"aria-expanded": "true"}},
-                {"tag": "div", "selector": "#ok3", "attrs": {"role": "checkbox", "aria-checked": "mixed"}},
-                {"tag": "div", "selector": "#ok4", "attrs": {"role": "switch", "aria-checked": "false"}},
-                {"tag": "div", "selector": "#ok5", "attrs": {"role": "slider", "aria-valuenow": "50"}},
-                {"tag": "div", "selector": "#ok6", "attrs": {"role": "progressbar", "aria-valuenow": "75"}},
-                {"tag": "div", "selector": "#ok7", "attrs": {"role": "scrollbar", "aria-valuenow": "10"}},
-                {"tag": "div", "selector": "#ok8", "attrs": {"role": "combobox", "aria-expanded": "false"}},
-                {"tag": "input", "selector": "#native-cb", "attrs": {"type": "checkbox", "role": "checkbox"}},
-                {"tag": "input", "selector": "#native-rng", "attrs": {"type": "range", "role": "slider"}},
-                {"tag": "progress", "selector": "#native-prog", "attrs": {"role": "progressbar"}},
-            ],
-        }
-        report = evaluate_a11y_snapshot(passing_snap, min_impact=A11yImpact.MINOR)
-        assert report.passed is True
-        assert report.violations == []
-
-
 class TestA11yShadowDomAndMultiFrameSupport:
-    def test_shadow_dom_and_same_origin_iframe_elements_are_evaluated_with_prefixes(self) -> None:
-        snapshot = {
-            "url": "https://app.example.com/shop",
-            "title": "Shop",
-            "elements": [
-                {
-                    "tag": "custom-card",
-                    "selector": "custom-card#hero",
-                    "shadow_root": {
-                        "elements": [
-                            {"tag": "img", "selector": "img.thumb", "attrs": {"src": "/a.png"}},
-                            {"tag": "button", "selector": "button.icon", "text": ""},
-                            {"tag": "div", "selector": "div.toggle", "attrs": {"role": "switch"}},
-                        ]
-                    },
-                },
-                {
-                    "tag": "hidden-host",
-                    "selector": "hidden-host#drawer",
-                    "attrs": {"aria-hidden": "true"},
-                    "shadow_root": {
-                        "elements": [
-                            {"tag": "button", "selector": "button.close", "text": "Close"}
-                        ]
-                    },
-                },
-            ],
-            "frames": [
-                {
-                    "selector": "iframe#checkout-frame",
-                    "title": "Checkout Widget",
-                    "document": {
-                        "elements": [
-                            {
-                                "tag": "a",
-                                "selector": "a.terms",
-                                "attrs": {"href": "/terms"},
-                                "text": "",
-                            },
-                            {
-                                "tag": "div",
-                                "selector": "div.combo",
-                                "attrs": {"role": "combobox"},
-                            },
-                        ]
-                    },
-                }
-            ],
-        }
-        report = evaluate_a11y_snapshot(snapshot, min_impact=A11yImpact.SERIOUS)
-        assert report.passed is False
-        by_rule_and_sel = {(v.rule_id, v.selector) for v in report.violations}
-
-        assert ("img-alt", "custom-card#hero >> shadow-root > img.thumb") in by_rule_and_sel
-        assert ("button-name", "custom-card#hero >> shadow-root > button.icon") in by_rule_and_sel
-        assert (
-            "aria-valid-attr-value",
-            "custom-card#hero >> shadow-root > div.toggle",
-        ) in by_rule_and_sel
-        assert (
-            "aria-hidden-focus",
-            "hidden-host#drawer >> shadow-root > button.close",
-        ) in by_rule_and_sel
-        assert ("link-name", "iframe#checkout-frame >>> a.terms") in by_rule_and_sel
-        assert ("aria-valid-attr-value", "iframe#checkout-frame >>> div.combo") in by_rule_and_sel
-
     def test_run_a11y_audit_and_audit_accessibility_support_multiframe_and_cross_origin_errors(
         self,
     ) -> None:
-        main_snapshot = {
+        main_findings = {
             "url": "https://app.example.com/portal",
-            "title": "Portal",
-            "meta_viewports": ["width=device-width, user-scalable=no"],
+            "findings": [
+                {
+                    "rule_id": "meta-viewport",
+                    "wcag": "2.1-AA",
+                    "impact": "critical",
+                    "selector": 'meta[name="viewport"]',
+                    "message": "Viewport meta tag disables zooming.",
+                }
+            ],
         }
         good_child = _FakeFrame(
             name="billing",
@@ -713,11 +429,11 @@ class TestA11yShadowDomAndMultiFrameSupport:
         )
         page = _FakeMultiFramePage(
             url="https://app.example.com/portal",
-            main_result=main_snapshot,
+            main_result=main_findings,
             child_frames=[good_child, broken_child],
         )
 
-        report = audit_accessibility(page, min_impact=A11yImpact.SERIOUS)
+        report = audit_accessibility(page, min_impact=A11yImpact.SERIOUS, engine="minimal")
         assert report.passed is False
         assert report.url == "https://app.example.com/portal"
         assert good_child.evaluated == 1
@@ -735,14 +451,18 @@ class TestA11yShadowDomAndMultiFrameSupport:
             "selector": "iframe[promo] >>> img.banner",
             "message": "<img> element is missing an alt attribute.",
         }
+        aria_finding = {
+            "rule_id": "aria-valid-attr-value",
+            "wcag": "2.1-A",
+            "impact": "critical",
+            "selector": "#cb",
+            "message": "Invalid ARIA attribute value.",
+        }
         merged = merge_frame_a11y_results(
             [
                 {"url": "https://app.example.com", "findings": [dup_finding]},
                 {"frame_name": "promo", "findings": [dup_finding]},
-                {
-                    "frame_name": "embed",
-                    "elements": [{"tag": "div", "selector": "#cb", "attrs": {"role": "checkbox"}}],
-                },
+                {"frame_name": "embed", "findings": [aria_finding]},
             ],
             min_impact=A11yImpact.SERIOUS,
         )
@@ -753,8 +473,19 @@ class TestA11yShadowDomAndMultiFrameSupport:
         # Passing frame_results directly to run_a11y_audit(None, frame_results=...)
         direct = run_a11y_audit(
             frame_results=[
-                {"url": "https://app.example.com", "title": ""},
-                {"frame_name": "side", "elements": [{"tag": "div", "attrs": {"aria-hidden": "yes"}}]},
+                {
+                    "url": "https://app.example.com",
+                    "findings": [
+                        {
+                            "rule_id": "document-title",
+                            "wcag": "2.1-A",
+                            "impact": "serious",
+                            "selector": "head > title",
+                            "message": "Document missing title.",
+                        }
+                    ],
+                },
+                {"frame_name": "side", "findings": [aria_finding]},
             ],
             min_impact=A11yImpact.SERIOUS,
         )

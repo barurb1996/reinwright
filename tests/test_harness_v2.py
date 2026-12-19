@@ -347,6 +347,26 @@ def test_web_vitals_invariants_and_load_sla_enforcement() -> None:
 
 def test_a11y_and_security_audits_and_invariants() -> None:
     def _eval(script: str) -> Any:
+        if "axe.run(" in script:
+            return {
+                "url": "https://app.example.com/",
+                "violations": [
+                    {
+                        "id": "image-alt",
+                        "impact": "critical",
+                        "tags": ["wcag2a", "wcag111"],
+                        "help": "Images must have alternate text",
+                        "nodes": [
+                            {
+                                "target": ["img.hero"],
+                                "html": '<img class="hero" src="/hero.png">',
+                                "failureSummary": "Missing alt attribute",
+                            }
+                        ],
+                    }
+                ],
+                "passes": [{"id": "document-title", "nodes": []}],
+            }
         if "img-alt" in script:
             return {
                 "url": "https://app.example.com/",

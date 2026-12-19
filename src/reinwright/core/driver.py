@@ -736,7 +736,13 @@ class PlaywrightDriver:
         """Launch a managed synchronous Playwright browser session."""
         profile = resolve_device_profile(device) if device is not None else None
 
-        from playwright.sync_api import sync_playwright
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as exc:
+            raise ImportError(
+                "Playwright is required to launch a managed browser via PlaywrightDriver.launch(). "
+                'Install it with: pip install "reinwright[web]"'
+            ) from exc
 
         pw = sync_playwright().start()
         try:

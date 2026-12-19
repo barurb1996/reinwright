@@ -1462,7 +1462,13 @@ def zero_trust_page(
         if _has_fixture(request, "page"):
             page = request.getfixturevalue("page")
         else:
-            from playwright.sync_api import sync_playwright
+            try:
+                from playwright.sync_api import sync_playwright
+            except ImportError as exc:
+                raise ImportError(
+                    "Playwright is required for the managed browser pytest fixture. "
+                    'Install it with: pip install "reinwright[web]"'
+                ) from exc
 
             browser_name = _resolve_browser(request.config)
             headed = bool(request.config.getoption("--reinwright-headed"))

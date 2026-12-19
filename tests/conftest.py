@@ -8,11 +8,12 @@ and `httpx.MockTransport`.
 from __future__ import annotations
 
 import io
+import struct
+import zlib
 from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
-from PIL import Image
 
 from reinwright.types import (
     ActionOutcome,
@@ -30,11 +31,29 @@ def make_png_bytes(
     height: int = 100,
     color: tuple[int, int, int] = (238, 242, 248),
 ) -> bytes:
-    """Create valid PNG bytes in memory using Pillow."""
-    image = Image.new("RGB", (width, height), color=color)
-    buf = io.BytesIO()
-    image.save(buf, format="PNG")
-    return buf.getvalue()
+    """Create valid PNG bytes in memory using Pillow when installed or stdlib fallback."""
+    try:
+        from PIL import Image
+
+        image = Image.new("RGB", (width, height), color=color)
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        return buf.getvalue()
+    except ImportError:
+        def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+        r, g, b = color
+        row = b"\x00" + bytes((r, g, b)) * width
+        raw = row * height
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(raw))
+            + _chunk(b"IEND", b"")
+        )
 
 
 def default_element_marks() -> list[ElementMark]:

@@ -16,7 +16,7 @@ from reinwright.audits import (
     audit_security_headers,
     run_security_audit,
 )
-from reinwright.audits.a11y import evaluate_a11y_snapshot
+from reinwright.audits.a11y import evaluate_axe_results
 from reinwright.audits.security import _select_header_record
 from reinwright.types import (
     A11yImpact,
@@ -248,23 +248,36 @@ class TestSecurityAuditsHardening:
 
 class TestWebA11yHardening:
     def test_hidden_image_does_not_false_positive_on_img_alt(self) -> None:
-        snapshot: dict[str, Any] = {
+        axe_payload: dict[str, Any] = {
             "url": "https://app.example.com",
-            "title": "Gallery",
-            "elements": [
-                {"tag": "img", "selector": "img.hidden", "visible": False, "attrs": {"src": "/a.png"}},
-                {"tag": "img", "selector": "img.visible-bad", "visible": True, "attrs": {"src": "/b.png"}},
+            "violations": [
+                {
+                    "id": "image-alt",
+                    "impact": "critical",
+                    "tags": ["wcag2a", "wcag111"],
+                    "help": "Images must have alternate text",
+                    "nodes": [
+                        {
+                            "target": ["img.visible-bad"],
+                            "html": '<img class="visible-bad" src="/b.png">',
+                            "failureSummary": "Missing alt attribute",
+                        }
+                    ],
+                }
             ],
+            "passes": [],
         }
-        report = evaluate_a11y_snapshot(snapshot, min_impact=A11yImpact.SERIOUS)
+        report = evaluate_axe_results(axe_payload, min_impact=A11yImpact.SERIOUS)
         assert report.passed is False
-        assert [(v.rule_id, v.selector) for v in report.violations] == [("img-alt", "img.visible-bad")]
+        assert [(v.rule_id, v.selector) for v in report.violations] == [
+            ("image-alt", "img.visible-bad")
+        ]
 
-        # JS collector checks `visible` before emitting img-alt
+        # Minimal fallback JS collector checks `visible` before emitting img-alt
         assert "if (visible && tag === 'img'" in A11Y_AUDIT_JS
         assert "else if (visible && tag === 'input'" in A11Y_AUDIT_JS
 
-    def test_accessible_name_precedence_and_aria_hidden_exclusion_in_js_and_snapshot(self) -> None:
+    def test_accessible_name_precedence_and_aria_hidden_exclusion_in_js_and_axe(self) -> None:
         # In A11Y_AUDIT_JS: getAccessibleText precedes title fallback and skips aria-hidden="true"
         acc_start = A11Y_AUDIT_JS.index("const getAccessibleName =")
         acc_block = A11Y_AUDIT_JS[acc_start : acc_start + 700]
@@ -272,27 +285,29 @@ class TestWebA11yHardening:
         assert "aria-hidden" in A11Y_AUDIT_JS
         assert "collectAccessibleText" in A11Y_AUDIT_JS
 
-        # Snapshot button/link with visible text passes; empty text without title fails
-        snap = {
+        axe_payload: dict[str, Any] = {
             "url": "https://app.example.com",
-            "title": "Controls",
-            "elements": [
+            "violations": [
                 {
-                    "tag": "button",
-                    "selector": "#btn-text",
-                    "text": "Save",
-                    "attrs": {"title": "Tooltip"},
-                },
-                {
-                    "tag": "button",
-                    "selector": "#btn-empty",
-                    "text": "",
-                    "attrs": {},
-                },
+                    "id": "button-name",
+                    "impact": "critical",
+                    "tags": ["wcag2a", "wcag412"],
+                    "help": "Buttons must have discernible text",
+                    "nodes": [
+                        {
+                            "target": ["#btn-empty"],
+                            "html": '<button id="btn-empty"></button>',
+                            "failureSummary": "Element does not have inner text",
+                        }
+                    ],
+                }
             ],
+            "passes": [{"id": "button-name", "nodes": [{"target": ["#btn-text"]}]}],
         }
-        report = evaluate_a11y_snapshot(snap, min_impact=A11yImpact.SERIOUS)
-        assert [(v.rule_id, v.selector) for v in report.violations] == [("button-name", "#btn-empty")]
+        report = evaluate_axe_results(axe_payload, min_impact=A11yImpact.SERIOUS)
+        assert [(v.rule_id, v.selector) for v in report.violations] == [
+            ("button-name", "#btn-empty")
+        ]
 
     def test_label_wrapping_select_option_and_opacity_gradient_contrast_in_js(self) -> None:
         # <label><select><option> fix: getLabelOwnText skips form control tags

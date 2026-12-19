@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from reinwright.perf.journey_bridge import records_to_load_targets
+from reinwright.perf.journey_bridge import records_to_k6_script, records_to_load_targets
 from reinwright.perf.load_runner import DEFAULT_EXPECTED_STATUSES, LoadRunner, compute_percentile
 from reinwright.perf.sla import (
     SLAGate,
@@ -33,5 +33,6 @@ __all__ = [
     "WebVitalsSLAResult",
     "compare_perf_baselines",
     "evaluate_web_vitals",
+    "records_to_k6_script",
     "records_to_load_targets",
 ]

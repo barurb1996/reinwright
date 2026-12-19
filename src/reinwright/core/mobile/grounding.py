@@ -13,8 +13,6 @@ import re
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 
-from PIL import Image
-
 from reinwright.core.grounding import draw_som_overlay
 from reinwright.types import BoundingBox, ElementMark, MobilePlatform, PageSnapshot
 from reinwright.xml_safe import safe_parse_xml
@@ -763,9 +761,12 @@ def annotate_mobile_screenshot(
     """Overlay numbered Set-of-Mark boxes onto a mobile PNG screenshot via Pillow."""
     vw, vh = viewport_width, viewport_height
     if (vw is None or vh is None) and scale_factor is not None and scale_factor > 0.0:
-        with contextlib.suppress(Exception), Image.open(io.BytesIO(screenshot_png)) as img:
-            vw = vw if vw is not None else max(1, int(round(img.width / scale_factor)))
-            vh = vh if vh is not None else max(1, int(round(img.height / scale_factor)))
+        with contextlib.suppress(Exception):
+            from PIL import Image
+
+            with Image.open(io.BytesIO(screenshot_png)) as img:
+                vw = vw if vw is not None else max(1, int(round(img.width / scale_factor)))
+                vh = vh if vh is not None else max(1, int(round(img.height / scale_factor)))
     return draw_som_overlay(
         screenshot_png,
         marks,
@@ -837,8 +838,11 @@ class MobileGrounding:
 
         screenshot_size: tuple[int, int] | None = None
         if screenshot_png:
-            with contextlib.suppress(Exception), Image.open(io.BytesIO(screenshot_png)) as img:
-                screenshot_size = (img.width, img.height)
+            with contextlib.suppress(Exception):
+                from PIL import Image
+
+                with Image.open(io.BytesIO(screenshot_png)) as img:
+                    screenshot_size = (img.width, img.height)
 
         vw, vh = viewport_width, viewport_height
         if vw is None or vh is None:

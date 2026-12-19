@@ -230,6 +230,12 @@ def test_full_cross_pillar_e2e_offline(tmp_path: Path) -> None:
                 "js_heap_mb": 14.2,
                 "transfer_kb": 180.5,
             }
+        if "axe.run(" in script:
+            return {
+                "url": f"{base_url}/checkout",
+                "violations": [],
+                "passes": [{"id": "document-title", "nodes": []}],
+            }
         if "img-alt" in script:
             return {"url": f"{base_url}/checkout", "findings": []}
         return {}
