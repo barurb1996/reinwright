@@ -812,7 +812,10 @@ class AIDriver:
         effective_max_steps = max_steps if max_steps is not None else self.config.max_steps
         effective_timeout_s = timeout_s if timeout_s is not None else self.config.timeout_s
         effective_context = _merge_context(context, data)
+        cache_context = context
         if until_url is not None:
+            until_tag = f"until_url={until_url}"
+            cache_context = f"{cache_context}\n{until_tag}" if cache_context else until_tag
             stop_hint = (
                 f"STOP CONDITION: As soon as the current page URL matches {until_url!r}, "
                 "IMMEDIATELY return action='done' and do NOT perform any further clicks."
@@ -823,7 +826,7 @@ class AIDriver:
         cache_mode = self.config.cache_mode
         return _AchieveState(
             goal=goal,
-            context=context,
+            context=cache_context,
             data=data,
             effective_context=effective_context,
             until_url=until_url,
@@ -886,6 +889,7 @@ class AIDriver:
                 step_index=step_index,
                 context=state.context,
                 data=state.data,
+                replace_stale=(state.cache_mode == CacheMode.HEAL),
             )
 
     def _lookup_cached_action_with_source(
@@ -995,6 +999,20 @@ class AIDriver:
             return None, refreshed_snapshot
 
         candidate = state.pending_batch[0]
+        if (
+            candidate.action == ActionType.DONE
+            and state.steps
+            and state.steps[-1].action.action
+            in (
+                ActionType.CLICK,
+                ActionType.TAP,
+                ActionType.DOUBLE_CLICK,
+                ActionType.RIGHT_CLICK,
+            )
+        ):
+            state.pending_batch.clear()
+            return None, refreshed_snapshot
+
         if candidate.mark_id is not None and state.batch_snapshot is not None:
             orig_mark = next(
                 (m for m in state.batch_snapshot.marks if m.mark_id == candidate.mark_id),
@@ -1007,17 +1025,24 @@ class AIDriver:
             if (
                 orig_mark is None
                 or cur_mark is None
+                or cur_mark.disabled
                 or (
                     cur_mark.tag,
                     cur_mark.selector,
                     cur_mark.accessibility_id,
                     cur_mark.resource_id,
+                    cur_mark.name,
+                    cur_mark.text,
+                    cur_mark.disabled,
                 )
                 != (
                     orig_mark.tag,
                     orig_mark.selector,
                     orig_mark.accessibility_id,
                     orig_mark.resource_id,
+                    orig_mark.name,
+                    orig_mark.text,
+                    orig_mark.disabled,
                 )
             ):
                 state.pending_batch.clear()
@@ -1590,11 +1615,21 @@ class AIDriver:
                 else:
                     llm_snapshot = replay.refreshed_snapshot or snapshot
                     llm_url_before = llm_snapshot.url or url_before
+                    llm_cache_key = (
+                        self._compute_step_cache_key(
+                            state,
+                            url=llm_url_before,
+                            step_index=step_index,
+                            marks=llm_snapshot.marks,
+                        )
+                        if replay.refreshed_snapshot is not None
+                        else cache_key
+                    )
                     plan = self._plan_llm_step(
                         state,
                         snapshot=llm_snapshot,
                         url_before=llm_url_before,
-                        cache_key=cache_key,
+                        cache_key=llm_cache_key,
                         is_heal_llm=replay.is_heal_llm,
                         extra_history=replay.failed_attempts,
                     )

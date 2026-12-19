@@ -245,8 +245,6 @@ class FakeMobileDriver:
         self._network_callbacks: list[Callable[[NetworkRecord], None]] = []
         self._console_callbacks: list[Callable[[str], None]] = []
         self._page_error_callbacks: list[Callable[[str], None]] = []
-        self._log_buffer: list[AppLogRecord] = []
-        self._seen_log_counts: dict[tuple[str, str, str, str], int] = {}
 
         self.executed_actions: list[AgentAction] = []
         self.visited_urls: list[str] = [self._url]

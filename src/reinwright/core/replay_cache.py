@@ -847,6 +847,18 @@ class ReplayCacheStore:
             return None
         return dict(raw_meta) if isinstance(raw_meta, dict) else None
 
+    def _read_document_for_write(self, test_name: str, primary: Path) -> dict[str, Any]:
+        """Read the primary cache file, migrating legacy unhashed entries on first write."""
+        if primary.exists():
+            return self._read_document(primary)
+        legacy = self._legacy_path_for(test_name)
+        if legacy != primary and legacy.exists():
+            legacy_doc = self._read_document(legacy)
+            stored_name = legacy_doc.get("test_name")
+            if stored_name is None or stored_name == test_name:
+                return legacy_doc
+        return self._read_document(primary)
+
     def put_action(
         self,
         test_name: str,
@@ -863,6 +875,7 @@ class ReplayCacheStore:
         step_index: int | None = None,
         context: str | None = None,
         data: Mapping[str, Any] | None = None,
+        replace_stale: bool = False,
     ) -> Path:
         """Atomically persist `(key -> action)` and optional target fingerprint metadata."""
         resolved_target_fp: dict[str, Any] | None = None
@@ -910,11 +923,30 @@ class ReplayCacheStore:
 
         path = self.path_for(test_name)
         with self._file_lock(path):
-            doc = self._read_document(path)
+            doc = self._read_document_for_write(test_name, path)
             entries = dict(doc.get("entries") or {})
-            entries[key] = action.model_dump(mode="json")
-
             entry_meta = dict(doc.get("entry_meta") or {})
+
+            if replace_stale and goal is not None and url is not None and step_index is not None:
+                norm_goal = meta["goal"]
+                norm_path = meta["path"]
+                target_step = meta["step_index"]
+                target_ctx_hash = meta.get("context_hash")
+                stale_keys = [
+                    existing_key
+                    for existing_key, existing_meta in entry_meta.items()
+                    if existing_key != key
+                    and isinstance(existing_meta, Mapping)
+                    and existing_meta.get("goal") == norm_goal
+                    and existing_meta.get("path") == norm_path
+                    and existing_meta.get("step_index") == target_step
+                    and existing_meta.get("context_hash") == target_ctx_hash
+                ]
+                for stale_key in stale_keys:
+                    entries.pop(stale_key, None)
+                    entry_meta.pop(stale_key, None)
+
+            entries[key] = action.model_dump(mode="json")
             if meta:
                 entry_meta[key] = meta
 
@@ -1053,7 +1085,7 @@ class ReplayCacheStore:
         """Atomically persist `(key -> recipe)` under `'extractions'` while preserving `'entries'`."""
         path = self.path_for(test_name)
         with self._file_lock(path):
-            doc = self._read_document(path)
+            doc = self._read_document_for_write(test_name, path)
             extractions = dict(doc.get("extractions") or {})
             extractions[key] = dict(recipe)
 
