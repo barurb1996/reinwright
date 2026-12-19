@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlparse
 
@@ -24,6 +24,9 @@ from reinwright.redaction import (
 )
 from reinwright.redaction import (
     GITHUB_TOKEN_RE as _GITHUB_TOKEN_RE,
+)
+from reinwright.redaction import (
+    GOOGLE_API_KEY_RE as _GOOGLE_API_KEY_RE,
 )
 from reinwright.redaction import (
     HARDCODED_PASSWORD_RE as _HARDCODED_PASSWORD_RE,
@@ -42,6 +45,12 @@ from reinwright.redaction import (
 )
 from reinwright.redaction import (
     QUERY_SECRET_SCAN_RE as _QUERY_SECRET_RE,
+)
+from reinwright.redaction import (
+    SLACK_TOKEN_RE as _SLACK_TOKEN_RE,
+)
+from reinwright.redaction import (
+    STRIPE_KEY_RE as _STRIPE_KEY_RE,
 )
 from reinwright.redaction import (
     URL_USERINFO_PAIR_RE as _URL_USERINFO_RE,
@@ -82,6 +91,50 @@ _AUTH_ENDPOINT_PATH_RE = re.compile(
     r"token|oauth\d*|register|password|reset[-_]?password|change[-_]?password|"
     r"forgot[-_]?password)(?:/|$)"
 )
+_AUTH_TOKEN_RESPONSE_PATH_RE = re.compile(
+    r"(?i)^/(?:(?:(?:api(?:/v\d+)?|v\d+)/)?(?:auth/(?:log[-_]?in|sign[-_]?in|token|refresh)|"
+    r"oauth\d*/(?:token|refresh))|log[-_]?in|sign[-_]?in|token|refresh)/?$"
+)
+DEFAULT_HTTPONLY_EXEMPT_COOKIES: frozenset[str] = frozenset(
+    {
+        "csrftoken",
+        "csrf_token",
+        "csrf-token",
+        "csrf",
+        "xsrf-token",
+        "xsrf_token",
+        "xsrftoken",
+        "xsrf",
+        "_csrf",
+        "_xsrf",
+        "__host-csrf",
+        "__host-csrftoken",
+        "__host-csrf-token",
+        "__host-xsrf-token",
+        "__secure-csrf",
+        "__secure-csrftoken",
+        "__secure-csrf-token",
+        "__secure-xsrf-token",
+    }
+)
+_CSRF_COOKIE_TOKEN_RE = re.compile(r"(?i)(?:^|[-_.])(?:csrf|xsrf)(?:token)?(?:$|[-_.])")
+_SAFE_REFERRER_POLICIES: frozenset[str] = frozenset(
+    {
+        "no-referrer",
+        "same-origin",
+        "strict-origin",
+        "strict-origin-when-cross-origin",
+        "origin",
+        "origin-when-cross-origin",
+    }
+)
+_UNSAFE_REFERRER_POLICIES: frozenset[str] = frozenset(
+    {
+        "unsafe-url",
+        "no-referrer-when-downgrade",
+    }
+)
+_CSP_NONCE_OR_HASH_RE = re.compile(r"^'(?:nonce|sha256|sha384|sha512)-[a-z0-9+/=_-]+'$")
 _STACK_TRACE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"Traceback \(most recent call last\):[\s\S]{0,200}"),
     re.compile(
@@ -102,6 +155,57 @@ def _is_auth_request(rec: NetworkRecord) -> bool:
     return bool(_AUTH_ENDPOINT_PATH_RE.search(path))
 
 
+def _is_auth_token_response(
+    rec: NetworkRecord,
+    auth_token_response_paths: Collection[str] | None = None,
+) -> bool:
+    """Return True if *rec* is a successful response from an auth-token issuance endpoint."""
+    if rec.status is not None and not (200 <= rec.status < 300):
+        return False
+    raw_path = urlparse(rec.url or "").path
+    if not raw_path:
+        return False
+    if auth_token_response_paths is not None:
+        norm_path = raw_path.rstrip("/").lower() or "/"
+        normalized_allowed = {
+            (str(p).strip().rstrip("/").lower() or "/")
+            for p in auth_token_response_paths
+            if str(p).strip()
+        }
+        return norm_path in normalized_allowed
+    return bool(_AUTH_TOKEN_RESPONSE_PATH_RE.match(raw_path))
+
+
+def _is_httponly_exempt_cookie(
+    name: str,
+    httponly_exempt_cookies: Collection[str] | None = None,
+) -> bool:
+    """Return True if cookie *name* is exempt from requiring the HttpOnly flag (e.g. CSRF)."""
+    lowered = name.strip().lower()
+    if not lowered:
+        return False
+    if httponly_exempt_cookies is not None:
+        allowed = {str(item).strip().lower() for item in httponly_exempt_cookies if str(item).strip()}
+        return lowered in allowed
+    if lowered in DEFAULT_HTTPONLY_EXEMPT_COOKIES:
+        return True
+    stripped = lowered.removeprefix("__host-").removeprefix("__secure-")
+    if stripped in DEFAULT_HTTPONLY_EXEMPT_COOKIES:
+        return True
+    return bool(_CSRF_COOKIE_TOKEN_RE.search(stripped))
+
+
+def _mask_snippet(text: str) -> str:
+    """Mask inline secrets (including Stripe, Google, and Slack tokens) in diagnostic snippets."""
+    if not text:
+        return text
+    out = _redact_inline_secrets(text)
+    out = _STRIPE_KEY_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
+    out = _GOOGLE_API_KEY_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
+    out = _SLACK_TOKEN_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
+    return out
+
+
 def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
     """Scan *text* for leaked API keys, tokens, URL credentials, passwords, and stack traces.
 
@@ -117,7 +221,7 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
     covered_token_spans: list[tuple[int, int]] = []
     query_secret_spans: list[tuple[int, int]] = []
     pem_spans: list[tuple[int, int]] = []
-    safe_location = _redact_inline_secrets(location) if location else ""
+    safe_location = _mask_snippet(location) if location else ""
 
     for match in _AWS_KEY_RE.finditer(text):
         covered_token_spans.append(match.span(1))
@@ -171,6 +275,53 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
                 severity=SecuritySeverity.CRITICAL,
                 location=safe_location,
                 message="Potential GitHub personal/app token exposed.",
+                redacted_evidence=mask_secret_match(match.group(1)),
+            )
+        )
+
+    for match in _STRIPE_KEY_RE.finditer(text):
+        token_val = match.group(1)
+        if token_val.startswith("pk_"):
+            continue
+        covered_token_spans.append(match.span(1))
+        severity = (
+            SecuritySeverity.CRITICAL
+            if token_val.startswith(("sk_live_", "rk_live_"))
+            else SecuritySeverity.HIGH
+        )
+        findings.append(
+            SecurityFinding(
+                rule_id="secret-stripe-key",
+                category="secret",
+                severity=severity,
+                location=safe_location,
+                message="Potential Stripe secret/restricted API key exposed.",
+                redacted_evidence=mask_secret_match(token_val),
+            )
+        )
+
+    for match in _GOOGLE_API_KEY_RE.finditer(text):
+        covered_token_spans.append(match.span(1))
+        findings.append(
+            SecurityFinding(
+                rule_id="secret-google-api-key",
+                category="secret",
+                severity=SecuritySeverity.HIGH,
+                location=safe_location,
+                message="Potential Google API key exposed.",
+                redacted_evidence=mask_secret_match(match.group(1)),
+            )
+        )
+
+    for match in _SLACK_TOKEN_RE.finditer(text):
+        covered_token_spans.append(match.span(1))
+        findings.append(
+            SecurityFinding(
+                rule_id="secret-slack-token",
+                category="secret",
+                severity=SecuritySeverity.CRITICAL,
+                location=safe_location,
+                message="Potential Slack API token exposed.",
                 redacted_evidence=mask_secret_match(match.group(1)),
             )
         )
@@ -304,7 +455,7 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
                     severity=SecuritySeverity.MEDIUM,
                     location=safe_location,
                     message="Unhandled application stack trace exposed.",
-                    redacted_evidence=_redact_inline_secrets(snippet),
+                    redacted_evidence=_mask_snippet(snippet),
                 )
             )
             break
@@ -350,6 +501,45 @@ def _parse_csp_directives(raw_csp: str) -> dict[str, list[str]]:
     return directives
 
 
+def _csp_has_safe_frame_ancestors(directives: dict[str, list[str]]) -> bool:
+    """Return True if CSP ``frame-ancestors`` provides modern clickjacking protection."""
+    sources = directives.get("frame-ancestors")
+    if not sources:
+        return False
+    if sources == ["'none'"]:
+        return True
+    for src in sources:
+        if src == "'self'":
+            continue
+        if src.startswith("https://") and "*" not in src and len(src) > len("https://"):
+            continue
+        return False
+    return True
+
+
+def _audit_referrer_policy(raw_val: str) -> str | None:
+    """Return a deterministic weakness reason for an unsafe/invalid Referrer-Policy value."""
+    recognized = _SAFE_REFERRER_POLICIES | _UNSAFE_REFERRER_POLICIES
+    tokens = [tok.strip().lower() for tok in raw_val.split(",") if tok.strip()]
+    effective: str | None = None
+    for tok in tokens:
+        if tok in recognized:
+            effective = tok
+    if effective is None:
+        return f"Invalid/unrecognized referrer-policy value: {raw_val}"
+    if effective == "unsafe-url":
+        return (
+            "Insecure referrer-policy value ('unsafe-url' leaks full URL including query "
+            "parameters across origins and HTTP downgrades)"
+        )
+    if effective == "no-referrer-when-downgrade":
+        return (
+            "Weak referrer-policy value ('no-referrer-when-downgrade' leaks full URL and "
+            "query parameters to cross-origin HTTPS destinations)"
+        )
+    return None
+
+
 def _audit_csp_policy(raw_csp: str) -> list[str]:
     """Return deterministic weakness descriptions for a Content-Security-Policy value."""
     directives = _parse_csp_directives(raw_csp)
@@ -373,11 +563,13 @@ def _audit_csp_policy(raw_csp: str) -> list[str]:
         script_targets.append(("script-src-elem", directives["script-src-elem"]))
 
     for directive_name, sources in script_targets:
+        has_strict_dynamic = "'strict-dynamic'" in sources
+        has_nonce_or_hash = any(_CSP_NONCE_OR_HASH_RE.fullmatch(src) for src in sources)
         if directive_name != "default-src" and "*" in sources:
             issues.append(f"{directive_name} allows wildcard '*'")
         if "'unsafe-eval'" in sources:
             issues.append(f"{directive_name} allows 'unsafe-eval'")
-        if "'unsafe-inline'" in sources:
+        if "'unsafe-inline'" in sources and not (has_strict_dynamic and has_nonce_or_hash):
             issues.append(f"{directive_name} allows 'unsafe-inline'")
 
     # Also catch 'unsafe-eval' in default-src when script-src was specified separately
@@ -520,7 +712,9 @@ def audit_security_headers(
     lowered = {str(k).lower(): str(v) for k, v in headers.items()}
     checked: dict[str, bool] = {}
     findings: list[SecurityFinding] = []
-    safe_url = _redact_inline_secrets(url) if url else ""
+    safe_url = _mask_snippet(url) if url else ""
+    raw_csp_header = lowered.get("content-security-policy", "").strip()
+    csp_directives = _parse_csp_directives(raw_csp_header) if raw_csp_header else {}
 
     for header in REQUIRED_SECURITY_HEADERS:
         raw_val = lowered.get(header, "").strip()
@@ -547,10 +741,26 @@ def audit_security_headers(
                 csp_issues = _audit_csp_policy(raw_val)
                 if csp_issues:
                     weak_reason = f"Weak {header} policy ({'; '.join(csp_issues)}): {raw_val}"
-            elif header == "x-frame-options" and val_lower == "allowall":
-                weak_reason = (
-                    f"Insecure {header} value ('ALLOWALL' disables clickjacking protection)"
-                )
+            elif header == "x-frame-options":
+                if val_lower == "allowall":
+                    weak_reason = (
+                        f"Insecure {header} value ('ALLOWALL' disables clickjacking protection)"
+                    )
+                elif val_lower.startswith("allow-from"):
+                    weak_reason = (
+                        f"Deprecated/unsafe {header} value ('ALLOW-FROM' is unsupported in modern "
+                        f"browsers; use DENY, SAMEORIGIN, or CSP frame-ancestors): {raw_val}"
+                    )
+                elif val_lower not in {"deny", "sameorigin"}:
+                    weak_reason = (
+                        f"Weak/invalid {header} value (expected 'DENY' or 'SAMEORIGIN'): {raw_val}"
+                    )
+            elif header == "referrer-policy":
+                weak_reason = _audit_referrer_policy(raw_val)
+
+        if not present and header == "x-frame-options" and _csp_has_safe_frame_ancestors(csp_directives):
+            checked[header] = True
+            continue
 
         checked[header] = present and weak_reason is None
         if not present:
@@ -592,8 +802,15 @@ def audit_cookies(
     cookies: Sequence[Mapping[str, Any]],
     *,
     is_https: bool = True,
+    httponly_exempt_cookies: Collection[str] | None = None,
 ) -> list[SecurityFinding]:
-    """Audit browser cookies for Secure, HttpOnly, and SameSite attributes."""
+    """Audit browser cookies for Secure, HttpOnly, and SameSite attributes.
+
+    Double-Submit Cookie CSRF tokens (matching :data:`DEFAULT_HTTPONLY_EXEMPT_COOKIES`
+    or standard ``csrf``/``xsrf`` naming) are exempt from ``cookie-missing-httponly``
+    by default because browser JS must read them to populate request headers; override
+    via *httponly_exempt_cookies* (pass ``()`` to enforce HttpOnly on all cookies).
+    """
     findings: list[SecurityFinding] = []
 
     for cookie in cookies:
@@ -615,7 +832,7 @@ def audit_cookies(
                 )
             )
 
-        if not http_only:
+        if not http_only and not _is_httponly_exempt_cookie(name, httponly_exempt_cookies):
             findings.append(
                 SecurityFinding(
                     rule_id="cookie-missing-httponly",
@@ -653,7 +870,7 @@ def audit_mixed_content(
     findings: list[SecurityFinding] = []
     for rec in network_records:
         if urlparse(rec.url).scheme.lower() in ("http", "ws"):
-            safe_url = _redact_inline_secrets(rec.url)
+            safe_url = _mask_snippet(rec.url)
             findings.append(
                 SecurityFinding(
                     rule_id="mixed-content",
@@ -774,6 +991,8 @@ def run_security_audit(
     check_secrets: bool = True,
     check_https: bool = False,
     trusted_origins: Sequence[str] | None = None,
+    httponly_exempt_cookies: Collection[str] | None = None,
+    auth_token_response_paths: Collection[str] | None = None,
 ) -> SecurityReport:
     """Run a deterministic security hygiene audit across headers, cookies, HTTPS, and secrets."""
     findings: list[SecurityFinding] = []
@@ -788,7 +1007,7 @@ def run_security_audit(
         if doc_rec is not None:
             resolved_url = doc_rec.url
 
-    safe_resolved_url = _redact_inline_secrets(resolved_url) if resolved_url else ""
+    safe_resolved_url = _mask_snippet(resolved_url) if resolved_url else ""
     scheme = urlparse(resolved_url).scheme.lower() if resolved_url else ""
     is_https = scheme == "https" if scheme else True
 
@@ -840,7 +1059,13 @@ def run_security_audit(
             )
 
     if check_cookies and cookies:
-        findings.extend(audit_cookies(cookies, is_https=is_https))
+        findings.extend(
+            audit_cookies(
+                cookies,
+                is_https=is_https,
+                httponly_exempt_cookies=httponly_exempt_cookies,
+            )
+        )
 
     if check_secrets:
         if resolved_url:
@@ -849,26 +1074,35 @@ def run_security_audit(
 
         for rec in network_records:
             scan_rec = rec.unredacted_record(keep_redacted_headers=True)
-            safe_rec_url = _redact_inline_secrets(rec.url)
-            targets: list[tuple[str, str]] = [
+            safe_rec_url = _mask_snippet(rec.url)
+            suppress_response_jwt = _is_auth_token_response(
+                scan_rec,
+                auth_token_response_paths=auth_token_response_paths,
+            )
+            targets: list[tuple[str, str, bool]] = [
                 (
                     f"network:response:{rec.method} {safe_rec_url}",
                     _stringify_payload(scan_rec.response_body),
+                    suppress_response_jwt,
                 ),
-                (f"network:url:{rec.method}", scan_rec.url),
+                (f"network:url:{rec.method}", scan_rec.url, False),
             ]
             if not _is_auth_request(scan_rec):
                 targets.append(
                     (
                         f"network:request:{rec.method} {safe_rec_url}",
                         _stringify_payload(scan_rec.request_body),
+                        False,
                     )
                 )
 
-            for label, raw in targets:
+            for label, raw, ignore_jwt in targets:
                 if raw:
                     secrets_scanned += 1
-                    findings.extend(scan_secrets(raw, location=label))
+                    scanned = scan_secrets(raw, location=label)
+                    if ignore_jwt:
+                        scanned = [f for f in scanned if f.rule_id != "secret-jwt"]
+                    findings.extend(scanned)
 
             for header_map_name, header_map in (
                 ("request_headers", scan_rec.request_headers),
@@ -924,6 +1158,7 @@ def run_security_audit(
 
 
 __all__ = [
+    "DEFAULT_HTTPONLY_EXEMPT_COOKIES",
     "REQUIRED_SECURITY_HEADERS",
     "audit_cookies",
     "audit_cors_headers",

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
-from collections.abc import Collection, Sequence
+import warnings
+from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -21,6 +23,7 @@ from reinwright.types import (
 )
 
 DEFAULT_EXPECTED_STATUSES: frozenset[int] = frozenset(range(200, 300))
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,16 +151,30 @@ class LoadRunner:
         self,
         *,
         transport: httpx.BaseTransport | None = None,
+        transport_factory: Callable[[], httpx.BaseTransport] | None = None,
         expected_statuses: Collection[int] | None = None,
         lock_shared_transport: bool = True,
     ) -> None:
+        if transport is not None and transport_factory is not None:
+            raise ValueError("Specify either 'transport' or 'transport_factory', not both.")
         self._transport = transport
+        self._transport_factory = transport_factory
         self._expected_statuses = _normalize_expected_statuses(expected_statuses)
-        self._transport_lock: threading.Lock | None = (
-            threading.Lock() if (transport is not None and lock_shared_transport) else None
+        needs_lock = (
+            transport is not None
+            and lock_shared_transport
+            and not isinstance(transport, httpx.HTTPTransport)
         )
+        self._transport_lock: threading.Lock | None = threading.Lock() if needs_lock else None
+
+    @property
+    def serializes_requests(self) -> bool:
+        """Return True when a shared-transport lock serializes worker requests to concurrency=1."""
+        return self._transport_lock is not None
 
     def _build_client(self, timeout_s: float) -> httpx.Client:
+        if self._transport_factory is not None:
+            return httpx.Client(transport=self._transport_factory(), timeout=timeout_s)
         transport = (
             _NonClosingTransport(self._transport, self._transport_lock)
             if self._transport is not None
@@ -336,6 +353,15 @@ class LoadRunner:
             else self._expected_statuses
         )
         cfg = config or LoadTestConfig()
+        if self._transport_lock is not None and cfg.vus > 1:
+            warn_msg = (
+                f"LoadRunner is configured with a shared transport and lock_shared_transport=True, "
+                f"which serializes all {cfg.vus} virtual users to effective concurrency=1. "
+                "Pass transport_factory=... for isolated per-worker transports or set "
+                "lock_shared_transport=False if the shared transport is thread-safe."
+            )
+            logger.warning(warn_msg)
+            warnings.warn(warn_msg, RuntimeWarning, stacklevel=2)
         wall_start = time.perf_counter()
 
         if cfg.profile == LoadProfile.FIXED_ITERATIONS:
