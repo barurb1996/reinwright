@@ -20,7 +20,7 @@ from typing import (
 )
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, RootModel
 from typing_extensions import TypedDict as ExtTypedDict
 
 from reinwright.core.agent import AIDriver
@@ -48,48 +48,62 @@ from tests.conftest import FakeBrowserDriver
 
 class VerdictTD(TypedDict):
     order_id: str
-    passed: bool
+    test_passed: bool
 
 
 class OptionalVerdictTD(TypedDict):
     order_id: str
-    success: NotRequired[bool]
+    verdict: NotRequired[bool]
 
 
 class RequiredVerdictTD(TypedDict):
-    is_ok: Required[bool]
+    test_ok: Required[bool]
+
+
+class SinglePassedTD(TypedDict):
+    passed: bool
 
 
 class SafeProductTD(TypedDict):
     sku: str
     price: float
     in_stock: bool
+    is_verified: bool
+    valid: bool
+    confirmed: bool
+    failed: bool
 
 
 class ExtVerdictTD(ExtTypedDict):
     order_id: str
-    passed: bool
+    test_passed: bool
 
 
 class ExtOptionalVerdictTD(ExtTypedDict):
     order_id: str
-    success: NotRequired[bool]
+    verdict: NotRequired[bool]
 
 
 class ExtRequiredVerdictTD(ExtTypedDict):
-    is_ok: Required[bool]
+    test_ok: Required[bool]
 
 
 class ExtSafeProductTD(ExtTypedDict):
     sku: str
     price: float
     in_stock: bool
+    is_verified: bool
 
 
 @dataclasses.dataclass
 class VerdictDC:
     order_id: str
-    is_correct: bool
+    test_passed: bool
+
+
+@dataclasses.dataclass
+class SinglePassedDC:
+    passed: bool
 
 
 @dataclasses.dataclass
@@ -105,46 +119,59 @@ class SafeOrderDC:
     order_id: str
     total: float
     in_stock: bool = True
+    confirmed: bool = False
+    failed: bool = False
 
 
 class VerdictNT(NamedTuple):
     order_id: str
-    confirmed: bool
+    assertion_passed: bool
 
 
-UntypedVerdictNT = collections.namedtuple("UntypedVerdictNT", ["order_id", "passed"])
+UntypedVerdictNT = collections.namedtuple("UntypedVerdictNT", ["order_id", "test_passed"])
 
 
 class SafeItemNT(NamedTuple):
     sku: str
     price: float
     in_stock: bool
+    valid: bool
 
 
-class VerdictEnum(enum.Enum):
-    PASS = "pass"
-    FAIL = "fail"
+class LoanStatus(enum.Enum):
+    APPROVED = "approved"
+    REJECTED = "rejected"
 
 
-class VerdictStrEnum(enum.StrEnum):
+class ServiceHealth(enum.StrEnum):
     OK = "ok"
     ERROR = "error"
-
-
-class VerdictBoolEnum(enum.Enum):
-    ALPHA = True
-    BETA = False
-
-
-class VerdictIntEnum(enum.IntEnum):
-    APPROVED = 1
-    REJECTED = 0
 
 
 class SafeOrderStatus(enum.StrEnum):
     PENDING = "pending"
     SHIPPED = "shipped"
     DELIVERED = "delivered"
+
+
+class BoolRootModel(RootModel[bool]):
+    pass
+
+
+class OptionalBoolRootModel(RootModel[bool | None]):
+    pass
+
+
+class TupleBoolRootModel(RootModel[tuple[str, bool]]):
+    pass
+
+
+class LoanStatusRootModel(RootModel[LoanStatus]):
+    pass
+
+
+class FeatureFlagsRootModel(RootModel[dict[str, bool]]):
+    pass
 
 
 class NestedTypedDictWrapper(BaseModel):
@@ -160,28 +187,42 @@ class NestedNamedTupleWrapper(BaseModel):
     record: VerdictNT
 
 
-class DictBoolModel(BaseModel):
-    flags: dict[str, bool]
+class FeatureFlagsModel(BaseModel):
+    feature_flags: dict[str, bool]
 
 
-class MappingBoolModel(BaseModel):
-    flags: Mapping[str, bool]
+class MappingFlagsModel(BaseModel):
+    feature_flags: Mapping[str, bool]
 
 
-class UnionBoolModel(BaseModel):
-    answer: bool | str
+class MixedUnionModel(BaseModel):
+    value: str | int | bool
 
 
-class LiteralBoolModel(BaseModel):
-    flag: Literal[True, False]
+class DomainBoolAttributesModel(BaseModel):
+    email: str
+    is_verified: bool
+    valid: bool
+    confirmed: bool
+    failed: bool
+    is_active: bool
 
 
-class LiteralVerdictModel(BaseModel):
-    status: Literal["pass", "fail"]
+class SingleDomainBoolModel(BaseModel):
+    is_verified: bool
 
 
-class EnumVerdictModel(BaseModel):
-    status: VerdictEnum
+class WidgetStateModel(BaseModel):
+    state: Literal["loading", "ready", "error"]
+
+
+class SurveyChoiceModel(BaseModel):
+    choice: Literal["yes", "no", "maybe"]
+
+
+class LoanDecisionModel(BaseModel):
+    loan_id: str
+    status: LoanStatus
 
 
 class FieldDescVerdictModel(BaseModel):
@@ -223,8 +264,8 @@ class AnnotatedMetaVerdictModel(BaseModel):
 
 
 class MultiViolationModel(BaseModel):
-    passed: bool
-    success: bool
+    test_passed: bool
+    verdict: bool
     notes: str = Field(description="Verify everything passed")
 
 
@@ -299,6 +340,12 @@ def test_aidriver_achieve_blocks_quoted_verdict_prompt_zero_cost() -> None:
     "safe_ui_prompt",
     [
         "Click the 'Verify' button",
+        "Click the blue 'Verify' button",
+        "Read the 'Verify your email' banner",
+        "Open the Judge profile page",
+        "Click the blue Verify button",
+        "Read the Verify your email banner",
+        "Open the Verify Identity page",
         "Click 'Don't verify' button",
         "Don't click 'Verify' button",
         'Click "Verify email" link',
@@ -372,7 +419,12 @@ def test_polish_verdict_prompts_with_and_without_comma(
         ("This step verifies the discount", "prompt_verdict_keyword:verify"),
         ("Asserting order total is $50", "prompt_verdict_keyword:assert"),
         ("Step asserts that user is logged in", "prompt_verdict_keyword:assert"),
-        ("Judging checkout quality", "prompt_verdict_keyword:judge"),
+        ("Judge whether checkout succeeded", "prompt_verdict_phrase:judge_whether"),
+        ("Judging if payment worked", "prompt_verdict_phrase:judge_whether"),
+        ("Judge the test result", "prompt_verdict_phrase:judge_verdict"),
+        ("Did the test pass? Return true or false", "prompt_verdict_phrase:did_pass"),
+        ("Return true or false for checkout", "prompt_verdict_phrase:return_bool"),
+        ("Respond with a boolean", "prompt_verdict_phrase:return_bool"),
         ("Confirm if payment went through", "prompt_verdict_phrase:confirm_if"),
         ("Confirming if cart updated", "prompt_verdict_phrase:confirm_if"),
         ("Confirm whether order exists", "prompt_verdict_phrase:confirm_if"),
@@ -448,26 +500,25 @@ def test_warn_mode_emits_single_warning_on_multi_violation_schema() -> None:
 @pytest.mark.parametrize(
     "field_name",
     [
-        "success",
-        "is_correct",
-        "correct",
-        "matches",
-        "confirmed",
-        "failed",
-        "is_failed",
-        "is_ok",
-        "ok",
-        "result",
-        "test_ok",
+        "passed",
+        "is_passed",
         "is_passing",
-        "isCorrect",
+        "test_passed",
+        "test_failed",
+        "test_ok",
+        "verdict",
+        "assertion_passed",
+        "assertion_ok",
+        "check_passed",
+        "checks_passed",
         "isPassing",
         "testOk",
+        "testPassed",
     ],
 )
-def test_expanded_verdict_bool_field_names_blocked(field_name: str) -> None:
+def test_unambiguous_verdict_bool_field_names_blocked(field_name: str) -> None:
     model_cls = type(
-        f"ExpandedVerdict_{field_name}",
+        f"UnambiguousVerdict_{field_name}",
         (BaseModel,),
         {"__annotations__": {field_name: bool}},
     )
@@ -479,63 +530,45 @@ def test_expanded_verdict_bool_field_names_blocked(field_name: str) -> None:
 @pytest.mark.parametrize(
     ("schema", "expected_rule_prefix"),
     [
-        # TypedDict (typing.TypedDict & typing_extensions.TypedDict)
-        (VerdictTD, "schema_verdict_field:passed"),
-        (OptionalVerdictTD, "schema_verdict_field:success"),
-        (RequiredVerdictTD, "schema_verdict_field:is_ok"),
-        (list[VerdictTD], "schema_verdict_field:passed"),
-        (ExtVerdictTD, "schema_verdict_field:passed"),
-        (ExtOptionalVerdictTD, "schema_verdict_field:success"),
-        (ExtRequiredVerdictTD, "schema_verdict_field:is_ok"),
-        (NestedTypedDictWrapper, "schema_verdict_field:passed"),
-        (list[ExtVerdictTD], "schema_verdict_field:passed"),
-        # @dataclass
-        (VerdictDC, "schema_verdict_field:is_correct"),
-        (MetaVerdictDC, "schema_verdict_description:"),
-        (NestedDataclassWrapper, "schema_verdict_field:is_correct"),
-        # NamedTuple
-        (VerdictNT, "schema_verdict_field:confirmed"),
-        (UntypedVerdictNT, "schema_verdict_field:passed"),
-        (NestedNamedTupleWrapper, "schema_verdict_field:confirmed"),
-        # dict[K, bool] / Mapping[K, bool]
-        (dict[str, bool], "schema_bare_bool"),
-        (Mapping[str, bool], "schema_bare_bool"),
-        (MutableMapping[str, bool], "schema_bare_bool"),
-        (dict[str, bool | None], "schema_bare_bool"),
-        (Optional[dict[str, bool]], "schema_bare_bool"),  # noqa: UP045
-        (list[dict[str, bool]], "schema_bare_bool"),
-        (DictBoolModel, "schema_bare_bool"),
-        (MappingBoolModel, "schema_bare_bool"),
-        # Literal[True, False] & verdict string literals (case-insensitive)
+        # Top-level bare bool, RootModel[bool], and tuple[str, bool] verdict schemas
+        (bool, "schema_bare_bool"),
+        (Optional[bool], "schema_bare_bool"),  # noqa: UP045
+        (bool | None, "schema_bare_bool"),
         (Literal[True, False], "schema_bare_bool"),
         (Literal[True], "schema_bare_bool"),
         (Literal[False], "schema_bare_bool"),
-        (LiteralBoolModel, "schema_verdict_literal"),
-        (Literal["pass", "fail"], "schema_verdict_literal"),
-        (Literal["PASS", "FAIL"], "schema_verdict_literal"),
-        (Literal["ok", "error"], "schema_verdict_literal"),
-        (Literal["valid", "invalid"], "schema_verdict_literal"),
-        (Literal["yes", "no"], "schema_verdict_literal"),
-        (Literal["approved", "rejected"], "schema_verdict_literal"),
-        (Literal["passed", "failed"], "schema_verdict_literal"),
-        (LiteralVerdictModel, "schema_verdict_literal"),
-        # Enum with verdict members
-        (VerdictEnum, "schema_verdict_enum:VerdictEnum"),
-        (VerdictStrEnum, "schema_verdict_enum:VerdictStrEnum"),
-        (VerdictBoolEnum, "schema_verdict_enum:VerdictBoolEnum"),
-        (VerdictIntEnum, "schema_verdict_enum:VerdictIntEnum"),
-        (EnumVerdictModel, "schema_verdict_enum:VerdictEnum"),
-        (list[VerdictEnum], "schema_verdict_enum:VerdictEnum"),
-        # bool | str and Union/Optional containing bool or verdict literals
-        (bool | str, "schema_bare_bool"),
-        (Union[str, bool], "schema_bare_bool"),  # noqa: UP007
-        (bool | str | None, "schema_bare_bool"),
-        (UnionBoolModel, "schema_bare_bool"),
-        (Optional[Literal["pass", "fail"]], "schema_verdict_literal"),  # noqa: UP045
-        (Literal["ok", "error"] | str, "schema_verdict_literal"),
-        (VerdictEnum | None, "schema_verdict_enum:VerdictEnum"),
-        # Annotated[...]
-        (Annotated[Literal["pass", "fail"], "status"], "schema_verdict_literal"),
+        (RootModel[bool], "schema_bare_bool"),
+        (BoolRootModel, "schema_bare_bool"),
+        (OptionalBoolRootModel, "schema_bare_bool"),
+        (Optional[RootModel[bool]], "schema_bare_bool"),  # noqa: UP045
+        (TupleBoolRootModel, "schema_bare_bool"),
+        (tuple[bool, ...], "schema_bare_bool"),
+        (tuple[str, bool], "schema_bare_bool"),
+        (tuple[bool, str], "schema_bare_bool"),
+        (Optional[tuple[str, bool]], "schema_bare_bool"),  # noqa: UP045
+        (tuple[str | None, bool], "schema_bare_bool"),
+        (tuple[str, bool | None], "schema_bare_bool"),
+        # TypedDict (typing.TypedDict & typing_extensions.TypedDict)
+        (VerdictTD, "schema_verdict_field:test_passed"),
+        (OptionalVerdictTD, "schema_verdict_field:verdict"),
+        (RequiredVerdictTD, "schema_verdict_field:test_ok"),
+        (SinglePassedTD, "schema_verdict_field:passed"),
+        (list[VerdictTD], "schema_verdict_field:test_passed"),
+        (ExtVerdictTD, "schema_verdict_field:test_passed"),
+        (ExtOptionalVerdictTD, "schema_verdict_field:verdict"),
+        (ExtRequiredVerdictTD, "schema_verdict_field:test_ok"),
+        (NestedTypedDictWrapper, "schema_verdict_field:test_passed"),
+        (list[ExtVerdictTD], "schema_verdict_field:test_passed"),
+        # @dataclass
+        (VerdictDC, "schema_verdict_field:test_passed"),
+        (SinglePassedDC, "schema_verdict_field:passed"),
+        (MetaVerdictDC, "schema_verdict_description:"),
+        (NestedDataclassWrapper, "schema_verdict_field:test_passed"),
+        # NamedTuple
+        (VerdictNT, "schema_verdict_field:assertion_passed"),
+        (UntypedVerdictNT, "schema_verdict_field:test_passed"),
+        (NestedNamedTupleWrapper, "schema_verdict_field:assertion_passed"),
+        # Annotated[...] metadata smuggling
         (
             Annotated[str, Field(description="Verify checkout passed")],
             "schema_verdict_description:",
@@ -553,8 +586,15 @@ def test_expanded_verdict_bool_field_names_blocked(field_name: str) -> None:
         # Raw JSON Schema dicts
         ({"type": "boolean"}, "schema_bare_bool"),
         ({"type": ["boolean", "null"]}, "schema_bare_bool"),
-        ({"type": "object", "additionalProperties": {"type": "boolean"}}, "schema_bare_bool"),
-        ({"type": "string", "enum": ["PASS", "FAIL"]}, "schema_verdict_literal"),
+        ({"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "schema_bare_bool"),
+        (
+            {"type": "array", "prefixItems": [{"type": "string"}, {"type": "boolean"}]},
+            "schema_bare_bool",
+        ),
+        (
+            {"type": "array", "items": [{"type": "boolean"}, {"type": "string"}]},
+            "schema_bare_bool",
+        ),
         (
             {"type": "string", "description": "Verify that user is logged in"},
             "schema_verdict_description:",
@@ -566,18 +606,19 @@ def test_expanded_verdict_bool_field_names_blocked(field_name: str) -> None:
         (
             {
                 "type": "object",
-                "properties": {"is_passing": {"type": "boolean"}},
+                "properties": {"passed": {"type": "boolean"}},
             },
-            "schema_verdict_field:is_passing",
+            "schema_verdict_field:passed",
         ),
         (
             {
                 "type": "object",
                 "properties": {
-                    "success": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
+                    "order_id": {"type": "string"},
+                    "test_passed": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
                 },
             },
-            "schema_verdict_field:success",
+            "schema_verdict_field:test_passed",
         ),
         (
             {
@@ -609,29 +650,29 @@ def test_local_pep563_typeddict_and_dataclass_with_unresolved_sibling_caught() -
         x: int
 
     class _LocalTD(TypedDict):
-        passed: bool
+        test_passed: bool
         extra: _UnresolvedLocal
 
     class _LocalExtTD(ExtTypedDict):
-        passed: bool
+        test_passed: bool
         extra: _UnresolvedLocal
 
     @dataclasses.dataclass
     class _LocalDC:
-        is_ok: bool
+        test_ok: bool
         extra: _UnresolvedLocal
 
     with pytest.raises(AIOracleForbiddenError) as td_exc:
         validate_no_ai_oracle("Read state", entrypoint="ai.read", schema=_LocalTD)
-    assert td_exc.value.matched_rule == "schema_verdict_field:passed"
+    assert td_exc.value.matched_rule == "schema_verdict_field:test_passed"
 
     with pytest.raises(AIOracleForbiddenError) as ext_td_exc:
         validate_no_ai_oracle("Read state", entrypoint="ai.read", schema=_LocalExtTD)
-    assert ext_td_exc.value.matched_rule == "schema_verdict_field:passed"
+    assert ext_td_exc.value.matched_rule == "schema_verdict_field:test_passed"
 
     with pytest.raises(AIOracleForbiddenError) as dc_exc:
         validate_no_ai_oracle("Read state", entrypoint="ai.read", schema=_LocalDC)
-    assert dc_exc.value.matched_rule == "schema_verdict_field:is_ok"
+    assert dc_exc.value.matched_rule == "schema_verdict_field:test_ok"
 
 
 @pytest.mark.parametrize(
@@ -641,12 +682,34 @@ def test_local_pep563_typeddict_and_dataclass_with_unresolved_sibling_caught() -
         int,
         float,
         str | int,
+        str | int | bool,
+        Union[str, int, bool],  # noqa: UP007
+        bool | str,
         Optional[str],  # noqa: UP045
         list[float],
+        list[tuple[str, bool]],
+        tuple[str, int, bool],
         dict[str, str],
+        dict[str, bool],
         Mapping[str, float],
+        Mapping[str, bool],
+        MutableMapping[str, bool],
         Literal["pending", "shipped", "delivered"],
+        Literal["loading", "ready", "error"],
+        Literal["yes", "no", "maybe"],
+        LoanStatus,
+        ServiceHealth,
         SafeOrderStatus,
+        LoanStatusRootModel,
+        FeatureFlagsRootModel,
+        FeatureFlagsModel,
+        MappingFlagsModel,
+        MixedUnionModel,
+        DomainBoolAttributesModel,
+        SingleDomainBoolModel,
+        WidgetStateModel,
+        SurveyChoiceModel,
+        LoanDecisionModel,
         SafeProductTD,
         ExtSafeProductTD,
         SafeOrderDC,
@@ -654,18 +717,34 @@ def test_local_pep563_typeddict_and_dataclass_with_unresolved_sibling_caught() -
         SafeOrderSummary,
         RecursiveSafeNode,
         Annotated[str, Field(description="Customer shipping city")],
+        {"type": ["string", "integer", "boolean"]},
+        {"type": "object", "additionalProperties": {"type": "boolean"}},
         {
             "type": "object",
             "title": "Order Summary",
             "properties": {
                 "order_id": {"type": "string", "description": "Unique order id"},
                 "in_stock": {"type": "boolean"},
+                "is_verified": {"type": "boolean"},
+                "valid": {"type": "boolean"},
+                "confirmed": {"type": "boolean"},
+                "failed": {"type": "boolean"},
             },
         },
     ],
 )
 def test_legitimate_non_verdict_schemas_still_allowed(safe_schema: Any) -> None:
-    assert validate_no_ai_oracle("Extract order details", entrypoint="ai.read", schema=safe_schema) is None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert (
+            validate_no_ai_oracle(
+                "Extract order details",
+                entrypoint="ai.read",
+                schema=safe_schema,
+            )
+            is None
+        )
+    assert caught == []
 
 
 # ---------------------------------------------------------------------------
