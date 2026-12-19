@@ -10,15 +10,18 @@ Installation (Core + Optional Extras):
 - All Optional Runtime Extras: `pip install "reinwright[all]"`
 
 Curated Public API (`__all__`):
+- Package Metadata: `__version__`
 - Exceptions: `ReinwrightError`, `ZeroTrustViolationError`, `AIOracleForbiddenError`
 - Core Types & Config: `AgentConfig`, `ProviderConfig`, `ProviderName`,
   `TestEvidence`, `VerificationReport`, `NetworkRecord`, `SLABudget`,
   `A11yReport`, `SecurityReport`
-- AI Actuator & Sensor: `AIDriver`, `PlaywrightDriver`, `create_provider`
-- API & Contracts: `ReinwrightAPIClient`, `APIResponse`, `OpenAPIValidator`,
-  `ContractVerifier`
+- AI Actuator, Sensor & Eject: `AIDriver`, `PlaywrightDriver`, `create_provider`,
+  `compile_cache_to_playwright`
+- API & Contracts: `ReinwrightAPIClient`, `AsyncReinwrightAPIClient`, `APIResponse`,
+  `OpenAPIValidator`, `ContractVerifier`
 - Performance & SLA: `LoadRunner`, `SLAGate`
-- Zero-Trust Assertion Harness: `AssertionHarness`, `ZeroTrustEvaluator`
+- Zero-Trust Assertion Harness: `AssertionHarness`, `AsyncAssertionHarness`,
+  `ZeroTrustEvaluator`
 - Evidence Sinks: `HTMLReportSink`, `JUnitXMLSink`, `SARIFSink`
 
 All additional foundation types, protocols, exceptions, and subsystem helpers
@@ -715,7 +718,9 @@ def __getattr__(name: str) -> Any:
     if target is not None:
         module_name, attr_name = target
         module = importlib.import_module(module_name)
-        return getattr(module, attr_name)
+        value = getattr(module, attr_name)
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

@@ -987,8 +987,9 @@ def test_fuzzer_catches_broken_200_response_schema_violations() -> None:
     report = run_openapi_fuzz(broken_200_handler, spec, seed=42, max_cases_per_endpoint=20)
     assert report.passed is False
     assert report.server_errors == 0
+    assert report.schema_violations >= 3
     schema_findings = [f for f in report.findings if f.kind == "schema_violation"]
-    assert len(schema_findings) >= 3
+    assert len(schema_findings) == report.schema_violations
     finding_fields = {f.field_path for f in schema_findings}
     assert "responseBody.id" in finding_fields
     assert "responseBody.total" in finding_fields
@@ -1179,7 +1180,368 @@ def test_fuzzer_reuses_openapi_loader_external_ref_resolution(tmp_path: Path) ->
 
     report = run_openapi_fuzz(broken_ext_response, spec_file, seed=42, max_cases_per_endpoint=5)
     assert report.passed is False
+    assert report.schema_violations >= 1
     assert any(
         f.kind == "schema_violation" and f.field_path == "responseBody.email"
+        for f in report.findings
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression tests for Draft 2020-12 $anchor/$id, literal preservation,
+#    allOf readOnly+required, invalid patternProperties regex, and fuzzer fixes
+# ---------------------------------------------------------------------------
+
+
+def test_draft202012_anchor_and_in_memory_id_refs_resolve_while_remote_stays_blocked() -> None:
+    spec: dict[str, Any] = {
+        "openapi": "3.1.0",
+        "components": {
+            "schemas": {
+                "RemoteIdTarget": {
+                    "$id": "https://example.com/schemas/positive-int",
+                    "$anchor": "posIntId",
+                    "type": "integer",
+                    "minimum": 1,
+                },
+                "ComponentAnchor": {
+                    "$anchor": "compTag",
+                    "type": "string",
+                    "minLength": 2,
+                },
+            }
+        },
+        "paths": {
+            "/anchors": {
+                "post": {
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$defs": {
+                                            "pos": {
+                                                "$anchor": "posInt",
+                                                "type": "integer",
+                                                "minimum": 1,
+                                            }
+                                        },
+                                        "type": "object",
+                                        "properties": {
+                                            "local_anchor": {"$ref": "#posInt"},
+                                            "by_id": {
+                                                "$ref": "https://example.com/schemas/positive-int"
+                                            },
+                                            "by_id_anchor": {
+                                                "$ref": "https://example.com/schemas/positive-int#posIntId"
+                                            },
+                                            "comp_anchor": {"$ref": "#compTag"},
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+            "/remote": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": "https://unregistered.example.test/remote.json"
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        },
+    }
+    validator = OpenAPIValidator(spec)
+
+    assert (
+        validator.validate_interaction(
+            method="POST",
+            url_or_path="/anchors",
+            status=200,
+            response_body={
+                "local_anchor": 5,
+                "by_id": 10,
+                "by_id_anchor": 2,
+                "comp_anchor": "ok",
+            },
+        )
+        == []
+    )
+
+    bad = validator.validate_interaction(
+        method="POST",
+        url_or_path="/anchors",
+        status=200,
+        response_body={"local_anchor": 0, "by_id": -3, "by_id_anchor": 0, "comp_anchor": "x"},
+    )
+    by_path_kind = {(v.path, v.kind) for v in bad}
+    assert ("responseBody.local_anchor", "openapi_minimum") in by_path_kind
+    assert ("responseBody.by_id", "openapi_minimum") in by_path_kind
+    assert ("responseBody.by_id_anchor", "openapi_minimum") in by_path_kind
+    assert ("responseBody.comp_anchor", "openapi_min_length") in by_path_kind
+
+    remote_violations = validator.validate_interaction(
+        method="GET", url_or_path="/remote", status=200, response_body={"x": 1}
+    )
+    assert any(v.kind == "openapi_unresolved_ref" for v in remote_violations)
+
+
+def test_normalize_openapi_schema_does_not_mutate_const_enum_default_or_example_literals() -> None:
+    literal_obj = {"nullable": True, "type": "string", "minimum": 1, "exclusiveMinimum": True}
+    spec: dict[str, Any] = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/literals": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "exact": {"const": copy.deepcopy(literal_obj)},
+                                            "choice": {"enum": [copy.deepcopy(literal_obj)]},
+                                            "meta": {
+                                                "type": "object",
+                                                "default": copy.deepcopy(literal_obj),
+                                                "example": copy.deepcopy(literal_obj),
+                                            },
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        },
+    }
+    validator = OpenAPIValidator(spec)
+    assert (
+        validator.validate_interaction(
+            method="GET",
+            url_or_path="/literals",
+            status=200,
+            response_body={"exact": literal_obj, "choice": literal_obj, "meta": literal_obj},
+        )
+        == []
+    )
+    # A normalized-looking mutated dict must NOT match the original literal const/enum
+    mutated = {"type": ["string", "null"], "exclusiveMinimum": 1}
+    bad = validator.validate_interaction(
+        method="GET",
+        url_or_path="/literals",
+        status=200,
+        response_body={"exact": mutated, "choice": mutated},
+    )
+    assert {(v.path, v.kind) for v in bad} == {
+        ("responseBody.exact", "openapi_const_mismatch"),
+        ("responseBody.choice", "openapi_enum_mismatch"),
+    }
+
+
+def test_allof_inherited_readonly_and_required_does_not_falsely_fail_requests() -> None:
+    spec: dict[str, Any] = {
+        "openapi": "3.1.0",
+        "components": {
+            "schemas": {
+                "ReadOnlyBase": {
+                    "type": "object",
+                    "properties": {"id": {"type": "integer", "readOnly": True}},
+                }
+            }
+        },
+        "paths": {
+            "/items": {
+                "post": {
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "allOf": [
+                                        {"$ref": "#/components/schemas/ReadOnlyBase"},
+                                        {
+                                            "type": "object",
+                                            "required": ["id", "name"],
+                                            "properties": {"name": {"type": "string"}},
+                                        },
+                                    ]
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Created",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "allOf": [
+                                            {"$ref": "#/components/schemas/ReadOnlyBase"},
+                                            {
+                                                "type": "object",
+                                                "required": ["id", "name"],
+                                                "properties": {"name": {"type": "string"}},
+                                            },
+                                        ]
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+    }
+    validator = OpenAPIValidator(spec)
+    # Omitting readOnly `id` in request MUST pass even though sibling allOf lists `id` in required
+    assert (
+        validator.validate_interaction(
+            method="POST",
+            url_or_path="/items",
+            status=201,
+            request_body={"name": "Widget"},
+            response_body={"id": 42, "name": "Widget"},
+        )
+        == []
+    )
+    # Omitting `id` in response MUST still fail
+    missing_resp = validator.validate_interaction(
+        method="POST",
+        url_or_path="/items",
+        status=201,
+        request_body={"name": "Widget"},
+        response_body={"name": "Widget"},
+    )
+    assert any(
+        v.kind == "openapi_missing_required" and v.path == "responseBody.id"
+        for v in missing_resp
+    )
+
+
+def test_invalid_pattern_properties_regex_with_additional_properties_false_does_not_crash() -> None:
+    spec: dict[str, Any] = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/badregex": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "patternProperties": {"[unclosed": {"type": "string"}},
+                                        "additionalProperties": False,
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        },
+    }
+    validator = OpenAPIValidator(spec)
+    violations = validator.validate_interaction(
+        method="GET", url_or_path="/badregex", status=200, response_body={"foo": "bar"}
+    )
+    assert any(v.kind == "openapi_invalid_pattern" for v in violations)
+
+
+def test_fuzzer_validates_default_error_schema_on_4xx_and_numeric_exclusive_bounds() -> None:
+    spec: dict[str, Any] = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/quotes": {
+                "post": {
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["qty", "discount"],
+                                    "properties": {
+                                        "qty": {"type": "integer", "exclusiveMinimum": 5},
+                                        "discount": {
+                                            "type": "number",
+                                            "exclusiveMinimum": 0,
+                                            "exclusiveMaximum": 1,
+                                        },
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"type": "object", "required": ["ok"]}
+                                }
+                            },
+                        },
+                        "default": {
+                            "description": "Error",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "required": ["error_code"],
+                                        "properties": {"error_code": {"type": "string"}},
+                                    }
+                                }
+                            },
+                        },
+                    },
+                }
+            }
+        },
+    }
+    cases = generate_fuzz_cases(spec, seed=7, max_cases_per_endpoint=30)
+    # Baseline values derived for non-mutated fields must satisfy OpenAPI 3.1 exclusiveMinimum/Maximum
+    missing_discount_case = next(
+        c for c in cases if c.mutation == "missing_required" and c.field_path == "discount"
+    )
+    assert missing_discount_case.json_body["qty"] > 5
+    missing_qty_case = next(
+        c for c in cases if c.mutation == "missing_required" and c.field_path == "qty"
+    )
+    assert 0 < missing_qty_case.json_body["discount"] < 1
+
+    # 400 response violating `default` error schema MUST be caught and counted in schema_violations
+    def bad_400_handler(
+        method: str, path: str, headers: dict[str, str], body: Any
+    ) -> NetworkRecord:
+        return NetworkRecord(
+            method=method,
+            url=f"http://test.local{path}",
+            status=400,
+            response_body={"msg": "missing required error_code"},
+        )
+
+    report = run_openapi_fuzz(bad_400_handler, spec, seed=7, max_cases_per_endpoint=5)
+    assert report.passed is False
+    assert report.schema_violations >= 1
+    assert any(
+        f.kind == "schema_violation" and f.status == 400 and f.field_path == "responseBody.error_code"
         for f in report.findings
     )

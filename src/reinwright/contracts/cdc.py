@@ -57,15 +57,10 @@ _NOT_FOUND: Any = object()
 
 
 def _is_redacted_placeholder(value: Any) -> bool:
-    """Return True if *value* is a redaction sentinel such as ``[REDACTED]``, ``<REDACTED>``, or ``***``."""
+    """Return True if *value* is an explicit redaction sentinel (`[REDACTED]`, `[REDACTED_EMAIL]`, `<REDACTED>`)."""
     if not isinstance(value, str):
         return False
-    stripped = value.strip()
-    if not stripped:
-        return False
-    if stripped.upper() in _REDACTED_PLACEHOLDER_LITERALS:
-        return True
-    return len(stripped) >= 3 and set(stripped) == {"*"}
+    return value.strip().upper() in _REDACTED_PLACEHOLDER_LITERALS
 
 
 def _expected_type_label(expected: Any) -> str:

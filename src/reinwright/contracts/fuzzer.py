@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import random
 import re
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import urlencode
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -195,7 +196,17 @@ def _normalize_schema(
                 props.update(sub_norm["properties"])
             if isinstance(sub_norm.get("required"), list):
                 required.update(str(r) for r in sub_norm["required"])
-            for extra_key in ("enum", "minimum", "maximum", "format", "items", "example", "default"):
+            for extra_key in (
+                "enum",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "format",
+                "items",
+                "example",
+                "default",
+            ):
                 if extra_key not in merged and extra_key in sub_norm:
                     merged[extra_key] = sub_norm[extra_key]
         if props:
@@ -241,6 +252,57 @@ def _primary_type(schema: dict[str, Any]) -> str:
     if isinstance(schema.get("items"), dict):
         return "array"
     return "string"
+
+
+def _is_num(val: Any) -> TypeGuard[int | float]:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _sample_numeric_value(norm: dict[str, Any], *, is_int: bool) -> int | float:
+    """Compute a deterministic valid numeric sample respecting OpenAPI 3.0 & 3.1 bounds."""
+    raw_min, raw_emin = norm.get("minimum"), norm.get("exclusiveMinimum")
+    raw_max, raw_emax = norm.get("maximum"), norm.get("exclusiveMaximum")
+
+    low: float | None = None
+    low_excl = False
+    if _is_num(raw_emin):
+        if _is_num(raw_min) and float(raw_min) > float(raw_emin):
+            low, low_excl = float(raw_min), False
+        else:
+            low, low_excl = float(raw_emin), True
+    elif _is_num(raw_min):
+        low, low_excl = float(raw_min), raw_emin is True
+
+    high: float | None = None
+    high_excl = False
+    if _is_num(raw_emax):
+        if _is_num(raw_max) and float(raw_max) < float(raw_emax):
+            high, high_excl = float(raw_max), False
+        else:
+            high, high_excl = float(raw_emax), True
+    elif _is_num(raw_max):
+        high, high_excl = float(raw_max), raw_emax is True
+
+    if is_int:
+        lo = (math.floor(low) + 1 if low_excl else math.ceil(low)) if low is not None else None
+        hi = (math.ceil(high) - 1 if high_excl else math.floor(high)) if high is not None else None
+        if lo is not None and hi is not None:
+            return 1 if lo <= 1 <= hi else lo
+        if lo is not None:
+            return max(lo, 1) if (low is not None and low >= 0) else lo
+        if hi is not None:
+            return min(1, hi)
+        return 1
+
+    if low is not None and high is not None:
+        return (low + high) / 2.0 if low < high else low
+    if low is not None:
+        base_f = low + (1.0 if low_excl else 0.0)
+        return max(base_f, 1.0) if low >= 0 else base_f
+    if high is not None:
+        cap_f = high - (1.0 if high_excl else 0.0)
+        return min(10.5, cap_f)
+    return 10.5
 
 
 def _build_sample_value(
@@ -296,17 +358,9 @@ def _build_sample_value(
             ]
         return []
     if kind == "integer":
-        minimum = norm.get("minimum")
-        if isinstance(minimum, (int, float)) and not isinstance(minimum, bool):
-            base = int(minimum) + (1 if norm.get("exclusiveMinimum") is True else 0)
-            return max(base, 1) if minimum >= 0 else base
-        return 1
+        return _sample_numeric_value(norm, is_int=True)
     if kind == "number":
-        minimum = norm.get("minimum")
-        if isinstance(minimum, (int, float)) and not isinstance(minimum, bool):
-            base_f = float(minimum) + (1.0 if norm.get("exclusiveMinimum") is True else 0.0)
-            return max(base_f, 1.0) if minimum >= 0 else base_f
-        return 10.5
+        return _sample_numeric_value(norm, is_int=False)
     if kind == "boolean":
         return True
     if kind == "null":
@@ -377,7 +431,13 @@ def _sample_path_param_value(name: str, schema: dict[str, Any]) -> str:
     if "example" in schema and schema["example"] is not None:
         return str(schema["example"])
     kind = _primary_type(schema) if schema else ""
-    if kind in {"integer", "number"}:
+    if kind == "integer":
+        if any(k in schema for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")):
+            return str(_sample_numeric_value(schema, is_int=True))
+        return "1"
+    if kind == "number":
+        if any(k in schema for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")):
+            return str(_sample_numeric_value(schema, is_int=False))
         return "1"
     fmt = str(schema.get("format") or "").lower()
     if fmt == "uuid":
@@ -453,8 +513,12 @@ def _sample_scalar_param_value(name: str, schema: dict[str, Any]) -> str:
         return str(schema["default"])
     kind = _primary_type(schema) if schema else ""
     if kind == "integer":
+        if any(k in schema for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")):
+            return str(_sample_numeric_value(schema, is_int=True))
         return "1"
     if kind == "number":
+        if any(k in schema for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")):
+            return str(_sample_numeric_value(schema, is_int=False))
         return "1.5"
     if kind == "boolean":
         return "true"
@@ -1167,7 +1231,7 @@ def run_openapi_fuzz(
                 response_body=raw_record.response_body,
                 response_headers=raw_record.response_headers,
                 allow_undocumented_status=not is_2xx,
-                allow_default_fallback=is_2xx,
+                allow_default_fallback=True,
             )
             for violation in resp_violations:
                 schema_violations += 1
@@ -1276,6 +1340,7 @@ def run_openapi_fuzz(
         server_errors=server_errors,
         stack_trace_leaks=stack_trace_leaks,
         secret_leaks=secret_leaks,
+        schema_violations=schema_violations,
         passed=not failed,
         findings=findings,
         security_findings=security_findings,
