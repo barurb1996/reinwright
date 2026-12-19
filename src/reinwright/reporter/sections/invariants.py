@@ -84,8 +84,13 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
         "0 uncaught page errors",
         f"{len(ev.page_errors)} page error(s)",
     )
-    checked_network = [n for n in ev.network if not _is_ignored_text(n.url, cfg.ignore_http_urls)]
-    ignored_url_network = [n for n in ev.network if _is_ignored_text(n.url, cfg.ignore_http_urls)]
+    non_probe_network = [n for n in ev.network if not n.is_negative_probe]
+    checked_network = [
+        n for n in non_probe_network if not _is_ignored_text(n.url, cfg.ignore_http_urls)
+    ]
+    ignored_url_network = [
+        n for n in non_probe_network if _is_ignored_text(n.url, cfg.ignore_http_urls)
+    ]
 
     status_5xx = sum(
         1 for n in checked_network if n.status is not None and 500 <= n.status <= 599
@@ -121,7 +126,7 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
         "0 HTTP 4xx responses",
         actual_4xx,
     )
-    total_failed_reqs = sum(1 for n in ev.network if n.failed)
+    total_failed_reqs = sum(1 for n in non_probe_network if n.failed)
     failed_reqs = sum(
         1 for n in checked_network if n.failed and not _is_ignored_failed_request(n, cfg)
     )

@@ -37,7 +37,7 @@ from reinwright.types import (
 
 SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION = "2.1.0"
-_FALLBACK_TOOL_VERSION = "1.8.0"
+_FALLBACK_TOOL_VERSION = "0.0.0"
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
 _URL_SCHEME_RE = re.compile(r"^(?:https?|wss?)://", re.IGNORECASE)
 _RUNTIME_LOCATOR_PREFIXES = ("network:", "localstorage:", "sessionstorage:", "console:", "cookie:")
@@ -79,15 +79,18 @@ _SECURITY_INVARIANT_META: dict[str, tuple[str, str, str, str, tuple[str, ...]]] 
 
 
 def _default_tool_version() -> str:
-    """Resolve Reinwright's package version without importing top-level ``reinwright``."""
+    """Resolve Reinwright's package version dynamically from package metadata."""
+    try:
+        dist_ver = _pkg_version("reinwright")
+        if isinstance(dist_ver, str) and dist_ver.strip():
+            return dist_ver.strip()
+    except PackageNotFoundError:
+        pass
     pkg = sys.modules.get("reinwright")
     pkg_ver = getattr(pkg, "__version__", None)
     if isinstance(pkg_ver, str) and pkg_ver.strip():
         return pkg_ver.strip()
-    try:
-        return _pkg_version("reinwright")
-    except PackageNotFoundError:
-        return _FALLBACK_TOOL_VERSION
+    return _FALLBACK_TOOL_VERSION
 
 
 def _redact_artifact_uri(value: str) -> str:
@@ -346,10 +349,6 @@ def render_sarif_report(
         covered_sec_categories: set[str] = set()
         for sec_rep in sec_reports:
             for f in sec_rep.findings:
-                if f.category in ("secret", "information-disclosure") or f.rule_id.startswith(
-                    "secret-"
-                ):
-                    covered_sec_categories.add("secret")
                 if f.category == "headers" or f.rule_id.startswith("missing-header-"):
                     covered_sec_categories.add("headers")
                 if f.category == "transport" or f.rule_id in (
@@ -648,7 +647,7 @@ def render_sarif_report(
                     sarif_rule_id, short_desc, level, sec_cat, tags = _SECURITY_INVARIANT_META[
                         inv.rule
                     ]
-                    if sec_cat in covered_sec_categories:
+                    if inv.rule != "no_secret_leaks" and sec_cat in covered_sec_categories:
                         continue
                     r_idx = _ensure_rule(
                         sarif_rule_id,

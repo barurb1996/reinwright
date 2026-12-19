@@ -380,9 +380,36 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
 
 def _md_escape(text: str) -> str:
-    """Escape pipe characters and collapse newlines for Markdown table cells."""
+    """Escape Markdown control characters (pipes, backticks, HTML brackets, newlines)."""
     cleaned = " ".join(str(text).splitlines()).strip()
-    return cleaned.replace("|", "\\|")
+    return (
+        cleaned.replace("|", "\\|")
+        .replace("`", "\\`")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _md_code(text: str) -> str:
+    """Render *text* safely as a table-safe Markdown inline code span."""
+    cleaned = " ".join(str(text).splitlines()).strip().replace("|", "\\|")
+    max_run = 0
+    cur_run = 0
+    for ch in cleaned:
+        if ch == "`":
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+    fence = "`" * (max_run + 1)
+    if (
+        cleaned.startswith("`")
+        or cleaned.endswith("`")
+        or (cleaned.startswith(" ") and cleaned.endswith(" ") and cleaned.strip())
+    ):
+        return f"{fence} {cleaned} {fence}"
+    return f"{fence}{cleaned}{fence}"
 
 
 def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
@@ -690,7 +717,7 @@ def format_markdown_summary(
     status_label = "PASS" if overall_pass else "FAIL"
 
     lines: list[str] = [
-        f"## {status_emoji} {title} — {status_label}",
+        f"## {status_emoji} {_md_escape(title)} — {status_label}",
         "",
     ]
 
@@ -728,7 +755,7 @@ def format_markdown_summary(
     }
 
     for test_row in payload["tests"]:
-        badge = badge_map.get(test_row["status"], test_row["status"].upper())
+        badge = badge_map.get(test_row["status"], _md_escape(str(test_row["status"]).upper()))
         cache_heal = f"{test_row['cache_hits']} cached / {test_row['healed_steps']} healed"
         cost_cell = f"{test_row['total_tokens']:,} tok (${test_row['cost_usd']:.4f})"
         dur_cell = _format_duration(test_row["duration_ms"])
@@ -736,13 +763,13 @@ def format_markdown_summary(
         if not test_violations:
             issues_cell = "—"
         else:
-            labels = [f"`{v['category']}:{v['rule']}`" for v in test_violations[:3]]
+            labels = [_md_code(f"{v['category']}:{v['rule']}") for v in test_violations[:3]]
             extra = f" (+{len(test_violations) - 3} more)" if len(test_violations) > 3 else ""
             issues_cell = f"{len(test_violations)}: {', '.join(labels)}{extra}"
 
         lines.append(
-            f"| `{_md_escape(test_row['test_name'])}` | {badge} | {test_row['steps']} | "
-            f"{cache_heal} | {cost_cell} | {dur_cell} | {_md_escape(issues_cell)} |"
+            f"| {_md_code(test_row['test_name'])} | {badge} | {test_row['steps']} | "
+            f"{cache_heal} | {cost_cell} | {dur_cell} | {issues_cell} |"
         )
 
     healed_rows = payload["healed_steps"]
@@ -757,11 +784,11 @@ def format_markdown_summary(
             ]
         )
         for h in healed_rows:
-            url_cell = f"`{_md_escape(h['url'])}`" if h["url"] else "—"
+            url_cell = _md_code(h["url"]) if h["url"] else "—"
             reason_cell = _md_escape(h["reason"]) if h["reason"] else "—"
             lines.append(
-                f"| `{_md_escape(h['test_name'])}` | #{h['step_index']} | "
-                f"`{_md_escape(h['action'])}` | {url_cell} | {reason_cell} |"
+                f"| {_md_code(h['test_name'])} | #{h['step_index']} | "
+                f"{_md_code(h['action'])} | {url_cell} | {reason_cell} |"
             )
 
     violation_groups = payload["violations"]
@@ -774,11 +801,10 @@ def format_markdown_summary(
             ]
         )
         for group in violation_groups:
-            lines.append(f"- **`{group['test_name']}`**:")
+            lines.append(f"- **{_md_code(group['test_name'])}**:")
             for finding in group["findings"]:
-                lines.append(
-                    f"  - `[{finding['category']}:{finding['rule']}]` {finding['message']}"
-                )
+                tag = _md_code(f"[{finding['category']}:{finding['rule']}]")
+                lines.append(f"  - {tag} {_md_escape(finding['message'])}")
 
     return "\n".join(lines) + "\n"
 
@@ -962,6 +988,15 @@ def _cmd_verify_contract(args: argparse.Namespace) -> int:
         f"Verified OpenAPI spec {contract_path.name} against {args.base_url} "
         f"({probed} parameterless GET endpoint(s) probed): {len(violations)} violation(s)."
     )
+    if probed == 0:
+        allow_empty = bool(getattr(args, "allow_empty", False))
+        print(
+            f"Warning: 0 endpoints were tested for OpenAPI spec {contract_path.name} "
+            "(no parameterless GET paths found). Pass --allow-empty to allow an empty run.",
+            file=sys.stderr,
+        )
+        if not allow_empty:
+            return 1
     for v in violations:
         print(f"  [{v.kind}] {v.method} {v.endpoint} ({v.path}): {v.message}")
     return 0 if not violations else 1
@@ -1201,7 +1236,7 @@ def _check_dotenv_status(
     if candidate.is_file():
         try:
             key_count = len(parse_dotenv(candidate.read_text(encoding="utf-8-sig")))
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return f"unreadable ({candidate.resolve()})"
         return f"loaded ({candidate.resolve()}, {key_count} key(s))"
     return "not found (optional)"
@@ -1567,6 +1602,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Fail if undocumented paths are encountered (OpenAPI mode).",
+    )
+    verify_parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        default=False,
+        help="Exit 0 even if 0 parameterless GET endpoints were tested (OpenAPI mode).",
     )
     verify_parser.set_defaults(handler=_cmd_verify_contract)
 
