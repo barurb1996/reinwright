@@ -9,6 +9,7 @@ and optional SARIF 2.1.0 reports.
 
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
 import time
@@ -16,12 +17,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, cast
 
+from pydantic import ValidationError
+
 from reinwright.reporter.html_report import generate_html_report
 from reinwright.reporter.junit import generate_junit_report
 from reinwright.reporter.merge import _sanitize_worker_id, save_worker_evidence
 from reinwright.reporter.sarif import generate_sarif_report
 from reinwright.reporter.summary import _normalize_evidences, load_evidence, save_evidence
 from reinwright.types import TestEvidence
+
+_LOGGER = logging.getLogger(__name__)
 
 _ScreenshotMode = Literal["all", "on-failure", "none", "off", "external"]
 _VALID_SCREENSHOT_MODES = frozenset({"all", "on-failure", "none", "off", "external"})
@@ -165,7 +170,15 @@ def merge_worker_shards(
     """
     raw_items: list[TestEvidence] = []
     for shard_path in discover_worker_shards(report_dir):
-        raw_items.extend(load_evidence(shard_path))
+        try:
+            raw_items.extend(load_evidence(shard_path))
+        except (OSError, ValueError, ValidationError) as exc:
+            _LOGGER.warning(
+                "Skipping corrupted or unreadable xdist worker shard %s: %s",
+                shard_path,
+                exc,
+            )
+            continue
     raw_items.extend(local_evidences)
 
     deduped: dict[str, TestEvidence] = {}

@@ -49,6 +49,20 @@ REPORT_JS: str = """
     searchInput.addEventListener("input", applyFilters);
   }
 
+  function syncActionOverlay(wrap, tab) {
+    if (!wrap || !tab) return;
+    var overlay = wrap.querySelector("svg.action-overlay");
+    if (!overlay) return;
+    var label = (tab.textContent || "").trim().toLowerCase();
+    var showOverlay = label === "annotated" || label === "before";
+    overlay.style.display = showOverlay ? "" : "none";
+  }
+
+  document.querySelectorAll(".step-shot-wrap").forEach(function (wrap) {
+    var activeTab = wrap.querySelector(".shot-tab.active");
+    if (activeTab) syncActionOverlay(wrap, activeTab);
+  });
+
   document.querySelectorAll(".shot-tab").forEach(function (tab) {
     tab.addEventListener("click", function () {
       var wrap = tab.closest(".step-shot-wrap");
@@ -66,6 +80,7 @@ REPORT_JS: str = """
         src = img.__rwPrimarySrc;
       }
       if (img && src) img.setAttribute("src", src);
+      syncActionOverlay(wrap, tab);
     });
   });
 
@@ -117,7 +132,7 @@ REPORT_JS: str = """
         modalStage.appendChild(clonedImg);
       }
       var overlay = stage.querySelector("svg.action-overlay");
-      if (overlay) {
+      if (overlay && overlay.style.display !== "none") {
         modalStage.appendChild(overlay.cloneNode(true));
       }
       if (modalCaption) {

@@ -8,10 +8,13 @@ process environment variables ALWAYS take precedence over `.env` entries.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Mapping, MutableMapping, Sequence
 from pathlib import Path
+
+_LOGGER = logging.getLogger(__name__)
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _EXPORT_PREFIX_RE = re.compile(r"^export\s+(?=[A-Za-z_][A-Za-z0-9_]*\s*=)")
@@ -34,16 +37,20 @@ def is_dotenv_disabled(environ: Mapping[str, str] | None = None) -> bool:
     return raw in _TRUTHY_DISABLE_VALUES
 
 
-def _parse_double_quoted(raw: str) -> str:
-    """Parse a double-quoted value, handling escapes and ignoring trailing comments."""
+def _parse_double_quoted_at(text: str, start_idx: int) -> tuple[str, int]:
+    """Parse a (possibly multiline) double-quoted value starting at opening ``"``.
+
+    Returns ``(decoded_value, next_index)`` where ``next_index`` is immediately
+    after the closing ``"`` (or ``len(text)`` if unterminated).
+    """
     chars: list[str] = []
-    idx = 1  # skip opening '"'
-    length = len(raw)
+    idx = start_idx + 1  # skip opening '"'
+    length = len(text)
     while idx < length:
-        ch = raw[idx]
+        ch = text[idx]
         if ch == "\\":
             if idx + 1 < length:
-                nxt = raw[idx + 1]
+                nxt = text[idx + 1]
                 chars.append(_DOUBLE_QUOTE_ESCAPES.get(nxt, f"\\{nxt}"))
                 idx += 2
                 continue
@@ -51,18 +58,34 @@ def _parse_double_quoted(raw: str) -> str:
             idx += 1
             continue
         if ch == '"':
-            break
+            return "".join(chars), idx + 1
         chars.append(ch)
         idx += 1
-    return "".join(chars)
+    return "".join(chars), length
+
+
+def _parse_double_quoted(raw: str) -> str:
+    """Parse a double-quoted value, handling escapes and ignoring trailing comments."""
+    value, _ = _parse_double_quoted_at(raw, 0)
+    return value
+
+
+def _parse_single_quoted_at(text: str, start_idx: int) -> tuple[str, int]:
+    """Parse a (possibly multiline) single-quoted literal value starting at ``'``.
+
+    Returns ``(literal_value, next_index)`` where ``next_index`` is immediately
+    after the closing ``'`` (or ``len(text)`` if unterminated).
+    """
+    end_idx = text.find("'", start_idx + 1)
+    if end_idx == -1:
+        return text[start_idx + 1 :], len(text)
+    return text[start_idx + 1 : end_idx], end_idx + 1
 
 
 def _parse_single_quoted(raw: str) -> str:
     """Parse a single-quoted literal value, ignoring trailing comments."""
-    end_idx = raw.find("'", 1)
-    if end_idx == -1:
-        return raw[1:]
-    return raw[1:end_idx]
+    value, _ = _parse_single_quoted_at(raw, 0)
+    return value
 
 
 def _parse_unquoted(raw: str) -> str:
@@ -74,28 +97,60 @@ def _parse_unquoted(raw: str) -> str:
 
 
 def parse_dotenv(text: str) -> dict[str, str]:
-    """Parse `.env` file text into an ordered ``dict[str, str]``."""
+    """Parse `.env` file text into an ordered ``dict[str, str]``.
+
+    Supports single-line and multiline single/double quoted values, ``export``
+    prefixes, comments, blank lines, UTF-8 BOM, and CRLF/LF line endings.
+    """
     parsed: dict[str, str] = {}
-    cleaned_text = text.removeprefix("\ufeff")
-    for raw_line in cleaned_text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
+    cleaned_text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    length = len(cleaned_text)
+    pos = 0
+
+    while pos < length:
+        line_end = cleaned_text.find("\n", pos)
+        if line_end == -1:
+            line_end = length
+        raw_line = cleaned_text[pos:line_end]
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            pos = line_end + 1
             continue
-        line = _EXPORT_PREFIX_RE.sub("", line, count=1)
-        if "=" not in line:
+
+        work = raw_line.lstrip()
+        work = _EXPORT_PREFIX_RE.sub("", work, count=1)
+        if "=" not in work:
+            pos = line_end + 1
             continue
-        raw_key, raw_val = line.split("=", 1)
+
+        raw_key, _, _ = work.partition("=")
         key = raw_key.strip()
         if not _KEY_RE.match(key):
+            pos = line_end + 1
             continue
-        val_stripped = raw_val.lstrip()
-        if val_stripped.startswith('"'):
-            value = _parse_double_quoted(val_stripped)
-        elif val_stripped.startswith("'"):
-            value = _parse_single_quoted(val_stripped)
+
+        eq_pos = pos + raw_line.index("=")
+        val_pos = eq_pos + 1
+        while val_pos < line_end and cleaned_text[val_pos] in (" ", "\t"):
+            val_pos += 1
+
+        if val_pos >= line_end:
+            value = ""
+            pos = line_end + 1
+        elif cleaned_text[val_pos] == '"':
+            value, next_pos = _parse_double_quoted_at(cleaned_text, val_pos)
+            eol = cleaned_text.find("\n", next_pos)
+            pos = length if eol == -1 else eol + 1
+        elif cleaned_text[val_pos] == "'":
+            value, next_pos = _parse_single_quoted_at(cleaned_text, val_pos)
+            eol = cleaned_text.find("\n", next_pos)
+            pos = length if eol == -1 else eol + 1
         else:
-            value = _parse_unquoted(val_stripped)
+            value = _parse_unquoted(cleaned_text[val_pos:line_end])
+            pos = line_end + 1
+
         parsed[key] = value
+
     return parsed
 
 
@@ -116,7 +171,8 @@ def load_dotenv(
         return None
     try:
         text = target.read_text(encoding="utf-8-sig")
-    except OSError:
+    except (OSError, UnicodeDecodeError) as exc:
+        _LOGGER.warning("Skipping unreadable .env file %s: %s", target, exc)
         return None
 
     env = os.environ if environ is None else environ
