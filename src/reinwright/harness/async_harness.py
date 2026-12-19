@@ -25,7 +25,6 @@ from reinwright.harness.async_playwright_bridge import (
     AsyncPlaywrightZeroTrustBridge,
     attach_async_playwright_page,
 )
-from reinwright.harness.invariants._common import _is_ignored, matches_pattern
 from reinwright.redaction import redact_inline_secrets
 from reinwright.types import (
     AssertionResult,
@@ -372,6 +371,8 @@ class AsyncAssertionHarness:
 
     def assert_no_5xx(self) -> AssertionResult:
         """Assert that no non-ignored HTTP 5xx responses have been recorded."""
+        from reinwright.harness.invariants._common import _is_ignored
+
         ignore_urls = self._sync.invariant_config.ignore_http_urls
         bad: list[NetworkRecord] = []
         for rec in self._sync.network_records:
@@ -411,6 +412,8 @@ class AsyncAssertionHarness:
 
     def assert_no_console_errors(self) -> AssertionResult:
         """Assert that no non-ignored browser ``console.error`` events occurred."""
+        from reinwright.harness.invariants._common import _is_ignored
+
         ignore_patterns = self._sync.invariant_config.ignore_console_patterns
         active = [
             redact_inline_secrets(err)
@@ -495,6 +498,8 @@ class AsyncAssertionHarness:
                 allowed_statuses = {int(code) for code in status}
 
         matched: list[NetworkRecord] = []
+        from reinwright.harness.invariants._common import matches_pattern
+
         for rec in self._sync.network_records:
             raw_url = rec.unredacted_record().url
             if not (matches_pattern(rec.url, url_pattern) or matches_pattern(raw_url, url_pattern)):

@@ -1402,3 +1402,57 @@ class TestVerifyUrlLiveChromium:
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+def test_mcp_allows_zero_trust_and_report_flags_and_stage5_exports() -> None:
+    """Verify Stage 5 cross-cutting MCP flag allowlist and public lazy exports."""
+    import reinwright
+    from reinwright import api, core, harness
+    from reinwright.harness.mcp_server import _validate_extra_args
+
+    validated = _validate_extra_args(
+        ["--reinwright-zero-trust", "--reinwright-report=.reinwright-report/out.html"]
+    )
+    assert validated == [
+        "--reinwright-zero-trust",
+        "--reinwright-report=.reinwright-report/out.html",
+    ]
+
+    with pytest.raises(ValueError, match="workspace"):
+        _validate_extra_args(["--reinwright-report=/etc/passwd"])
+
+    for sym in (
+        "AsyncReinwrightAPIClient",
+        "AsyncStreamingResponse",
+        "SSEEvent",
+        "AsyncAssertionHarness",
+        "AsyncPlaywrightZeroTrustBridge",
+        "attach_async_playwright_page",
+        "compile_cache_to_playwright",
+        "compile_steps_to_playwright",
+        "EjectOptions",
+        "EjectResult",
+        "verify_url",
+        "verify_flow",
+        "diff_api_contract",
+        "inspect_failure",
+    ):
+        assert getattr(reinwright, sym) is not None
+
+    for sym in ("AsyncReinwrightAPIClient", "AsyncStreamingResponse", "SSEEvent"):
+        assert getattr(api, sym) is not None
+    for sym in (
+        "EjectOptions",
+        "CompiledTestSpec",
+        "EjectResult",
+        "compile_cache_to_playwright",
+        "compile_steps_to_playwright",
+        "resolve_playwright_locator",
+    ):
+        assert getattr(core, sym) is not None
+    for sym in (
+        "AsyncAssertionHarness",
+        "AsyncPlaywrightZeroTrustBridge",
+        "attach_async_playwright_page",
+    ):
+        assert getattr(harness, sym) is not None

@@ -1367,11 +1367,13 @@ def _compile_single_test(
 
     # Assemble function definition
     def_kw = "async def" if options.async_mode else "def"
-    sig = (
-        f"{def_kw} {func_name}(page: Page, harness: AssertionHarness) -> None:"
-        if options.include_harness
-        else f"{def_kw} {func_name}(page: Page) -> None:"
-    )
+    if options.include_harness:
+        if options.async_mode:
+            sig = f"{def_kw} {func_name}(page: Page, async_harness: AsyncAssertionHarness) -> None:"
+        else:
+            sig = f"{def_kw} {func_name}(page: Page, harness: AssertionHarness) -> None:"
+    else:
+        sig = f"{def_kw} {func_name}(page: Page) -> None:"
     func_lines: list[str] = [
         sig,
         f'    """Ejected Playwright test compiled from {_sanitize_docstring(test_input.original_name)}."""',
@@ -1380,19 +1382,34 @@ def _compile_single_test(
     has_executable_stmt = any(line and not line.lstrip().startswith("#") for line in body_lines)
 
     if options.include_harness:
-        func_lines.extend(
-            [
-                "    with attach_playwright_page(",
-                "        page,",
-                "        harness,",
-                "        invariants={",
-                '            "no_5xx": True,',
-                '            "no_console_errors": True,',
-                '            "no_page_errors": True,',
-                "        },",
-                "    ):",
-            ]
-        )
+        if options.async_mode:
+            func_lines.extend(
+                [
+                    "    async with attach_async_playwright_page(",
+                    "        page,",
+                    "        async_harness,",
+                    "        invariants={",
+                    '            "no_5xx": True,',
+                    '            "no_console_errors": True,',
+                    '            "no_page_errors": True,',
+                    "        },",
+                    "    ):",
+                ]
+            )
+        else:
+            func_lines.extend(
+                [
+                    "    with attach_playwright_page(",
+                    "        page,",
+                    "        harness,",
+                    "        invariants={",
+                    '            "no_5xx": True,',
+                    '            "no_console_errors": True,',
+                    '            "no_page_errors": True,',
+                    "        },",
+                    "    ):",
+                ]
+            )
         if not has_executable_stmt:
             for line in body_lines:
                 func_lines.append(f"        {line}")
@@ -1400,7 +1417,10 @@ def _compile_single_test(
         else:
             for line in body_lines:
                 func_lines.append(f"        {line}")
-        func_lines.append("    harness.verify()")
+        if options.async_mode:
+            func_lines.append("    await async_harness.afinalize()")
+        else:
+            func_lines.append("    harness.verify()")
     else:
         if not has_executable_stmt:
             for line in body_lines:
@@ -1472,8 +1492,14 @@ def _assemble_module(
 
     if options.include_harness:
         header_lines.append("")
-        header_lines.append("from reinwright import AssertionHarness")
-        header_lines.append("from reinwright.harness.playwright_bridge import attach_playwright_page")
+        if options.async_mode:
+            header_lines.append("from reinwright import AsyncAssertionHarness")
+            header_lines.append(
+                "from reinwright.harness.async_playwright_bridge import attach_async_playwright_page"
+            )
+        else:
+            header_lines.append("from reinwright import AssertionHarness")
+            header_lines.append("from reinwright.harness.playwright_bridge import attach_playwright_page")
 
     parts: list[str] = ["\n".join(header_lines)]
     for block in func_blocks:

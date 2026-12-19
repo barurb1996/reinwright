@@ -53,6 +53,13 @@ from reinwright.types import (
 
 if TYPE_CHECKING:
     from reinwright.api.assertions import APIResponse as APIResponse
+    from reinwright.api.async_client import (
+        AsyncReinwrightAPIClient as AsyncReinwrightAPIClient,
+    )
+    from reinwright.api.async_client import (
+        AsyncStreamingResponse as AsyncStreamingResponse,
+    )
+    from reinwright.api.async_client import SSEEvent as SSEEvent
     from reinwright.api.client import ReinwrightAPIClient as ReinwrightAPIClient
     from reinwright.api.explorer import AIAPIExplorer as AIAPIExplorer
     from reinwright.api.security_probes import (
@@ -109,6 +116,14 @@ if TYPE_CHECKING:
     )
     from reinwright.core.chaos import (
         simulate_network as simulate_network,
+    )
+    from reinwright.core.compiler import EjectOptions as EjectOptions
+    from reinwright.core.compiler import EjectResult as EjectResult
+    from reinwright.core.compiler import (
+        compile_cache_to_playwright as compile_cache_to_playwright,
+    )
+    from reinwright.core.compiler import (
+        compile_steps_to_playwright as compile_steps_to_playwright,
     )
     from reinwright.core.driver import PlaywrightDriver as PlaywrightDriver
     from reinwright.core.providers import (
@@ -174,12 +189,33 @@ if TYPE_CHECKING:
         VisualRegressionError as VisualRegressionError,
     )
     from reinwright.harness.assertions import AssertionHarness as AssertionHarness
+    from reinwright.harness.async_harness import (
+        AsyncAssertionHarness as AsyncAssertionHarness,
+    )
+    from reinwright.harness.async_playwright_bridge import (
+        AsyncPlaywrightZeroTrustBridge as AsyncPlaywrightZeroTrustBridge,
+    )
+    from reinwright.harness.async_playwright_bridge import (
+        attach_async_playwright_page as attach_async_playwright_page,
+    )
     from reinwright.harness.evaluator import ZeroTrustEvaluator as ZeroTrustEvaluator
     from reinwright.harness.mcp_server import (
         ReinwrightMCPServer as ReinwrightMCPServer,
     )
     from reinwright.harness.mcp_server import (
+        diff_api_contract as diff_api_contract,
+    )
+    from reinwright.harness.mcp_server import (
+        inspect_failure as inspect_failure,
+    )
+    from reinwright.harness.mcp_server import (
         run_stdio_server as run_stdio_server,
+    )
+    from reinwright.harness.mcp_server import (
+        verify_flow as verify_flow,
+    )
+    from reinwright.harness.mcp_server import (
+        verify_url as verify_url,
     )
     from reinwright.harness.oracles import (
         SQLOracle as SQLOracle,
@@ -447,13 +483,19 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AIDriver": ("reinwright.core.agent", "AIDriver"),
     "PlaywrightDriver": ("reinwright.core.driver", "PlaywrightDriver"),
     "create_provider": ("reinwright.core.providers", "create_provider"),
+    "compile_cache_to_playwright": (
+        "reinwright.core.compiler",
+        "compile_cache_to_playwright",
+    ),
     "ReinwrightAPIClient": ("reinwright.api.client", "ReinwrightAPIClient"),
+    "AsyncReinwrightAPIClient": ("reinwright.api.async_client", "AsyncReinwrightAPIClient"),
     "APIResponse": ("reinwright.api.assertions", "APIResponse"),
     "OpenAPIValidator": ("reinwright.contracts.openapi", "OpenAPIValidator"),
     "ContractVerifier": ("reinwright.contracts.cdc", "ContractVerifier"),
     "LoadRunner": ("reinwright.perf.load_runner", "LoadRunner"),
     "SLAGate": ("reinwright.perf.sla", "SLAGate"),
     "AssertionHarness": ("reinwright.harness.assertions", "AssertionHarness"),
+    "AsyncAssertionHarness": ("reinwright.harness.async_harness", "AsyncAssertionHarness"),
     "ZeroTrustEvaluator": ("reinwright.harness.evaluator", "ZeroTrustEvaluator"),
     "HTMLReportSink": ("reinwright.reporter.html_report", "HTMLReportSink"),
     "JUnitXMLSink": ("reinwright.reporter.junit", "JUnitXMLSink"),
@@ -551,6 +593,14 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ChaosProfile": ("reinwright.core.chaos", "ChaosProfile"),
     "NetworkChaosController": ("reinwright.core.chaos", "NetworkChaosController"),
     "simulate_network": ("reinwright.core.chaos", "simulate_network"),
+    "compile_steps_to_playwright": (
+        "reinwright.core.compiler",
+        "compile_steps_to_playwright",
+    ),
+    "EjectOptions": ("reinwright.core.compiler", "EjectOptions"),
+    "EjectResult": ("reinwright.core.compiler", "EjectResult"),
+    "AsyncStreamingResponse": ("reinwright.api.async_client", "AsyncStreamingResponse"),
+    "SSEEvent": ("reinwright.api.async_client", "SSEEvent"),
     "AIAPIExplorer": ("reinwright.api.explorer", "AIAPIExplorer"),
     "SyncASGITransport": ("reinwright.api.transports", "SyncASGITransport"),
     "build_wsgi_transport": ("reinwright.api.transports", "build_wsgi_transport"),
@@ -578,6 +628,18 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "compare_perf_baselines": ("reinwright.perf.sla", "compare_perf_baselines"),
     "ReinwrightMCPServer": ("reinwright.harness.mcp_server", "ReinwrightMCPServer"),
     "run_stdio_server": ("reinwright.harness.mcp_server", "run_stdio_server"),
+    "verify_url": ("reinwright.harness.mcp_server", "verify_url"),
+    "verify_flow": ("reinwright.harness.mcp_server", "verify_flow"),
+    "diff_api_contract": ("reinwright.harness.mcp_server", "diff_api_contract"),
+    "inspect_failure": ("reinwright.harness.mcp_server", "inspect_failure"),
+    "AsyncPlaywrightZeroTrustBridge": (
+        "reinwright.harness.async_playwright_bridge",
+        "AsyncPlaywrightZeroTrustBridge",
+    ),
+    "attach_async_playwright_page": (
+        "reinwright.harness.async_playwright_bridge",
+        "attach_async_playwright_page",
+    ),
     "SQLOracle": ("reinwright.harness.oracles", "SQLOracle"),
     "WebhookCall": ("reinwright.harness.oracles", "WebhookCall"),
     "WebhookCaptureServer": ("reinwright.harness.oracles", "WebhookCaptureServer"),
@@ -631,13 +693,16 @@ __all__ = [
     "AIDriver",
     "PlaywrightDriver",
     "create_provider",
+    "compile_cache_to_playwright",
     "ReinwrightAPIClient",
+    "AsyncReinwrightAPIClient",
     "APIResponse",
     "OpenAPIValidator",
     "ContractVerifier",
     "LoadRunner",
     "SLAGate",
     "AssertionHarness",
+    "AsyncAssertionHarness",
     "ZeroTrustEvaluator",
     "HTMLReportSink",
     "JUnitXMLSink",

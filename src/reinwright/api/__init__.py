@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from reinwright.api.assertions import APIResponse
+from reinwright.api.async_client import (
+    AsyncReinwrightAPIClient,
+    AsyncStreamingResponse,
+    SSEEvent,
+)
 from reinwright.api.client import (
     ReinwrightAPIClient,
     api_key_auth,
@@ -21,7 +26,10 @@ from reinwright.api.transports import SyncASGITransport, build_wsgi_transport
 __all__ = [
     "AIAPIExplorer",
     "APIResponse",
+    "AsyncReinwrightAPIClient",
+    "AsyncStreamingResponse",
     "ReinwrightAPIClient",
+    "SSEEvent",
     "SyncASGITransport",
     "api_key_auth",
     "basic_auth",

@@ -827,3 +827,45 @@ def test_ejected_playwright_module_executes_in_real_chromium(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_async_mode_with_harness_emits_async_zero_trust_bridge() -> None:
+    """Async eject with include_harness=True wires AsyncAssertionHarness + attach_async_playwright_page."""
+    steps = [
+        StepRecord(
+            step_index=1,
+            goal="Sign in",
+            url_before="https://app.example.com/",
+            action=AgentAction(action=ActionType.NAVIGATE, url="https://app.example.com/login"),
+            outcome=ActionOutcome(success=True),
+            url_after="https://app.example.com/login",
+        ),
+        StepRecord(
+            step_index=2,
+            goal="Sign in",
+            url_before="https://app.example.com/login",
+            action=AgentAction(action=ActionType.CLICK, mark_id=1),
+            outcome=ActionOutcome(success=True, target_description="[1] <button> Sign In"),
+            url_after="https://app.example.com/dashboard",
+        ),
+    ]
+    res = compile_steps_to_playwright(
+        steps,
+        test_name="async_login_flow",
+        options=EjectOptions(include_harness=True, async_mode=True),
+    )
+    assert res.ast_valid is True
+    assert "from playwright.async_api import Page, expect" in res.code
+    assert "from reinwright import AsyncAssertionHarness" in res.code
+    assert (
+        "from reinwright.harness.async_playwright_bridge import attach_async_playwright_page"
+        in res.code
+    )
+    assert (
+        "async def test_async_login_flow(page: Page, async_harness: AsyncAssertionHarness) -> None:"
+        in res.code
+    )
+    assert "async with attach_async_playwright_page(" in res.code
+    assert "await async_harness.afinalize()" in res.code
+    assert "attach_playwright_page(" not in res.code
+    ast.parse(res.code)

@@ -153,6 +153,7 @@ _STANDALONE_PYTEST_FLAGS = frozenset(
         "--lf",
         "--ff",
         "--no-header",
+        "--reinwright-zero-trust",
     }
 )
 _VALUE_PYTEST_FLAGS = frozenset(
@@ -173,6 +174,7 @@ _VALUE_PYTEST_FLAGS = frozenset(
         "--reinwright-api-base-url",
         "--reinwright-cache-dir",
         "--reinwright-junit",
+        "--reinwright-report",
         "--reinwright-sarif",
         "--reinwright-provider",
         "--reinwright-model",
@@ -822,7 +824,12 @@ def _validate_flag_value(
     if flag == "--reinwright-api-base-url":
         return _validate_http_url(cleaned, allow_private_network=allow_private_network)
 
-    if flag in {"--reinwright-cache-dir", "--reinwright-junit", "--reinwright-sarif"}:
+    if flag in {
+        "--reinwright-cache-dir",
+        "--reinwright-junit",
+        "--reinwright-report",
+        "--reinwright-sarif",
+    }:
         if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
             raise ValueError(f"Disallowed control characters in value for {flag!r}: {cleaned!r}")
         if cleaned.startswith("-"):
@@ -3278,7 +3285,8 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                         "--reinwright-oracle-guard=..., --reinwright-platform=..., "
                         "--reinwright-device=..., --reinwright-api-base-url=..., "
                         "--reinwright-cache-dir=..., --reinwright-junit=..., "
-                        "--reinwright-sarif=..., --reinwright-provider=..., "
+                        "--reinwright-report=..., --reinwright-sarif=..., "
+                        "--reinwright-zero-trust, --reinwright-provider=..., "
                         "--reinwright-model=...)."
                     ),
                 },

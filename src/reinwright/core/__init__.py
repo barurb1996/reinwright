@@ -3,6 +3,14 @@
 from __future__ import annotations
 
 from reinwright.core.agent import AIDriver
+from reinwright.core.compiler import (
+    CompiledTestSpec,
+    EjectOptions,
+    EjectResult,
+    compile_cache_to_playwright,
+    compile_steps_to_playwright,
+    resolve_playwright_locator,
+)
 from reinwright.core.driver import (
     DEVICE_PROFILES,
     PlaywrightDriver,
@@ -48,8 +56,11 @@ __all__ = [
     "AIDriver",
     "AnthropicProvider",
     "AppiumW3CDriver",
+    "CompiledTestSpec",
     "DEFAULT_MODELS",
     "DEVICE_PROFILES",
+    "EjectOptions",
+    "EjectResult",
     "FakeMobileDriver",
     "GeminiProvider",
     "MODEL_PRICING_PER_1M",
@@ -62,6 +73,8 @@ __all__ = [
     "annotate_mobile_screenshot",
     "build_device_context_options",
     "compare_screenshots",
+    "compile_cache_to_playwright",
+    "compile_steps_to_playwright",
     "compute_mark_similarity",
     "create_provider",
     "default_mobile_mask_regions",
@@ -77,4 +90,5 @@ __all__ = [
     "parse_android_bounds",
     "parse_mobile_xml",
     "resolve_device_profile",
+    "resolve_playwright_locator",
 ]
