@@ -20,6 +20,7 @@ exclusively for newline-delimited JSON-RPC 2.0 frames.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import ipaddress
@@ -62,6 +63,9 @@ JSONRPC_INVALID_REQUEST = -32600
 JSONRPC_METHOD_NOT_FOUND = -32601
 JSONRPC_INVALID_PARAMS = -32602
 JSONRPC_INTERNAL_ERROR = -32603
+JSONRPC_SERVER_NOT_INITIALIZED = -32002
+
+MAX_CONTENT_LENGTH_BYTES = 10 * 1024 * 1024  # 10 MiB
 
 _ALLOWED_CACHE_MODES = frozenset({"off", "record", "replay", "heal"})
 _ALLOWED_SUMMARY_FORMATS = frozenset({"markdown", "json", "text"})
@@ -127,9 +131,18 @@ _BLOCKED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network("169.254.0.0/16"),
     ipaddress.IPv4Network("100.100.100.200/32"),
 )
+_BLOCKED_PRIVATE_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("0.0.0.0/8"),
+)
 _BLOCKED_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
     ipaddress.IPv6Network("fe80::/10"),
     ipaddress.IPv6Network("fd00:ec2::254/128"),
+)
+_BLOCKED_PRIVATE_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("fc00::/7"),
 )
 _IPV6_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV6_V4COMPAT_NET = ipaddress.IPv6Network("::/96")
@@ -137,6 +150,14 @@ _IPV6_UNSPECIFIED = ipaddress.IPv6Address("::")
 _IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
 _WILDCARD_DNS_BLOCKED_IP_RE = re.compile(
     r"(?:^|[.-])(?:169[.-]254[.-]\d{1,3}[.-]\d{1,3}|100[.-]100[.-]100[.-]200)(?:[.-]|$)"
+)
+_WILDCARD_DNS_PRIVATE_IP_RE = re.compile(
+    r"(?:^|[.-])(?:"
+    r"10[.-]\d{1,3}[.-]\d{1,3}[.-]\d{1,3}"
+    r"|172[.-](?:1[6-9]|2\d|3[01])[.-]\d{1,3}[.-]\d{1,3}"
+    r"|192[.-]168[.-]\d{1,3}[.-]\d{1,3}"
+    r"|0[.-]\d{1,3}[.-]\d{1,3}[.-]\d{1,3}"
+    r")\.(?:nip|sslip|xip)\.io$"
 )
 
 _SHELL_METACHARS_RE = re.compile(r"[;|&`$<>\\\r\n\x00]")
@@ -156,6 +177,14 @@ _PYTEST_TIMEOUT_SECONDS = 300
 
 class _InvalidParamsError(Exception):
     """Internal exception mapped to JSON-RPC 2.0 error code -32602."""
+
+
+class _MessageTooLargeError(ValueError):
+    """Raised when an incoming JSON-RPC message exceeds ``MAX_CONTENT_LENGTH_BYTES``."""
+
+    def __init__(self, message: str, *, framing: _FramingStyle = "content-length") -> None:
+        super().__init__(message)
+        self.framing: _FramingStyle = framing
 
 
 def _stderr_log(message: str) -> None:
@@ -299,24 +328,43 @@ def _parse_ip_address(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
     return None
 
 
-def _is_blocked_ssrf_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if *ip* targets link-local or cloud metadata SSRF destinations."""
+def _is_blocked_ssrf_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private_network: bool = False,
+) -> bool:
+    """Return True if *ip* targets link-local, cloud metadata, or blocked private SSRF destinations."""
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
-            return _is_blocked_ssrf_ip(ip.ipv4_mapped)
-        if ip.sixtofour is not None and _is_blocked_ssrf_ip(ip.sixtofour):
+            return _is_blocked_ssrf_ip(
+                ip.ipv4_mapped, allow_private_network=allow_private_network
+            )
+        if ip.sixtofour is not None and _is_blocked_ssrf_ip(
+            ip.sixtofour, allow_private_network=allow_private_network
+        ):
             return True
         if ip in _IPV6_NAT64_NET or (
             ip in _IPV6_V4COMPAT_NET and ip not in (_IPV6_UNSPECIFIED, _IPV6_LOOPBACK)
         ):
             embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
-            if _is_blocked_ssrf_ip(embedded_v4):
+            if _is_blocked_ssrf_ip(embedded_v4, allow_private_network=allow_private_network):
                 return True
-        return any(ip in net for net in _BLOCKED_IPV6_NETWORKS)
-    return any(ip in net for net in _BLOCKED_IPV4_NETWORKS)
+        if any(ip in net for net in _BLOCKED_IPV6_NETWORKS):
+            return True
+        return not allow_private_network and any(
+            ip in net for net in _BLOCKED_PRIVATE_IPV6_NETWORKS
+        )
+    if any(ip in net for net in _BLOCKED_IPV4_NETWORKS):
+        return True
+    return not allow_private_network and any(ip in net for net in _BLOCKED_PRIVATE_IPV4_NETWORKS)
 
 
-def _validate_resolved_dns(hostname: str, port: int) -> None:
+def _validate_resolved_dns(
+    hostname: str,
+    port: int,
+    *,
+    allow_private_network: bool = False,
+) -> None:
     """Resolve *hostname* via ``socket.getaddrinfo`` and reject blocked SSRF IPs."""
     normalized = hostname.strip().lower().rstrip(".")
     if not normalized or normalized == "localhost":
@@ -326,6 +374,11 @@ def _validate_resolved_dns(hostname: str, port: int) -> None:
         raise ValueError(
             f"Blocked hostname encoding restricted link-local/metadata IP {hostname!r} "
             "(SSRF protection)."
+        )
+    if not allow_private_network and _WILDCARD_DNS_PRIVATE_IP_RE.search(normalized) is not None:
+        raise ValueError(
+            f"Blocked hostname encoding restricted private network IP {hostname!r} "
+            "(SSRF protection; pass --allow-private-network to opt in)."
         )
 
     try:
@@ -341,14 +394,16 @@ def _validate_resolved_dns(hostname: str, port: int) -> None:
             continue
         raw_ip = str(sockaddr[0])
         resolved_ip = _parse_ip_address(raw_ip)
-        if resolved_ip is not None and _is_blocked_ssrf_ip(resolved_ip):
+        if resolved_ip is not None and _is_blocked_ssrf_ip(
+            resolved_ip, allow_private_network=allow_private_network
+        ):
             raise ValueError(
                 f"Blocked DNS resolution for {hostname!r} -> {resolved_ip} (SSRF protection)."
             )
 
 
-def _validate_http_url(url: str) -> str:
-    """Validate that *url* uses http/https, has a host, and does not target cloud metadata."""
+def _validate_http_url(url: str, *, allow_private_network: bool = False) -> str:
+    """Validate that *url* uses http/https, has a host, and does not target blocked SSRF ranges."""
     if not isinstance(url, str) or not url.strip():
         raise ValueError("URL must be a non-empty string.")
     if any(ch in url for ch in ("\x00", "\r", "\n")):
@@ -369,9 +424,10 @@ def _validate_http_url(url: str) -> str:
         )
     parsed_ip = _parse_ip_address(hostname)
     if parsed_ip is not None:
-        if _is_blocked_ssrf_ip(parsed_ip):
+        if _is_blocked_ssrf_ip(parsed_ip, allow_private_network=allow_private_network):
             raise ValueError(
-                f"Blocked link-local or cloud metadata IP address {hostname!r} (SSRF protection)."
+                f"Blocked link-local, private network, or cloud metadata IP address {hostname!r} "
+                "(SSRF protection)."
             )
     else:
         default_port = 443 if scheme == "https" else 80
@@ -379,18 +435,32 @@ def _validate_http_url(url: str) -> str:
             port = parsed.port or default_port
         except ValueError as exc:
             raise ValueError(f"Invalid port in URL {cleaned!r}: {exc}") from exc
-        _validate_resolved_dns(hostname, port)
+        _validate_resolved_dns(hostname, port, allow_private_network=allow_private_network)
     return cleaned
 
 
-def _install_ssrf_route_guard(driver: Any) -> list[str]:
-    """Attach a Playwright route guard blocking redirects and subrequests to SSRF targets.
+def _install_ssrf_route_guard(
+    driver: Any,
+    *,
+    allow_private_network: bool = False,
+) -> list[str]:
+    """Attach a Playwright context-level route guard blocking redirects, popups, and subrequests.
 
+    Prefers ``context.route(...)`` so ``window.open`` / popup pages are also protected,
+    falling back to ``page.route(...)`` only for minimal mock drivers without a context.
     Returns a list that records any blocked URLs (redacted) intercepted during probing.
     """
     blocked_urls: list[str] = []
     page = getattr(driver, "page", None) or getattr(driver, "_page", None)
-    route_fn = getattr(page, "route", None) if page is not None else None
+    context = (
+        getattr(driver, "context", None)
+        or getattr(driver, "_owned_context", None)
+        or getattr(driver, "_context", None)
+        or (getattr(page, "context", None) if page is not None else None)
+    )
+    route_fn = getattr(context, "route", None) if context is not None else None
+    if not callable(route_fn):
+        route_fn = getattr(page, "route", None) if page is not None else None
     if not callable(route_fn):
         return blocked_urls
 
@@ -400,7 +470,7 @@ def _install_ssrf_route_guard(driver: Any) -> list[str]:
         scheme = urlparse(req_url).scheme.lower()
         if scheme in {"http", "https"}:
             try:
-                _validate_http_url(req_url)
+                _validate_http_url(req_url, allow_private_network=allow_private_network)
             except ValueError as exc:
                 blocked_urls.append(_redact_text(req_url))
                 _stderr_log(f"SSRF route guard blocked {_redact_text(req_url)}: {exc}")
@@ -482,14 +552,19 @@ def _validate_evidence_path(path: str) -> Path:
     return target
 
 
-def _validate_flag_value(flag: str, value: str) -> str:
+def _validate_flag_value(
+    flag: str,
+    value: str,
+    *,
+    allow_private_network: bool = False,
+) -> str:
     """Validate the value portion of an allowlisted pytest CLI flag."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"Flag {flag!r} requires a non-empty value.")
     cleaned = value.strip()
 
     if flag == "--reinwright-api-base-url":
-        return _validate_http_url(cleaned)
+        return _validate_http_url(cleaned, allow_private_network=allow_private_network)
 
     if flag in {"--reinwright-cache-dir", "--reinwright-junit", "--reinwright-sarif"}:
         if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
@@ -601,7 +676,11 @@ def _validate_flag_value(flag: str, value: str) -> str:
     raise ValueError(f"Unsupported pytest flag: {flag!r}")
 
 
-def _validate_extra_args(extra_args: Sequence[str] | None) -> list[str]:
+def _validate_extra_args(
+    extra_args: Sequence[str] | None,
+    *,
+    allow_private_network: bool = False,
+) -> list[str]:
     """Allowlist-validate optional pytest flags, rejecting dangerous or unknown arguments."""
     if extra_args is None:
         return []
@@ -628,7 +707,9 @@ def _validate_extra_args(extra_args: Sequence[str] | None) -> list[str]:
             flag, val = token.split("=", 1)
             if flag not in _VALUE_PYTEST_FLAGS:
                 raise ValueError(f"Disallowed pytest flag in extra_args: {flag!r}")
-            safe_val = _validate_flag_value(flag, val)
+            safe_val = _validate_flag_value(
+                flag, val, allow_private_network=allow_private_network
+            )
             if flag in {"-k", "-m", "-n"}:
                 validated.extend([flag, safe_val])
             else:
@@ -642,7 +723,9 @@ def _validate_extra_args(extra_args: Sequence[str] | None) -> list[str]:
             raw_val = items[idx + 1]
             if not isinstance(raw_val, str):
                 raise ValueError(f"Value for pytest flag {token!r} must be a string.")
-            safe_val = _validate_flag_value(token, raw_val)
+            safe_val = _validate_flag_value(
+                token, raw_val, allow_private_network=allow_private_network
+            )
             if token in {"-k", "-m", "-n"}:
                 validated.extend([token, safe_val])
             else:
@@ -666,6 +749,8 @@ def probe_url_zero_trust(
     check_security: bool = True,
     check_web_vitals: bool = True,
     timeout_ms: int = 15000,
+    *,
+    allow_private_network: bool = False,
 ) -> dict[str, Any]:
     """Run a live headless Zero-Trust probe against *url* with 0 LLM calls ($0.00).
 
@@ -674,7 +759,7 @@ def probe_url_zero_trust(
     violations, and security hygiene findings (headers, cookies, redacted secret
     leaks). Never invokes any LLM and always closes the browser cleanly.
     """
-    normalized_url = _validate_http_url(url)
+    normalized_url = _validate_http_url(url, allow_private_network=allow_private_network)
     if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
         raise ValueError("timeout_ms must be a positive integer.")
 
@@ -700,12 +785,12 @@ def probe_url_zero_trust(
             no_4xx=False,
         )
 
-        _install_ssrf_route_guard(driver)
+        _install_ssrf_route_guard(driver, allow_private_network=allow_private_network)
         driver.goto(normalized_url)
 
         raw_final_url = driver.current_url() or normalized_url
         if raw_final_url and not raw_final_url.lower().startswith("about:"):
-            _validate_http_url(raw_final_url)
+            _validate_http_url(raw_final_url, allow_private_network=allow_private_network)
         final_url = _redact_text(raw_final_url)
         title = _redact_text(driver.title() or "")
 
@@ -846,6 +931,8 @@ def run_zero_trust_tests(
     cache_mode: str = "replay",
     report_dir: str = ".reinwright-report",
     extra_args: list[str] | None = None,
+    *,
+    allow_private_network: bool = False,
 ) -> dict[str, Any]:
     """Execute a Reinwright pytest target safely with strict argument validation."""
     workspace_root = _get_workspace_root()
@@ -855,7 +942,9 @@ def run_zero_trust_tests(
             f"cache_mode must be one of {sorted(_ALLOWED_CACHE_MODES)}, got {cache_mode!r}"
         )
     safe_report_dir = _validate_report_dir(report_dir)
-    safe_extra_args = _validate_extra_args(extra_args)
+    safe_extra_args = _validate_extra_args(
+        extra_args, allow_private_network=allow_private_network
+    )
 
     cmd = [
         sys.executable,
@@ -1322,14 +1411,30 @@ def _jsonrpc_error(msg_id: Any, code: int, message: str, data: Any = None) -> di
 class ReinwrightMCPServer:
     """Zero-Dependency JSON-RPC 2.0 MCP server for Reinwright."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, allow_private_network: bool = False) -> None:
         self._initialized = False
+        self._allow_private_network = bool(allow_private_network)
         self._tool_handlers: dict[str, Callable[..., Any]] = {
-            "probe_url_zero_trust": probe_url_zero_trust,
-            "run_zero_trust_tests": run_zero_trust_tests,
+            "probe_url_zero_trust": self._handle_probe_url_zero_trust,
+            "run_zero_trust_tests": self._handle_run_zero_trust_tests,
             "inspect_evidence": inspect_evidence,
             "summarize_evidence": summarize_evidence,
         }
+
+    @property
+    def allow_private_network(self) -> bool:
+        """Whether RFC 1918 / private network SSRF targets are permitted."""
+        return self._allow_private_network
+
+    def _handle_probe_url_zero_trust(self, **kwargs: Any) -> dict[str, Any]:
+        return probe_url_zero_trust(
+            **kwargs, allow_private_network=self._allow_private_network
+        )
+
+    def _handle_run_zero_trust_tests(self, **kwargs: Any) -> dict[str, Any]:
+        return run_zero_trust_tests(
+            **kwargs, allow_private_network=self._allow_private_network
+        )
 
     def list_tools(self) -> list[dict[str, Any]]:
         """Return MCP tool descriptors with JSON Schemas."""
@@ -1350,7 +1455,8 @@ class ReinwrightMCPServer:
         handler = self._tool_handlers[name]
 
         try:
-            output = handler(**validated_args)
+            with contextlib.redirect_stdout(sys.stderr):
+                output = handler(**validated_args)
         except Exception as exc:
             _stderr_log(f"tool {name!r} failed: {exc}")
             error_text = json.dumps({"error": _redact_text(str(exc))}, indent=2)
@@ -1438,6 +1544,14 @@ class ReinwrightMCPServer:
             return _jsonrpc_result(msg_id, {"tools": self.list_tools()})
 
         if method == "tools/call":
+            if not self._initialized:
+                if not has_id:
+                    return None
+                return _jsonrpc_error(
+                    msg_id,
+                    JSONRPC_SERVER_NOT_INITIALIZED,
+                    "Server not initialized: call 'initialize' before 'tools/call'.",
+                )
             if not isinstance(params, dict):
                 if not has_id:
                     return None
@@ -1512,16 +1626,28 @@ def _read_next_message_with_framing(
     stream: Any,
     *,
     is_binary: bool,
+    max_content_length: int = MAX_CONTENT_LENGTH_BYTES,
 ) -> tuple[str | None, _FramingStyle]:
     """Read one NDJSON or ``Content-Length``-framed JSON-RPC message plus its framing style."""
     if is_binary:
         while True:
-            line = stream.readline()
+            line = stream.readline(max_content_length + 1)
             if not line:
                 return None, "ndjson"
+            if len(line) > max_content_length and not line.endswith(b"\n"):
+                raise _MessageTooLargeError(
+                    f"Message size exceeds maximum allowed limit of {max_content_length} bytes.",
+                    framing="ndjson",
+                )
             stripped = line.strip()
             if not stripped:
                 continue
+            if len(stripped) > max_content_length:
+                raise _MessageTooLargeError(
+                    f"Message size ({len(stripped)} bytes) exceeds maximum allowed limit of "
+                    f"{max_content_length} bytes.",
+                    framing="ndjson",
+                )
 
             lower = stripped.lower()
             if lower.startswith((b"content-length:", b"content-type:")):
@@ -1531,7 +1657,7 @@ def _read_next_message_with_framing(
                     if b":" in cur_line:
                         h_name, h_val = cur_line.split(b":", 1)
                         headers[h_name.strip().lower()] = h_val.strip()
-                    next_line = stream.readline()
+                    next_line = stream.readline(max_content_length + 1)
                     if not next_line or not next_line.strip():
                         break
                     cur_line = next_line.strip()
@@ -1545,6 +1671,12 @@ def _read_next_message_with_framing(
                     return stripped.decode("utf-8", errors="replace"), "content-length"
                 if content_length <= 0:
                     continue
+                if content_length > max_content_length:
+                    raise _MessageTooLargeError(
+                        f"Content-Length ({content_length} bytes) exceeds maximum allowed limit "
+                        f"of {max_content_length} bytes.",
+                        framing="content-length",
+                    )
                 payload_bytes = _read_exact_bytes(stream, content_length)
                 return payload_bytes.decode("utf-8", errors="replace"), "content-length"
 
@@ -1552,12 +1684,24 @@ def _read_next_message_with_framing(
 
     # Text stream fallback (e.g., io.StringIO injected by unit tests)
     while True:
-        line_str = stream.readline()
+        line_str = stream.readline(max_content_length + 1)
         if line_str == "":
             return None, "ndjson"
+        if len(line_str) > max_content_length and not line_str.endswith("\n"):
+            raise _MessageTooLargeError(
+                f"Message size exceeds maximum allowed limit of {max_content_length} bytes.",
+                framing="ndjson",
+            )
         stripped_str = line_str.strip()
         if not stripped_str:
             continue
+        encoded_line_len = len(stripped_str.encode("utf-8"))
+        if encoded_line_len > max_content_length:
+            raise _MessageTooLargeError(
+                f"Message size ({encoded_line_len} bytes) exceeds maximum allowed limit of "
+                f"{max_content_length} bytes.",
+                framing="ndjson",
+            )
 
         lower_str = stripped_str.lower()
         if lower_str.startswith(("content-length:", "content-type:")):
@@ -1567,7 +1711,7 @@ def _read_next_message_with_framing(
                 if ":" in cur_str:
                     h_name_s, h_val_s = cur_str.split(":", 1)
                     str_headers[h_name_s.strip().lower()] = h_val_s.strip()
-                next_str = stream.readline()
+                next_str = stream.readline(max_content_length + 1)
                 if next_str == "" or next_str.strip() == "":
                     break
                 cur_str = next_str.strip()
@@ -1581,18 +1725,30 @@ def _read_next_message_with_framing(
                 return stripped_str, "content-length"
             if content_length <= 0:
                 continue
+            if content_length > max_content_length:
+                raise _MessageTooLargeError(
+                    f"Content-Length ({content_length} bytes) exceeds maximum allowed limit "
+                    f"of {max_content_length} bytes.",
+                    framing="content-length",
+                )
             return _read_exact_utf8_bytes(stream, content_length), "content-length"
 
         return stripped_str, "ndjson"
 
 
-def _read_next_message(stream: Any) -> str | None:
+def _read_next_message(
+    stream: Any,
+    *,
+    max_content_length: int = MAX_CONTENT_LENGTH_BYTES,
+) -> str | None:
     """Read one newline-delimited or ``Content-Length``-framed JSON-RPC message.
 
     Returns ``None`` on EOF.
     """
     resolved, is_binary = _resolve_io_stream(stream)
-    msg, _ = _read_next_message_with_framing(resolved, is_binary=is_binary)
+    msg, _ = _read_next_message_with_framing(
+        resolved, is_binary=is_binary, max_content_length=max_content_length
+    )
     return msg
 
 
@@ -1625,6 +1781,8 @@ def run_stdio_server(
     stdout: Any | None = None,
     *,
     server: ReinwrightMCPServer | None = None,
+    allow_private_network: bool = False,
+    max_content_length: int = MAX_CONTENT_LENGTH_BYTES,
 ) -> None:
     """Run the Reinwright MCP server loop over stdio until EOF.
 
@@ -1636,10 +1794,29 @@ def run_stdio_server(
     raw_out = stdout if stdout is not None else sys.stdout
     in_stream, in_binary = _resolve_io_stream(raw_in)
     out_stream, out_binary = _resolve_io_stream(raw_out)
-    mcp_server = server if server is not None else ReinwrightMCPServer()
+    mcp_server = (
+        server
+        if server is not None
+        else ReinwrightMCPServer(allow_private_network=allow_private_network)
+    )
 
     while True:
-        raw_message, framing = _read_next_message_with_framing(in_stream, is_binary=in_binary)
+        try:
+            raw_message, framing = _read_next_message_with_framing(
+                in_stream,
+                is_binary=in_binary,
+                max_content_length=max_content_length,
+            )
+        except _MessageTooLargeError as exc:
+            _stderr_log(str(exc))
+            _write_framed_response(
+                out_stream,
+                _jsonrpc_error(None, JSONRPC_INVALID_REQUEST, str(exc)),
+                framing=exc.framing,
+                is_binary=out_binary,
+            )
+            break
+
         if raw_message is None:
             break
 
@@ -1655,14 +1832,48 @@ def run_stdio_server(
         )
 
 
+def build_mcp_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for running the Reinwright MCP server."""
+    parser = argparse.ArgumentParser(
+        prog="reinwright-mcp",
+        description="Start Reinwright's Zero-Dependency MCP server over stdio (JSON-RPC 2.0).",
+    )
+    parser.add_argument(
+        "--allow-private-network",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt in to allow probing RFC 1918 / private network targets "
+            "(10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 0.0.0.0/8, fc00::/7). "
+            "Cloud metadata and link-local addresses remain blocked."
+        ),
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for ``python -m reinwright.harness.mcp_server``."""
+    args = build_mcp_parser().parse_args(list(argv) if argv is not None else None)
+    run_stdio_server(allow_private_network=bool(args.allow_private_network))
+    return 0
+
+
 __all__ = [
+    "JSONRPC_SERVER_NOT_INITIALIZED",
+    "MAX_CONTENT_LENGTH_BYTES",
     "MCP_PROTOCOL_VERSION",
     "SERVER_NAME",
     "TOOL_DEFINITIONS",
     "ReinwrightMCPServer",
+    "build_mcp_parser",
     "inspect_evidence",
+    "main",
     "probe_url_zero_trust",
     "run_stdio_server",
     "run_zero_trust_tests",
     "summarize_evidence",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -10,10 +10,58 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
+from typing import Any
 
 DEFAULT_MAX_XML_BYTES = 10 * 1024 * 1024  # 10 MiB
 
-_FORBIDDEN_XML_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_FORBIDDEN_DECL_AT_OFFSET_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_DTD_FORBIDDEN_MSG = (
+    "XML payload rejected: DTD/entity declarations (<!DOCTYPE / <!ENTITY) are forbidden."
+)
+
+
+def _is_forbidden_decl_at_position(text: str, lineno: int, offset: int) -> bool:
+    """Return True if a syntax error at *(lineno, offset)* starts on a DTD/ENTITY declaration."""
+    lines = text.splitlines(keepends=True)
+    if lineno < 1 or lineno > len(lines):
+        return False
+    tail = lines[lineno - 1][max(0, offset) :]
+    return _FORBIDDEN_DECL_AT_OFFSET_RE.match(tail) is not None
+
+
+def _validate_xml_no_dtd(text: str) -> None:
+    """Pre-validate XML with Expat, strictly forbidding DTD and entity declarations.
+
+    Because Expat parses real XML structure, properly escaped text content,
+    attributes, CDATA sections, and comments containing literal ``<!DOCTYPE``
+    or ``<!ENTITY`` strings pass cleanly without false positives.
+    """
+    parser = expat.ParserCreate()
+    if hasattr(parser, "SetParamEntityParsing"):
+        parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+
+    def _forbid(*_args: Any, **_kwargs: Any) -> int:
+        raise ValueError(_DTD_FORBIDDEN_MSG)
+
+    parser.StartDoctypeDeclHandler = _forbid
+    parser.EntityDeclHandler = _forbid
+    parser.UnparsedEntityDeclHandler = _forbid
+    parser.NotationDeclHandler = _forbid
+    parser.ExternalEntityRefHandler = _forbid
+    parser.ElementDeclHandler = _forbid
+    parser.AttlistDeclHandler = _forbid
+
+    try:
+        parser.Parse(text, True)
+    except expat.ExpatError as exc:
+        syntax_code = expat.errors.codes.get(expat.errors.XML_ERROR_SYNTAX)
+        if exc.code == syntax_code and _is_forbidden_decl_at_position(text, exc.lineno, exc.offset):
+            raise ValueError(_DTD_FORBIDDEN_MSG) from exc
+        parse_err = ET.ParseError(str(exc))
+        parse_err.code = exc.code
+        parse_err.position = (exc.lineno, exc.offset)
+        raise parse_err from exc
 
 
 def safe_parse_xml(
@@ -56,10 +104,7 @@ def safe_parse_xml(
     else:
         raise TypeError(f"xml_source must be str or bytes, got {type(xml_source).__name__}.")
 
-    if _FORBIDDEN_XML_DECL_RE.search(text) is not None:
-        raise ValueError(
-            "XML payload rejected: DTD/entity declarations (<!DOCTYPE / <!ENTITY) are forbidden."
-        )
+    _validate_xml_no_dtd(text)
 
     return ET.fromstring(text)  # noqa: S314
 

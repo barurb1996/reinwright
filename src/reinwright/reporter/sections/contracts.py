@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from reinwright.reporter.sections.common import (
@@ -22,6 +23,27 @@ from reinwright.types import (
     TestEvidence,
     VisualDiffResult,
 )
+
+_WINDOWS_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
+
+
+def _safe_baseline_path(raw_path: str) -> str:
+    """Return a workspace-relative or basename-only, secret-redacted baseline path."""
+    if not raw_path:
+        return ""
+    display = raw_path
+    if _WINDOWS_ABS_PATH_RE.match(raw_path):
+        parts = re.split(r"[/\\]+", raw_path.rstrip("/\\"))
+        display = parts[-1] if parts and parts[-1] else raw_path
+    else:
+        p = Path(raw_path)
+        if p.is_absolute():
+            try:
+                cwd = Path.cwd().resolve()
+                display = p.resolve().relative_to(cwd).as_posix()
+            except (OSError, ValueError):
+                display = p.name or raw_path
+    return _redact_inline_secrets(display)
 
 
 def _collect_contracts(ev: TestEvidence) -> list[ContractViolation]:
@@ -54,7 +76,7 @@ def _render_contracts_section(ev: TestEvidence) -> str:
             rows.append(
                 '<tr class="row-fail">'
                 f'<td><span class="badge {sev_cls}">{esc(sev.upper())}</span></td>'
-                f'<td><span class="cat-pill mono">{esc(cv.kind)}</span></td>'
+                f'<td><span class="cat-pill mono">{esc(_redact_inline_secrets(cv.kind))}</span></td>'
                 f'<td class="mono">{esc(cv.method.upper() if cv.method else "—")} {esc(_redact_url(cv.endpoint) if cv.endpoint else "—")}</td>'
                 f'<td class="mono small">{esc(_redact_inline_secrets(cv.path) if cv.path else "—")}</td>'
                 f'<td class="mono cell-wrap">{esc(_format_compact_value(_redact_body(cv.expected)))}</td>'
@@ -129,6 +151,7 @@ def _render_visual_diff_section(
         else:
             badge = '<span class="badge badge-fail">DIFF DETECTED</span>'
 
+        safe_name = _redact_inline_secrets(diff.name)
         img_b64 = _sanitize_b64(diff.diff_image_b64)
         img_html = ""
         if img_b64:
@@ -141,9 +164,9 @@ def _render_visual_diff_section(
                 max_width=max_width,
             )
             img_html = (
-                f'<div class="shot-stage" data-zoom-caption="{esc(diff.name)}" title="Click to zoom">'
+                f'<div class="shot-stage" data-zoom-caption="{esc(safe_name)}" title="Click to zoom">'
                 f'<img class="step-shot" src="{esc(img_src)}" '
-                f'alt="Visual diff for {esc(diff.name)}" loading="lazy" />'
+                f'alt="Visual diff for {esc(safe_name)}" loading="lazy" />'
                 '<span class="zoom-hint">Click to zoom</span>'
                 "</div>"
             )
@@ -153,15 +176,16 @@ def _render_visual_diff_section(
             if diff.message
             else ""
         )
+        safe_baseline = _safe_baseline_path(diff.baseline_path) if diff.baseline_path else ""
         base_html = (
-            f'<div class="mono small muted">Baseline: {esc(diff.baseline_path)}</div>'
-            if diff.baseline_path
+            f'<div class="mono small muted">Baseline: {esc(safe_baseline)}</div>'
+            if safe_baseline
             else ""
         )
         cards.append(
             '<div class="visual-diff-card">'
             '<div class="visual-diff-header">'
-            f'<strong class="mono">{esc(diff.name)}</strong>'
+            f'<strong class="mono">{esc(safe_name)}</strong>'
             f"{badge}"
             "</div>"
             f'<div class="pill-row"><span class="chip mono">mismatch: {diff.mismatch_ratio:.2%} '

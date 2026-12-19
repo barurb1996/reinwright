@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any
 
+from reinwright.redaction import (
+    SENSITIVE_FIELD_RE as _SENSITIVE_FIELD_RE,
+)
+from reinwright.redaction import (
+    is_sensitive_field as _is_sensitive_field,
+)
 from reinwright.reporter.sections.common import (
     _DEFAULT_JPEG_QUALITY,
     _DEFAULT_MAX_WIDTH,
@@ -24,11 +29,6 @@ from reinwright.types import (
     TestEvidence,
 )
 
-_SENSITIVE_FIELD_RE = re.compile(
-    r"\b(password|passwd|pwd|secret|token|api[_-]?key|apikey|cvv|cvc|ssn|pin|passcode)\b",
-    re.IGNORECASE,
-)
-
 
 def _is_sensitive_input(step: StepRecord, metadata: dict[str, Any]) -> bool:
     if metadata.get("mask_sensitive") is False:
@@ -42,7 +42,7 @@ def _is_sensitive_input(step: StepRecord, metadata: dict[str, Any]) -> bool:
         )
         if part
     )
-    return bool(_SENSITIVE_FIELD_RE.search(haystack))
+    return _is_sensitive_field(haystack)
 
 
 def _render_svg_overlay(
@@ -141,7 +141,7 @@ def _render_step_card(
             )
     if step.action.key is not None:
         param_parts.append(
-            f'<span class="param-label">Key:</span> <code>{esc(step.action.key)}</code>'
+            f'<span class="param-label">Key:</span> <code>{esc(_redact_inline_secrets(step.action.key))}</code>'
         )
     if step.action.url is not None:
         param_parts.append(
@@ -161,11 +161,14 @@ def _render_step_card(
             f'<span class="param-label">Drop Mark:</span> <code>#{step.action.target_mark_id}</code>'
         )
     if step.action.file_paths:
-        files_str = ", ".join(step.action.file_paths)
+        files_str = ", ".join(
+            _redact_url(fp) if "://" in fp else _redact_inline_secrets(fp)
+            for fp in step.action.file_paths
+        )
         param_parts.append(f'<span class="param-label">Files:</span> <code>{esc(files_str)}</code>')
     if step.action.dialog_action is not None:
         param_parts.append(
-            f'<span class="param-label">Dialog:</span> <code>{esc(step.action.dialog_action)}</code>'
+            f'<span class="param-label">Dialog:</span> <code>{esc(_redact_inline_secrets(step.action.dialog_action))}</code>'
         )
     if step.action.tab_index is not None:
         param_parts.append(
@@ -274,9 +277,10 @@ def _render_step_card(
                     )
             switcher_html = f'<div class="shot-tabs">{"".join(buttons)}</div>'
 
+        raw_caption_target = step.outcome.target_description or step.goal
         caption = (
             f"Step #{effective_seq} — {action_upper}: "
-            f"{step.outcome.target_description or step.goal}"
+            f"{_redact_inline_secrets(raw_caption_target)}"
         )
         step_dom_id = f"shot-{test_idx}-{effective_seq}"
         screenshot_html = (
