@@ -3,98 +3,23 @@
 Evaluates runtime browser invariants, declarative network contracts (including
 Pydantic v2 request/response schema validation and latency budgets), LLM token/cost
 budgets, Web Vitals, accessibility, security hygiene, contracts, visual diffs,
-load SLAs, and explicit human assertions without ever trusting AI self-reported
-completion.
+load SLAs, auth matrices, fuzzing, idempotency, and explicit human assertions
+without ever trusting AI self-reported completion.
 """
 
 from __future__ import annotations
 
+import importlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from reinwright.harness.invariants._common import matches_pattern as matches_pattern
 
 from pydantic import TypeAdapter, ValidationError
 
-from reinwright.audits.security import (
-    audit_cookies as audit_cookies,
-)
-from reinwright.audits.security import (
-    run_security_audit as run_security_audit,
-)
-from reinwright.harness.invariants import (
-    check_a11y_invariants,
-    check_console_and_page_errors,
-    check_graphql_invariants,
-    check_llm_and_step_budget_invariants,
-    check_mobile_invariants,
-    check_network_invariants,
-    check_security_invariants,
-    check_web_vitals_invariants,
-)
-from reinwright.harness.invariants._common import (
-    _REGEX_ONLY_TOKENS as _REGEX_ONLY_TOKENS,
-)
-from reinwright.harness.invariants._common import (
-    _is_ignored as _is_ignored,
-)
-from reinwright.harness.invariants._common import (
-    _maybe_redact as _maybe_redact,
-)
-from reinwright.harness.invariants._common import (
-    _maybe_redact_value as _maybe_redact_value,
-)
-from reinwright.harness.invariants._common import (
-    _merge_patterns as _merge_patterns,
-)
-from reinwright.harness.invariants._common import (
-    matches_pattern as matches_pattern,
-)
-from reinwright.harness.invariants.llm_budget import (
-    _resolve_token_totals as _resolve_token_totals,
-)
-from reinwright.harness.invariants.mobile import (
-    _ANDROID_ANR_MARKERS as _ANDROID_ANR_MARKERS,
-)
-from reinwright.harness.invariants.mobile import (
-    _ANDROID_CRASH_MARKERS as _ANDROID_CRASH_MARKERS,
-)
-from reinwright.harness.invariants.mobile import (
-    _IOS_CRASH_MARKERS as _IOS_CRASH_MARKERS,
-)
-from reinwright.harness.invariants.mobile import (
-    _format_app_log_excerpt as _format_app_log_excerpt,
-)
-from reinwright.harness.invariants.mobile import (
-    _match_app_log_marker as _match_app_log_marker,
-)
-from reinwright.harness.invariants.mobile import (
-    _redact_mobile_log_text as _redact_mobile_log_text,
-)
-from reinwright.harness.invariants.network import (
-    _ABORTED_FAILURE_MARKERS as _ABORTED_FAILURE_MARKERS,
-)
-from reinwright.harness.invariants.network import (
-    _is_domain_allowed as _is_domain_allowed,
-)
-from reinwright.harness.invariants.network import (
-    _is_expected_error_status as _is_expected_error_status,
-)
-from reinwright.harness.invariants.network import (
-    _is_graphql_record as _is_graphql_record,
-)
-from reinwright.harness.invariants.network import (
-    _is_ignored_failed_request as _is_ignored_failed_request,
-)
-from reinwright.harness.invariants.network import (
-    _normalize_domain as _normalize_domain,
-)
-from reinwright.harness.invariants.security_a11y import (
-    _A11Y_IMPACT_ORDER as _A11Y_IMPACT_ORDER,
-)
-from reinwright.harness.invariants.security_a11y import (
-    _dedupe_findings as _dedupe_findings,
-)
 from reinwright.redaction import (
     mask_inline_secrets as _redact_inline_secrets,
 )
@@ -105,7 +30,10 @@ from reinwright.types import (
     A11yReport,
     AppLogRecord,
     AssertionResult,
+    AuthMatrixReport,
     ContractViolation,
+    FuzzReport,
+    IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
     LoadTestResult,
@@ -119,6 +47,55 @@ from reinwright.types import (
     VisualDiffResult,
     WebVitalsReport,
 )
+
+# Backward-compatible lazy re-exports resolved via PEP 562 __getattr__ so
+# importing `reinwright.harness.evaluator` never eagerly loads `reinwright.audits.*`
+# or `reinwright.harness.invariants.*` (which transitively imports `audits.a11y`).
+_LAZY_REEXPORTS: dict[str, tuple[str, str]] = {
+    "audit_cookies": ("reinwright.audits.security", "audit_cookies"),
+    "run_security_audit": ("reinwright.audits.security", "run_security_audit"),
+    "_REGEX_ONLY_TOKENS": ("reinwright.harness.invariants._common", "_REGEX_ONLY_TOKENS"),
+    "_is_ignored": ("reinwright.harness.invariants._common", "_is_ignored"),
+    "_maybe_redact": ("reinwright.harness.invariants._common", "_maybe_redact"),
+    "_maybe_redact_value": ("reinwright.harness.invariants._common", "_maybe_redact_value"),
+    "_merge_patterns": ("reinwright.harness.invariants._common", "_merge_patterns"),
+    "matches_pattern": ("reinwright.harness.invariants._common", "matches_pattern"),
+    "_resolve_token_totals": ("reinwright.harness.invariants.llm_budget", "_resolve_token_totals"),
+    "_ANDROID_ANR_MARKERS": ("reinwright.harness.invariants.mobile", "_ANDROID_ANR_MARKERS"),
+    "_ANDROID_CRASH_MARKERS": ("reinwright.harness.invariants.mobile", "_ANDROID_CRASH_MARKERS"),
+    "_IOS_CRASH_MARKERS": ("reinwright.harness.invariants.mobile", "_IOS_CRASH_MARKERS"),
+    "_format_app_log_excerpt": ("reinwright.harness.invariants.mobile", "_format_app_log_excerpt"),
+    "_match_app_log_marker": ("reinwright.harness.invariants.mobile", "_match_app_log_marker"),
+    "_redact_mobile_log_text": ("reinwright.harness.invariants.mobile", "_redact_mobile_log_text"),
+    "_ABORTED_FAILURE_MARKERS": (
+        "reinwright.harness.invariants.network",
+        "_ABORTED_FAILURE_MARKERS",
+    ),
+    "_is_domain_allowed": ("reinwright.harness.invariants.network", "_is_domain_allowed"),
+    "_is_expected_error_status": (
+        "reinwright.harness.invariants.network",
+        "_is_expected_error_status",
+    ),
+    "_is_graphql_record": ("reinwright.harness.invariants.network", "_is_graphql_record"),
+    "_is_ignored_failed_request": (
+        "reinwright.harness.invariants.network",
+        "_is_ignored_failed_request",
+    ),
+    "_normalize_domain": ("reinwright.harness.invariants.network", "_normalize_domain"),
+    "_A11Y_IMPACT_ORDER": ("reinwright.harness.invariants.security_a11y", "_A11Y_IMPACT_ORDER"),
+    "_dedupe_findings": ("reinwright.harness.invariants.security_a11y", "_dedupe_findings"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_REEXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        mod = importlib.import_module(mod_name)
+        val = getattr(mod, attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(slots=True)
@@ -177,6 +154,9 @@ class ZeroTrustEvaluator:
         a11y_reports: Sequence[A11yReport] = (),
         mobile_a11y_reports: Sequence[MobileA11yReport] = (),
         security_reports: Sequence[SecurityReport] = (),
+        auth_matrix_reports: Sequence[AuthMatrixReport] | None = None,
+        fuzz_reports: Sequence[FuzzReport] | None = None,
+        idempotency_reports: Sequence[IdempotencyReport] | None = None,
         contract_violations: Sequence[ContractViolation] = (),
         visual_diffs: Sequence[VisualDiffResult] = (),
         sla_results: Sequence[LoadTestResult] = (),
@@ -218,6 +198,9 @@ class ZeroTrustEvaluator:
         a11y_list = list(a11y_reports)
         mobile_a11y_list = list(mobile_a11y_reports)
         security_list = list(security_reports)
+        auth_matrix_list = list(auth_matrix_reports) if auth_matrix_reports is not None else []
+        fuzz_list = list(fuzz_reports) if fuzz_reports is not None else []
+        idempotency_list = list(idempotency_reports) if idempotency_reports is not None else []
 
         passed = (
             len(invariant_violations) == 0
@@ -229,6 +212,9 @@ class ZeroTrustEvaluator:
             and all(rep.passed for rep in a11y_list)
             and all(rep.passed for rep in mobile_a11y_list)
             and all(rep.passed for rep in security_list)
+            and all(rep.passed for rep in auth_matrix_list)
+            and all(rep.passed for rep in fuzz_list)
+            and all(rep.passed for rep in idempotency_list)
         )
         return VerificationReport(
             passed=passed,
@@ -241,6 +227,9 @@ class ZeroTrustEvaluator:
             a11y_reports=a11y_list,
             mobile_a11y_reports=mobile_a11y_list,
             security_reports=security_list,
+            auth_matrix_reports=auth_matrix_list,
+            fuzz_reports=fuzz_list,
+            idempotency_reports=idempotency_list,
         )
 
     def _evaluate_invariants(
@@ -264,6 +253,16 @@ class ZeroTrustEvaluator:
         local_storage: Mapping[str, str] | None = None,
         app_logs: Sequence[AppLogRecord] = (),
     ) -> list[InvariantViolation]:
+        from reinwright.harness.invariants import (
+            check_a11y_invariants,
+            check_console_and_page_errors,
+            check_graphql_invariants,
+            check_llm_and_step_budget_invariants,
+            check_mobile_invariants,
+            check_network_invariants,
+        )
+        from reinwright.harness.invariants._common import _is_ignored, _merge_patterns
+
         violations: list[InvariantViolation] = []
         redact_secrets = bool(invariants.no_secret_leaks)
         effective_ignore_console = _merge_patterns(
@@ -368,6 +367,8 @@ class ZeroTrustEvaluator:
         web_vitals: Sequence[WebVitalsReport],
         violations: list[InvariantViolation],
     ) -> None:
+        from reinwright.harness.invariants import check_web_vitals_invariants
+
         check_web_vitals_invariants(invariants, web_vitals, violations)
 
     def _check_security_invariants(
@@ -384,6 +385,8 @@ class ZeroTrustEvaluator:
         local_storage: Mapping[str, str] | None = None,
         violations: list[InvariantViolation],
     ) -> None:
+        from reinwright.harness.invariants import check_security_invariants
+
         check_security_invariants(
             invariants=invariants,
             checked_network=checked_network,
@@ -402,6 +405,8 @@ class ZeroTrustEvaluator:
         rule: RegisteredNetworkRule,
         network_records: Sequence[NetworkRecord],
     ) -> AssertionResult:
+        from reinwright.harness.invariants._common import matches_pattern
+
         exp = rule.expectation
         method_prefix = f"{exp.method.upper()} " if exp.method else ""
         label = exp.description or f"{method_prefix}{exp.url_pattern}"
