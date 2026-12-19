@@ -13,6 +13,28 @@ from reinwright.exceptions import ContractSchemaError
 from reinwright.types import ContractViolation
 
 _EXTERNAL_SCHEME_PREFIXES = ("http:", "https:", "file:", "ftp:", "urn:", "data:")
+_SEGMENT_PARAM_RE = re.compile(r"\{([^{}/]+)\}")
+
+
+class MissingOptionalDependencyError(ContractSchemaError, ImportError):
+    """Raised when an optional OpenAPI/contracts dependency (`pyyaml`, `jsonschema`) is missing.
+
+    Inherits from both `ContractSchemaError` and `ImportError` so callers catching
+    either exception type handle missing optional dependencies cleanly.
+    """
+
+
+def _import_yaml() -> Any:
+    """Lazily import PyYAML, raising a clear `ImportError` / `ContractSchemaError` if absent."""
+    try:
+        import yaml
+    except ImportError as exc:
+        raise MissingOptionalDependencyError(
+            "PyYAML is required to load YAML OpenAPI specifications. "
+            'Install it with: pip install "reinwright[openapi]" '
+            "(or pip install reinwright[contracts])"
+        ) from exc
+    return yaml
 
 
 @dataclass(frozen=True)
@@ -28,12 +50,61 @@ class _RefResolution:
     failed_ref: str | None = None
 
 
+@dataclass(frozen=True)
+class _CompiledPathTemplate:
+    """Compiled OpenAPI path template supporting whole- and partial-segment placeholders."""
+
+    template: str
+    regex: re.Pattern[str]
+    literal_segments: int
+    whole_param_segments: int
+    param_count: int
+    literal_chars: int
+    param_map: dict[str, str]
+
+    @property
+    def sort_key(self) -> tuple[bool, int, int, int, int, int]:
+        """Specificity sort key (lower sorts earlier = higher precedence).
+
+        Order of precedence:
+        1. Purely static routes (`param_count == 0`) before any templated route.
+        2. Fewer whole-segment wildcard parameters (`/{id}` loses to `/{name}.json`).
+        3. Fewer total parameters.
+        4. More purely static segments.
+        5. More static literal characters across segments (e.g. `prefix-{id}.json` > `{id}.json`).
+        6. Longer template string as final deterministic tiebreaker.
+        """
+        return (
+            self.param_count > 0,
+            self.whole_param_segments,
+            self.param_count,
+            -self.literal_segments,
+            -self.literal_chars,
+            -len(self.template),
+        )
+
+
+def resolve_spec_base_dir(
+    source: str | Path | dict[str, Any],
+    spec_base_dir: str | Path | None = None,
+) -> Path | None:
+    """Infer the filesystem base directory for resolving local relative `$ref` files."""
+    if spec_base_dir is not None:
+        return Path(spec_base_dir).resolve()
+    if isinstance(source, Path):
+        return source.resolve().parent
+    if isinstance(source, str) and not source.lstrip().startswith("{"):
+        return Path(source).resolve().parent
+    return None
+
+
 def load_openapi_spec(source: str | Path | dict[str, Any]) -> dict[str, Any]:
     """Load an OpenAPI 3.0/3.1 specification from a dict, JSON string, or JSON/YAML file.
 
     JSON files are parsed using Python's stdlib `json`. YAML files (`.yaml`/`.yml`)
-    lazily import `yaml` (PyYAML) and raise `ContractSchemaError` with installation
-    instructions if `pyyaml` is not installed.
+    lazily import `yaml` (PyYAML) and raise `MissingOptionalDependencyError`
+    (`ImportError` & `ContractSchemaError`) with installation instructions if `pyyaml`
+    is not installed.
     """
     if isinstance(source, dict):
         return dict(source)
@@ -61,15 +132,9 @@ def load_openapi_spec(source: str | Path | dict[str, Any]) -> dict[str, Any]:
     suffix = path.suffix.lower()
 
     if suffix in {".yaml", ".yml"}:
+        yaml_mod = _import_yaml()
         try:
-            import yaml
-        except ImportError as exc:
-            raise ContractSchemaError(
-                "PyYAML is required to load YAML OpenAPI specifications. "
-                "Install it with: pip install reinwright[contracts]"
-            ) from exc
-        try:
-            loaded = yaml.safe_load(raw_text)
+            loaded = yaml_mod.safe_load(raw_text)
         except Exception as exc:
             raise ContractSchemaError(f"Failed to parse YAML OpenAPI spec {path}: {exc}") from exc
     else:
@@ -125,6 +190,20 @@ def _unresolved_ref_violation(
     )
 
 
+def _expand_server_url(server: dict[str, Any]) -> str | None:
+    """Expand an OpenAPI server URL with default variable substitutions if present."""
+    raw_url = server.get("url")
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    url = raw_url.strip()
+    variables = server.get("variables")
+    if isinstance(variables, dict):
+        for var_name, var_spec in variables.items():
+            if isinstance(var_spec, dict) and "default" in var_spec:
+                url = url.replace(f"{{{var_name}}}", str(var_spec["default"]))
+    return url
+
+
 def _extract_path_prefixes(spec: dict[str, Any]) -> list[str]:
     """Extract normalized server URL path prefixes ordered longest-first."""
     servers = spec.get("servers")
@@ -134,16 +213,37 @@ def _extract_path_prefixes(spec: dict[str, Any]) -> list[str]:
     for srv in servers:
         if not isinstance(srv, dict):
             continue
-        raw_url = srv.get("url")
-        if not isinstance(raw_url, str) or not raw_url:
+        expanded = _expand_server_url(srv)
+        if not expanded:
             continue
-        parsed = urlsplit(raw_url)
+        parsed = urlsplit(expanded)
         path = parsed.path.rstrip("/")
         if path and path != "/":
+            if not path.startswith("/"):
+                path = f"/{path}"
             prefixes.append(path)
     # Longest prefixes first so `/api/v1` is tried before `/api`.
     prefixes.sort(key=len, reverse=True)
     return prefixes
+
+
+def _extract_primary_server_prefix(spec: dict[str, Any]) -> str:
+    """Return the normalized base path prefix from the first valid entry in `spec["servers"]`."""
+    servers = spec.get("servers")
+    if not isinstance(servers, list):
+        return ""
+    for srv in servers:
+        if not isinstance(srv, dict):
+            continue
+        expanded = _expand_server_url(srv)
+        if not expanded:
+            continue
+        parsed = urlsplit(expanded)
+        prefix = parsed.path.rstrip("/")
+        if not prefix or prefix == "/":
+            return ""
+        return prefix if prefix.startswith("/") else f"/{prefix}"
+    return ""
 
 
 def _normalize_url_path(url_or_path: str) -> str:
@@ -159,30 +259,86 @@ def _normalize_url_path(url_or_path: str) -> str:
     return path
 
 
-def _compile_path_template(template: str) -> tuple[re.Pattern[str], int, int, dict[str, str]]:
-    """Return `(regex, literal_segment_count, param_count, group_to_param_name)`."""
+def _compile_path_entry(template: str) -> _CompiledPathTemplate:
+    """Compile an OpenAPI path template (including partial-segment placeholders)."""
     normalized = template if template.startswith("/") else f"/{template}"
     if len(normalized) > 1 and normalized.endswith("/"):
         normalized = normalized.rstrip("/")
     if normalized == "/":
-        return re.compile(r"^/$"), 1, 0, {}
+        return _CompiledPathTemplate(
+            template=template,
+            regex=re.compile(r"^/$"),
+            literal_segments=1,
+            whole_param_segments=0,
+            param_count=0,
+            literal_chars=1,
+            param_map={},
+        )
 
     segments = [seg for seg in normalized.split("/") if seg]
     regex_parts: list[str] = []
     param_map: dict[str, str] = {}
-    literal_count = 0
+    literal_segments = 0
+    whole_param_segments = 0
     param_count = 0
+    literal_chars = 0
+
     for seg in segments:
-        if seg.startswith("{") and seg.endswith("}") and len(seg) > 2:
+        matches = list(_SEGMENT_PARAM_RE.finditer(seg))
+        if not matches:
+            regex_parts.append(re.escape(seg))
+            literal_segments += 1
+            literal_chars += len(seg)
+            continue
+
+        is_whole_param = len(matches) == 1 and matches[0].start() == 0 and matches[0].end() == len(seg)
+        if is_whole_param:
+            whole_param_segments += 1
             group_name = f"p{param_count}"
-            param_map[group_name] = seg[1:-1]
+            param_map[group_name] = matches[0].group(1)
             regex_parts.append(f"(?P<{group_name}>[^/]+)")
             param_count += 1
-        else:
-            regex_parts.append(re.escape(seg))
-            literal_count += 1
+            continue
+
+        # Partial-segment template, e.g. `{name}.json` or `v{version}-{id}.xml`.
+        seg_regex_parts: list[str] = []
+        cursor = 0
+        last_idx = len(matches) - 1
+        for idx, match in enumerate(matches):
+            if match.start() > cursor:
+                static_chunk = seg[cursor : match.start()]
+                seg_regex_parts.append(re.escape(static_chunk))
+                literal_chars += len(static_chunk)
+            group_name = f"p{param_count}"
+            param_map[group_name] = match.group(1)
+            param_count += 1
+            # Use non-greedy capture when another placeholder follows in the same segment
+            # so multi-placeholder templates like `v{version}-{id}.xml` split accurately.
+            quantifier = "[^/]+?" if idx < last_idx else "[^/]+"
+            seg_regex_parts.append(f"(?P<{group_name}>{quantifier})")
+            cursor = match.end()
+        if cursor < len(seg):
+            trailing_chunk = seg[cursor:]
+            seg_regex_parts.append(re.escape(trailing_chunk))
+            literal_chars += len(trailing_chunk)
+        regex_parts.append("".join(seg_regex_parts))
+
     pattern = re.compile("^/" + "/".join(regex_parts) + "$")
-    return pattern, literal_count, param_count, param_map
+    return _CompiledPathTemplate(
+        template=template,
+        regex=pattern,
+        literal_segments=literal_segments,
+        whole_param_segments=whole_param_segments,
+        param_count=param_count,
+        literal_chars=literal_chars,
+        param_map=param_map,
+    )
+
+
+def _compile_path_template(template: str) -> tuple[re.Pattern[str], int, int, dict[str, str]]:
+    """Return `(regex, literal_segment_count, param_count, group_to_param_name)`."""
+    entry = _compile_path_entry(template)
+    return entry.regex, entry.literal_segments, entry.param_count, entry.param_map
 
 
 class _RefResolver:
@@ -192,6 +348,7 @@ class _RefResolver:
         self.spec = spec
         self.spec_base_dir = spec_base_dir
         self.external_doc_cache: dict[Path, Any] = {}
+        self.normalized_doc_cache: dict[int, Any] = {}
 
     def load_external_doc(
         self,
@@ -251,15 +408,16 @@ class _RefResolver:
         suffix = candidate.suffix.lower()
         if suffix in {".yaml", ".yml"}:
             try:
-                import yaml
+                yaml_mod = _import_yaml()
             except ImportError:
                 return (
                     None,
                     None,
-                    f"PyYAML is required to resolve YAML external OpenAPI $ref {file_part!r}.",
+                    f"PyYAML is required to resolve YAML external OpenAPI $ref {file_part!r}. "
+                    'Install it with: pip install "reinwright[openapi]".',
                 )
             try:
-                loaded = yaml.safe_load(raw_text)
+                loaded = yaml_mod.safe_load(raw_text)
             except Exception as exc:
                 return (
                     None,

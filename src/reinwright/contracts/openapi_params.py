@@ -1,4 +1,4 @@
-"""OpenAPI path, query, header parameter and media-type validation helpers."""
+"""OpenAPI path, query, header, cookie parameter, response-header, and media-type helpers."""
 
 from __future__ import annotations
 
@@ -23,6 +23,37 @@ def _get_header_ci(headers: Mapping[str, str] | None, target: str) -> str | None
     return None
 
 
+def _parse_cookie_header(raw_cookie: str | None) -> tuple[dict[str, str], bool]:
+    """Parse an HTTP `Cookie` request header into `(cookies_map, header_is_redacted)`.
+
+    Per RFC 6265, cookie names are case-sensitive and separated by `;`. Optional
+    surrounding double quotes on cookie values are stripped.
+    """
+    if not raw_cookie:
+        return {}, False
+    stripped = raw_cookie.strip()
+    if stripped == "[REDACTED]":
+        return {}, True
+
+    cookies: dict[str, str] = {}
+    for pair in stripped.split(";"):
+        chunk = pair.strip()
+        if not chunk:
+            continue
+        name, sep, val = chunk.partition("=")
+        if not sep:
+            continue
+        c_name = name.strip()
+        if not c_name:
+            continue
+        c_val = val.strip()
+        if len(c_val) >= 2 and c_val[0] == '"' and c_val[-1] == '"':
+            c_val = c_val[1:-1]
+        if c_name not in cookies:
+            cookies[c_name] = c_val
+    return cookies, False
+
+
 def _pick_json_content_schema(content: Any) -> dict[str, Any] | None:
     """Select the JSON or wildcard schema from an OpenAPI `content` map."""
     if not isinstance(content, dict) or not content:
@@ -31,7 +62,8 @@ def _pick_json_content_schema(content: Any) -> dict[str, Any] | None:
         schema = content["application/json"].get("schema")
         if isinstance(schema, dict):
             return schema
-    for media_type, media_obj in content.items():
+    for media_type in sorted(content.keys()):
+        media_obj = content[media_type]
         if "json" in media_type.lower() and isinstance(media_obj, dict):
             schema = media_obj.get("schema")
             if isinstance(schema, dict):
@@ -84,7 +116,7 @@ def _match_content_media_type(
 
 
 def _coerce_param_value(raw_val: str, resolved_schema: dict[str, Any]) -> Any:
-    """Coerce a URL/header string parameter value according to its OpenAPI schema type."""
+    """Coerce a URL/header/cookie string parameter value according to its OpenAPI schema type."""
     raw_type = resolved_schema.get("type")
     if isinstance(raw_type, list):
         candidates = [t for t in raw_type if isinstance(t, str) and t != "null"]
@@ -152,7 +184,7 @@ def _collect_declared_parameters(
             param = param_res.node
             if (
                 isinstance(param, dict)
-                and param.get("in") in {"path", "query", "header"}
+                and param.get("in") in {"path", "query", "header", "cookie"}
                 and isinstance(param.get("name"), str)
             ):
                 loc = str(param["in"])
@@ -226,7 +258,7 @@ def _validate_query_parameter(
                     endpoint=template,
                     method=method,
                     path=json_path,
-                    message=(f"Missing required query parameter {name!r} for {method} {template}."),
+                    message=f"Missing required query parameter {name!r} for {method} {template}.",
                     expected=name,
                     actual=sorted(parsed_query.keys()),
                 )
@@ -322,15 +354,74 @@ def _validate_header_parameter(
                     endpoint=template,
                     method=method,
                     path=json_path,
-                    message=(
-                        f"Missing required header parameter {name!r} for {method} {template}."
-                    ),
+                    message=f"Missing required header parameter {name!r} for {method} {template}.",
                     expected=name,
                     actual=sorted((request_headers or {}).keys()),
                 )
             ]
         return []
     raw_val = lowered_headers[lower_name]
+    if raw_val == "[REDACTED]" or not isinstance(schema, dict):
+        return []
+    schema_res = resolver.resolve_ref(schema, doc=param_doc, doc_dir=param_dir)
+    if schema_res.error is not None:
+        return [
+            _unresolved_ref_violation(
+                endpoint=template,
+                method=method,
+                json_path=json_path,
+                res=schema_res,
+            )
+        ]
+    resolved_schema = schema_res.node
+    if schema_res.cycle_detected or not isinstance(resolved_schema, dict):
+        return []
+    coerced = _coerce_param_value(raw_val, resolved_schema)
+    return validate_schema(
+        resolver,
+        value=coerced,
+        schema=resolved_schema,
+        endpoint=template,
+        method=method,
+        json_path=json_path,
+        seen_refs=schema_res.seen_refs,
+        doc=schema_res.doc,
+        doc_dir=schema_res.doc_dir,
+        depth=0,
+    )
+
+
+def _validate_cookie_parameter(
+    resolver: _RefResolver,
+    *,
+    template: str,
+    method: str,
+    name: str,
+    is_required: bool,
+    json_path: str,
+    schema: Any,
+    param_doc: Any,
+    param_dir: Path | None,
+    parsed_cookies: dict[str, str],
+    cookie_header_redacted: bool,
+) -> list[ContractViolation]:
+    if cookie_header_redacted:
+        return []
+    if name not in parsed_cookies:
+        if is_required:
+            return [
+                ContractViolation(
+                    kind="openapi_missing_cookie_param",
+                    endpoint=template,
+                    method=method,
+                    path=json_path,
+                    message=f"Missing required cookie parameter {name!r} for {method} {template}.",
+                    expected=name,
+                    actual=sorted(parsed_cookies.keys()),
+                )
+            ]
+        return []
+    raw_val = parsed_cookies[name]
     if raw_val == "[REDACTED]" or not isinstance(schema, dict):
         return []
     schema_res = resolver.resolve_ref(schema, doc=param_doc, doc_dir=param_dir)
@@ -376,7 +467,7 @@ def validate_parameters(
     op_doc: Any = None,
     op_doc_dir: Path | None = None,
 ) -> list[ContractViolation]:
-    """Validate path, query, and header parameters declared in an OpenAPI path/operation."""
+    """Validate path, query, header, and cookie parameters declared in an OpenAPI path/operation."""
     combined_params, violations = _collect_declared_parameters(
         resolver,
         template=template,
@@ -391,6 +482,7 @@ def validate_parameters(
 
     parsed_query = parse_qs(urlsplit(url_or_path).query, keep_blank_values=True)
     lowered_headers = {k.lower(): v for k, v in (request_headers or {}).items()}
+    parsed_cookies, cookie_header_redacted = _parse_cookie_header(lowered_headers.get("cookie"))
 
     for (loc, _), (param_spec, param_doc, param_dir) in combined_params.items():
         name = str(param_spec["name"])
@@ -443,4 +535,124 @@ def validate_parameters(
                     request_headers=request_headers,
                 )
             )
+        elif loc == "cookie":
+            violations.extend(
+                _validate_cookie_parameter(
+                    resolver,
+                    template=template,
+                    method=method,
+                    name=name,
+                    is_required=is_required,
+                    json_path=json_path,
+                    schema=schema,
+                    param_doc=param_doc,
+                    param_dir=param_dir,
+                    parsed_cookies=parsed_cookies,
+                    cookie_header_redacted=cookie_header_redacted,
+                )
+            )
+    return violations
+
+
+def validate_response_headers(
+    resolver: _RefResolver,
+    *,
+    template: str,
+    method: str,
+    response_spec: dict[str, Any],
+    response_headers: Mapping[str, str] | None,
+    resp_doc: Any = None,
+    resp_doc_dir: Path | None = None,
+) -> list[ContractViolation]:
+    """Validate response headers declared under `responses[status].headers`.
+
+    Header matching is case-insensitive. Per the OpenAPI 3.0/3.1 specification,
+    a header named `Content-Type` under `responses[status].headers` is ignored
+    because media types are governed by `responses[status].content`.
+    """
+    declared_headers = response_spec.get("headers")
+    if not isinstance(declared_headers, dict) or not declared_headers:
+        return []
+
+    lowered_headers = {k.lower(): v for k, v in (response_headers or {}).items()}
+    violations: list[ContractViolation] = []
+
+    for header_name, raw_header_spec in declared_headers.items():
+        if not isinstance(header_name, str):
+            continue
+        lower_name = header_name.lower()
+        if lower_name == "content-type":
+            continue
+
+        json_path = f"responseHeaders.{header_name}"
+        hdr_res = resolver.resolve_ref(raw_header_spec, doc=resp_doc, doc_dir=resp_doc_dir)
+        if hdr_res.error is not None:
+            violations.append(
+                _unresolved_ref_violation(
+                    endpoint=template,
+                    method=method,
+                    json_path=json_path,
+                    res=hdr_res,
+                )
+            )
+            continue
+        header_spec = hdr_res.node
+        if hdr_res.cycle_detected or not isinstance(header_spec, dict):
+            continue
+
+        is_required = header_spec.get("required") is True
+        if lower_name not in lowered_headers:
+            if is_required:
+                violations.append(
+                    ContractViolation(
+                        kind="openapi_missing_response_header",
+                        endpoint=template,
+                        method=method,
+                        path=json_path,
+                        message=(
+                            f"Missing required response header {header_name!r} "
+                            f"for {method} {template}."
+                        ),
+                        expected=header_name,
+                        actual=sorted((response_headers or {}).keys()),
+                    )
+                )
+            continue
+
+        raw_val = lowered_headers[lower_name]
+        if raw_val == "[REDACTED]":
+            continue
+        schema = header_spec.get("schema")
+        if not isinstance(schema, dict):
+            continue
+        schema_res = resolver.resolve_ref(schema, doc=hdr_res.doc, doc_dir=hdr_res.doc_dir)
+        if schema_res.error is not None:
+            violations.append(
+                _unresolved_ref_violation(
+                    endpoint=template,
+                    method=method,
+                    json_path=json_path,
+                    res=schema_res,
+                )
+            )
+            continue
+        resolved_schema = schema_res.node
+        if schema_res.cycle_detected or not isinstance(resolved_schema, dict):
+            continue
+        coerced = _coerce_param_value(raw_val, resolved_schema)
+        violations.extend(
+            validate_schema(
+                resolver,
+                value=coerced,
+                schema=resolved_schema,
+                endpoint=template,
+                method=method,
+                json_path=json_path,
+                seen_refs=schema_res.seen_refs,
+                doc=schema_res.doc,
+                doc_dir=schema_res.doc_dir,
+                depth=0,
+                direction="response",
+            )
+        )
     return violations

@@ -2,7 +2,8 @@
 
 Generates reproducible negative and boundary HTTP request cases from an OpenAPI
 specification using a seeded RNG and evaluates responses for HTTP 5xx errors,
-unhandled stack traces, and leaked secrets (always redacted).
+OpenAPI response schema violations, unhandled stack traces, and leaked secrets
+(always redacted).
 """
 
 from __future__ import annotations
@@ -15,11 +16,18 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from reinwright.contracts.openapi import load_openapi_spec
+from reinwright.contracts.openapi import OpenAPIValidator
+from reinwright.contracts.openapi_loader import (
+    _extract_primary_server_prefix,
+    _RefResolver,
+    load_openapi_spec,
+    resolve_spec_base_dir,
+)
+from reinwright.contracts.openapi_params import _pick_json_content_schema
 from reinwright.redaction import (
     ANTHROPIC_KEY_RE,
     AWS_KEY_RE,
@@ -140,98 +148,45 @@ class FuzzCase(BaseModel):
     json_body: Any = None
 
 
-def _unescape_json_pointer(token: str) -> str:
-    return token.replace("~1", "/").replace("~0", "~")
-
-
-def _resolve_ref(
-    spec: dict[str, Any],
-    node: Any,
-    seen_refs: frozenset[str] = frozenset(),
-) -> tuple[Any, frozenset[str], bool]:
-    """Resolve local `#/...` OpenAPI `$ref` pointers safely with cycle protection."""
-    current = node
-    refs = seen_refs
-    while isinstance(current, dict) and isinstance(current.get("$ref"), str):
-        ref = current["$ref"]
-        if ref in refs:
-            return current, refs, True
-        if not ref.startswith("#/"):
-            return current, refs, False
-        target: Any = spec
-        resolvable = True
-        for raw_part in ref[2:].split("/"):
-            part = _unescape_json_pointer(raw_part)
-            if isinstance(target, dict) and part in target:
-                target = target[part]
-            elif isinstance(target, list) and part.isdigit():
-                idx = int(part)
-                if 0 <= idx < len(target):
-                    target = target[idx]
-                else:
-                    resolvable = False
-                    break
-            else:
-                resolvable = False
-                break
-        if not resolvable:
-            return current, refs, False
-        refs = refs | {ref}
-        if isinstance(target, dict):
-            siblings = {k: v for k, v in current.items() if k != "$ref"}
-            if siblings:
-                merged = dict(target)
-                merged.update(siblings)
-                current = merged
-            else:
-                current = target
-        else:
-            current = target
-    return current, refs, False
-
-
-def _pick_json_content_schema(content: Any) -> dict[str, Any] | None:
-    if not isinstance(content, dict) or not content:
-        return None
-    if "application/json" in content and isinstance(content["application/json"], dict):
-        schema = content["application/json"].get("schema")
-        if isinstance(schema, dict):
-            return schema
-    for media_type in sorted(content.keys()):
-        media_obj = content[media_type]
-        if "json" in media_type.lower() and isinstance(media_obj, dict):
-            schema = media_obj.get("schema")
-            if isinstance(schema, dict):
-                return schema
-    if "*/*" in content and isinstance(content["*/*"], dict):
-        schema = content["*/*"].get("schema")
-        if isinstance(schema, dict):
-            return schema
-    return None
-
-
 def _normalize_schema(
-    spec: dict[str, Any],
+    resolver: _RefResolver,
     schema: Any,
     seen_refs: frozenset[str] = frozenset(),
     depth: int = 0,
-) -> tuple[dict[str, Any], frozenset[str]]:
-    """Resolve `$ref` and merge `allOf` (or select first non-null `anyOf`/`oneOf`)."""
+    *,
+    doc: Any = None,
+    doc_dir: Path | None = None,
+) -> tuple[dict[str, Any], frozenset[str], Any, Path | None]:
+    """Resolve `$ref` via shared `_RefResolver` and merge `allOf` (or first non-null `anyOf`/`oneOf`)."""
+    active_doc = resolver.spec if doc is None else doc
+    active_dir = resolver.spec_base_dir if doc is None and doc_dir is None else doc_dir
     if depth > 8 or not isinstance(schema, dict):
-        return {}, seen_refs
-    resolved, next_seen, cyclic = _resolve_ref(spec, schema, seen_refs)
-    if cyclic or not isinstance(resolved, dict):
-        return {}, next_seen
+        return {}, seen_refs, active_doc, active_dir
+
+    res = resolver.resolve_ref(schema, seen_refs, doc=active_doc, doc_dir=active_dir)
+    if res.cycle_detected or res.error is not None or not isinstance(res.node, dict):
+        return {}, res.seen_refs, res.doc, res.doc_dir
+
+    resolved = res.node
+    next_seen = res.seen_refs
+    resolved_doc = res.doc
+    resolved_dir = res.doc_dir
 
     merged: dict[str, Any] = {
         k: v for k, v in resolved.items() if k not in {"allOf", "anyOf", "oneOf"}
     }
 
     if isinstance(resolved.get("allOf"), list):
-        props: dict[str, Any] = dict(merged.get("properties", {})) if isinstance(merged.get("properties"), dict) else {}
-        required: set[str] = set(merged.get("required", [])) if isinstance(merged.get("required"), list) else set()
+        props: dict[str, Any] = (
+            dict(merged.get("properties", {})) if isinstance(merged.get("properties"), dict) else {}
+        )
+        required: set[str] = (
+            set(merged.get("required", [])) if isinstance(merged.get("required"), list) else set()
+        )
         for sub in resolved["allOf"]:
-            sub_norm, next_seen = _normalize_schema(spec, sub, next_seen, depth + 1)
+            sub_norm, next_seen, _, _ = _normalize_schema(
+                resolver, sub, next_seen, depth + 1, doc=resolved_doc, doc_dir=resolved_dir
+            )
             if not sub_norm:
                 continue
             if "type" not in merged and "type" in sub_norm:
@@ -250,17 +205,25 @@ def _normalize_schema(
             merged["required"] = sorted(required)
 
     for combo_key in ("anyOf", "oneOf"):
-        if isinstance(resolved.get(combo_key), list) and not merged.get("type") and not merged.get("properties"):
+        if (
+            isinstance(resolved.get(combo_key), list)
+            and not merged.get("type")
+            and not merged.get("properties")
+        ):
             for sub in resolved[combo_key]:
-                sub_norm, sub_seen = _normalize_schema(spec, sub, next_seen, depth + 1)
+                sub_norm, sub_seen, sub_doc, sub_dir = _normalize_schema(
+                    resolver, sub, next_seen, depth + 1, doc=resolved_doc, doc_dir=resolved_dir
+                )
                 if sub_norm and sub_norm.get("type") != "null":
                     combined = dict(sub_norm)
                     combined.update(merged)
                     merged = combined
                     next_seen = sub_seen
+                    resolved_doc = sub_doc
+                    resolved_dir = sub_dir
                     break
 
-    return merged, next_seen
+    return merged, next_seen, resolved_doc, resolved_dir
 
 
 def _primary_type(schema: dict[str, Any]) -> str:
@@ -281,15 +244,20 @@ def _primary_type(schema: dict[str, Any]) -> str:
 
 
 def _build_sample_value(
-    spec: dict[str, Any],
+    resolver: _RefResolver,
     schema: Any,
     seen_refs: frozenset[str] = frozenset(),
     depth: int = 0,
+    *,
+    doc: Any = None,
+    doc_dir: Path | None = None,
 ) -> Any:
     """Build a deterministic valid baseline value for a JSON schema."""
     if depth > 6 or not isinstance(schema, dict):
         return "sample"
-    norm, next_seen = _normalize_schema(spec, schema, seen_refs, depth)
+    norm, next_seen, norm_doc, norm_dir = _normalize_schema(
+        resolver, schema, seen_refs, depth, doc=doc, doc_dir=doc_dir
+    )
     if not norm:
         return "sample"
 
@@ -308,13 +276,24 @@ def _build_sample_value(
         if not isinstance(props, dict):
             return {}
         return {
-            prop_name: _build_sample_value(spec, props[prop_name], next_seen, depth + 1)
+            prop_name: _build_sample_value(
+                resolver,
+                props[prop_name],
+                next_seen,
+                depth + 1,
+                doc=norm_doc,
+                doc_dir=norm_dir,
+            )
             for prop_name in sorted(props.keys())
         }
     if kind == "array":
         items = norm.get("items")
         if isinstance(items, dict):
-            return [_build_sample_value(spec, items, next_seen, depth + 1)]
+            return [
+                _build_sample_value(
+                    resolver, items, next_seen, depth + 1, doc=norm_doc, doc_dir=norm_dir
+                )
+            ]
         return []
     if kind == "integer":
         minimum = norm.get("minimum")
@@ -352,28 +331,40 @@ def _build_sample_value(
 
 
 def _collect_path_params(
-    spec: dict[str, Any],
+    resolver: _RefResolver,
     template: str,
     path_item: dict[str, Any],
     operation: dict[str, Any],
+    *,
+    path_doc: Any,
+    path_doc_dir: Path | None,
+    op_doc: Any,
+    op_doc_dir: Path | None,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """Return ordered placeholder names and resolved schemas for path parameters."""
     placeholders = _PATH_PARAM_RE.findall(template)
     param_schemas: dict[str, dict[str, Any]] = {}
-    for source_list in (path_item.get("parameters"), operation.get("parameters")):
+    for source_list, src_doc, src_dir in (
+        (path_item.get("parameters"), path_doc, path_doc_dir),
+        (operation.get("parameters"), op_doc, op_doc_dir),
+    ):
         if not isinstance(source_list, list):
             continue
         for raw_param in source_list:
-            param, _, cyclic = _resolve_ref(spec, raw_param)
+            param_res = resolver.resolve_ref(raw_param, doc=src_doc, doc_dir=src_dir)
+            param = param_res.node
             if (
-                not cyclic
+                not param_res.cycle_detected
+                and param_res.error is None
                 and isinstance(param, dict)
                 and param.get("in") == "path"
                 and isinstance(param.get("name"), str)
             ):
                 raw_schema = param.get("schema")
                 if isinstance(raw_schema, dict):
-                    norm_schema, _ = _normalize_schema(spec, raw_schema)
+                    norm_schema, _, _, _ = _normalize_schema(
+                        resolver, raw_schema, doc=param_res.doc, doc_dir=param_res.doc_dir
+                    )
                     param_schemas[param["name"]] = norm_schema
                 else:
                     param_schemas[param["name"]] = {}
@@ -396,31 +387,6 @@ def _sample_path_param_value(name: str, schema: dict[str, Any]) -> str:
     return "sample"
 
 
-def _extract_server_base_prefix(spec: dict[str, Any]) -> str:
-    """Return the normalized base path prefix from `spec["servers"][0]["url"]`, if any."""
-    servers = spec.get("servers")
-    if not isinstance(servers, list):
-        return ""
-    for srv in servers:
-        if not isinstance(srv, dict):
-            continue
-        raw_url = srv.get("url")
-        if not isinstance(raw_url, str) or not raw_url.strip():
-            continue
-        url = raw_url.strip()
-        variables = srv.get("variables")
-        if isinstance(variables, dict):
-            for var_name, var_spec in variables.items():
-                if isinstance(var_spec, dict) and "default" in var_spec:
-                    url = url.replace(f"{{{var_name}}}", str(var_spec["default"]))
-        parsed = urlsplit(url)
-        prefix = parsed.path.rstrip("/")
-        if not prefix or prefix == "/":
-            return ""
-        return prefix if prefix.startswith("/") else f"/{prefix}"
-    return ""
-
-
 def _join_server_prefix(prefix: str, path: str) -> str:
     norm_path = path if path.startswith("/") else f"/{path}"
     if not prefix:
@@ -433,34 +399,48 @@ def _join_server_prefix(prefix: str, path: str) -> str:
 
 
 def _collect_query_and_header_params(
-    spec: dict[str, Any],
+    resolver: _RefResolver,
     path_item: dict[str, Any],
     operation: dict[str, Any],
+    *,
+    path_doc: Any,
+    path_doc_dir: Path | None,
+    op_doc: Any,
+    op_doc_dir: Path | None,
 ) -> tuple[dict[str, tuple[bool, dict[str, Any]]], dict[str, tuple[bool, dict[str, Any]]]]:
     """Return `(query_params, header_params)` mapping name -> `(required, norm_schema)`."""
     query_params: dict[str, tuple[bool, dict[str, Any]]] = {}
     header_params_ci: dict[str, tuple[str, bool, dict[str, Any]]] = {}
-    for source_list in (path_item.get("parameters"), operation.get("parameters")):
+    for source_list, src_doc, src_dir in (
+        (path_item.get("parameters"), path_doc, path_doc_dir),
+        (operation.get("parameters"), op_doc, op_doc_dir),
+    ):
         if not isinstance(source_list, list):
             continue
         for raw_param in source_list:
-            param, _, cyclic = _resolve_ref(spec, raw_param)
-            if cyclic or not isinstance(param, dict):
+            param_res = resolver.resolve_ref(raw_param, doc=src_doc, doc_dir=src_dir)
+            param = param_res.node
+            if param_res.cycle_detected or param_res.error is not None or not isinstance(param, dict):
                 continue
             loc = param.get("in")
             name = param.get("name")
             if not isinstance(name, str) or not name.strip():
                 continue
             raw_schema = param.get("schema")
-            norm_schema, _ = (
-                _normalize_schema(spec, raw_schema) if isinstance(raw_schema, dict) else ({}, frozenset())
-            )
+            if isinstance(raw_schema, dict):
+                norm_schema, _, _, _ = _normalize_schema(
+                    resolver, raw_schema, doc=param_res.doc, doc_dir=param_res.doc_dir
+                )
+            else:
+                norm_schema = {}
             required = param.get("required") is True
             if loc == "query":
                 query_params[name] = (required, norm_schema)
             elif loc == "header":
                 header_params_ci[name.lower()] = (name, required, norm_schema)
-    header_params = {orig_name: (req, schema) for orig_name, req, schema in header_params_ci.values()}
+    header_params = {
+        orig_name: (req, schema) for orig_name, req, schema in header_params_ci.values()
+    }
     return query_params, header_params
 
 
@@ -570,16 +550,18 @@ def _select_endpoint_candidates(
 
 
 def generate_fuzz_cases(
-    spec: dict[str, Any],
+    spec: dict[str, Any] | str | Path,
     *,
     seed: int = 42,
     max_cases_per_endpoint: int = 12,
     include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
+    spec_base_dir: str | Path | None = None,
 ) -> list[FuzzCase]:
     """Deterministically generate boundary and negative fuzz cases from an OpenAPI spec.
 
-    Resolves local `#/components/schemas/...` `$ref` pointers with cycle protection and
-    produces identical results for identical `(spec, seed, max_cases_per_endpoint)`.
+    Reuses `openapi_loader._RefResolver` to resolve internal `#/...` and local relative
+    external `$ref` pointers with cycle protection and produces identical results for
+    identical `(spec, seed, max_cases_per_endpoint)`.
     """
     loaded_spec = load_openapi_spec(spec)
     paths_obj = loaded_spec.get("paths")
@@ -590,15 +572,20 @@ def generate_fuzz_cases(
     if not allowed_methods or max_cases_per_endpoint <= 0:
         return []
 
+    base_dir = resolve_spec_base_dir(spec, spec_base_dir)
+    resolver = _RefResolver(loaded_spec, spec_base_dir=base_dir)
     rng = random.Random(seed)
-    server_prefix = _extract_server_base_prefix(loaded_spec)
+    server_prefix = _extract_primary_server_prefix(loaded_spec)
     cases: list[FuzzCase] = []
     case_counter = 0
 
     for template in sorted(k for k in paths_obj if isinstance(k, str)):
         raw_path_item = paths_obj[template]
-        path_item, _, path_cyclic = _resolve_ref(loaded_spec, raw_path_item)
-        if path_cyclic or not isinstance(path_item, dict):
+        path_item_res = resolver.resolve_ref(raw_path_item)
+        path_item = path_item_res.node
+        if path_item_res.cycle_detected or path_item_res.error is not None or not isinstance(
+            path_item, dict
+        ):
             continue
 
         method_keys = sorted(
@@ -606,15 +593,31 @@ def generate_fuzz_cases(
         )
         for op_key in method_keys:
             method = op_key.upper()
-            operation, _, op_cyclic = _resolve_ref(loaded_spec, path_item[op_key])
-            if op_cyclic or not isinstance(operation, dict):
+            op_res = resolver.resolve_ref(
+                path_item[op_key], doc=path_item_res.doc, doc_dir=path_item_res.doc_dir
+            )
+            operation = op_res.node
+            if op_res.cycle_detected or op_res.error is not None or not isinstance(operation, dict):
                 continue
 
             placeholders, param_schemas = _collect_path_params(
-                loaded_spec, template, path_item, operation
+                resolver,
+                template,
+                path_item,
+                operation,
+                path_doc=path_item_res.doc,
+                path_doc_dir=path_item_res.doc_dir,
+                op_doc=op_res.doc,
+                op_doc_dir=op_res.doc_dir,
             )
             query_params, header_params = _collect_query_and_header_params(
-                loaded_spec, path_item, operation
+                resolver,
+                path_item,
+                operation,
+                path_doc=path_item_res.doc,
+                path_doc_dir=path_item_res.doc_dir,
+                op_doc=op_res.doc,
+                op_doc_dir=op_res.doc_dir,
             )
             valid_param_values = {
                 name: _sample_path_param_value(name, param_schemas.get(name, {}))
@@ -638,14 +641,27 @@ def generate_fuzz_cases(
 
             # Resolve JSON requestBody schema if present.
             req_schema: dict[str, Any] | None = None
+            req_doc: Any = op_res.doc
+            req_dir: Path | None = op_res.doc_dir
             if "requestBody" in operation:
-                req_body_spec, _, req_cyclic = _resolve_ref(loaded_spec, operation["requestBody"])
-                if not req_cyclic and isinstance(req_body_spec, dict):
+                req_res = resolver.resolve_ref(
+                    operation["requestBody"], doc=op_res.doc, doc_dir=op_res.doc_dir
+                )
+                req_body_spec = req_res.node
+                if (
+                    not req_res.cycle_detected
+                    and req_res.error is None
+                    and isinstance(req_body_spec, dict)
+                ):
                     raw_schema = _pick_json_content_schema(req_body_spec.get("content"))
                     if raw_schema is not None:
-                        norm_req, _ = _normalize_schema(loaded_spec, raw_schema)
+                        norm_req, _, norm_doc, norm_dir = _normalize_schema(
+                            resolver, raw_schema, doc=req_res.doc, doc_dir=req_res.doc_dir
+                        )
                         if norm_req:
                             req_schema = norm_req
+                            req_doc = norm_doc
+                            req_dir = norm_dir
 
             # Candidate tuple: (mutation, field_path, concrete_path, headers, json_body)
             candidates: list[tuple[str, str, str, dict[str, str], Any]] = []
@@ -660,7 +676,9 @@ def generate_fuzz_cases(
             if req_schema is not None:
                 req_type = _primary_type(req_schema)
                 if req_type == "object" and isinstance(req_schema.get("properties"), dict):
-                    base_payload = _build_sample_value(loaded_spec, req_schema)
+                    base_payload = _build_sample_value(
+                        resolver, req_schema, doc=req_doc, doc_dir=req_dir
+                    )
                     if not isinstance(base_payload, dict):
                         base_payload = {}
                     properties: dict[str, Any] = req_schema["properties"]
@@ -681,7 +699,9 @@ def generate_fuzz_cases(
 
                     # 1b. Per-property mutations (sorted field order for determinism)
                     for prop_name in sorted(properties.keys()):
-                        prop_schema, _ = _normalize_schema(loaded_spec, properties[prop_name])
+                        prop_schema, _, _, _ = _normalize_schema(
+                            resolver, properties[prop_name], doc=req_doc, doc_dir=req_dir
+                        )
                         prop_type = _primary_type(prop_schema)
 
                         # null value
@@ -749,7 +769,9 @@ def generate_fuzz_cases(
 
             # 2. Path parameter boundary/negative mutations
             baseline_body = (
-                _build_sample_value(loaded_spec, req_schema) if req_schema is not None else None
+                _build_sample_value(resolver, req_schema, doc=req_doc, doc_dir=req_dir)
+                if req_schema is not None
+                else None
             )
             param_headers = json_headers if req_schema is not None else base_headers
             if placeholders:
@@ -1028,19 +1050,30 @@ def run_openapi_fuzz(
     include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
     fail_on_5xx: bool = True,
     fail_on_secret_leak: bool = True,
+    validate_responses: bool = True,
+    fail_on_schema_violation: bool = True,
+    spec_base_dir: str | Path | None = None,
 ) -> FuzzReport:
     """Execute deterministic OpenAPI fuzz cases via an injected `request_fn` callback.
 
-    Detects HTTP 5xx server errors, unhandled stack traces, and leaked secrets
-    (with all raw secrets redacted to `[REDACTED]` before storage).
+    Detects HTTP 5xx server errors, OpenAPI response schema/header/status contract
+    violations, unhandled stack traces, and leaked secrets (with all raw secrets
+    redacted to `[REDACTED]` before storage).
     """
     started = time.perf_counter()
     loaded_spec = load_openapi_spec(spec)
+    resolved_base_dir = resolve_spec_base_dir(spec, spec_base_dir)
+    validator = (
+        OpenAPIValidator(loaded_spec, spec_base_dir=resolved_base_dir)
+        if validate_responses
+        else None
+    )
     cases = generate_fuzz_cases(
         loaded_spec,
         seed=seed,
         max_cases_per_endpoint=max_cases_per_endpoint,
         include_methods=include_methods,
+        spec_base_dir=resolved_base_dir,
     )
 
     endpoints_tested: list[str] = []
@@ -1051,6 +1084,7 @@ def run_openapi_fuzz(
     request_errors = 0
     stack_trace_leaks = 0
     secret_leaks = 0
+    schema_violations = 0
 
     for case in cases:
         endpoint_key = f"{case.method.upper()} {case.path}"
@@ -1122,7 +1156,43 @@ def run_openapi_fuzz(
                 )
             )
 
-        # 2. Unhandled stack trace detection
+        # 2. OpenAPI response schema / header / status conformance validation (for non-5xx responses)
+        if validator is not None and record.status is not None and record.status < 500:
+            raw_record = record.unredacted_record()
+            is_2xx = 200 <= record.status < 300
+            resp_violations = validator.validate_response(
+                method=case.method,
+                url_or_path=raw_record.url or case.path,
+                status=record.status,
+                response_body=raw_record.response_body,
+                response_headers=raw_record.response_headers,
+                allow_undocumented_status=not is_2xx,
+                allow_default_fallback=is_2xx,
+            )
+            for violation in resp_violations:
+                schema_violations += 1
+                safe_v_msg = _redact_secrets_in_text(violation.message)
+                msg = (
+                    f"OpenAPI response schema violation on {case.method} {case.path} "
+                    f"(status={record.status}, mutation={case.mutation}): {safe_v_msg}"
+                )
+                findings.append(
+                    FuzzFinding(
+                        case_id=case.case_id,
+                        method=case.method,
+                        path=case.path,
+                        mutation=case.mutation,
+                        field_path=violation.path or case.field_path,
+                        status=record.status,
+                        kind="schema_violation",
+                        severity=SecuritySeverity.HIGH,
+                        message=msg,
+                        redacted_payload=safe_payload,
+                        response_excerpt=safe_excerpt,
+                    )
+                )
+
+        # 3. Unhandled stack trace detection
         trace_hit = _detect_stack_trace(response_text)
         if trace_hit is not None:
             trace_kind, trace_excerpt = trace_hit
@@ -1157,7 +1227,7 @@ def run_openapi_fuzz(
                 )
             )
 
-        # 3. Secret leak detection (always detected & redacted; fail_on_secret_leak only gates pass/fail)
+        # 4. Secret leak detection (always detected & redacted; fail_on_secret_leak only gates pass/fail)
         if response_text:
             for secret_label in _detect_secrets(response_text):
                 secret_leaks += 1
@@ -1195,6 +1265,7 @@ def run_openapi_fuzz(
         (fail_on_5xx and (server_errors > 0 or request_errors > 0))
         or stack_trace_leaks > 0
         or (fail_on_secret_leak and secret_leaks > 0)
+        or (fail_on_schema_violation and schema_violations > 0)
     )
     duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
