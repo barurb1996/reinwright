@@ -11,10 +11,14 @@ Enforces:
    `AIAPIExplorer`) MUST NOT define `assert_that`, `verify`, `ai_assert`, `judge`,
    `check_that`, `assert_page`, or `llm_judge`; `contracts/` MUST remain zero-LLM
    and never reference `assert_that`.
-4. Zero-Bloat packaging — `reinwright.__version__` matches `pyproject.toml`'s
-   `[project].version` (a valid semver string), core dependencies contain ONLY
-   `playwright`, `pydantic`, `httpx`, `pillow`, and `pyyaml` lives strictly
-   in `[project.optional-dependencies]`.
+4. Zero-Bloat Core + Optional Extras packaging — `reinwright.__version__` matches
+   `pyproject.toml`'s `[project].version` (a valid semver string), core dependencies
+   contain ONLY `pydantic` and `httpx`, optional extras (`web`, `a11y`, `openapi`,
+   `contracts`, `mcp`, `all`, `dev`) are declared in `[project.optional-dependencies]`,
+   PyPI status is Beta (`Development Status :: 4 - Beta`), optional libraries are
+   never eagerly imported at module top-level outside `if TYPE_CHECKING:`, and
+   `reinwright.__all__` stays slim (~25 curated entrypoints) while keeping legacy
+   top-level imports backward-compatible via `__getattr__`.
 """
 
 from __future__ import annotations
@@ -26,6 +30,8 @@ import sys
 import tomllib
 from collections.abc import Iterator
 from pathlib import Path
+
+import pytest
 
 import reinwright
 from reinwright.api.explorer import AIAPIExplorer
@@ -50,7 +56,23 @@ FORBIDDEN_ZERO_TRUST_NAMES = frozenset(
         "llm_judge",
     }
 )
-EXPECTED_CORE_DEPS = frozenset({"playwright", "pydantic", "httpx", "pillow"})
+EXPECTED_CORE_DEPS = frozenset({"pydantic", "httpx"})
+OPTIONAL_RUNTIME_PACKAGES = frozenset(
+    {"playwright", "pillow", "axe-playwright-python", "jsonschema", "pyyaml", "mcp"}
+)
+EXPECTED_OPTIONAL_GROUPS: dict[str, frozenset[str]] = {
+    "web": frozenset({"playwright", "pillow"}),
+    "a11y": frozenset({"axe-playwright-python"}),
+    "openapi": frozenset({"jsonschema", "pyyaml"}),
+    "contracts": frozenset({"jsonschema", "pyyaml"}),
+    "mcp": frozenset({"mcp"}),
+    "all": OPTIONAL_RUNTIME_PACKAGES,
+    "dev": frozenset({"pytest", "ruff", "mypy"}),
+}
+LAZY_ONLY_OPTIONAL_MODULES = frozenset(
+    {"playwright", "axe_playwright_python", "jsonschema", "yaml", "mcp"}
+)
+INIT_FORBIDDEN_OPTIONAL_MODULES = LAZY_ONLY_OPTIONAL_MODULES | frozenset({"PIL"})
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
 
@@ -349,6 +371,10 @@ def test_foundation_isolation() -> None:
     init_file = SRC_ROOT / "__init__.py"
     assert init_file.exists()
     for lineno, imported in _collect_top_level_runtime_imports(init_file):
+        root = imported.split(".", 1)[0]
+        assert root not in INIT_FORBIDDEN_OPTIONAL_MODULES, (
+            f"__init__.py:{lineno} eagerly imports optional dependency {imported!r} outside TYPE_CHECKING"
+        )
         if imported == "reinwright" or imported.startswith("reinwright."):
             parts = imported.split(".")
             sub = parts[1] if len(parts) > 1 else ""
@@ -415,7 +441,7 @@ def test_contracts_package_remains_zero_llm_without_assert_that() -> None:
 
 
 def test_zero_bloat_pyproject_dependencies_and_version() -> None:
-    """`pyproject.toml` and `reinwright.__version__` must stay in sync with strictly 4 core dependencies."""
+    """`pyproject.toml` keeps lightweight Core deps (`pydantic`, `httpx`) and clean optional extras."""
     data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
     project = data["project"]
 
@@ -426,17 +452,120 @@ def test_zero_bloat_pyproject_dependencies_and_version() -> None:
     )
     assert reinwright.__version__ == version
 
+    classifiers: list[str] = project.get("classifiers", [])
+    assert "Development Status :: 4 - Beta" in classifiers
+    assert "Development Status :: 5 - Production/Stable" not in classifiers
+
     raw_deps: list[str] = project["dependencies"]
     normalized_deps = {_normalize_pkg_name(dep) for dep in raw_deps}
     assert normalized_deps == EXPECTED_CORE_DEPS, (
         f"Expected core dependencies {sorted(EXPECTED_CORE_DEPS)}, got {sorted(normalized_deps)}"
     )
     assert len(raw_deps) == len(EXPECTED_CORE_DEPS)
+    assert normalized_deps.isdisjoint(OPTIONAL_RUNTIME_PACKAGES), (
+        f"Optional extras leaked into core dependencies: "
+        f"{sorted(normalized_deps & OPTIONAL_RUNTIME_PACKAGES)}"
+    )
 
     optional_deps: dict[str, list[str]] = project.get("optional-dependencies", {})
-    all_optional = {_normalize_pkg_name(dep) for group in optional_deps.values() for dep in group}
-    assert "pyyaml" not in normalized_deps
-    assert "pyyaml" in all_optional
+    for group_name, expected_pkgs in EXPECTED_OPTIONAL_GROUPS.items():
+        assert group_name in optional_deps, (
+            f"Missing optional-dependencies group {group_name!r} in pyproject.toml"
+        )
+        actual_pkgs = {_normalize_pkg_name(dep) for dep in optional_deps[group_name]}
+        assert actual_pkgs == expected_pkgs, (
+            f"Optional group {group_name!r} mismatch: expected {sorted(expected_pkgs)}, "
+            f"got {sorted(actual_pkgs)}"
+        )
+
+    assert optional_deps["contracts"] == optional_deps["openapi"], (
+        "`contracts` extra must remain an exact alias of `openapi`"
+    )
+
+
+def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
+    """`reinwright.__all__` stays curated (~25 entrypoints) while legacy exports remain resolvable."""
+    public_all = reinwright.__all__
+    assert 15 <= len(public_all) <= 35, (
+        f"Expected slim curated __all__ (15..35 symbols), got {len(public_all)}"
+    )
+    assert len(public_all) == len(set(public_all)), "Duplicate entries found in reinwright.__all__"
+
+    expected_curated = {
+        "__version__",
+        "ReinwrightError",
+        "ZeroTrustViolationError",
+        "AIOracleForbiddenError",
+        "AgentConfig",
+        "ProviderConfig",
+        "ProviderName",
+        "TestEvidence",
+        "VerificationReport",
+        "NetworkRecord",
+        "SLABudget",
+        "A11yReport",
+        "SecurityReport",
+        "AIDriver",
+        "PlaywrightDriver",
+        "create_provider",
+        "ReinwrightAPIClient",
+        "APIResponse",
+        "OpenAPIValidator",
+        "ContractVerifier",
+        "LoadRunner",
+        "SLAGate",
+        "AssertionHarness",
+        "ZeroTrustEvaluator",
+        "HTMLReportSink",
+        "SARIFSink",
+        "JUnitXMLSink",
+    }
+    assert expected_curated <= set(public_all), (
+        f"Missing curated entrypoints in __all__: {sorted(expected_curated - set(public_all))}"
+    )
+
+    for symbol in public_all:
+        resolved = getattr(reinwright, symbol)
+        assert resolved is not None, f"Curated __all__ symbol {symbol!r} resolved to None"
+
+    legacy_compat_symbols = (
+        "MockProvider",
+        "ChaosConfig",
+        "FuzzCase",
+        "TrendReport",
+        "SQLOracle",
+        "NetworkExpectation",
+        "CacheMode",
+        "SecurityViolationError",
+        "BrowserDriver",
+        "validate_no_ai_oracle",
+        "ReplayCacheStore",
+        "compare_perf_baselines",
+        "merge_evidences",
+        "ReinwrightMCPServer",
+        "PlaywrightZeroTrustBridge",
+        "save_traffic_schema_snapshot",
+    )
+    for symbol in legacy_compat_symbols:
+        assert symbol not in public_all, f"Legacy symbol {symbol!r} should not bloat __all__"
+        assert getattr(reinwright, symbol) is not None
+
+    with pytest.raises(AttributeError):
+        _ = reinwright.__getattr__("__nonexistent_reinwright_symbol__")
+
+
+def test_optional_dependencies_never_eagerly_imported_at_top_level() -> None:
+    """Optional extras (`playwright`, `axe_playwright_python`, `jsonschema`, `yaml`, `mcp`) must stay lazy."""
+    all_py_files = sorted(SRC_ROOT.rglob("*.py"))
+    assert all_py_files, "No Python files discovered under src/reinwright"
+
+    for py_file in all_py_files:
+        for lineno, imported in _collect_top_level_runtime_imports(py_file):
+            root = imported.split(".", 1)[0]
+            assert root not in LAZY_ONLY_OPTIONAL_MODULES, (
+                f"{py_file.relative_to(REPO_ROOT)}:{lineno} eagerly imports optional dependency "
+                f"{imported!r} at module top level (outside TYPE_CHECKING)"
+            )
 
 
 def test_recursive_subpackage_relative_import_resolution() -> None:
