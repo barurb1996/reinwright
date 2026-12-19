@@ -19,7 +19,7 @@ import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from urllib.parse import urlparse
 
 from reinwright.core.grounding import draw_action_marker, extract_page_snapshot
@@ -634,6 +634,18 @@ class _WeakPageIdProxy:
         return len(self._weak_pages) + len(self._fallback_pages)
 
 
+@dataclass(frozen=True)
+class _ActionContext:
+    """Resolved execution context passed to `PlaywrightDriver` action dispatch handlers."""
+
+    action: AgentAction
+    marks: Sequence[ElementMark]
+    mark: ElementMark | None
+    target_x: float | None
+    target_y: float | None
+    target_desc: str
+
+
 class PlaywrightDriver:
     """Synchronous Playwright browser driver implementing `BrowserDriver`."""
 
@@ -687,6 +699,7 @@ class PlaywrightDriver:
         )
         self._observed_websockets: weakref.WeakSet[Any] = weakref.WeakSet()
         self._observed_websockets_fallback: dict[int, Any] = {}
+        self._ws_listeners: list[tuple[Any, bool, str, Callable[[Any], None]]] = []
         self._request_start_times: weakref.WeakKeyDictionary[Any, float] = (
             weakref.WeakKeyDictionary()
         )
@@ -857,6 +870,350 @@ class PlaywrightDriver:
                 _LOGGER.debug("Failed to annotate action marker on screenshot: %s", exc)
         return PageSnapshot.encode_png(png_bytes)
 
+    def _action_click(self, ctx: _ActionContext) -> str | None:
+        if ctx.target_x is None or ctx.target_y is None:
+            raise ValueError("CLICK action requires a valid mark_id or (x, y) coordinates")
+        self._page.mouse.click(ctx.target_x, ctx.target_y)
+        self._settle_after_navigation()
+        return None
+
+    def _action_fill(self, ctx: _ActionContext) -> str | None:
+        if ctx.target_x is None or ctx.target_y is None:
+            raise ValueError("FILL action requires a valid mark_id or (x, y) coordinates")
+        text = "" if ctx.action.text is None else ctx.action.text
+        self._page.mouse.click(ctx.target_x, ctx.target_y)
+        self._page.keyboard.press("ControlOrMeta+a")
+        self._page.keyboard.press("Backspace")
+        if text:
+            self._page.keyboard.type(text, delay=0)
+        return None
+
+    def _action_type(self, ctx: _ActionContext) -> str | None:
+        text = "" if ctx.action.text is None else ctx.action.text
+        if ctx.target_x is not None and ctx.target_y is not None:
+            self._page.mouse.click(ctx.target_x, ctx.target_y)
+        if text:
+            self._page.keyboard.type(text, delay=0)
+        return None
+
+    def _action_select(self, ctx: _ActionContext) -> str | None:
+        option = "" if ctx.action.text is None else ctx.action.text
+        if not option:
+            raise ValueError("SELECT action requires `text` specifying the option to select")
+        mark = ctx.mark
+        if mark is not None and mark.frame_path and mark.selector:
+            self._select_via_locator(mark.selector, option, frame_path=mark.frame_path)
+        elif ctx.target_x is not None and ctx.target_y is not None:
+            res = self._page.evaluate(_SELECT_BY_POINT_JS, [ctx.target_x, ctx.target_y, option])
+            if not isinstance(res, dict) or not res.get("ok"):
+                if mark is not None and mark.selector:
+                    self._select_via_locator(
+                        mark.selector,
+                        option,
+                        frame_path=mark.frame_path,
+                    )
+                else:
+                    err_msg = (
+                        res.get("error")
+                        if isinstance(res, dict)
+                        else "Failed to select option at coordinates"
+                    )
+                    raise ValueError(str(err_msg))
+        elif mark is not None and mark.selector:
+            self._select_via_locator(mark.selector, option, frame_path=mark.frame_path)
+        else:
+            raise ValueError("SELECT action requires a valid mark_id or (x, y) coordinates")
+        return None
+
+    def _action_press(self, ctx: _ActionContext) -> str | None:
+        key = ctx.action.key or "Enter"
+        if ctx.target_x is not None and ctx.target_y is not None:
+            self._page.mouse.click(ctx.target_x, ctx.target_y)
+        self._page.keyboard.press(key)
+        self._settle_after_navigation()
+        return None
+
+    def _action_scroll(self, ctx: _ActionContext) -> str | None:
+        direction = (ctx.action.direction or "down").lower()
+        amount = int(ctx.action.amount if ctx.action.amount is not None else 400)
+        dx, dy = 0, 0
+        if direction == "down":
+            dy = amount
+        elif direction == "up":
+            dy = -amount
+        elif direction == "right":
+            dx = amount
+        elif direction == "left":
+            dx = -amount
+        else:
+            dy = amount
+        self._page.mouse.wheel(dx, dy)
+        return None
+
+    def _action_navigate(self, ctx: _ActionContext) -> str | None:
+        if not ctx.action.url:
+            raise ValueError("NAVIGATE action requires `url`")
+        parsed_nav = urlparse(ctx.action.url.strip())
+        if parsed_nav.scheme.lower() not in ("http", "https"):
+            raise ValueError(
+                f"NAVIGATE action only permits http/https URLs, got scheme {parsed_nav.scheme!r}"
+            )
+        self.goto(ctx.action.url)
+        return None
+
+    def _action_wait(self, ctx: _ActionContext) -> str | None:
+        ms = max(0, int(ctx.action.duration_ms if ctx.action.duration_ms is not None else 500))
+        self._page.wait_for_timeout(ms)
+        return None
+
+    def _action_hover(self, ctx: _ActionContext) -> str | None:
+        if ctx.target_x is None or ctx.target_y is None:
+            raise ValueError("HOVER action requires a valid mark_id or (x, y) coordinates")
+        self._page.mouse.move(ctx.target_x, ctx.target_y)
+        return None
+
+    def _action_double_click(self, ctx: _ActionContext) -> str | None:
+        if ctx.target_x is None or ctx.target_y is None:
+            raise ValueError("DOUBLE_CLICK action requires a valid mark_id or (x, y) coordinates")
+        self._page.mouse.dblclick(ctx.target_x, ctx.target_y)
+        self._settle_after_navigation()
+        return None
+
+    def _action_right_click(self, ctx: _ActionContext) -> str | None:
+        if ctx.target_x is None or ctx.target_y is None:
+            raise ValueError("RIGHT_CLICK action requires a valid mark_id or (x, y) coordinates")
+        self._page.mouse.click(ctx.target_x, ctx.target_y, button="right")
+        return None
+
+    def _action_drag_and_drop(self, ctx: _ActionContext) -> str | None:
+        if ctx.target_x is None or ctx.target_y is None:
+            raise ValueError(
+                "DRAG_AND_DROP action requires a valid source mark_id or (x, y) coordinates"
+            )
+        dest_x, dest_y = self._resolve_drag_destination(ctx.action, ctx.marks)
+        self._page.mouse.move(ctx.target_x, ctx.target_y)
+        self._page.mouse.down()
+        self._page.mouse.move(dest_x, dest_y)
+        self._page.mouse.up()
+        return None
+
+    def _action_upload_file(self, ctx: _ActionContext) -> str | None:
+        if not ctx.action.file_paths:
+            raise ValueError("UPLOAD_FILE action requires non-empty `file_paths`")
+        safe_paths = _validate_upload_paths(ctx.action.file_paths, self._allowed_upload_dirs)
+        locator = self._resolve_upload_locator(ctx.mark)
+        locator.set_input_files(safe_paths)
+        return None
+
+    def _action_handle_dialog(self, ctx: _ActionContext) -> str | None:
+        dialog_action = (ctx.action.dialog_action or "accept").strip().lower()
+        if dialog_action not in ("accept", "dismiss"):
+            raise ValueError(
+                f"Unsupported dialog_action={ctx.action.dialog_action!r}; "
+                "expected 'accept' or 'dismiss'"
+            )
+        prompt_text = ctx.action.dialog_prompt_text
+        # Clean up any previously armed but unfired dialog listener to prevent leaks/collisions.
+        self._clear_pending_dialog_listener()
+        dialog_page = self._page
+        cancelled = [False]
+
+        def _on_dialog(dialog: Any) -> None:
+            if cancelled[0]:
+                return
+            cancelled[0] = True
+            if (
+                self._pending_dialog_listener is not None
+                and self._pending_dialog_listener[1] is _on_dialog
+            ):
+                self._pending_dialog_listener = None
+            if dialog_action == "accept":
+                if prompt_text is not None:
+                    dialog.accept(prompt_text)
+                else:
+                    dialog.accept()
+            else:
+                dialog.dismiss()
+
+        self._pending_dialog_listener = (dialog_page, _on_dialog, cancelled)
+        dialog_page.once("dialog", _on_dialog)
+        return ctx.target_desc or f"handle_dialog:{dialog_action}"
+
+    def _action_switch_tab(self, ctx: _ActionContext) -> str | None:
+        if ctx.action.tab_index is None:
+            raise ValueError("SWITCH_TAB action requires `tab_index`")
+        context = getattr(self._page, "context", None)
+        pages = list(getattr(context, "pages", []) or [])
+        if ctx.action.tab_index < 0 or ctx.action.tab_index >= len(pages):
+            raise ValueError(
+                f"tab_index={ctx.action.tab_index} out of range (open tabs: {len(pages)})"
+            )
+        target_page = pages[ctx.action.tab_index]
+        self._page = target_page
+        if self._listeners_attached:
+            self._attach_page_listeners(target_page)
+        bring_to_front = getattr(target_page, "bring_to_front", None)
+        if callable(bring_to_front):
+            bring_to_front()
+        return ctx.target_desc or f"switch_tab[{ctx.action.tab_index}]"
+
+    def _action_tap(self, ctx: _ActionContext) -> str | None:
+        if ctx.target_x is None or ctx.target_y is None:
+            raise ValueError("TAP action requires a valid mark_id or (x, y) coordinates")
+        touchscreen = getattr(self._page, "touchscreen", None)
+        tap_fn = getattr(touchscreen, "tap", None)
+        tapped = False
+        if callable(tap_fn):
+            try:
+                tap_fn(ctx.target_x, ctx.target_y)
+                tapped = True
+            except Exception:
+                tapped = False
+        if not tapped:
+            self._page.mouse.click(ctx.target_x, ctx.target_y)
+        self._settle_after_navigation()
+        return None
+
+    def _action_long_press(self, ctx: _ActionContext) -> str | None:
+        if ctx.target_x is None or ctx.target_y is None:
+            raise ValueError("LONG_PRESS action requires a valid mark_id or (x, y) coordinates")
+        hold_ms = max(
+            50, int(ctx.action.duration_ms if ctx.action.duration_ms is not None else 800)
+        )
+        self._page.mouse.move(ctx.target_x, ctx.target_y)
+        self._page.mouse.down()
+        wait_fn = getattr(self._page, "wait_for_timeout", None)
+        if callable(wait_fn):
+            wait_fn(hold_ms)
+        else:
+            time.sleep(hold_ms / 1000.0)
+        self._page.mouse.up()
+        return None
+
+    def _action_swipe(self, ctx: _ActionContext) -> str | None:
+        action = ctx.action
+        viewport = getattr(self._page, "viewport_size", None) or {}
+        vw = int(viewport.get("width") or 390) if isinstance(viewport, dict) else 390
+        vh = int(viewport.get("height") or 844) if isinstance(viewport, dict) else 844
+        has_explicit_dest = action.target_mark_id is not None or (
+            action.target_x is not None and action.target_y is not None
+        )
+        direction = (action.direction or action.text or "up").strip().lower()
+        if ctx.target_x is not None and ctx.target_y is not None and has_explicit_dest:
+            sx, sy = ctx.target_x, ctx.target_y
+            ex, ey = self._resolve_drag_destination(action, ctx.marks)
+        else:
+            sx = ctx.target_x if ctx.target_x is not None else vw / 2.0
+            sy = ctx.target_y if ctx.target_y is not None else vh / 2.0
+            distance = (
+                int(action.amount)
+                if action.amount is not None
+                else max(40, int(min(vw, vh) * 0.45))
+            )
+            if direction == "up":
+                ex, ey = sx, max(10.0, sy - distance)
+            elif direction == "down":
+                ex, ey = sx, min(float(vh - 10), sy + distance)
+            elif direction == "left":
+                ex, ey = max(10.0, sx - distance), sy
+            elif direction == "right":
+                ex, ey = min(float(vw - 10), sx + distance), sy
+            else:
+                ex, ey = sx, max(10.0, sy - distance)
+        self._page.mouse.move(sx, sy)
+        self._page.mouse.down()
+        try:
+            self._page.mouse.move(ex, ey, steps=10)
+        except TypeError:
+            self._page.mouse.move(ex, ey)
+        self._page.mouse.up()
+        return ctx.target_desc or f"swipe:{direction}"
+
+    def _action_press_back(self, ctx: _ActionContext) -> str | None:
+        go_back = getattr(self._page, "go_back", None)
+        if not callable(go_back):
+            raise ValueError("PRESS_BACK is not supported on this page")
+        try:
+            go_back(timeout=self._action_timeout_ms)
+        except TypeError:
+            go_back()
+        self._settle_after_navigation()
+        return ctx.target_desc or "press_back"
+
+    def _action_deep_link(self, ctx: _ActionContext) -> str | None:
+        url = (ctx.action.url or ctx.action.text or "").strip()
+        if not url:
+            raise ValueError("DEEP_LINK action requires `url`")
+        parsed_dl = urlparse(url)
+        if parsed_dl.scheme.lower() not in ("http", "https"):
+            raise ValueError(
+                "DEEP_LINK action only permits http/https URLs on web driver, "
+                f"got scheme {parsed_dl.scheme!r}"
+            )
+        self.goto(url)
+        return ctx.target_desc or f"deep_link:{url}"
+
+    def _action_hide_keyboard(self, ctx: _ActionContext) -> str | None:
+        eval_fn = getattr(self._page, "evaluate", None)
+        if callable(eval_fn):
+            with contextlib.suppress(Exception):
+                eval_fn(
+                    "() => { if (document.activeElement && "
+                    "typeof document.activeElement.blur === 'function') "
+                    "document.activeElement.blur(); }"
+                )
+        return ctx.target_desc or "hide_keyboard"
+
+    def _action_pinch(self, ctx: _ActionContext) -> str | None:
+        direction = (ctx.action.direction or ctx.action.text or "out").strip().lower()
+        delta_y = -120 if direction in ("in", "zoom_in", "expand") else 120
+        with contextlib.suppress(Exception):
+            self._page.mouse.wheel(0, delta_y)
+        return ctx.target_desc or f"pinch:{direction}"
+
+    def _action_background_app(self, ctx: _ActionContext) -> str | None:
+        ms = max(
+            0,
+            min(
+                int(ctx.action.duration_ms if ctx.action.duration_ms is not None else 200),
+                5000,
+            ),
+        )
+        wait_fn = getattr(self._page, "wait_for_timeout", None)
+        if callable(wait_fn):
+            wait_fn(ms)
+        elif ms > 0:
+            time.sleep(ms / 1000.0)
+        return ctx.target_desc or f"background_app:{ms}ms"
+
+    _ACTION_HANDLERS: ClassVar[
+        dict[ActionType, Callable[[PlaywrightDriver, _ActionContext], str | None]]
+    ] = {
+        ActionType.CLICK: _action_click,
+        ActionType.FILL: _action_fill,
+        ActionType.TYPE: _action_type,
+        ActionType.SELECT: _action_select,
+        ActionType.PRESS: _action_press,
+        ActionType.SCROLL: _action_scroll,
+        ActionType.NAVIGATE: _action_navigate,
+        ActionType.WAIT: _action_wait,
+        ActionType.HOVER: _action_hover,
+        ActionType.DOUBLE_CLICK: _action_double_click,
+        ActionType.RIGHT_CLICK: _action_right_click,
+        ActionType.DRAG_AND_DROP: _action_drag_and_drop,
+        ActionType.UPLOAD_FILE: _action_upload_file,
+        ActionType.HANDLE_DIALOG: _action_handle_dialog,
+        ActionType.SWITCH_TAB: _action_switch_tab,
+        ActionType.TAP: _action_tap,
+        ActionType.LONG_PRESS: _action_long_press,
+        ActionType.SWIPE: _action_swipe,
+        ActionType.PRESS_BACK: _action_press_back,
+        ActionType.DEEP_LINK: _action_deep_link,
+        ActionType.HIDE_KEYBOARD: _action_hide_keyboard,
+        ActionType.PINCH: _action_pinch,
+        ActionType.BACKGROUND_APP: _action_background_app,
+    }
+
     def execute_action(
         self,
         action: AgentAction,
@@ -896,308 +1253,20 @@ class PlaywrightDriver:
 
         prior_dialog_listener = self._pending_dialog_listener
         try:
-            if action.action == ActionType.CLICK:
-                if target_x is None or target_y is None:
-                    raise ValueError("CLICK action requires a valid mark_id or (x, y) coordinates")
-                self._page.mouse.click(target_x, target_y)
-                self._settle_after_navigation()
-
-            elif action.action == ActionType.FILL:
-                if target_x is None or target_y is None:
-                    raise ValueError("FILL action requires a valid mark_id or (x, y) coordinates")
-                text = "" if action.text is None else action.text
-                self._page.mouse.click(target_x, target_y)
-                self._page.keyboard.press("ControlOrMeta+a")
-                self._page.keyboard.press("Backspace")
-                if text:
-                    self._page.keyboard.type(text, delay=0)
-
-            elif action.action == ActionType.TYPE:
-                text = "" if action.text is None else action.text
-                if target_x is not None and target_y is not None:
-                    self._page.mouse.click(target_x, target_y)
-                if text:
-                    self._page.keyboard.type(text, delay=0)
-
-            elif action.action == ActionType.SELECT:
-                option = "" if action.text is None else action.text
-                if not option:
-                    raise ValueError(
-                        "SELECT action requires `text` specifying the option to select"
-                    )
-                if mark is not None and mark.frame_path and mark.selector:
-                    self._select_via_locator(mark.selector, option, frame_path=mark.frame_path)
-                elif target_x is not None and target_y is not None:
-                    res = self._page.evaluate(_SELECT_BY_POINT_JS, [target_x, target_y, option])
-                    if not isinstance(res, dict) or not res.get("ok"):
-                        if mark is not None and mark.selector:
-                            self._select_via_locator(
-                                mark.selector,
-                                option,
-                                frame_path=mark.frame_path,
-                            )
-                        else:
-                            err_msg = (
-                                res.get("error")
-                                if isinstance(res, dict)
-                                else "Failed to select option at coordinates"
-                            )
-                            raise ValueError(str(err_msg))
-                elif mark is not None and mark.selector:
-                    self._select_via_locator(mark.selector, option, frame_path=mark.frame_path)
-                else:
-                    raise ValueError("SELECT action requires a valid mark_id or (x, y) coordinates")
-
-            elif action.action == ActionType.PRESS:
-                key = action.key or "Enter"
-                if target_x is not None and target_y is not None:
-                    self._page.mouse.click(target_x, target_y)
-                self._page.keyboard.press(key)
-                self._settle_after_navigation()
-
-            elif action.action == ActionType.SCROLL:
-                direction = (action.direction or "down").lower()
-                amount = int(action.amount if action.amount is not None else 400)
-                dx, dy = 0, 0
-                if direction == "down":
-                    dy = amount
-                elif direction == "up":
-                    dy = -amount
-                elif direction == "right":
-                    dx = amount
-                elif direction == "left":
-                    dx = -amount
-                else:
-                    dy = amount
-                self._page.mouse.wheel(dx, dy)
-
-            elif action.action == ActionType.NAVIGATE:
-                if not action.url:
-                    raise ValueError("NAVIGATE action requires `url`")
-                parsed_nav = urlparse(action.url.strip())
-                if parsed_nav.scheme.lower() not in ("http", "https"):
-                    raise ValueError(
-                        f"NAVIGATE action only permits http/https URLs, got scheme {parsed_nav.scheme!r}"
-                    )
-                self.goto(action.url)
-
-            elif action.action == ActionType.WAIT:
-                ms = max(0, int(action.duration_ms if action.duration_ms is not None else 500))
-                self._page.wait_for_timeout(ms)
-
-            elif action.action == ActionType.HOVER:
-                if target_x is None or target_y is None:
-                    raise ValueError("HOVER action requires a valid mark_id or (x, y) coordinates")
-                self._page.mouse.move(target_x, target_y)
-
-            elif action.action == ActionType.DOUBLE_CLICK:
-                if target_x is None or target_y is None:
-                    raise ValueError(
-                        "DOUBLE_CLICK action requires a valid mark_id or (x, y) coordinates"
-                    )
-                self._page.mouse.dblclick(target_x, target_y)
-                self._settle_after_navigation()
-
-            elif action.action == ActionType.RIGHT_CLICK:
-                if target_x is None or target_y is None:
-                    raise ValueError(
-                        "RIGHT_CLICK action requires a valid mark_id or (x, y) coordinates"
-                    )
-                self._page.mouse.click(target_x, target_y, button="right")
-
-            elif action.action == ActionType.DRAG_AND_DROP:
-                if target_x is None or target_y is None:
-                    raise ValueError(
-                        "DRAG_AND_DROP action requires a valid source mark_id or (x, y) coordinates"
-                    )
-                dest_x, dest_y = self._resolve_drag_destination(action, marks)
-                self._page.mouse.move(target_x, target_y)
-                self._page.mouse.down()
-                self._page.mouse.move(dest_x, dest_y)
-                self._page.mouse.up()
-
-            elif action.action == ActionType.UPLOAD_FILE:
-                if not action.file_paths:
-                    raise ValueError("UPLOAD_FILE action requires non-empty `file_paths`")
-                safe_paths = _validate_upload_paths(action.file_paths, self._allowed_upload_dirs)
-                locator = self._resolve_upload_locator(mark)
-                locator.set_input_files(safe_paths)
-
-            elif action.action == ActionType.HANDLE_DIALOG:
-                dialog_action = (action.dialog_action or "accept").strip().lower()
-                if dialog_action not in ("accept", "dismiss"):
-                    raise ValueError(
-                        f"Unsupported dialog_action={action.dialog_action!r}; "
-                        "expected 'accept' or 'dismiss'"
-                    )
-                prompt_text = action.dialog_prompt_text
-                # Clean up any previously armed but unfired dialog listener to prevent leaks/collisions.
-                self._clear_pending_dialog_listener()
-                dialog_page = self._page
-                cancelled = [False]
-
-                def _on_dialog(dialog: Any) -> None:
-                    if cancelled[0]:
-                        return
-                    cancelled[0] = True
-                    if (
-                        self._pending_dialog_listener is not None
-                        and self._pending_dialog_listener[1] is _on_dialog
-                    ):
-                        self._pending_dialog_listener = None
-                    if dialog_action == "accept":
-                        if prompt_text is not None:
-                            dialog.accept(prompt_text)
-                        else:
-                            dialog.accept()
-                    else:
-                        dialog.dismiss()
-
-                self._pending_dialog_listener = (dialog_page, _on_dialog, cancelled)
-                dialog_page.once("dialog", _on_dialog)
-                target_desc = target_desc or f"handle_dialog:{dialog_action}"
-
-            elif action.action == ActionType.SWITCH_TAB:
-                if action.tab_index is None:
-                    raise ValueError("SWITCH_TAB action requires `tab_index`")
-                context = getattr(self._page, "context", None)
-                pages = list(getattr(context, "pages", []) or [])
-                if action.tab_index < 0 or action.tab_index >= len(pages):
-                    raise ValueError(
-                        f"tab_index={action.tab_index} out of range (open tabs: {len(pages)})"
-                    )
-                target_page = pages[action.tab_index]
-                self._page = target_page
-                if self._listeners_attached:
-                    self._attach_page_listeners(target_page)
-                bring_to_front = getattr(target_page, "bring_to_front", None)
-                if callable(bring_to_front):
-                    bring_to_front()
-                target_desc = target_desc or f"switch_tab[{action.tab_index}]"
-
-            elif action.action == ActionType.TAP:
-                if target_x is None or target_y is None:
-                    raise ValueError("TAP action requires a valid mark_id or (x, y) coordinates")
-                touchscreen = getattr(self._page, "touchscreen", None)
-                tap_fn = getattr(touchscreen, "tap", None)
-                tapped = False
-                if callable(tap_fn):
-                    try:
-                        tap_fn(target_x, target_y)
-                        tapped = True
-                    except Exception:
-                        tapped = False
-                if not tapped:
-                    self._page.mouse.click(target_x, target_y)
-                self._settle_after_navigation()
-
-            elif action.action == ActionType.LONG_PRESS:
-                if target_x is None or target_y is None:
-                    raise ValueError(
-                        "LONG_PRESS action requires a valid mark_id or (x, y) coordinates"
-                    )
-                hold_ms = max(50, int(action.duration_ms if action.duration_ms is not None else 800))
-                self._page.mouse.move(target_x, target_y)
-                self._page.mouse.down()
-                wait_fn = getattr(self._page, "wait_for_timeout", None)
-                if callable(wait_fn):
-                    wait_fn(hold_ms)
-                else:
-                    time.sleep(hold_ms / 1000.0)
-                self._page.mouse.up()
-
-            elif action.action == ActionType.SWIPE:
-                viewport = getattr(self._page, "viewport_size", None) or {}
-                vw = int(viewport.get("width") or 390) if isinstance(viewport, dict) else 390
-                vh = int(viewport.get("height") or 844) if isinstance(viewport, dict) else 844
-                has_explicit_dest = action.target_mark_id is not None or (
-                    action.target_x is not None and action.target_y is not None
-                )
-                direction = (action.direction or action.text or "up").strip().lower()
-                if target_x is not None and target_y is not None and has_explicit_dest:
-                    sx, sy = target_x, target_y
-                    ex, ey = self._resolve_drag_destination(action, marks)
-                else:
-                    sx = target_x if target_x is not None else vw / 2.0
-                    sy = target_y if target_y is not None else vh / 2.0
-                    distance = (
-                        int(action.amount)
-                        if action.amount is not None
-                        else max(40, int(min(vw, vh) * 0.45))
-                    )
-                    if direction == "up":
-                        ex, ey = sx, max(10.0, sy - distance)
-                    elif direction == "down":
-                        ex, ey = sx, min(float(vh - 10), sy + distance)
-                    elif direction == "left":
-                        ex, ey = max(10.0, sx - distance), sy
-                    elif direction == "right":
-                        ex, ey = min(float(vw - 10), sx + distance), sy
-                    else:
-                        ex, ey = sx, max(10.0, sy - distance)
-                self._page.mouse.move(sx, sy)
-                self._page.mouse.down()
-                try:
-                    self._page.mouse.move(ex, ey, steps=10)
-                except TypeError:
-                    self._page.mouse.move(ex, ey)
-                self._page.mouse.up()
-                target_desc = target_desc or f"swipe:{direction}"
-
-            elif action.action == ActionType.PRESS_BACK:
-                go_back = getattr(self._page, "go_back", None)
-                if not callable(go_back):
-                    raise ValueError("PRESS_BACK is not supported on this page")
-                try:
-                    go_back(timeout=self._action_timeout_ms)
-                except TypeError:
-                    go_back()
-                self._settle_after_navigation()
-                target_desc = target_desc or "press_back"
-
-            elif action.action == ActionType.DEEP_LINK:
-                url = (action.url or action.text or "").strip()
-                if not url:
-                    raise ValueError("DEEP_LINK action requires `url`")
-                parsed_dl = urlparse(url)
-                if parsed_dl.scheme.lower() not in ("http", "https"):
-                    raise ValueError(
-                        "DEEP_LINK action only permits http/https URLs on web driver, "
-                        f"got scheme {parsed_dl.scheme!r}"
-                    )
-                self.goto(url)
-                target_desc = target_desc or f"deep_link:{url}"
-
-            elif action.action == ActionType.HIDE_KEYBOARD:
-                eval_fn = getattr(self._page, "evaluate", None)
-                if callable(eval_fn):
-                    with contextlib.suppress(Exception):
-                        eval_fn(
-                            "() => { if (document.activeElement && "
-                            "typeof document.activeElement.blur === 'function') "
-                            "document.activeElement.blur(); }"
-                        )
-                target_desc = target_desc or "hide_keyboard"
-
-            elif action.action == ActionType.PINCH:
-                direction = (action.direction or action.text or "out").strip().lower()
-                delta_y = -120 if direction in ("in", "zoom_in", "expand") else 120
-                with contextlib.suppress(Exception):
-                    self._page.mouse.wheel(0, delta_y)
-                target_desc = target_desc or f"pinch:{direction}"
-
-            elif action.action == ActionType.BACKGROUND_APP:
-                ms = max(0, min(int(action.duration_ms if action.duration_ms is not None else 200), 5000))
-                wait_fn = getattr(self._page, "wait_for_timeout", None)
-                if callable(wait_fn):
-                    wait_fn(ms)
-                elif ms > 0:
-                    time.sleep(ms / 1000.0)
-                target_desc = target_desc or f"background_app:{ms}ms"
-
-            else:
+            handler = self._ACTION_HANDLERS.get(action.action)
+            if handler is None:
                 raise ValueError(f"Unsupported action type: {action.action}")
-
+            ctx = _ActionContext(
+                action=action,
+                marks=marks,
+                mark=mark,
+                target_x=target_x,
+                target_y=target_y,
+                target_desc=target_desc,
+            )
+            updated_desc = handler(self, ctx)
+            if updated_desc is not None:
+                target_desc = updated_desc
         except Exception as exc:
             shot = (
                 None
@@ -1482,6 +1551,92 @@ class PlaywrightDriver:
             return
         self._listeners_attached = True
         self._attach_page_listeners(self._page)
+
+    def detach_observer(
+        self,
+        on_network: Callable[[NetworkRecord], None] | None = None,
+        on_console_error: Callable[[str], None] | None = None,
+        on_page_error: Callable[[str], None] | None = None,
+        on_ws_message: Callable[[WebSocketMessageRecord], None] | None = None,
+        *,
+        remove_listeners: bool = False,
+    ) -> None:
+        """Unregister previously attached observer callbacks and optionally detach all page listeners."""
+        if on_network is not None:
+            self._network_callbacks[:] = [cb for cb in self._network_callbacks if cb != on_network]
+        if on_console_error is not None:
+            self._console_callbacks[:] = [
+                cb for cb in self._console_callbacks if cb != on_console_error
+            ]
+        if on_page_error is not None:
+            self._page_error_callbacks[:] = [
+                cb for cb in self._page_error_callbacks if cb != on_page_error
+            ]
+        if on_ws_message is not None:
+            self._ws_callbacks[:] = [cb for cb in self._ws_callbacks if cb != on_ws_message]
+        if remove_listeners:
+            self.detach_listeners()
+
+    def detach_listeners(self) -> None:
+        """Idempotently detach all page, WebSocket, SSE, and dialog listeners without closing the page."""
+        pages: list[Any] = []
+        seen_page_ids: set[int] = set()
+        for candidate in (
+            self._page,
+            *list(self._observed_pages),
+            *list(self._observed_pages_fallback.values()),
+        ):
+            if candidate is None:
+                continue
+            page_id = id(candidate)
+            if page_id not in seen_page_ids:
+                seen_page_ids.add(page_id)
+                pages.append(candidate)
+
+        page_listener_pairs: tuple[tuple[str, Callable[[Any], None]], ...] = (
+            ("request", self._handle_request),
+            ("response", self._handle_response),
+            ("requestfailed", self._handle_request_failed),
+            ("console", self._handle_console),
+            ("pageerror", self._handle_page_error),
+            ("websocket", self._handle_websocket),
+        )
+        for page in pages:
+            remove_fn = getattr(page, "remove_listener", None)
+            if not callable(remove_fn):
+                remove_fn = getattr(page, "off", None)
+            if callable(remove_fn):
+                for event_name, handler in page_listener_pairs:
+                    with contextlib.suppress(Exception):
+                        remove_fn(event_name, handler)
+
+        ws_listeners = list(self._ws_listeners)
+        self._ws_listeners.clear()
+        for ws_ref, is_weak, event_name, handler in ws_listeners:
+            ws_obj = ws_ref() if is_weak else ws_ref
+            if ws_obj is None:
+                continue
+            remove_fn = getattr(ws_obj, "remove_listener", None)
+            if not callable(remove_fn):
+                remove_fn = getattr(ws_obj, "off", None)
+            if callable(remove_fn):
+                with contextlib.suppress(Exception):
+                    remove_fn(event_name, handler)
+
+        self._detach_sse_finish_listeners()
+        self._pending_sse_responses.clear()
+        self._pending_sse_responses_fallback.clear()
+        self._clear_pending_dialog_listener()
+
+        self._listeners_attached = False
+        self._observed_pages.clear()
+        self._observed_pages_fallback.clear()
+        self._observed_websockets.clear()
+        self._observed_websockets_fallback.clear()
+        self._request_start_times.clear()
+        self._request_start_times_fallback.clear()
+        self._mocked_requests.clear()
+        self._mocked_requests_fallback.clear()
 
     def _mark_observed(
         self,
@@ -1827,6 +1982,22 @@ class PlaywrightDriver:
         for cb in list(self._page_error_callbacks):
             cb(rendered)
 
+    def _track_ws_listener(
+        self,
+        ws: Any,
+        event_name: str,
+        handler: Callable[[Any], None],
+    ) -> None:
+        """Track a WebSocket event handler so `detach_listeners()` can remove it cleanly."""
+        if len(self._ws_listeners) >= 2000:
+            self._ws_listeners = [
+                entry for entry in self._ws_listeners if not (entry[1] and entry[0]() is None)
+            ]
+        try:
+            self._ws_listeners.append((weakref.ref(ws), True, event_name, handler))
+        except TypeError:
+            self._ws_listeners.append((ws, False, event_name, handler))
+
     def _handle_websocket(self, ws: Any) -> None:
         if not self._mark_observed(ws, self._observed_websockets, self._observed_websockets_fallback):
             return
@@ -1846,10 +2017,18 @@ class PlaywrightDriver:
             for cb in list(self._ws_callbacks):
                 cb(record)
 
+        def _on_framesent(frame: Any) -> None:
+            _emit("sent", frame)
+
+        def _on_framereceived(frame: Any) -> None:
+            _emit("received", frame)
+
         ws_on = getattr(ws, "on", None)
         if callable(ws_on):
-            ws_on("framesent", lambda frame: _emit("sent", frame))
-            ws_on("framereceived", lambda frame: _emit("received", frame))
+            ws_on("framesent", _on_framesent)
+            ws_on("framereceived", _on_framereceived)
+            self._track_ws_listener(ws, "framesent", _on_framesent)
+            self._track_ws_listener(ws, "framereceived", _on_framereceived)
 
     def start_tracing(
         self,

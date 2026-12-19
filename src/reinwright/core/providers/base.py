@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import functools
+import importlib.resources
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -22,45 +26,165 @@ from reinwright.exceptions import ProviderError
 from reinwright.redaction import redact_secret
 from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepRecord, TokenUsage
 
-MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    # OpenAI (input USD / 1M, output USD / 1M)
-    "gpt-5": (1.25, 10.00),
-    "gpt-5-mini": (0.25, 2.00),
-    "gpt-5-nano": (0.05, 0.40),
-    "o1": (15.00, 60.00),
-    "o1-mini": (1.10, 4.40),
-    "o3": (2.00, 8.00),
-    "o3-mini": (1.10, 4.40),
-    "o4-mini": (1.10, 4.40),
-    "gpt-4o": (2.50, 10.00),
-    "gpt-4o-mini": (0.15, 0.60),
-    "gpt-4.1": (2.00, 8.00),
-    "gpt-4.1-mini": (0.40, 1.60),
-    "gpt-4.1-nano": (0.10, 0.40),
-    # Anthropic
-    "claude-3-5-sonnet-latest": (3.00, 15.00),
-    "claude-3-5-sonnet": (3.00, 15.00),
-    "claude-3-7-sonnet-latest": (3.00, 15.00),
-    "claude-3-7-sonnet": (3.00, 15.00),
-    "claude-sonnet-4": (3.00, 15.00),
-    "claude-3-5-haiku-latest": (0.80, 4.00),
-    "claude-3-5-haiku": (0.80, 4.00),
-    "claude-opus-4": (15.00, 75.00),
-    "claude-haiku-4-5": (1.00, 5.00),
-    "claude-haiku-4-5-20251001": (1.00, 5.00),
-    "claude-sonnet-4-5": (3.00, 15.00),
-    "claude-opus-4-5": (5.00, 25.00),
-    "claude-opus-4-1": (15.00, 75.00),
-    "claude-sonnet-4-6": (3.00, 15.00),
-    "claude-opus-4-6": (5.00, 25.00),
-    # Google Gemini
-    "gemini-2.5-flash": (0.15, 0.60),
-    "gemini-2.5-flash-lite": (0.10, 0.40),
-    "gemini-2.5-pro": (1.25, 10.00),
-    "gemini-2.0-flash": (0.10, 0.40),
-    "gemini-1.5-flash": (0.075, 0.30),
-    "gemini-1.5-pro": (1.25, 5.00),
-}
+PRICING_OVERRIDES_ENV_VAR = "REINWRIGHT_PRICING_OVERRIDES"
+PRICING_FILE_ENV_VAR = "REINWRIGHT_PRICING_FILE"
+
+_PROVIDER_LOGGER = logging.getLogger("reinwright.core.providers")
+_WARNED_MODELS_LOCK = threading.Lock()
+_WARNED_UNKNOWN_MODELS: set[str] = set()
+_PROVIDER_PREFIXES = ("anthropic/", "openai/", "google/", "gemini/")
+
+
+def _normalize_model_name(model: str) -> str:
+    """Normalize a model identifier to lowercase with known provider prefixes stripped."""
+    normalized = model.strip().lower()
+    for prefix in _PROVIDER_PREFIXES:
+        if normalized.startswith(prefix):
+            return normalized[len(prefix) :]
+    return normalized
+
+
+def _parse_pricing_pair(raw: Any) -> tuple[float, float] | None:
+    """Parse a pricing entry (`[in, out]` or `{\"input\": ..., \"output\": ...}`) into a rate tuple."""
+    in_raw: Any
+    out_raw: Any
+    if isinstance(raw, Mapping):
+        in_raw = raw.get("input", raw.get("input_per_1m", raw.get("in")))
+        out_raw = raw.get("output", raw.get("output_per_1m", raw.get("out")))
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)) and len(raw) == 2:
+        in_raw, out_raw = raw[0], raw[1]
+    else:
+        return None
+
+    if isinstance(in_raw, bool) or isinstance(out_raw, bool):
+        return None
+    try:
+        in_val = float(in_raw)
+        out_val = float(out_raw)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(in_val) and math.isfinite(out_val)) or in_val < 0 or out_val < 0:
+        return None
+    return (in_val, out_val)
+
+
+def _parse_pricing_table(
+    raw: Any,
+    *,
+    source: str,
+) -> dict[str, tuple[float, float]]:
+    """Parse a mapping of model identifiers to `(input_per_1m, output_per_1m)` rates."""
+    if not isinstance(raw, Mapping):
+        _PROVIDER_LOGGER.warning(
+            "Ignoring pricing configuration from %s: expected a JSON object mapping model names to rates.",
+            source,
+        )
+        return {}
+    nested = raw.get("models")
+    entries: Mapping[Any, Any] = nested if isinstance(nested, Mapping) and len(raw) == 1 else raw
+    parsed: dict[str, tuple[float, float]] = {}
+    for raw_key, raw_val in entries.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            continue
+        pair = _parse_pricing_pair(raw_val)
+        if pair is None:
+            _PROVIDER_LOGGER.warning(
+                "Ignoring invalid pricing entry %r in %s; expected [input_per_1m, output_per_1m] "
+                "or {'input': ..., 'output': ...}.",
+                raw_key,
+                source,
+            )
+            continue
+        parsed[_normalize_model_name(raw_key)] = pair
+    return parsed
+
+
+@functools.lru_cache(maxsize=1)
+def _load_default_pricing() -> dict[str, tuple[float, float]]:
+    """Load default per-1M token pricing table from packaged `pricing.json` (cached)."""
+    raw_text = (
+        importlib.resources.files("reinwright.core.providers")
+        .joinpath("pricing.json")
+        .read_text(encoding="utf-8")
+    )
+    return _parse_pricing_table(json.loads(raw_text), source="pricing.json")
+
+
+@functools.lru_cache(maxsize=16)
+def _parse_pricing_json_string(raw_json: str, source: str) -> dict[str, tuple[float, float]]:
+    """Parse and cache a JSON pricing override payload string."""
+    try:
+        decoded = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        _PROVIDER_LOGGER.warning("Ignoring invalid JSON in %s: %s", source, exc)
+        return {}
+    return _parse_pricing_table(decoded, source=source)
+
+
+@functools.lru_cache(maxsize=16)
+def _read_pricing_file_cached(
+    resolved_path: str,
+    mtime_ns: int,
+    size: int,
+) -> dict[str, tuple[float, float]]:
+    """Read and parse a pricing JSON file keyed by path and stat metadata."""
+    del mtime_ns, size
+    try:
+        raw_text = Path(resolved_path).read_text(encoding="utf-8")
+        decoded = json.loads(raw_text)
+    except (OSError, json.JSONDecodeError) as exc:
+        _PROVIDER_LOGGER.warning(
+            "Ignoring unreadable or invalid pricing file %r: %s",
+            resolved_path,
+            exc,
+        )
+        return {}
+    return _parse_pricing_table(decoded, source=resolved_path)
+
+
+def _load_pricing_file(path: str | Path) -> dict[str, tuple[float, float]]:
+    """Load pricing overrides from a JSON file path on disk."""
+    p = Path(path).expanduser()
+    try:
+        st = p.stat()
+    except OSError as exc:
+        _PROVIDER_LOGGER.warning("Ignoring unreadable pricing file %r: %s", str(path), exc)
+        return {}
+    return _read_pricing_file_cached(str(p.resolve()), st.st_mtime_ns, st.st_size)
+
+
+def _load_env_pricing_overrides() -> dict[str, tuple[float, float]]:
+    """Load model pricing overrides from `REINWRIGHT_PRICING_FILE` and `REINWRIGHT_PRICING_OVERRIDES`."""
+    file_env = os.environ.get(PRICING_FILE_ENV_VAR, "").strip()
+    inline_env = os.environ.get(PRICING_OVERRIDES_ENV_VAR, "").strip()
+    if not file_env and not inline_env:
+        return {}
+    merged: dict[str, tuple[float, float]] = {}
+    if file_env:
+        merged.update(_load_pricing_file(file_env))
+    if inline_env:
+        merged.update(_parse_pricing_json_string(inline_env, PRICING_OVERRIDES_ENV_VAR))
+    return merged
+
+
+def _lookup_model_rates(
+    normalized: str,
+    table: Mapping[str, tuple[float, float]],
+) -> tuple[float, float] | None:
+    """Look up `(in_rate, out_rate)` by exact key or longest prefix match."""
+    rates = table.get(normalized)
+    if rates is not None:
+        return rates
+    best_key = ""
+    for key in table:
+        if normalized.startswith(key) and len(key) > len(best_key):
+            best_key = key
+    if best_key:
+        return table[best_key]
+    return None
+
+
+MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = dict(_load_default_pricing())
 
 RETRYABLE_HTTP_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 DEFAULT_HTTP_MAX_RETRIES: int = 2
@@ -97,12 +221,6 @@ def _parse_retry_after_seconds(
         return None
     return min(seconds, max_delay_s)
 
-_PROVIDER_LOGGER = logging.getLogger("reinwright.core.providers")
-_WARNED_MODELS_LOCK = threading.Lock()
-_WARNED_UNKNOWN_MODELS: set[str] = set()
-_PROVIDER_PREFIXES = ("anthropic/", "openai/", "google/", "gemini/")
-
-
 def _default_cache_read_multiplier(normalized_model: str) -> float:
     """Return cache-read input rate multiplier for *normalized_model*.
 
@@ -114,6 +232,35 @@ def _default_cache_read_multiplier(normalized_model: str) -> float:
     return 0.10
 
 
+def _resolve_pricing_rates(
+    normalized: str,
+    *,
+    pricing_overrides: Mapping[str, Any] | None = None,
+    pricing_file: str | Path | None = None,
+    config: ProviderConfig | None = None,
+) -> tuple[float, float] | None:
+    """Resolve model pricing rates across config overrides, env overrides, and `pricing.json` defaults."""
+    env_overrides = _load_env_pricing_overrides()
+    cfg_file = pricing_file if pricing_file is not None else getattr(config, "pricing_file", None)
+    cfg_overrides = (
+        pricing_overrides
+        if pricing_overrides is not None
+        else getattr(config, "pricing_overrides", None)
+    )
+
+    if not env_overrides and cfg_file is None and not cfg_overrides:
+        return _lookup_model_rates(normalized, MODEL_PRICING_PER_1M)
+
+    merged: dict[str, tuple[float, float]] = dict(MODEL_PRICING_PER_1M)
+    if env_overrides:
+        merged.update(env_overrides)
+    if cfg_file is not None and str(cfg_file).strip():
+        merged.update(_load_pricing_file(cfg_file))
+    if cfg_overrides:
+        merged.update(_parse_pricing_table(cfg_overrides, source="ProviderConfig.pricing_overrides"))
+    return _lookup_model_rates(normalized, merged)
+
+
 def estimate_cost_usd(
     model: str,
     prompt_tokens: int,
@@ -122,46 +269,65 @@ def estimate_cost_usd(
     cache_creation_tokens: int = 0,
     cache_read_tokens: int = 0,
     cache_read_rate_multiplier: float | None = None,
+    pricing_per_1m: tuple[float, float] | None = None,
+    pricing_overrides: Mapping[str, Any] | None = None,
+    pricing_file: str | Path | None = None,
+    config: ProviderConfig | None = None,
 ) -> float:
-    """Estimate USD cost for a single LLM call using `MODEL_PRICING_PER_1M`.
+    """Estimate USD cost for a single LLM call.
+
+    Rate precedence:
+    1. Explicit `pricing_per_1m` (or `config.pricing_per_1m`).
+    2. Explicit `pricing_overrides` / `pricing_file` (or matching fields on `config`).
+    3. Environment overrides via `REINWRIGHT_PRICING_OVERRIDES` and `REINWRIGHT_PRICING_FILE`.
+    4. Packaged `pricing.json` defaults (`MODEL_PRICING_PER_1M`).
 
     Applies provider-aware prompt caching multipliers: cache writes at
     ``1.25 * in_rate`` and cache reads at ``0.10 * in_rate`` (Anthropic / GPT-5)
     or ``0.50 * in_rate`` (OpenAI GPT-4o / GPT-4.1 / o-series) unless overridden
     via *cache_read_rate_multiplier*.
     """
-    normalized = model.strip().lower()
-    if not normalized or normalized == "mock" or normalized.startswith("ollama/"):
-        return 0.0
-    for prefix in _PROVIDER_PREFIXES:
-        if normalized.startswith(prefix):
-            normalized = normalized[len(prefix) :]
-            break
-    if not normalized or normalized == "mock" or normalized.startswith("ollama/"):
-        return 0.0
+    raw_lower = model.strip().lower()
+    normalized = _normalize_model_name(model)
 
-    rates = MODEL_PRICING_PER_1M.get(normalized)
-    if rates is None:
-        # Longest prefix match for dated/versioned model IDs (e.g. gpt-4o-mini-2024-07-18)
-        best_key = ""
-        for key in MODEL_PRICING_PER_1M:
-            if normalized.startswith(key) and len(key) > len(best_key):
-                best_key = key
-        if best_key:
-            rates = MODEL_PRICING_PER_1M[best_key]
-    if rates is None:
-        with _WARNED_MODELS_LOCK:
-            should_warn = normalized not in _WARNED_UNKNOWN_MODELS
+    explicit_pair = (
+        pricing_per_1m
+        if pricing_per_1m is not None
+        else (config.pricing_per_1m if config is not None else None)
+    )
+    if explicit_pair is not None:
+        in_rate, out_rate = float(explicit_pair[0]), float(explicit_pair[1])
+    else:
+        if (
+            not raw_lower
+            or raw_lower == "mock"
+            or raw_lower.startswith("ollama/")
+            or not normalized
+            or normalized == "mock"
+            or normalized.startswith("ollama/")
+        ):
+            return 0.0
+
+        rates = _resolve_pricing_rates(
+            normalized,
+            pricing_overrides=pricing_overrides,
+            pricing_file=pricing_file,
+            config=config,
+        )
+        if rates is None:
+            with _WARNED_MODELS_LOCK:
+                should_warn = normalized not in _WARNED_UNKNOWN_MODELS
+                if should_warn:
+                    _WARNED_UNKNOWN_MODELS.add(normalized)
             if should_warn:
-                _WARNED_UNKNOWN_MODELS.add(normalized)
-        if should_warn:
-            _PROVIDER_LOGGER.warning(
-                "Unknown LLM model %r has no entry in MODEL_PRICING_PER_1M; "
-                "cost_usd will be estimated as $0.00 unless ProviderConfig.pricing_per_1m is set.",
-                model,
-            )
-        return 0.0
-    in_rate, out_rate = rates
+                _PROVIDER_LOGGER.warning(
+                    "Unknown LLM model %r has no entry in MODEL_PRICING_PER_1M; "
+                    "cost_usd will be estimated as $0.00 unless ProviderConfig.pricing_per_1m is set.",
+                    model,
+                )
+            return 0.0
+        in_rate, out_rate = rates
+
     read_mult = (
         float(cache_read_rate_multiplier)
         if cache_read_rate_multiplier is not None
@@ -764,22 +930,6 @@ class BaseHTTPProvider:
         tt = max(0, int(total_tokens)) if total_tokens is not None else (pt + cw + cr + ct)
         if cost_usd is not None:
             cost = float(cost_usd)
-        elif self.config.pricing_per_1m is not None:
-            in_rate, out_rate = self.config.pricing_per_1m
-            in_rate_f = float(in_rate)
-            out_rate_f = float(out_rate)
-            norm_model = self._model.strip().lower()
-            for prefix in _PROVIDER_PREFIXES:
-                if norm_model.startswith(prefix):
-                    norm_model = norm_model[len(prefix) :]
-                    break
-            read_mult = _default_cache_read_multiplier(norm_model)
-            cost = (
-                pt * in_rate_f
-                + cw * in_rate_f * 1.25
-                + cr * in_rate_f * read_mult
-                + ct * out_rate_f
-            ) / 1_000_000.0
         else:
             cost = estimate_cost_usd(
                 self._model,
@@ -787,6 +937,7 @@ class BaseHTTPProvider:
                 ct,
                 cache_creation_tokens=cw,
                 cache_read_tokens=cr,
+                config=self.config,
             )
         usage = TokenUsage(
             prompt_tokens=pt,
