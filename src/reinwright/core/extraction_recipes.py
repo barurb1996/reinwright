@@ -7,6 +7,8 @@ cached values.
 
 from __future__ import annotations
 
+import functools
+import importlib.resources
 import json
 import re
 from typing import Any
@@ -357,101 +359,38 @@ def match_anchored_text(text: str, spec: dict[str, Any]) -> str | None:
     return match.group(1)
 
 
+@functools.lru_cache(maxsize=1)
+def _load_dom_helpers_js() -> str:
+    """Load shared DOM CSS-escaping and selector helpers from package assets."""
+    return (
+        importlib.resources.files("reinwright.core")
+        .joinpath("assets/dom_helpers.js")
+        .read_text(encoding="utf-8")
+        .strip()
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _load_extraction_recipes_js() -> str:
+    """Load and compose the Live-DOM extraction recipe helper script from package assets."""
+    template = (
+        importlib.resources.files("reinwright.core")
+        .joinpath("assets/extraction_recipes.js")
+        .read_text(encoding="utf-8")
+    )
+    return template.replace("/* __DOM_HELPERS__ */", _load_dom_helpers_js()).strip()
+
+
+_EXTRACTION_RECIPES_JS: str = _load_extraction_recipes_js()
+
+
 def find_dom_locator_via_page(page: Any, needles: list[str]) -> dict[str, Any] | None:
     """Locate the deepest visible DOM element containing a needle via 1-arg `page.evaluate`."""
     eval_fn = getattr(page, "evaluate", None)
     if not callable(eval_fn):
         return None
-    params_json = json.dumps({"needles": needles})
-    script = f"""(() => {{
-  const params = {params_json};
-  const needles = Array.isArray(params.needles) ? params.needles : [];
-  if (!document || !document.body || needles.length === 0) return null;
-
-  const escapeCss = (val) => {{
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {{
-      return CSS.escape(val);
-    }}
-    return String(val).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
-  }};
-
-  const buildSelector = (el) => {{
-    if (el.id) {{
-      const sel = '#' + escapeCss(el.id);
-      try {{ if (document.querySelectorAll(sel).length === 1) return sel; }} catch (e) {{}}
-    }}
-    for (const attr of ['data-testid', 'data-test', 'data-ui-v2']) {{
-      const v = el.getAttribute(attr);
-      if (v) {{
-        const sel = `[${{attr}}="${{escapeCss(v)}}"]`;
-        try {{ if (document.querySelectorAll(sel).length === 1) return sel; }} catch (e) {{}}
-      }}
-    }}
-    const parts = [];
-    let cur = el;
-    let depth = 0;
-    while (cur && cur.nodeType === 1 && cur !== document.body && depth < 6) {{
-      const tag = cur.tagName.toLowerCase();
-      if (cur.id) {{
-        parts.unshift('#' + escapeCss(cur.id));
-        break;
-      }}
-      let idx = 1;
-      let sib = cur.previousElementSibling;
-      while (sib) {{
-        if (sib.tagName === cur.tagName) idx += 1;
-        sib = sib.previousElementSibling;
-      }}
-      parts.unshift(`${{tag}}:nth-of-type(${{idx}})`);
-      cur = cur.parentElement;
-      depth += 1;
-    }}
-    const sel = parts.join(' > ');
-    try {{
-      if (sel && document.querySelectorAll(sel).length === 1) return sel;
-    }} catch (e) {{}}
-    return null;
-  }};
-
-  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META', 'LINK']);
-  const normText = (el) => (el.innerText || el.textContent || '').replace(/[ \\t]+/g, ' ').trim();
-
-  let best = null;
-  const all = document.body.querySelectorAll('*');
-  for (const el of all) {{
-    if (SKIP.has(el.tagName)) continue;
-    const style = window.getComputedStyle(el);
-    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {{
-      continue;
-    }}
-    const txt = normText(el);
-    if (!txt || txt.length > 500) continue;
-    let matchedNeedle = null;
-    for (const n of needles) {{
-      if (n && txt.includes(n)) {{
-        matchedNeedle = n;
-        break;
-      }}
-    }}
-    if (!matchedNeedle) continue;
-    let childHas = false;
-    for (const child of el.children) {{
-      if (SKIP.has(child.tagName)) continue;
-      if (normText(child).includes(matchedNeedle)) {{
-        childHas = true;
-        break;
-      }}
-    }}
-    if (childHas) continue;
-    if (!best || txt.length < best.txt.length) {{
-      const sel = buildSelector(el);
-      if (sel) {{
-        best = {{ selector: sel, txt, needle: matchedNeedle }};
-      }}
-    }}
-  }}
-  return best;
-}})()"""
+    params_json = json.dumps({"action": "find", "needles": needles})
+    script = f"({_EXTRACTION_RECIPES_JS})({params_json})"
     try:
         res = eval_fn(script)
     except Exception:
@@ -469,15 +408,8 @@ def query_dom_selector_via_page(page: Any, selector: str) -> tuple[bool, bool, s
     eval_fn = getattr(page, "evaluate", None)
     if not callable(eval_fn):
         return False, False, ""
-    selector_json = json.dumps(selector)
-    script = f"""(() => {{
-  const sel = {selector_json};
-  if (!document || typeof document.querySelector !== 'function') return {{ found: false, text: '' }};
-  const el = document.querySelector(sel);
-  if (!el) return {{ found: false, text: '' }};
-  const txt = (el.innerText || el.textContent || '');
-  return {{ found: true, text: txt }};
-}})()"""
+    params_json = json.dumps({"action": "query", "selector": selector})
+    script = f"({_EXTRACTION_RECIPES_JS})({params_json})"
     try:
         res = eval_fn(script)
     except Exception:

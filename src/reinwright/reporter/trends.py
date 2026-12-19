@@ -7,7 +7,9 @@ zero new dependencies). All dynamic text rendered in HTML/SVG is strictly escape
 
 from __future__ import annotations
 
+import functools
 import html
+import importlib.resources
 import json
 import re
 from collections.abc import Sequence
@@ -901,207 +903,17 @@ def _render_flakiness_svg(tests: Sequence[TestTrendSummary]) -> str:
     return "".join(parts)
 
 
-_TRENDS_CSS: str = """
-:root {
-  --bg: #f8fafc;
-  --surface: #ffffff;
-  --surface-alt: #f1f5f9;
-  --border: #e2e8f0;
-  --text: #0f172a;
-  --text-muted: #475569;
-  --header-bg: #0f172a;
-  --header-text: #f8fafc;
-  --accent: #2563eb;
-  --pass-bg: #dcfce7;
-  --pass-fg: #166534;
-  --fail-bg: #fee2e2;
-  --fail-fg: #991b1b;
-  --warn-bg: #fef3c7;
-  --warn-fg: #92400e;
-  --skip-bg: #e2e8f0;
-  --skip-fg: #475569;
-  --shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0b1120;
-    --surface: #111827;
-    --surface-alt: #1e293b;
-    --border: #273449;
-    --text: #f1f5f9;
-    --text-muted: #94a3b8;
-    --header-bg: #020617;
-    --header-text: #f8fafc;
-    --accent: #60a5fa;
-    --pass-bg: rgba(22, 163, 74, 0.22);
-    --pass-fg: #86efac;
-    --fail-bg: rgba(220, 38, 38, 0.24);
-    --fail-fg: #fca5a5;
-    --warn-bg: rgba(217, 119, 6, 0.24);
-    --warn-fg: #fcd34d;
-    --skip-bg: #1e293b;
-    --skip-fg: #cbd5e1;
-    --shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
-  }
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  background: var(--bg);
-  color: var(--text);
-  line-height: 1.5;
-  font-size: 14px;
-}
-.mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-}
-header {
-  background: var(--header-bg);
-  color: var(--header-text);
-  padding: 22px 28px;
-  border-bottom: 1px solid var(--border);
-}
-header h1 {
-  margin: 0 0 4px 0;
-  font-size: 20px;
-  font-weight: 700;
-}
-header .subtitle {
-  margin: 0;
-  font-size: 12.5px;
-  color: #94a3b8;
-}
-main {
-  max-width: 1220px;
-  margin: 0 auto;
-  padding: 24px 20px 48px;
-}
-.kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 14px;
-  margin-bottom: 22px;
-}
-.kpi-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 16px 18px;
-  box-shadow: var(--shadow);
-}
-.kpi-label {
-  font-size: 11.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-muted);
-  margin-bottom: 6px;
-  font-weight: 600;
-}
-.kpi-value {
-  font-size: 24px;
-  font-weight: 700;
-  line-height: 1.2;
-}
-.kpi-sub {
-  font-size: 12px;
-  color: var(--text-muted);
-  margin-top: 4px;
-}
-.panel {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 18px;
-  margin-bottom: 20px;
-  box-shadow: var(--shadow);
-}
-.panel h2 {
-  margin: 0 0 12px 0;
-  font-size: 15.5px;
-  font-weight: 700;
-}
-.charts-grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 18px;
-  margin-bottom: 20px;
-}
-.rw-svg-chart {
-  width: 100%;
-  height: auto;
-  display: block;
-}
-.table-wrap {
-  overflow-x: auto;
-}
-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-th, td {
-  padding: 10px 10px;
-  border-bottom: 1px solid var(--border);
-  text-align: left;
-  vertical-align: middle;
-}
-th {
-  font-size: 11.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  color: var(--text-muted);
-  background: var(--surface-alt);
-  white-space: nowrap;
-}
-td.num, th.num {
-  text-align: right;
-  white-space: nowrap;
-}
-.badge {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.badge-pass { background: var(--pass-bg); color: var(--pass-fg); }
-.badge-fail { background: var(--fail-bg); color: var(--fail-fg); }
-.badge-warn { background: var(--warn-bg); color: var(--warn-fg); }
-.badge-skip { background: var(--skip-bg); color: var(--skip-fg); }
-.status-strip {
-  display: inline-flex;
-  gap: 4px;
-  align-items: center;
-  flex-wrap: wrap;
-}
-.dot {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 4px;
-  border-radius: 4px;
-  font-size: 10px;
-  font-weight: 700;
-}
-.dot-passed { background: var(--pass-bg); color: var(--pass-fg); }
-.dot-failed { background: var(--fail-bg); color: var(--fail-fg); }
-.dot-skipped { background: var(--skip-bg); color: var(--skip-fg); }
-.empty-state {
-  color: var(--text-muted);
-  font-style: italic;
-  margin: 8px 0;
-}
-footer {
-  text-align: center;
-  font-size: 12px;
-  color: var(--text-muted);
-  margin-top: 24px;
-}
-"""
+@functools.lru_cache(maxsize=1)
+def _load_trends_css() -> str:
+    """Load the Historical Trends dashboard CSS stylesheet from package assets."""
+    return (
+        importlib.resources.files("reinwright.reporter")
+        .joinpath("assets/trends.css")
+        .read_text(encoding="utf-8")
+    )
+
+
+_TRENDS_CSS: str = _load_trends_css()
 
 
 def _render_status_dots(statuses: Sequence[str]) -> str:
