@@ -88,12 +88,21 @@ _HEADER_SEVERITY: dict[str, SecuritySeverity] = {
 _AUTH_REQUEST_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
 _AUTH_ENDPOINT_PATH_RE = re.compile(
     r"(?i)(?:^|/)(?:log[-_]?in|sign[-_]?in|sign[-_]?up|auth|authenticate|"
-    r"token|oauth\d*|register|password|reset[-_]?password|change[-_]?password|"
-    r"forgot[-_]?password)(?:/|$)"
+    r"sessions?|token|oauth\d*|connect|openid-connect|register|password|"
+    r"reset[-_]?password|change[-_]?password|forgot[-_]?password)(?:/|$)"
 )
 _AUTH_TOKEN_RESPONSE_PATH_RE = re.compile(
-    r"(?i)^/(?:(?:(?:api(?:/v\d+)?|v\d+)/)?(?:auth/(?:log[-_]?in|sign[-_]?in|token|refresh)|"
-    r"oauth\d*/(?:token|refresh))|log[-_]?in|sign[-_]?in|token|refresh)/?$"
+    r"(?i)^/(?:"
+    r"(?:(?:api(?:/v\d+)?|v\d+)/)?(?:"
+    r"auth/(?:log[-_]?in|sign[-_]?in|token|refresh|sessions?)|"
+    r"oauth\d*/(?:token|refresh)|"
+    r"connect/token|"
+    r"openid-connect/token|"
+    r"sessions"
+    r")|"
+    r"(?:[a-z0-9._-]+/)*protocol/openid-connect/token|"
+    r"log[-_]?in|sign[-_]?in|token|refresh"
+    r")/?$"
 )
 DEFAULT_HTTPONLY_EXEMPT_COOKIES: frozenset[str] = frozenset(
     {
@@ -464,6 +473,18 @@ def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
 
 
 _HSTS_MIN_MAX_AGE = 31_536_000
+_LOCAL_DEV_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _is_local_http_url(url: str) -> bool:
+    """Return True if *url* is an HTTP local-dev loopback origin where HSTS does not apply."""
+    if not url:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "http":
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in _LOCAL_DEV_HOSTS or host.endswith(".localhost")
 
 
 def _normalize_origin(raw: str) -> str:
@@ -563,13 +584,12 @@ def _audit_csp_policy(raw_csp: str) -> list[str]:
         script_targets.append(("script-src-elem", directives["script-src-elem"]))
 
     for directive_name, sources in script_targets:
-        has_strict_dynamic = "'strict-dynamic'" in sources
         has_nonce_or_hash = any(_CSP_NONCE_OR_HASH_RE.fullmatch(src) for src in sources)
         if directive_name != "default-src" and "*" in sources:
             issues.append(f"{directive_name} allows wildcard '*'")
         if "'unsafe-eval'" in sources:
             issues.append(f"{directive_name} allows 'unsafe-eval'")
-        if "'unsafe-inline'" in sources and not (has_strict_dynamic and has_nonce_or_hash):
+        if "'unsafe-inline'" in sources and not has_nonce_or_hash:
             issues.append(f"{directive_name} allows 'unsafe-inline'")
 
     # Also catch 'unsafe-eval' in default-src when script-src was specified separately
@@ -680,7 +700,7 @@ def audit_cors_headers(
                 ),
             )
         )
-    elif acao_origin and trusted_set and acao_origin not in trusted_set:
+    elif acao_origin and acao_origin not in trusted_set:
         findings.append(
             SecurityFinding(
                 rule_id="cors-untrusted-origin-credentials",
@@ -757,6 +777,10 @@ def audit_security_headers(
                     )
             elif header == "referrer-policy":
                 weak_reason = _audit_referrer_policy(raw_val)
+
+        if not present and header == "strict-transport-security" and _is_local_http_url(url):
+            checked[header] = True
+            continue
 
         if not present and header == "x-frame-options" and _csp_has_safe_frame_ancestors(csp_directives):
             checked[header] = True

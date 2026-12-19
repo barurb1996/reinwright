@@ -973,6 +973,7 @@ class FuzzReport(BaseModel):
     server_errors: int = 0
     stack_trace_leaks: int = 0
     secret_leaks: int = 0
+    schema_violations: int = 0
     passed: bool = True
     findings: list[FuzzFinding] = Field(default_factory=list)
     security_findings: list[SecurityFinding] = Field(default_factory=list)

@@ -398,6 +398,141 @@ class TestAxeResultMappingAndSarif:
         assert report.passed is False
         assert len(report.violations) == 4
 
+    def test_include_frames_false_sets_axe_iframes_false_and_skips_child_injection(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        captured: dict[str, Any] = {}
+
+        class _StubAxe:
+            axe_script = "window.__stubAxe = true;"
+
+            def run(
+                self,
+                page: Any,
+                context: Any = None,
+                options: dict[str, Any] | None = None,
+            ) -> Any:
+                captured["options"] = options
+                return SimpleNamespace(response={"url": page.url, "passes": [], "violations": []})
+
+        fake_mod = ModuleType("axe_playwright_python.sync_playwright")
+        fake_mod.Axe = _StubAxe  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "axe_playwright_python", ModuleType("axe_playwright_python"))
+        monkeypatch.setitem(sys.modules, "axe_playwright_python.sync_playwright", fake_mod)
+
+        child_calls: list[str] = []
+        main_frame = SimpleNamespace(evaluate=lambda _s: None)
+        child_frame = SimpleNamespace(evaluate=lambda s: child_calls.append(s))
+        page = SimpleNamespace(
+            url="https://shop.example.com/",
+            evaluate=lambda _s: None,
+            main_frame=main_frame,
+            frames=[main_frame, child_frame],
+        )
+        run_a11y_audit(page, include_frames=False)
+        assert captured["options"]["iframes"] is False
+        assert child_calls == []
+
+    def test_a11y_audit_js_loaded_lazily_and_minimal_skips_same_origin_iframe_duplicates(
+        self,
+    ) -> None:
+        import ast
+
+        a11y_path = Path(__file__).resolve().parents[2] / "src" / "reinwright" / "audits" / "a11y.py"
+        tree = ast.parse(a11y_path.read_text(encoding="utf-8"))
+        # Module top-level must NOT assign A11Y_AUDIT_JS eagerly via _load_a11y_audit_js()
+        top_assign_names = [
+            t.id
+            for stmt in tree.body
+            if isinstance(stmt, ast.Assign)
+            for t in stmt.targets
+            if isinstance(t, ast.Name)
+        ] + [
+            stmt.target.id
+            for stmt in tree.body
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+        ]
+        assert "A11Y_AUDIT_JS" not in top_assign_names
+        assert isinstance(A11Y_AUDIT_JS, str) and "img-alt" in A11Y_AUDIT_JS
+
+        # Minimal engine must not duplicate findings from same-origin child frames already walked by JS
+        same_origin_evals = 0
+        cross_origin_evals = 0
+
+        def _same_origin_eval(_s: str) -> dict[str, Any]:
+            nonlocal same_origin_evals
+            same_origin_evals += 1
+            return {
+                "url": "https://app.example.test/child",
+                "findings": [
+                    {
+                        "rule_id": "img-alt",
+                        "wcag": "2.1-A",
+                        "impact": "critical",
+                        "selector": "#iframe-bad-img",
+                        "message": "<img> element is missing an alt attribute.",
+                    }
+                ],
+            }
+
+        def _cross_origin_eval(_s: str) -> dict[str, Any]:
+            nonlocal cross_origin_evals
+            cross_origin_evals += 1
+            return {
+                "url": "https://widget.other.test/embed",
+                "findings": [
+                    {
+                        "rule_id": "button-name",
+                        "wcag": "2.1-A",
+                        "impact": "critical",
+                        "selector": "button#pay",
+                        "message": "Button missing label.",
+                    }
+                ],
+            }
+
+        main_frame = SimpleNamespace(url="https://app.example.test/", evaluate=lambda _s: {})
+        same_origin_frame = SimpleNamespace(
+            url="https://app.example.test/child",
+            name="child",
+            parent_frame=main_frame,
+            evaluate=_same_origin_eval,
+        )
+        cross_origin_frame = SimpleNamespace(
+            url="https://widget.other.test/embed",
+            name="billing",
+            parent_frame=main_frame,
+            evaluate=_cross_origin_eval,
+        )
+        page = SimpleNamespace(
+            url="https://app.example.test/",
+            main_frame=main_frame,
+            frames=[main_frame, same_origin_frame, cross_origin_frame],
+            evaluate=lambda _s: {
+                "url": "https://app.example.test/",
+                "findings": [
+                    {
+                        "rule_id": "img-alt",
+                        "wcag": "2.1-A",
+                        "impact": "critical",
+                        "selector": "#embed-frame >>> #iframe-bad-img",
+                        "message": "<img> element is missing an alt attribute.",
+                    }
+                ],
+            },
+        )
+        report = run_a11y_audit(page, engine="minimal", min_impact=A11yImpact.SERIOUS)
+        assert same_origin_evals == 0
+        assert cross_origin_evals == 1
+        img_violations = [v for v in report.violations if v.rule_id == "img-alt"]
+        assert len(img_violations) == 1
+        assert img_violations[0].selector == "#embed-frame >>> #iframe-bad-img"
+        assert any(
+            v.rule_id == "button-name" and v.selector == "iframe[billing] >>> button#pay"
+            for v in report.violations
+        )
+
 
 # ---------------------------------------------------------------------------
 # 4. Real headless Chromium integration tests with real axe-core

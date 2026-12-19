@@ -113,11 +113,14 @@ def _resolve_import_from(py_file: Path, node: ast.ImportFrom) -> list[str]:
     return [".".join([*base_parts, alias.name]) for alias in node.names]
 
 
-def _collect_dynamic_import_aliases(tree: ast.AST) -> tuple[set[str], set[str], set[str]]:
-    """Return ``(importlib_aliases, import_module_aliases, builtins_aliases)`` in *tree*."""
+def _collect_dynamic_import_aliases(
+    tree: ast.AST,
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Return ``(importlib_aliases, import_module_aliases, builtins_aliases, dunder_import_aliases)``."""
     importlib_aliases: set[str] = {"importlib"}
     import_module_aliases: set[str] = set()
     builtins_aliases: set[str] = {"builtins"}
+    dunder_import_aliases: set[str] = {"__import__"}
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -135,8 +138,8 @@ def _collect_dynamic_import_aliases(tree: ast.AST) -> tuple[set[str], set[str], 
             elif node.module == "builtins":
                 for alias in node.names:
                     if alias.name == "__import__":
-                        builtins_aliases.add(alias.asname or alias.name)
-    return importlib_aliases, import_module_aliases, builtins_aliases
+                        dunder_import_aliases.add(alias.asname or alias.name)
+    return importlib_aliases, import_module_aliases, builtins_aliases, dunder_import_aliases
 
 
 def _string_literal(expr: ast.expr | None) -> str | None:
@@ -178,6 +181,7 @@ def _resolve_dynamic_import_call(
     importlib_aliases: set[str],
     import_module_aliases: set[str],
     builtins_aliases: set[str],
+    dunder_import_aliases: set[str],
 ) -> list[str]:
     """Resolve ``importlib.import_module(...)`` and ``__import__(...)`` calls with literal names."""
     func = call.func
@@ -198,7 +202,7 @@ def _resolve_dynamic_import_call(
         pkg_expr = call.args[1] if len(call.args) > 1 else _keyword_arg(call, "package")
         return _resolve_relative_module_name(py_file, name, pkg_expr)
 
-    is_dunder_import = (isinstance(func, ast.Name) and func.id == "__import__") or (
+    is_dunder_import = (isinstance(func, ast.Name) and func.id in dunder_import_aliases) or (
         isinstance(func, ast.Attribute)
         and func.attr == "__import__"
         and isinstance(func.value, ast.Name)
@@ -242,7 +246,12 @@ def _resolve_dynamic_import_call(
 def _collect_all_imports_from_source(source: str, py_file: Path) -> list[tuple[int, str]]:
     """Return ``(lineno, imported_module)`` pairs for all static and dynamic imports in *source*."""
     tree = ast.parse(source, filename=str(py_file))
-    importlib_aliases, import_module_aliases, builtins_aliases = _collect_dynamic_import_aliases(tree)
+    (
+        importlib_aliases,
+        import_module_aliases,
+        builtins_aliases,
+        dunder_import_aliases,
+    ) = _collect_dynamic_import_aliases(tree)
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -253,7 +262,12 @@ def _collect_all_imports_from_source(source: str, py_file: Path) -> list[tuple[i
                 found.append((node.lineno, mod))
         elif isinstance(node, ast.Call):
             for mod in _resolve_dynamic_import_call(
-                py_file, node, importlib_aliases, import_module_aliases, builtins_aliases
+                py_file,
+                node,
+                importlib_aliases,
+                import_module_aliases,
+                builtins_aliases,
+                dunder_import_aliases,
             ):
                 found.append((node.lineno, mod))
     return found
@@ -285,15 +299,35 @@ def _iter_immediate_calls(node: ast.AST) -> Iterator[ast.Call]:
 def _collect_top_level_runtime_imports_from_source(
     source: str, py_file: Path
 ) -> list[tuple[int, str]]:
-    """Collect module-level runtime imports (static & dynamic) excluding ``if TYPE_CHECKING:``."""
+    """Collect module-level runtime imports (static & dynamic, including class bodies) excluding ``if TYPE_CHECKING:``."""
     tree = ast.parse(source, filename=str(py_file))
-    importlib_aliases, import_module_aliases, builtins_aliases = _collect_dynamic_import_aliases(tree)
+    (
+        importlib_aliases,
+        import_module_aliases,
+        builtins_aliases,
+        dunder_import_aliases,
+    ) = _collect_dynamic_import_aliases(tree)
     found: list[tuple[int, str]] = []
 
-    def _scan_stmt_calls(stmt: ast.stmt) -> None:
-        for call in _iter_immediate_calls(stmt):
+    def _scan_node_calls(node: ast.AST) -> None:
+        if isinstance(node, ast.Call):
             for mod in _resolve_dynamic_import_call(
-                py_file, call, importlib_aliases, import_module_aliases, builtins_aliases
+                py_file,
+                node,
+                importlib_aliases,
+                import_module_aliases,
+                builtins_aliases,
+                dunder_import_aliases,
+            ):
+                found.append((node.lineno, mod))
+        for call in _iter_immediate_calls(node):
+            for mod in _resolve_dynamic_import_call(
+                py_file,
+                call,
+                importlib_aliases,
+                import_module_aliases,
+                builtins_aliases,
+                dunder_import_aliases,
             ):
                 found.append((call.lineno, mod))
 
@@ -303,15 +337,7 @@ def _collect_top_level_runtime_imports_from_source(
                 if _is_type_checking_guard(stmt.test):
                     _visit(stmt.orelse)
                 else:
-                    for call in _iter_immediate_calls(stmt.test):
-                        for mod in _resolve_dynamic_import_call(
-                            py_file,
-                            call,
-                            importlib_aliases,
-                            import_module_aliases,
-                            builtins_aliases,
-                        ):
-                            found.append((call.lineno, mod))
+                    _scan_node_calls(stmt.test)
                     _visit(stmt.body)
                     _visit(stmt.orelse)
             elif isinstance(stmt, ast.Import):
@@ -320,16 +346,20 @@ def _collect_top_level_runtime_imports_from_source(
             elif isinstance(stmt, ast.ImportFrom):
                 for mod in _resolve_import_from(py_file, stmt):
                     found.append((stmt.lineno, mod))
-            elif isinstance(stmt, (ast.Try, ast.With, ast.For, ast.While)):
+            elif isinstance(stmt, (ast.Try, ast.TryStar, ast.With, ast.For, ast.While)):
                 _visit(getattr(stmt, "body", []))
                 _visit(getattr(stmt, "orelse", []))
                 _visit(getattr(stmt, "finalbody", []))
                 for handler in getattr(stmt, "handlers", []):
                     _visit(handler.body)
-            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            elif isinstance(stmt, ast.ClassDef):
+                for expr in (*stmt.decorator_list, *stmt.bases, *(kw.value for kw in stmt.keywords)):
+                    _scan_node_calls(expr)
+                _visit(stmt.body)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             else:
-                _scan_stmt_calls(stmt)
+                _scan_node_calls(stmt)
 
     _visit(tree.body)
     return found
@@ -683,3 +713,56 @@ def _helper():
     # Inside `if TYPE_CHECKING:` or `def _helper():` must be excluded from top-level runtime imports
     assert "reinwright.harness.assertions" not in top_level_mods
     assert "reinwright.perf.sla" not in top_level_mods
+
+
+def test_aliased_builtins_dunder_import_and_class_body_imports_detected() -> None:
+    """`from builtins import __import__ as imp` and `class` body imports are both detected."""
+    fake_file = SRC_ROOT / "core" / "agent.py"
+    source = """
+from builtins import __import__ as imp
+import builtins as bi
+
+m1 = imp("reinwright.harness.assertions")
+m2 = bi.__import__("reinwright.perf.sla")
+
+class EagerClass:
+    import playwright
+    helper = imp("jsonschema")
+
+    def deferred_method(self):
+        import mcp
+        return imp("yaml")
+"""
+    all_mods = {mod for _ln, mod in _collect_all_imports_from_source(source, fake_file)}
+    assert {
+        "reinwright.harness.assertions",
+        "reinwright.perf.sla",
+        "playwright",
+        "jsonschema",
+        "mcp",
+        "yaml",
+    } <= all_mods
+
+    top_level_mods = {
+        mod for _ln, mod in _collect_top_level_runtime_imports_from_source(source, fake_file)
+    }
+    assert "reinwright.harness.assertions" in top_level_mods
+    assert "reinwright.perf.sla" in top_level_mods
+    assert "playwright" in top_level_mods
+    assert "jsonschema" in top_level_mods
+    # Method-scoped imports inside a class remain lazy
+    assert "mcp" not in top_level_mods
+    assert "yaml" not in top_level_mods
+
+
+def test_init_getattr_caches_resolved_attribute_and_docstring_matches_all() -> None:
+    """`reinwright.__getattr__` caches resolved symbols in module globals and docstring lists `__all__`."""
+    symbol = "SLAGate"
+    reinwright.__dict__.pop(symbol, None)
+    resolved = getattr(reinwright, symbol)
+    assert symbol in reinwright.__dict__
+    assert reinwright.__dict__[symbol] is resolved
+
+    doc = reinwright.__doc__ or ""
+    for exported in reinwright.__all__:
+        assert f"`{exported}`" in doc, f"Symbol {exported!r} in __all__ missing from __init__ docstring"

@@ -189,6 +189,48 @@ class TestSecurityHeadersHardening:
         assert c2["content-security-policy"] is False
         assert any("unsafe-eval" in f.message for f in f2)
 
+    @pytest.mark.parametrize(
+        "csp2_policy",
+        [
+            "default-src 'self'; script-src 'self' 'nonce-rAnd0m12345' 'unsafe-inline'",
+            "default-src 'self'; script-src 'self' 'sha256-AbCdEf1234567890+/=' 'unsafe-inline'",
+            "default-src 'self'; script-src 'self' 'sha384-AbCdEf1234567890+/=' 'unsafe-inline'",
+            "default-src 'self'; script-src 'self' 'sha512-AbCdEf1234567890+/=' 'unsafe-inline'",
+        ],
+    )
+    def test_csp2_nonce_or_hash_alone_neutralizes_unsafe_inline(self, csp2_policy: str) -> None:
+        headers = {**_secure_base_headers(), "Content-Security-Policy": csp2_policy}
+        checked, findings = audit_security_headers(headers, url="https://app.example.test")
+        assert checked["content-security-policy"] is True
+        assert findings == []
+
+    @pytest.mark.parametrize(
+        "local_url",
+        [
+            "http://localhost:3000/dashboard",
+            "http://127.0.0.1:8000/api",
+            "http://[::1]:5173/",
+        ],
+    )
+    def test_missing_hsts_not_flagged_on_http_local_dev(self, local_url: str) -> None:
+        headers = _secure_base_headers()
+        del headers["Strict-Transport-Security"]
+        checked, findings = audit_security_headers(headers, url=local_url)
+        assert checked["strict-transport-security"] is True
+        assert not any(f.rule_id == "missing-header-strict-transport-security" for f in findings)
+
+    def test_cors_flags_untrusted_origin_with_credentials_when_url_absent(self) -> None:
+        from reinwright.audits.security import audit_cors_headers
+
+        findings = audit_cors_headers(
+            {
+                "Access-Control-Allow-Origin": "https://evil.example.test",
+                "Access-Control-Allow-Credentials": "true",
+            },
+            url="",
+        )
+        assert [f.rule_id for f in findings] == ["cors-untrusted-origin-credentials"]
+
 
 class TestSecurityCookiesAndSecretsHardening:
     @pytest.mark.parametrize(
@@ -296,6 +338,11 @@ class TestSecurityCookiesAndSecretsHardening:
             "/auth/refresh",
             "/api/v1/auth/login",
             "/api/v1/oauth/token",
+            "/sessions",
+            "/api/v1/sessions",
+            "/connect/token",
+            "/openid-connect/token",
+            "/realms/acme/protocol/openid-connect/token",
         ],
     )
     def test_auth_token_issuance_responses_do_not_false_positive_on_jwt(
@@ -921,7 +968,7 @@ class TestCDCFalsePassHardening:
         assert self._verify_body({"items": []}, {"items": []}) == []
         assert self._verify_body({"items": []}, {"items": [{"id": 1}]}) == []
 
-    @pytest.mark.parametrize("placeholder", ["[REDACTED]", "<REDACTED>", "***"])
+    @pytest.mark.parametrize("placeholder", ["[REDACTED]", "<REDACTED>"])
     @pytest.mark.parametrize("bad_actual", [None, "", "   ", 123, 4.5, True, {"k": "v"}, ["a"]])
     def test_redacted_expected_rejects_null_empty_and_non_string_actuals(
         self, placeholder: str, bad_actual: Any
@@ -950,7 +997,7 @@ class TestCDCFalsePassHardening:
         assert len(bad_email) == 1
         assert bad_email[0].kind == "cdc_type_mismatch"
 
-    @pytest.mark.parametrize("redacted_val", ["[REDACTED]", "<REDACTED>", "***"])
+    @pytest.mark.parametrize("redacted_val", ["[REDACTED]", "<REDACTED>"])
     def test_redacted_actual_does_not_pass_for_typed_or_non_redacted_fields(
         self, redacted_val: str
     ) -> None:
@@ -978,3 +1025,13 @@ class TestCDCFalsePassHardening:
             "responseBody.items": "cdc_type_mismatch",
             "responseBody.status": "cdc_redacted_value",
         }
+
+    @pytest.mark.parametrize("asterisk_str", ["***", "****", "*****"])
+    def test_ordinary_asterisk_strings_do_not_trigger_cdc_redacted_value(
+        self, asterisk_str: str
+    ) -> None:
+        violations = self._verify_body(
+            {"rating": "five stars", "card_mask": "1234", "divider": "---"},
+            {"rating": asterisk_str, "card_mask": asterisk_str, "divider": asterisk_str},
+        )
+        assert violations == []

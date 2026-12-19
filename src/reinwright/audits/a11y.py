@@ -20,10 +20,14 @@ import functools
 import importlib.resources
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 from reinwright.exceptions import ReinwrightError
 from reinwright.types import A11yImpact, A11yReport, A11yViolation
+
+if TYPE_CHECKING:
+    A11Y_AUDIT_JS: str
 
 A11yEngine = Literal["axe", "minimal"]
 
@@ -117,7 +121,10 @@ def _load_a11y_audit_js() -> str:
     )
 
 
-A11Y_AUDIT_JS: str = _load_a11y_audit_js()
+def __getattr__(name: str) -> Any:
+    if name == "A11Y_AUDIT_JS":
+        return _load_a11y_audit_js()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _load_axe_class() -> type[Any]:
@@ -215,6 +222,7 @@ def _build_axe_options(
     *,
     tags: Sequence[str] | None = None,
     options: Mapping[str, Any] | None = None,
+    include_frames: bool = True,
 ) -> dict[str, Any]:
     """Build axe-core ``options`` dict ensuring ``violations`` and ``passes`` are collected."""
     resolved: dict[str, Any] = dict(options) if options is not None else {}
@@ -235,6 +243,9 @@ def _build_axe_options(
         cleaned_tags = [str(tag).strip() for tag in tags if str(tag).strip()]
         if cleaned_tags and "runOnly" not in resolved:
             resolved["runOnly"] = {"type": "tag", "values": cleaned_tags}
+
+    if not include_frames and "iframes" not in resolved:
+        resolved["iframes"] = False
 
     return resolved
 
@@ -535,13 +546,53 @@ def _inject_axe_into_child_frames(target: Any, axe_script: str) -> None:
             _LOGGER.debug("Skipping child frame #%d during axe-core injection: %s", idx, exc)
 
 
-def _collect_playwright_child_frames(target: Any) -> list[dict[str, Any]]:
-    """Safely evaluate :data:`A11Y_AUDIT_JS` on accessible Playwright child frames."""
+def _extract_origin(url: str) -> tuple[str, str, int] | None:
+    """Return normalized ``(scheme, host, port)`` for HTTP(S) URLs, or ``None``."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, parsed.hostname.lower(), port)
+
+
+def _is_same_origin_child_frame(frame: Any, main_url: str) -> bool:
+    """Return True if *frame* is same-origin with its parent and thus already traversed in JS."""
+    frame_url = _extract_url(frame, frame).strip()
+    if frame_url.lower() in ("about:blank", "about:srcdoc"):
+        return True
+    parent_frame = getattr(frame, "parent_frame", None)
+    parent_url = _extract_url(parent_frame, parent_frame) if parent_frame is not None else main_url
+    frame_origin = _extract_origin(frame_url)
+    parent_origin = _extract_origin(parent_url)
+    return frame_origin is not None and parent_origin is not None and frame_origin == parent_origin
+
+
+def _collect_playwright_child_frames(
+    target: Any,
+    *,
+    main_url: str = "",
+) -> list[dict[str, Any]]:
+    """Safely evaluate the minimal a11y script on cross-origin Playwright child frames.
+
+    Same-origin child frames (including ``about:blank`` and ``about:srcdoc``) are
+    already traversed by ``a11y_audit.js`` via ``iframe.contentDocument`` and are
+    skipped here to avoid duplicate findings under differing selector prefixes.
+    """
     frames_attr = getattr(target, "frames", None)
     if not isinstance(frames_attr, Sequence) or isinstance(frames_attr, (str, bytes, bytearray)):
         return []
 
     main_frame = getattr(target, "main_frame", None)
+    audit_js = _load_a11y_audit_js()
     child_findings: list[dict[str, Any]] = []
 
     for idx, frame in enumerate(frames_attr):
@@ -549,8 +600,10 @@ def _collect_playwright_child_frames(target: Any) -> list[dict[str, Any]]:
             continue
         if not callable(getattr(frame, "evaluate", None)):
             continue
+        if _is_same_origin_child_frame(frame, main_url):
+            continue
         try:
-            raw_frame_result = frame.evaluate(A11Y_AUDIT_JS)
+            raw_frame_result = frame.evaluate(audit_js)
         except Exception as exc:
             _LOGGER.debug("Skipping child frame #%d during minimal a11y audit: %s", idx, exc)
             continue
@@ -595,7 +648,11 @@ def _run_axe_audit(
         if isinstance(axe_script, str) and axe_script:
             _inject_axe_into_child_frames(target, axe_script)
 
-    axe_options = _build_axe_options(tags=tags, options=options)
+    axe_options = _build_axe_options(
+        tags=tags,
+        options=options,
+        include_frames=include_frames,
+    )
     axe_results = axe.run(target, context=context, options=axe_options)
     fallback_url = _extract_url(page_or_driver, target)
     report = evaluate_axe_results(axe_results, min_impact=min_impact)
@@ -612,11 +669,14 @@ def _run_minimal_audit(
     include_frames: bool,
 ) -> A11yReport:
     target = _resolve_eval_target(page_or_driver)
-    raw_result = target.evaluate(A11Y_AUDIT_JS)
+    raw_result = target.evaluate(_load_a11y_audit_js())
     url, combined_findings = _extract_findings_from_payload(raw_result)
+    effective_url = url or _extract_url(page_or_driver, target)
 
     if include_frames:
-        combined_findings.extend(_collect_playwright_child_frames(target))
+        combined_findings.extend(
+            _collect_playwright_child_frames(target, main_url=effective_url)
+        )
 
     if frame_results is not None:
         for extra_payload in frame_results:

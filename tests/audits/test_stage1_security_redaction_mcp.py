@@ -961,7 +961,7 @@ class TestXmlSafeExpat:
 class TestGitHubActionsWorkflowSecurity:
     def test_self_heal_step_uses_env_var_instead_of_direct_input_interpolation(self) -> None:
         workflow_path = (
-            Path(__file__).resolve().parent.parent
+            Path(__file__).resolve().parents[2]
             / "examples"
             / "ci"
             / "github-actions-reinwright.yml"

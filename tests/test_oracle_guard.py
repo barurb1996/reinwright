@@ -440,15 +440,25 @@ def test_polish_verdict_prompts_blocked_across_entrypoints(
         'Click "Verify email" link',
         "Open https://example.com/verify",
         "Navigate to /api/verify/email",
+        "Click Verify",
+        "Fill in the Verify Password input",
+        "Navigate to the Verify Email page",
+        "Click the link to verify your account",
+        "Select Pass or Fail from the grade filter dropdown",
+        "Confirm that you are 18+",
     ],
 )
 def test_achieve_zero_false_positives_on_quoted_labels_and_urls(safe_goal: str) -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
     driver = FakeBrowserDriver()
     provider = MockProvider(actions=[AgentAction(action=ActionType.DONE, reason="Clicked")])
     ai = AIDriver(driver, provider)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
+        assert validate_no_ai_oracle(safe_goal) is None
+        assert validate_no_ai_oracle(safe_goal, mode="warn") is None
         result = ai.achieve(safe_goal)
     assert result.completed is True
     assert len(provider.action_calls) == 1
