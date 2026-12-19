@@ -5,19 +5,25 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import unquote
 
 from reinwright.contracts.openapi_loader import (
     _EXTERNAL_SCHEME_PREFIXES as _EXTERNAL_SCHEME_PREFIXES,
 )
 from reinwright.contracts.openapi_loader import (
-    _compile_path_template,
+    _compile_path_entry,
+    _CompiledPathTemplate,
     _extract_path_prefixes,
     _normalize_url_path,
     _RefResolution,
     _RefResolver,
     _unresolved_ref_violation,
     load_openapi_spec,
+    resolve_spec_base_dir,
+)
+from reinwright.contracts.openapi_loader import (
+    _compile_path_template as _compile_path_template,
 )
 from reinwright.contracts.openapi_loader import (
     _resolve_json_pointer as _resolve_json_pointer,
@@ -33,6 +39,7 @@ from reinwright.contracts.openapi_params import (
     _match_content_media_type,
     _pick_json_content_schema,
     validate_parameters,
+    validate_response_headers,
 )
 from reinwright.contracts.openapi_schema import (
     _DATETIME_FORMAT_RE as _DATETIME_FORMAT_RE,
@@ -105,13 +112,16 @@ def _is_sensitive_violation_path(path: str) -> bool:
 
 def _sanitize_contract_violation(violation: ContractViolation) -> ContractViolation:
     """Ensure no raw secret leaks into a ContractViolation produced on unredacted traffic."""
+    sensitive_path = _is_sensitive_violation_path(violation.path)
     red_endpoint = redact_url(violation.endpoint) if violation.endpoint else violation.endpoint
     red_path = redact_inline_secrets(violation.path)
     red_message = redact_inline_secrets(violation.message)
+    if sensitive_path and isinstance(violation.actual, str) and violation.actual:
+        red_message = red_message.replace(violation.actual, REDACTED)
     red_expected = redact_body(violation.expected)
     red_actual = (
         REDACTED
-        if violation.actual is not None and _is_sensitive_violation_path(violation.path)
+        if violation.actual is not None and sensitive_path
         else redact_body(violation.actual)
     )
     if (
@@ -145,14 +155,7 @@ class OpenAPIValidator:
     ) -> None:
         self.spec: dict[str, Any] = load_openapi_spec(spec)
         self.strict_paths = strict_paths
-        if spec_base_dir is not None:
-            resolved_base_dir: Path | None = Path(spec_base_dir).resolve()
-        elif isinstance(spec, Path):
-            resolved_base_dir = spec.resolve().parent
-        elif isinstance(spec, str) and not spec.lstrip().startswith("{"):
-            resolved_base_dir = Path(spec).resolve().parent
-        else:
-            resolved_base_dir = None
+        resolved_base_dir = resolve_spec_base_dir(spec, spec_base_dir)
         self._resolver = _RefResolver(self.spec, spec_base_dir=resolved_base_dir)
         self._spec_base_dir: Path | None = self._resolver.spec_base_dir
         self._external_doc_cache: dict[Path, Any] = self._resolver.external_doc_cache
@@ -163,13 +166,11 @@ class OpenAPIValidator:
         if not isinstance(raw_paths, dict):
             raise ContractSchemaError("OpenAPI specification 'paths' must be an object.")
         self._server_prefixes = _extract_path_prefixes(self.spec)
-        self._compiled_paths: list[tuple[str, re.Pattern[str], int, int, dict[str, str]]] = []
-        for template in raw_paths:
-            if isinstance(template, str):
-                regex, literals, params, param_map = _compile_path_template(template)
-                self._compiled_paths.append((template, regex, literals, params, param_map))
-        # Prefer exact/more literal paths before parameterized ones.
-        self._compiled_paths.sort(key=lambda item: (item[3], -item[2], -len(item[0])))
+        self._compiled_paths: list[_CompiledPathTemplate] = [
+            _compile_path_entry(template) for template in raw_paths if isinstance(template, str)
+        ]
+        # Prefer exact static paths, then more specific partial-segment templates, then wildcards.
+        self._compiled_paths.sort(key=lambda entry: entry.sort_key)
 
     @staticmethod
     def _unresolved_ref_violation(
@@ -215,16 +216,20 @@ class OpenAPIValidator:
                 candidates.append(raw_path[len(prefix) :])
 
         for candidate in candidates:
-            for template, regex, _, _, param_map in self._compiled_paths:
-                match = regex.match(candidate)
+            for entry in self._compiled_paths:
+                match = entry.regex.match(candidate)
                 if match is not None:
-                    return template, {param_map[k]: v for k, v in match.groupdict().items()}
+                    return entry.template, {
+                        entry.param_map[k]: unquote(v) for k, v in match.groupdict().items()
+                    }
         return None
 
     def _select_response(
         self,
         responses: dict[str, Any],
         status: int,
+        *,
+        allow_default: bool = True,
     ) -> tuple[str, dict[str, Any]] | None:
         status_str = str(status)
         if status_str in responses:
@@ -235,7 +240,7 @@ class OpenAPIValidator:
             return wildcard_upper, responses[wildcard_upper]
         if wildcard_lower in responses:
             return wildcard_lower, responses[wildcard_lower]
-        if "default" in responses:
+        if allow_default and "default" in responses:
             return "default", responses["default"]
         return None
 
@@ -342,6 +347,7 @@ class OpenAPIValidator:
                     doc=req_res.doc,
                     doc_dir=req_res.doc_dir,
                     depth=0,
+                    direction="request",
                 )
             )
         return violations
@@ -357,6 +363,8 @@ class OpenAPIValidator:
         response_headers: Mapping[str, str] | None,
         op_doc: Any,
         op_doc_dir: Path | None,
+        allow_undocumented_status: bool = False,
+        allow_default_fallback: bool = True,
     ) -> list[ContractViolation]:
         if status is None:
             return []
@@ -364,8 +372,10 @@ class OpenAPIValidator:
         if not isinstance(responses, dict) or not responses:
             return []
 
-        selected = self._select_response(responses, status)
+        selected = self._select_response(responses, status, allow_default=allow_default_fallback)
         if selected is None:
+            if allow_undocumented_status:
+                return []
             return [
                 ContractViolation(
                     kind="openapi_unexpected_status",
@@ -404,6 +414,18 @@ class OpenAPIValidator:
         resp_schema: dict[str, Any] | None = None
         violations: list[ContractViolation] = []
 
+        violations.extend(
+            validate_response_headers(
+                self._resolver,
+                template=template,
+                method=method,
+                response_spec=resp_res.node,
+                response_headers=response_headers,
+                resp_doc=resp_res.doc,
+                resp_doc_dir=resp_res.doc_dir,
+            )
+        )
+
         if resp_ct_header and isinstance(resp_content, dict) and resp_content:
             ct_ok, norm_ct, matched_schema = _match_content_media_type(resp_content, resp_ct_header)
             if not ct_ok:
@@ -439,9 +461,65 @@ class OpenAPIValidator:
                     doc=resp_res.doc,
                     doc_dir=resp_res.doc_dir,
                     depth=0,
+                    direction="response",
                 )
             )
         return violations
+
+    def validate_response(
+        self,
+        *,
+        method: str,
+        url_or_path: str,
+        status: int | None,
+        response_body: Any = None,
+        response_headers: Mapping[str, str] | None = None,
+        allow_undocumented_status: bool = False,
+        allow_default_fallback: bool = True,
+    ) -> list[ContractViolation]:
+        """Validate only the HTTP response (status, headers, content-type, body) against the spec.
+
+        Useful for negative/fuzz testing where requests are intentionally malformed
+        while server responses must still conform to documented OpenAPI schemas.
+        """
+        norm_method = method.upper()
+        matched = self._match_path(url_or_path)
+        if matched is None:
+            return []
+
+        template, _ = matched
+        raw_path_item = self.spec.get("paths", {}).get(template, {})
+        path_item_res = self._resolve_ref(raw_path_item)
+        if path_item_res.error is not None or not isinstance(path_item_res.node, dict):
+            return []
+
+        op_key = norm_method.lower()
+        if op_key not in path_item_res.node:
+            return []
+
+        op_res = self._resolve_ref(
+            path_item_res.node[op_key],
+            doc=path_item_res.doc,
+            doc_dir=path_item_res.doc_dir,
+        )
+        if op_res.error is not None or not isinstance(op_res.node, dict):
+            return []
+
+        violations = self._validate_response(
+            template=template,
+            method=norm_method,
+            operation=op_res.node,
+            status=status,
+            response_body=response_body,
+            response_headers=response_headers,
+            op_doc=op_res.doc,
+            op_doc_dir=op_res.doc_dir,
+            allow_undocumented_status=allow_undocumented_status,
+            allow_default_fallback=allow_default_fallback,
+        )
+        if not violations:
+            return violations
+        return [_sanitize_contract_violation(v) for v in violations]
 
     def validate_interaction(
         self,
@@ -603,6 +681,7 @@ class OpenAPIValidator:
         doc: Any = None,
         doc_dir: Path | None = None,
         depth: int = 0,
+        direction: Literal["request", "response"] | None = None,
     ) -> list[ContractViolation]:
         return validate_schema(
             self._resolver,
@@ -615,4 +694,5 @@ class OpenAPIValidator:
             doc=doc,
             doc_dir=doc_dir,
             depth=depth,
+            direction=direction,
         )
