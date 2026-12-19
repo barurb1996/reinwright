@@ -271,6 +271,29 @@ _GEMINI_BATCH_ACTION_SCHEMA: dict[str, Any] = {
 }
 
 
+_GEMINI_SCHEMA_ERROR_MARKERS: tuple[str, ...] = (
+    "responseschema",
+    "response_schema",
+    "response schema",
+    "generationconfig.responseschema",
+    "generation_config.response_schema",
+    "invalid schema",
+    "schema is invalid",
+    "unsupported schema",
+    "schema depth",
+    "schema nesting",
+    "too many states for serving",
+    "json_schema",
+    "json schema",
+)
+
+
+def _is_response_schema_error(exc: ProviderError) -> bool:
+    """Return True only when *exc* indicates a rejected Gemini `responseSchema`."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _GEMINI_SCHEMA_ERROR_MARKERS)
+
+
 class GeminiProvider(BaseHTTPProvider):
     """Native Google Gemini REST adapter implementing `LLMProvider`."""
 
@@ -308,15 +331,11 @@ class GeminiProvider(BaseHTTPProvider):
                 int(thinking_budget) if thinking_budget is not None else None
             )
         else:
-            cfg_budget = getattr(config, "thinking_budget", _UNSET)
-            if cfg_budget is not _UNSET:
-                self._thinking_budget = int(cfg_budget) if cfg_budget is not None else None
+            env_budget = _resolve_thinking_budget_from_env()
+            if env_budget is not _UNSET:
+                self._thinking_budget = env_budget
             else:
-                env_budget = _resolve_thinking_budget_from_env()
-                if env_budget is not _UNSET:
-                    self._thinking_budget = env_budget
-                else:
-                    self._thinking_budget = _default_thinking_budget(model)
+                self._thinking_budget = _default_thinking_budget(model)
         self._use_response_schema = bool(use_response_schema)
 
     @property
@@ -366,7 +385,11 @@ class GeminiProvider(BaseHTTPProvider):
         try:
             data = self._post_json(url, headers=headers, payload=payload)
         except ProviderError as exc:
-            if exc.status_code == 400 and "responseSchema" in generation_config:
+            if (
+                exc.status_code in (400, 422)
+                and "responseSchema" in generation_config
+                and _is_response_schema_error(exc)
+            ):
                 fallback_gen = dict(generation_config)
                 fallback_gen.pop("responseSchema", None)
                 fallback_payload = dict(payload)
@@ -377,14 +400,23 @@ class GeminiProvider(BaseHTTPProvider):
 
         usage = data.get("usageMetadata")
         if isinstance(usage, dict):
+            raw_prompt_tokens = max(0, int(usage.get("promptTokenCount") or 0))
+            cached_tokens = max(0, int(usage.get("cachedContentTokenCount") or 0))
+            cached_tokens = min(cached_tokens, raw_prompt_tokens)
+            uncached_prompt_tokens = max(0, raw_prompt_tokens - cached_tokens)
+            candidates_tokens = max(0, int(usage.get("candidatesTokenCount") or 0))
+            thoughts_tokens = max(0, int(usage.get("thoughtsTokenCount") or 0))
+            completion_tokens = candidates_tokens + thoughts_tokens
+            total_tokens = (
+                int(usage["totalTokenCount"])
+                if usage.get("totalTokenCount") is not None
+                else (raw_prompt_tokens + completion_tokens)
+            )
             self._record_usage(
-                prompt_tokens=int(usage.get("promptTokenCount") or 0),
-                completion_tokens=int(usage.get("candidatesTokenCount") or 0),
-                total_tokens=(
-                    int(usage["totalTokenCount"])
-                    if usage.get("totalTokenCount") is not None
-                    else None
-                ),
+                prompt_tokens=uncached_prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                cache_read_tokens=cached_tokens,
             )
         else:
             self._clear_last_usage()

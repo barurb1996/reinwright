@@ -59,6 +59,7 @@ _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 _HELD_LOCK_DEPTHS: dict[tuple[str, int], int] = {}
 _HELD_LOCK_TOKENS: dict[tuple[str, int], str] = {}
+_HELD_LOCK_IDENTITIES: dict[tuple[str, int], tuple[int, int] | None] = {}
 
 
 def _canonical_lock_key(path: Path) -> str:
@@ -168,15 +169,26 @@ class FileLock:
                     sleep_s = min(sleep_s * 1.5, self.max_poll_interval_s)
                     continue
 
+                lock_identity: tuple[int, int] | None = None
+                token_written = False
                 try:
                     with contextlib.suppress(OSError):
                         os.write(fd, f"{token}\n".encode("ascii"))
+                        token_written = True
+                    with contextlib.suppress(OSError):
+                        st = os.fstat(fd)
+                        if st.st_ino:
+                            lock_identity = (st.st_dev, st.st_ino)
                 finally:
                     os.close(fd)
 
                 with _PATH_LOCKS_GUARD:
                     _HELD_LOCK_DEPTHS[owner_key] = 1
-                    _HELD_LOCK_TOKENS[owner_key] = token
+                    if token_written:
+                        _HELD_LOCK_TOKENS[owner_key] = token
+                    else:
+                        _HELD_LOCK_TOKENS.pop(owner_key, None)
+                    _HELD_LOCK_IDENTITIES[owner_key] = lock_identity
                 self._acquired = True
                 return self
         except BaseException:
@@ -185,20 +197,59 @@ class FileLock:
 
     def _try_clear_stale_lock(self) -> bool:
         try:
-            stat_result = self.lock_path.stat()
+            stat1 = os.lstat(self.lock_path)
         except FileNotFoundError:
             return True
         except OSError:
             return False
 
-        age_s = time.time() - stat_result.st_mtime
+        age_s = time.time() - stat1.st_mtime
         if age_s < self.stale_after_s:
             return False
 
-        with contextlib.suppress(OSError):
-            self.lock_path.unlink(missing_ok=True)
-            return True
-        return False
+        reaper_path = Path(f"{self.lock_path}.reaping")
+        try:
+            reaper_fd = os.open(
+                str(reaper_path),
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600,
+            )
+        except FileExistsError:
+            with contextlib.suppress(OSError):
+                reaper_stat = os.lstat(reaper_path)
+                if (time.time() - reaper_stat.st_mtime) >= max(self.stale_after_s, 5.0):
+                    reaper_path.unlink(missing_ok=True)
+            return False
+        except OSError:
+            return False
+
+        os.close(reaper_fd)
+        try:
+            try:
+                stat2 = os.lstat(self.lock_path)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+
+            if (
+                stat1.st_ino
+                and stat2.st_ino
+                and (stat2.st_dev, stat2.st_ino) != (stat1.st_dev, stat1.st_ino)
+            ):
+                return False
+            if stat2.st_mtime_ns != stat1.st_mtime_ns:
+                return False
+            if (time.time() - stat2.st_mtime) < self.stale_after_s:
+                return False
+
+            with contextlib.suppress(OSError):
+                self.lock_path.unlink(missing_ok=True)
+                return True
+            return False
+        finally:
+            with contextlib.suppress(OSError):
+                reaper_path.unlink(missing_ok=True)
 
     def release(self) -> None:
         """Release the cross-process lockfile (if outermost) and in-process lock."""
@@ -209,6 +260,7 @@ class FileLock:
         owner_key = (self._canonical_key, tid)
         should_unlink = False
         expected_token: str | None = None
+        expected_identity: tuple[int, int] | None = None
 
         try:
             with _PATH_LOCKS_GUARD:
@@ -216,23 +268,64 @@ class FileLock:
                 if depth <= 1:
                     _HELD_LOCK_DEPTHS.pop(owner_key, None)
                     expected_token = _HELD_LOCK_TOKENS.pop(owner_key, None)
+                    expected_identity = _HELD_LOCK_IDENTITIES.pop(owner_key, None)
                     should_unlink = True
                 else:
                     _HELD_LOCK_DEPTHS[owner_key] = depth - 1
 
             if should_unlink:
-                self._unlink_if_owned(expected_token)
+                self._unlink_if_owned(expected_token, expected_identity)
         finally:
             self._thread_lock.release()
 
-    def _unlink_if_owned(self, expected_token: str | None) -> None:
+    def _unlink_if_owned(
+        self,
+        expected_token: str | None,
+        expected_identity: tuple[int, int] | None = None,
+    ) -> None:
+        try:
+            st = os.lstat(self.lock_path)
+        except OSError:
+            return
+
+        if (
+            expected_identity is not None
+            and st.st_ino
+            and (st.st_dev, st.st_ino) != expected_identity
+        ):
+            return
+
         if expected_token is not None:
             try:
-                content = self.lock_path.read_text(encoding="ascii").strip()
-                if content and content != expected_token:
-                    return
+                fd = os.open(str(self.lock_path), os.O_RDONLY)
             except OSError:
                 return
+            try:
+                fst = os.fstat(fd)
+                if st.st_ino and fst.st_ino and (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                    return
+                if (
+                    expected_identity is not None
+                    and fst.st_ino
+                    and (fst.st_dev, fst.st_ino) != expected_identity
+                ):
+                    return
+                content = os.read(fd, 256).decode("ascii", errors="replace").strip()
+            except OSError:
+                return
+            finally:
+                os.close(fd)
+            if content != expected_token:
+                return
+
+        if expected_identity is not None:
+            try:
+                st_after = os.lstat(self.lock_path)
+            except OSError:
+                return
+            if st_after.st_ino and (st_after.st_dev, st_after.st_ino) != expected_identity:
+                return
+
         with contextlib.suppress(OSError):
             self.lock_path.unlink(missing_ok=True)
 
@@ -281,11 +374,16 @@ def atomic_write_json(
     return target
 
 
-def sanitize_test_name(test_name: str) -> str:
-    """Convert an arbitrary pytest nodeid or test name into a safe filename stem."""
+def sanitize_test_name(test_name: str, *, include_hash: bool = False) -> str:
+    """Convert an arbitrary pytest nodeid or test name into a safe filename stem.
+
+    When ``include_hash=True`` (used by :meth:`ReplayCacheStore.path_for`) or when
+    the sanitized stem exceeds 120 characters, a deterministic 12-char SHA-256
+    suffix is appended so distinct test names can never collide on disk.
+    """
     raw = test_name.strip() or "default"
     cleaned = _SAFE_NAME_RE.sub("_", raw).strip("_.") or "default"
-    if len(cleaned) > 120:
+    if include_hash or len(cleaned) > 120:
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
         cleaned = f"{cleaned[:100]}_{digest}"
     return cleaned
@@ -440,6 +538,7 @@ def element_fingerprint(mark: ElementMark) -> dict[str, Any]:
         "aria_label": mark.aria_label,
         "input_type": mark.input_type,
         "selector": mark.selector,
+        "context": mark.context,
         "accessibility_id": mark.accessibility_id or "",
         "resource_id": mark.resource_id or "",
         "element_class": mark.element_class or "",
@@ -458,6 +557,7 @@ def _as_fingerprint_dict(item: ElementMark | Mapping[str, Any]) -> dict[str, str
         "aria_label": str(raw.get("aria_label") or "").strip().lower(),
         "input_type": str(raw.get("input_type") or "").strip().lower(),
         "selector": str(raw.get("selector") or "").strip(),
+        "context": str(raw.get("context") or "").strip().lower(),
         "accessibility_id": str(raw.get("accessibility_id") or "").strip(),
         "resource_id": str(raw.get("resource_id") or "").strip(),
         "element_class": str(raw.get("element_class") or "").strip(),
@@ -472,8 +572,8 @@ def compute_mark_similarity(
     """Compute a deterministic `[0.0, 1.0]` similarity score between two marks.
 
     Strong weight is given to exact mobile `accessibility_id` and `resource_id`
-    matches as well as `element_class`, while still supporting web selectors
-    and accessible names/text.
+    matches as well as `element_class`, while still supporting web selectors,
+    container `context`, and accessible names/text.
     """
     a = _as_fingerprint_dict(reference)
     b = _as_fingerprint_dict(candidate)
@@ -482,6 +582,7 @@ def compute_mark_similarity(
         ("accessibility_id", 0.45),
         ("resource_id", 0.40),
         ("selector", 0.25),
+        ("context", 0.20),
         ("element_class", 0.15),
         ("name", 0.15),
         ("text", 0.15),
@@ -599,8 +700,12 @@ class ReplayCacheStore:
         )
 
     def path_for(self, test_name: str) -> Path:
-        """Return the cache file path for `test_name`."""
-        return self.cache_dir / f"{sanitize_test_name(test_name)}.json"
+        """Return the collision-resistant cache file path for `test_name`."""
+        return self.cache_dir / f"{sanitize_test_name(test_name, include_hash=True)}.json"
+
+    def _legacy_path_for(self, test_name: str) -> Path:
+        """Return the legacy unhashed cache file path for backward-compatible reads."""
+        return self.cache_dir / f"{sanitize_test_name(test_name, include_hash=False)}.json"
 
     def compute_key(
         self,
@@ -642,6 +747,8 @@ class ReplayCacheStore:
         try:
             raw = path.read_text(encoding="utf-8")
             decoded = json.loads(raw)
+        except FileNotFoundError:
+            return {"version": 1, "entries": {}, "extractions": {}, "entry_meta": {}}
         except (OSError, ValueError) as exc:
             raise ReplayCacheError(f"Corrupt replay cache file {path}: {exc}") from exc
 
@@ -696,13 +803,28 @@ class ReplayCacheStore:
     def _write_document(self, path: Path, document: dict[str, Any]) -> Path:
         return atomic_write_json(path, document, indent=2, sort_keys=True)
 
+    def _read_document_for_test(self, test_name: str) -> tuple[Path, dict[str, Any]] | None:
+        """Lock-free atomic read of a test's cache document with legacy filename fallback."""
+        primary = self.path_for(test_name)
+        if not primary.parent.exists():
+            return None
+        if primary.exists():
+            return primary, self._read_document(primary)
+        legacy = self._legacy_path_for(test_name)
+        if legacy != primary and legacy.exists():
+            doc = self._read_document(legacy)
+            stored_name = doc.get("test_name")
+            if stored_name is None or stored_name == test_name:
+                return legacy, doc
+        return None
+
     def get_action(self, test_name: str, key: str) -> AgentAction | None:
         """Look up a cached `AgentAction` by `test_name` and `key`, or `None` on miss."""
-        path = self.path_for(test_name)
-        if not path.parent.exists():
+        loaded = self._read_document_for_test(test_name)
+        if loaded is None:
             return None
-        with self._file_lock(path):
-            entries = self._read_entries(path)
+        path, doc = loaded
+        entries = doc.get("entries") or {}
         raw_action = entries.get(key)
         if raw_action is None:
             return None
@@ -715,11 +837,10 @@ class ReplayCacheStore:
 
     def get_entry_meta(self, test_name: str, key: str) -> dict[str, Any] | None:
         """Look up stored metadata (including `target_fingerprint`) for a cached entry."""
-        path = self.path_for(test_name)
-        if not path.parent.exists():
+        loaded = self._read_document_for_test(test_name)
+        if loaded is None:
             return None
-        with self._file_lock(path):
-            doc = self._read_document(path)
+        _, doc = loaded
         entry_meta = doc.get("entry_meta") or {}
         raw_meta = entry_meta.get(key)
         if raw_meta is None:
@@ -826,11 +947,10 @@ class ReplayCacheStore:
         `"Inbox (3)" -> "Inbox (4)"`) while rejecting redesigned native screens or
         dissimilar pages.
         """
-        path = self.path_for(test_name)
-        if not path.parent.exists() or not path.exists():
+        loaded = self._read_document_for_test(test_name)
+        if loaded is None:
             return None
-        with self._file_lock(path):
-            doc = self._read_document(path)
+        _, doc = loaded
 
         entries = doc.get("entries") or {}
         entry_meta = doc.get("entry_meta") or {}
@@ -915,11 +1035,10 @@ class ReplayCacheStore:
 
     def get_extraction(self, test_name: str, key: str) -> dict[str, Any] | None:
         """Look up a cached live-DOM extraction recipe by `test_name` and `key`."""
-        path = self.path_for(test_name)
-        if not path.parent.exists():
+        loaded = self._read_document_for_test(test_name)
+        if loaded is None:
             return None
-        with self._file_lock(path):
-            doc = self._read_document(path)
+        path, doc = loaded
         extractions = doc.get("extractions") or {}
         raw_recipe = extractions.get(key)
         if raw_recipe is None:
@@ -953,6 +1072,17 @@ class ReplayCacheStore:
             return
         with self._file_lock(path):
             path.unlink(missing_ok=True)
+        legacy = self._legacy_path_for(test_name)
+        if legacy != path and legacy.exists():
+            with self._file_lock(legacy):
+                if legacy.exists():
+                    try:
+                        doc = self._read_document(legacy)
+                    except ReplayCacheError:
+                        doc = {}
+                    stored_name = doc.get("test_name")
+                    if stored_name is None or stored_name == test_name:
+                        legacy.unlink(missing_ok=True)
 
 
 __all__ = [

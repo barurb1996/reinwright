@@ -325,49 +325,98 @@ def detect_image_media_type(b64_data: str) -> str:
     return "image/png"
 
 
+def _find_balanced_json_end(text: str, start: int) -> int | None:
+    """Return the inclusive end index of the balanced `{...}` or `[...]` starting at *start*."""
+    ch = text[start]
+    if ch not in "{[":
+        return None
+    stack: list[str] = ["}" if ch == "{" else "]"]
+    in_string = False
+    escaped = False
+    n = len(text)
+    for pos in range(start + 1, n):
+        cur = text[pos]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif cur == "\\":
+                escaped = True
+            elif cur == '"':
+                in_string = False
+            continue
+        if cur == '"':
+            in_string = True
+        elif cur == "{":
+            stack.append("}")
+        elif cur == "[":
+            stack.append("]")
+        elif cur in "}]":
+            if not stack or cur != stack[-1]:
+                return None
+            stack.pop()
+            if not stack:
+                return pos
+    return None
+
+
 def _iter_balanced_json_candidates(text: str) -> Iterator[str]:
     """Yield balanced `{...}` or `[...]` substrings while respecting JSON strings."""
     n = len(text)
     idx = 0
     while idx < n:
-        ch = text[idx]
-        if ch not in "{[":
-            idx += 1
-            continue
-
-        stack: list[str] = ["}" if ch == "{" else "]"]
-        in_string = False
-        escaped = False
-        matched_end: int | None = None
-
-        for pos in range(idx + 1, n):
-            cur = text[pos]
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif cur == "\\":
-                    escaped = True
-                elif cur == '"':
-                    in_string = False
-                continue
-
-            if cur == '"':
-                in_string = True
-            elif cur == "{":
-                stack.append("}")
-            elif cur == "[":
-                stack.append("]")
-            elif cur in "}]":
-                if not stack or cur != stack[-1]:
-                    break
-                stack.pop()
-                if not stack:
-                    matched_end = pos
-                    break
-
-        if matched_end is not None:
-            yield text[idx : matched_end + 1]
+        if text[idx] in "{[":
+            matched_end = _find_balanced_json_end(text, idx)
+            if matched_end is not None:
+                yield text[idx : matched_end + 1]
         idx += 1
+
+
+def _extract_top_level_json_candidates(text: str) -> list[Any]:
+    """Extract non-overlapping valid top-level JSON objects/arrays from mixed prose."""
+    results: list[Any] = []
+    n = len(text)
+    idx = 0
+    while idx < n:
+        if text[idx] in "{[":
+            matched_end = _find_balanced_json_end(text, idx)
+            if matched_end is not None:
+                try:
+                    parsed = json.loads(text[idx : matched_end + 1])
+                except json.JSONDecodeError:
+                    idx += 1
+                    continue
+                results.append(parsed)
+                idx = matched_end + 1
+                continue
+        idx += 1
+    return results
+
+
+def _is_inline_bracket_marker(value: Any) -> bool:
+    """Return True for trivial single-integer bracket markers such as `[1]` from SoM prose."""
+    return (
+        isinstance(value, list)
+        and len(value) == 1
+        and isinstance(value[0], int)
+        and not isinstance(value[0], bool)
+    )
+
+
+def _select_best_json_candidate(candidates: Sequence[Any]) -> Any:
+    """Prefer structured JSON objects/arrays over inline prose markers like `[1]`."""
+    for cand in candidates:
+        if isinstance(cand, dict) and cand:
+            return cand
+    for cand in candidates:
+        if isinstance(cand, dict):
+            return cand
+    for cand in candidates:
+        if isinstance(cand, list) and any(isinstance(item, dict) for item in cand):
+            return cand
+    for cand in candidates:
+        if not _is_inline_bracket_marker(cand):
+            return cand
+    return candidates[0]
 
 
 def parse_json_payload(raw_text: str, *, provider: str, secret: str | None = None) -> Any:
@@ -378,20 +427,21 @@ def parse_json_payload(raw_text: str, *, provider: str, secret: str | None = Non
     except json.JSONDecodeError:
         pass
 
+    fenced_candidates: list[Any] = []
     for match in _CODE_FENCE_SEARCH_RE.finditer(cleaned):
         fenced = match.group(1).strip()
         if not fenced:
             continue
         try:
-            return json.loads(fenced)
+            fenced_candidates.append(json.loads(fenced))
         except json.JSONDecodeError:
             continue
+    if fenced_candidates:
+        return _select_best_json_candidate(fenced_candidates)
 
-    for candidate in _iter_balanced_json_candidates(cleaned):
-        try:
-            return json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
+    candidates = _extract_top_level_json_candidates(cleaned)
+    if candidates:
+        return _select_best_json_candidate(candidates)
 
     snippet = redact_secret(cleaned[:300], secret)
     raise ProviderError(
