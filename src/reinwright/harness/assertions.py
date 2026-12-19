@@ -13,6 +13,8 @@ import contextlib
 import inspect
 import io
 import re
+import threading
+import weakref
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -52,6 +54,7 @@ from reinwright.perf.journey_bridge import records_to_load_targets
 from reinwright.perf.load_runner import LoadRunner
 from reinwright.perf.web_vitals import collect_web_vitals as _collect_web_vitals
 from reinwright.protocols import BrowserDriver
+from reinwright.redaction import redact_inline_secrets
 from reinwright.types import (
     A11yImpact,
     A11yReport,
@@ -66,6 +69,7 @@ from reinwright.types import (
     GoalResult,
     IdempotencyReport,
     InvariantConfig,
+    InvariantViolation,
     LoadTarget,
     LoadTestConfig,
     LoadTestResult,
@@ -156,20 +160,22 @@ class _HarnessChaosController(NetworkChaosController):
 
     def activate(self) -> NetworkChaosController:
         result = super().activate()
-        if self.active and not self._probe_active:
-            self._harness._negative_probe_depth += 1
-            self._probe_active = True
+        with self._harness._lock:
+            if self.active and not self._probe_active:
+                self._harness._negative_probe_depth += 1
+                self._probe_active = True
         return result
 
     def deactivate(self) -> None:
         try:
             super().deactivate()
         finally:
-            if self._probe_active:
-                self._harness._negative_probe_depth = max(
-                    0, self._harness._negative_probe_depth - 1
-                )
-                self._probe_active = False
+            with self._harness._lock:
+                if self._probe_active:
+                    self._harness._negative_probe_depth = max(
+                        0, self._harness._negative_probe_depth - 1
+                    )
+                    self._probe_active = False
 
 
 class AssertionHarness:
@@ -189,8 +195,10 @@ class AssertionHarness:
         update_visual_baselines: bool = False,
         update_contract_baselines: bool = False,
     ) -> None:
+        self._lock = threading.RLock()
         self._driver: BrowserDriver | None = None
-        self._attached_driver_ids: set[int] = set()
+        self._attached_drivers: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._attached_non_weakref_drivers: list[Any] = []
         self._playwright_bridge: PlaywrightZeroTrustBridge | None = None
         self.test_name = test_name
         self._started_at = utc_now()
@@ -239,16 +247,44 @@ class AssertionHarness:
         if driver is not None:
             self.attach_driver(driver)
 
+    def _is_driver_attached_unlocked(self, driver: BrowserDriver) -> bool:
+        with contextlib.suppress(TypeError):
+            if driver in self._attached_drivers:
+                return True
+        return any(existing is driver for existing in self._attached_non_weakref_drivers)
+
+    def _mark_driver_attached_unlocked(self, driver: BrowserDriver) -> None:
+        try:
+            self._attached_drivers.add(driver)
+        except TypeError:
+            if not any(existing is driver for existing in self._attached_non_weakref_drivers):
+                self._attached_non_weakref_drivers.append(driver)
+
+    def _unmark_driver_attached_unlocked(self, driver: BrowserDriver) -> None:
+        with contextlib.suppress(TypeError):
+            self._attached_drivers.discard(driver)
+        self._attached_non_weakref_drivers = [
+            existing for existing in self._attached_non_weakref_drivers if existing is not driver
+        ]
+
     def attach_driver(self, driver: BrowserDriver) -> None:
         """Attach a :class:`BrowserDriver` and wire runtime observers idempotently."""
-        driver_id = id(driver)
-        if self._driver is driver and driver_id in self._attached_driver_ids:
-            return
+        with self._lock:
+            if (
+                self._playwright_bridge is not None
+                and self._playwright_bridge.driver is driver
+                and not self._playwright_bridge.attached
+            ):
+                self._unmark_driver_attached_unlocked(driver)
 
-        self._driver = driver
-        if driver_id in self._attached_driver_ids:
-            return
-        self._attached_driver_ids.add(driver_id)
+            already_attached = self._is_driver_attached_unlocked(driver)
+            if self._driver is driver and already_attached:
+                return
+
+            self._driver = driver
+            if already_attached:
+                return
+            self._mark_driver_attached_unlocked(driver)
 
         attach_fn = driver.attach_observer
         sig = inspect.signature(attach_fn)
@@ -262,7 +298,12 @@ class AssertionHarness:
         }
         if accepts_ws:
             observer_kwargs["on_ws_message"] = self.record_ws_message
-        attach_fn(**observer_kwargs)
+        try:
+            attach_fn(**observer_kwargs)
+        except Exception:
+            with self._lock:
+                self._unmark_driver_attached_unlocked(driver)
+            raise
 
     def attach(self, page: Any, **invariant_overrides: Any) -> AssertionHarness:
         """Attach an existing Playwright `Page` (or `BrowserDriver`) for Zero-Trust checks.
@@ -401,28 +442,29 @@ class AssertionHarness:
         if no_anr is not None:
             updates["no_anr"] = no_anr
 
-        if ignore_http_urls is not None:
-            if merge_ignores:
-                self._ignore_http_urls = list(
-                    dict.fromkeys([*self._ignore_http_urls, *ignore_http_urls])
-                )
-            else:
-                self._ignore_http_urls = list(ignore_http_urls)
-            updates["ignore_http_urls"] = list(self._ignore_http_urls)
-            self._invariants_customized = True
-        if ignore_console_patterns is not None:
-            if merge_ignores:
-                self._ignore_console_patterns = list(
-                    dict.fromkeys([*self._ignore_console_patterns, *ignore_console_patterns])
-                )
-            else:
-                self._ignore_console_patterns = list(ignore_console_patterns)
-            updates["ignore_console_patterns"] = list(self._ignore_console_patterns)
-            self._invariants_customized = True
+        with self._lock:
+            if ignore_http_urls is not None:
+                if merge_ignores:
+                    self._ignore_http_urls = list(
+                        dict.fromkeys([*self._ignore_http_urls, *ignore_http_urls])
+                    )
+                else:
+                    self._ignore_http_urls = list(ignore_http_urls)
+                updates["ignore_http_urls"] = list(self._ignore_http_urls)
+                self._invariants_customized = True
+            if ignore_console_patterns is not None:
+                if merge_ignores:
+                    self._ignore_console_patterns = list(
+                        dict.fromkeys([*self._ignore_console_patterns, *ignore_console_patterns])
+                    )
+                else:
+                    self._ignore_console_patterns = list(ignore_console_patterns)
+                updates["ignore_console_patterns"] = list(self._ignore_console_patterns)
+                self._invariants_customized = True
 
-        if updates:
-            self._invariants = self._invariants.model_copy(update=updates)
-            self._invariants_customized = True
+            if updates:
+                self._invariants = self._invariants.model_copy(update=updates)
+                self._invariants_customized = True
 
         return self
 
@@ -486,8 +528,9 @@ class AssertionHarness:
             predicate=predicate,
             allowed_statuses=allowed_statuses,
         )
-        self._network_expectations.append(expectation)
-        self._network_rules.append(rule)
+        with self._lock:
+            self._network_expectations.append(expectation)
+            self._network_rules.append(rule)
         return self
 
     def mock_network(
@@ -598,112 +641,134 @@ class AssertionHarness:
     @property
     def invariant_config(self) -> InvariantConfig:
         """Return the active :class:`InvariantConfig`."""
-        return self._invariants
+        with self._lock:
+            return self._invariants
 
     @property
     def network_records(self) -> list[NetworkRecord]:
         """Return all captured network records."""
-        return list(self._network_records)
+        with self._lock:
+            return list(self._network_records)
 
     @property
     def network_expectations(self) -> list[NetworkExpectation]:
         """Return all registered serializable network expectations."""
-        return list(self._network_expectations)
+        with self._lock:
+            return list(self._network_expectations)
 
     @property
     def console_errors(self) -> list[str]:
         """Return all recorded browser console errors."""
-        return list(self._console_errors)
+        with self._lock:
+            return list(self._console_errors)
 
     @property
     def page_errors(self) -> list[str]:
         """Return all recorded uncaught page errors."""
-        return list(self._page_errors)
+        with self._lock:
+            return list(self._page_errors)
 
     @property
     def goals(self) -> list[str]:
         """Return all AI goals started during this test."""
-        return list(self._goals)
+        with self._lock:
+            return list(self._goals)
 
     @property
     def steps(self) -> list[StepRecord]:
         """Return all AI driving steps recorded during this test."""
-        return list(self._steps)
+        with self._lock:
+            return list(self._steps)
 
     @property
     def extractions(self) -> list[ExtractionRecord]:
         """Return all typed ``ai.read()`` extraction records."""
-        return list(self._extractions)
+        with self._lock:
+            return list(self._extractions)
 
     @property
     def assertions(self) -> list[AssertionResult]:
         """Return all recorded deterministic human assertions."""
-        return list(self._assertions)
+        with self._lock:
+            return list(self._assertions)
 
     @property
     def ws_messages(self) -> list[WebSocketMessageRecord]:
         """Return all recorded WebSocket/SSE messages."""
-        return list(self._ws_messages)
+        with self._lock:
+            return list(self._ws_messages)
 
     @property
     def web_vitals(self) -> list[WebVitalsReport]:
         """Return all captured Web Vitals snapshots."""
-        return list(self._web_vitals)
+        with self._lock:
+            return list(self._web_vitals)
 
     @property
     def load_results(self) -> list[LoadTestResult]:
         """Return all recorded load test results."""
-        return list(self._load_results)
+        with self._lock:
+            return list(self._load_results)
 
     @property
     def visual_diffs(self) -> list[VisualDiffResult]:
         """Return all recorded visual regression comparison results."""
-        return list(self._visual_diffs)
+        with self._lock:
+            return list(self._visual_diffs)
 
     @property
     def a11y_reports(self) -> list[A11yReport]:
         """Return all recorded accessibility audit reports."""
-        return list(self._a11y_reports)
+        with self._lock:
+            return list(self._a11y_reports)
 
     @property
     def mobile_a11y_reports(self) -> list[MobileA11yReport]:
         """Return all recorded mobile accessibility audit reports."""
-        return list(self._mobile_a11y_reports)
+        with self._lock:
+            return list(self._mobile_a11y_reports)
 
     @property
     def app_logs(self) -> list[AppLogRecord]:
         """Return all recorded native mobile device/application logs."""
-        return list(self._app_logs)
+        with self._lock:
+            return list(self._app_logs)
 
     @property
     def oracle_violations(self) -> list[OracleGuardEvent]:
         """Return all recorded Zero-Trust AI Oracle Guard violations/warnings."""
-        return list(self._oracle_violations)
+        with self._lock:
+            return list(self._oracle_violations)
 
     @property
     def security_reports(self) -> list[SecurityReport]:
         """Return all recorded security audit reports."""
-        return list(self._security_reports)
+        with self._lock:
+            return list(self._security_reports)
 
     @property
     def auth_matrix_reports(self) -> list[AuthMatrixReport]:
         """Return all recorded OWASP API #1 BOLA/IDOR auth matrix reports."""
-        return list(self._auth_matrix_reports)
+        with self._lock:
+            return list(self._auth_matrix_reports)
 
     @property
     def fuzz_reports(self) -> list[FuzzReport]:
         """Return all recorded deterministic OpenAPI fuzzing reports."""
-        return list(self._fuzz_reports)
+        with self._lock:
+            return list(self._fuzz_reports)
 
     @property
     def idempotency_reports(self) -> list[IdempotencyReport]:
         """Return all recorded concurrent idempotency probe reports."""
-        return list(self._idempotency_reports)
+        with self._lock:
+            return list(self._idempotency_reports)
 
     @property
     def cdc_contracts(self) -> list[CDCContract]:
         """Return all recorded Consumer-Driven Contracts."""
-        return list(self._cdc_contracts)
+        with self._lock:
+            return list(self._cdc_contracts)
 
     @property
     def token_usage(self) -> TokenUsage | None:
@@ -921,6 +986,7 @@ class AssertionHarness:
         name: str | None = None,
         timeout_s: float = 0.0,
         poll_interval_ms: int = 50,
+        rollback_on_retry: bool = False,
     ) -> AssertionResult:
         """Execute a deterministic parameterized SQL backend oracle and record its verdict."""
         result = SQLOracle.expect_row(
@@ -934,6 +1000,7 @@ class AssertionHarness:
             name=name,
             timeout_s=timeout_s,
             poll_interval_ms=poll_interval_ms,
+            rollback_on_retry=rollback_on_retry,
         )
         return self.record_assertion_result(result)
 
@@ -950,6 +1017,8 @@ class AssertionHarness:
         status_code: int = 503,
         host: str = "127.0.0.1",
         port: int = 0,
+        max_body_bytes: int = 10 * 1024 * 1024,
+        socket_timeout: float = 10.0,
     ) -> UpstreamMockServer:
         """Create a local stdlib :class:`UpstreamMockServer` with deterministic chaos profiles."""
         return UpstreamMockServer(
@@ -963,6 +1032,8 @@ class AssertionHarness:
             status_code=status_code,
             host=host,
             port=port,
+            max_body_bytes=max_body_bytes,
+            socket_timeout=socket_timeout,
         )
 
     def expect_auth_matrix(
@@ -976,7 +1047,8 @@ class AssertionHarness:
         """Run an OWASP API #1 BOLA/IDOR authorization matrix probe and record SARIF findings."""
         with self._negative_probe_scope():
             report = run_auth_matrix(client, roles=roles, cases=cases)
-        self._auth_matrix_reports.append(report)
+        with self._lock:
+            self._auth_matrix_reports.append(report)
 
         label = name or f"auth_matrix ({len(cases)} case(s), {len(roles)} role(s))"
         if report.passed:
@@ -999,13 +1071,14 @@ class AssertionHarness:
             category="security",
         )
         if report.security_findings:
-            self._security_reports.append(
-                SecurityReport(
-                    url=getattr(client, "base_url", "") or "api",
-                    findings=list(report.security_findings),
-                    passed=False,
+            with self._lock:
+                self._security_reports.append(
+                    SecurityReport(
+                        url=getattr(client, "base_url", "") or "api",
+                        findings=list(report.security_findings),
+                        passed=False,
+                    )
                 )
-            )
         return report
 
     def expect_idempotent(
@@ -1024,19 +1097,21 @@ class AssertionHarness:
         name: str | None = None,
     ) -> IdempotencyReport:
         """Probe concurrent idempotency/race behavior and record the deterministic verdict."""
-        report = run_idempotency_probe(
-            client,
-            method,
-            path,
-            concurrency=concurrency,
-            json_body=json_body,
-            headers=headers,
-            idempotency_key=idempotency_key,
-            id_json_path=id_json_path,
-            state_check=state_check,
-            allowed_statuses=allowed_statuses,
-        )
-        self._idempotency_reports.append(report)
+        with self._negative_probe_scope():
+            report = run_idempotency_probe(
+                client,
+                method,
+                path,
+                concurrency=concurrency,
+                json_body=json_body,
+                headers=headers,
+                idempotency_key=idempotency_key,
+                id_json_path=id_json_path,
+                state_check=state_check,
+                allowed_statuses=allowed_statuses,
+            )
+        with self._lock:
+            self._idempotency_reports.append(report)
         label = name or f"idempotency:{method.upper()} {path}"
         self.record_assertion(
             label,
@@ -1105,7 +1180,8 @@ class AssertionHarness:
                 fail_on_5xx=fail_on_5xx,
                 fail_on_secret_leak=fail_on_secret_leak,
             )
-        self._fuzz_reports.append(report)
+        with self._lock:
+            self._fuzz_reports.append(report)
 
         label = name or f"openapi_fuzz (seed={seed}, {report.total_cases} case(s))"
         if report.passed:
@@ -1133,13 +1209,14 @@ class AssertionHarness:
             category="security",
         )
         if report.security_findings:
-            self._security_reports.append(
-                SecurityReport(
-                    url=getattr(client, "base_url", "") or "api",
-                    findings=list(report.security_findings),
-                    passed=report.passed,
+            with self._lock:
+                self._security_reports.append(
+                    SecurityReport(
+                        url=getattr(client, "base_url", "") or "api",
+                        findings=list(report.security_findings),
+                        passed=report.passed,
+                    )
                 )
-            )
         return report
 
     def expect_schema_snapshot(
@@ -1155,7 +1232,11 @@ class AssertionHarness:
         resolved_update = (
             self._update_contract_baselines if update_baseline is None else update_baseline
         )
-        source_records = list(records) if records is not None else list(self._network_records)
+        if records is not None:
+            source_records = list(records)
+        else:
+            with self._lock:
+                source_records = list(self._network_records)
         drift = compare_traffic_against_snapshot(
             source_records,
             baseline_path,
@@ -1165,19 +1246,20 @@ class AssertionHarness:
         passed = not (fail_on_breaking and breaking)
 
         if fail_on_breaking and breaking:
-            for item in breaking:
-                self._contract_violations.append(
-                    ContractViolation(
-                        kind="schema_drift",
-                        endpoint=item.endpoint,
-                        method=item.method,
-                        path=item.field_path,
-                        message=item.message,
-                        expected=item.previous,
-                        actual=item.current,
-                        severity="error",
+            with self._lock:
+                for item in breaking:
+                    self._contract_violations.append(
+                        ContractViolation(
+                            kind="schema_drift",
+                            endpoint=item.endpoint,
+                            method=item.method,
+                            path=item.field_path,
+                            message=item.message,
+                            expected=item.previous,
+                            actual=item.current,
+                            severity="error",
+                        )
                     )
-                )
 
         label = name or f"schema_snapshot:{Path(baseline_path).name}"
         if resolved_update:
@@ -1210,6 +1292,8 @@ class AssertionHarness:
         port: int = 0,
         response_status: int = 200,
         response_body: dict[str, Any] | str = '{"ok": true}',
+        max_body_bytes: int = 10 * 1024 * 1024,
+        socket_timeout: float = 10.0,
     ) -> WebhookCaptureServer:
         """Create a local :class:`WebhookCaptureServer` wired to this harness's Zero-Trust oracle."""
         return WebhookCaptureServer(
@@ -1218,6 +1302,8 @@ class AssertionHarness:
             response_status=response_status,
             response_body=response_body,
             on_assertion=self.record_assertion_result,
+            max_body_bytes=max_body_bytes,
+            socket_timeout=socket_timeout,
         )
 
     def expect_webhook(
@@ -1343,7 +1429,8 @@ class AssertionHarness:
             mask_regions=resolved_masks,
             update_baseline=resolved_update,
         )
-        self._visual_diffs.append(result)
+        with self._lock:
+            self._visual_diffs.append(result)
         return result
 
     def expect_openapi_conformance(
@@ -1354,7 +1441,8 @@ class AssertionHarness:
     ) -> AssertionHarness:
         """Register an OpenAPI 3.0/3.1 spec validated against recorded traffic."""
         validator = OpenAPIValidator(spec, strict_paths=strict_paths)
-        self._openapi_validators.append(validator)
+        with self._lock:
+            self._openapi_validators.append(validator)
         return self
 
     def record_contract(
@@ -1370,8 +1458,10 @@ class AssertionHarness:
     ) -> CDCContract:
         """Record an anonymized Consumer-Driven Contract from captured traffic."""
         recorder = ContractRecorder()
+        with self._lock:
+            records_snapshot = list(self._network_records)
         contract = recorder.record_from_network(
-            self._network_records,
+            records_snapshot,
             consumer=consumer,
             provider=provider,
             version=version,
@@ -1379,7 +1469,8 @@ class AssertionHarness:
             url_filter=url_filter,
             include_statuses=include_statuses,
         )
-        self._cdc_contracts.append(contract)
+        with self._lock:
+            self._cdc_contracts.append(contract)
         if output_path is not None:
             recorder.save_contract(contract, output_path)
         return contract
@@ -1396,23 +1487,25 @@ class AssertionHarness:
         description: str = "",
     ) -> AssertionHarness:
         """Register a deterministic WebSocket or SSE message stream contract."""
-        self._realtime_rules.append(
-            RealtimeContractRule(
-                url_pattern=url_pattern,
-                schema=schema,
-                direction=direction,
-                event_type=event_type,
-                min_messages=min_messages,
-                max_messages=max_messages,
-                description=description,
+        with self._lock:
+            self._realtime_rules.append(
+                RealtimeContractRule(
+                    url_pattern=url_pattern,
+                    schema=schema,
+                    direction=direction,
+                    event_type=event_type,
+                    min_messages=min_messages,
+                    max_messages=max_messages,
+                    description=description,
+                )
             )
-        )
         return self
 
     def collect_web_vitals(self) -> WebVitalsReport:
         """Capture Core Web Vitals and resource telemetry from the active browser."""
         report = _collect_web_vitals(self._require_driver())
-        self._web_vitals.append(report)
+        with self._lock:
+            self._web_vitals.append(report)
         return report
 
     def run_load_test(
@@ -1430,8 +1523,10 @@ class AssertionHarness:
         """Run a concurrent HTTP load test (explicit targets or bridged from traffic)."""
         resolved_targets: Sequence[LoadTarget] | LoadTarget
         if targets is None:
+            with self._lock:
+                records_snapshot = list(self._network_records)
             bridged = records_to_load_targets(
-                self._network_records,
+                records_snapshot,
                 include_methods=include_methods,
                 exclude_static=exclude_static,
                 url_filter=url_filter,
@@ -1450,7 +1545,8 @@ class AssertionHarness:
             sla=sla,
             name=name,
         )
-        self._load_results.append(result)
+        with self._lock:
+            self._load_results.append(result)
         return result
 
     def audit_a11y(
@@ -1461,7 +1557,8 @@ class AssertionHarness:
         """Run a deterministic WCAG 2.1 Level A/AA audit on the active browser."""
         resolved_impact = min_impact if min_impact is not None else self._invariants.a11y_min_impact
         report = run_a11y_audit(self._require_driver(), min_impact=resolved_impact)
-        self._a11y_reports.append(report)
+        with self._lock:
+            self._a11y_reports.append(report)
         return report
 
     def audit_mobile_a11y(
@@ -1524,7 +1621,8 @@ class AssertionHarness:
                     scale=scale,
                     rules=rules,
                 )
-        self._mobile_a11y_reports.append(report)
+        with self._lock:
+            self._mobile_a11y_reports.append(report)
         if fail_on_violation and not report.passed:
             ver = self.evaluate()
             raise AccessibilityViolationError(
@@ -1551,19 +1649,25 @@ class AssertionHarness:
             cookies = self._driver.cookies()
             local_storage = self._driver.local_storage()
 
+        with self._lock:
+            network_snapshot = list(self._network_records)
+            console_snapshot = list(self._console_errors)
+            page_snapshot = list(self._page_errors)
+
         report = run_security_audit(
             url=url,
-            network_records=self._network_records,
+            network_records=network_snapshot,
             cookies=cookies,
             local_storage=local_storage,
-            console_errors=self._console_errors,
-            page_errors=self._page_errors,
+            console_errors=console_snapshot,
+            page_errors=page_snapshot,
             check_headers=check_headers,
             check_cookies=check_cookies,
             check_secrets=check_secrets,
             check_https=check_https,
         )
-        self._security_reports.append(report)
+        with self._lock:
+            self._security_reports.append(report)
         return report
 
     def record_assertion(
@@ -1584,12 +1688,14 @@ class AssertionHarness:
             expected=expected,
             actual=actual,
         )
-        self._assertions.append(result)
+        with self._lock:
+            self._assertions.append(result)
         return result
 
     def record_assertion_result(self, result: AssertionResult) -> AssertionResult:
         """Append a pre-constructed :class:`AssertionResult` (e.g. from ``APIResponse``)."""
-        self._assertions.append(result)
+        with self._lock:
+            self._assertions.append(result)
         return result
 
     def check(
@@ -1638,33 +1744,40 @@ class AssertionHarness:
     @contextlib.contextmanager
     def _negative_probe_scope(self) -> Iterator[None]:
         """Mark all network records captured within this scope as ``is_negative_probe=True``."""
-        self._negative_probe_depth += 1
+        with self._lock:
+            self._negative_probe_depth += 1
         try:
             yield
         finally:
-            self._negative_probe_depth = max(0, self._negative_probe_depth - 1)
+            with self._lock:
+                self._negative_probe_depth = max(0, self._negative_probe_depth - 1)
 
     def record_network(self, record: NetworkRecord) -> None:
         """Record a captured HTTP request/response observed from browser or API client."""
-        if self._negative_probe_depth > 0 and not record.is_negative_probe:
-            record = record.model_copy(update={"is_negative_probe": True})
-        self._network_records.append(record)
+        with self._lock:
+            if self._negative_probe_depth > 0 and not record.is_negative_probe:
+                record = record.model_copy(update={"is_negative_probe": True})
+            self._network_records.append(record)
 
     def record_ws_message(self, message: WebSocketMessageRecord) -> None:
         """Record a captured WebSocket or SSE message frame."""
-        self._ws_messages.append(message)
+        with self._lock:
+            self._ws_messages.append(message)
 
     def record_console_error(self, message: str) -> None:
         """Record a ``console.error`` message observed from the browser."""
-        self._console_errors.append(message)
+        with self._lock:
+            self._console_errors.append(message)
 
     def record_page_error(self, message: str) -> None:
         """Record an uncaught JavaScript exception observed from the browser."""
-        self._page_errors.append(message)
+        with self._lock:
+            self._page_errors.append(message)
 
     def record_app_log(self, record: AppLogRecord) -> None:
         """Record a native mobile device/application log entry."""
-        self._app_logs.append(record)
+        with self._lock:
+            self._app_logs.append(record)
 
     def collect_device_logs(
         self,
@@ -1689,12 +1802,14 @@ class AssertionHarness:
                 collected.append(entry)
             else:
                 collected.append(AppLogRecord.model_validate(entry))
-        self._app_logs.extend(collected)
+        with self._lock:
+            self._app_logs.extend(collected)
         return collected
 
     def record_oracle_violation(self, event: OracleGuardEvent) -> None:
         """Record a Zero-Trust AI Oracle Guard violation or warning event."""
-        self._oracle_violations.append(event)
+        with self._lock:
+            self._oracle_violations.append(event)
 
     def on_oracle_violation(self, event: OracleGuardEvent) -> None:
         """HarnessHook callback invoked when AIDriver triggers the Zero-Trust Oracle Guard."""
@@ -1702,73 +1817,105 @@ class AssertionHarness:
 
     def on_goal_start(self, goal: str) -> None:
         """HarnessHook callback invoked when ``ai.achieve(goal)`` starts."""
-        self._goals.append(goal)
+        with self._lock:
+            self._goals.append(goal)
 
     def on_step_complete(self, step: StepRecord) -> None:
         """HarnessHook callback invoked after each AI driving step."""
-        self._steps.append(step)
+        with self._lock:
+            self._steps.append(step)
 
     def on_goal_end(self, result: GoalResult) -> None:
         """HarnessHook callback invoked when ``ai.achieve(goal)`` finishes."""
-        self._goal_results.append(result)
+        with self._lock:
+            self._goal_results.append(result)
 
     def on_extraction(self, record: ExtractionRecord) -> None:
         """HarnessHook callback invoked after each ``ai.read(...)`` extraction."""
-        self._extractions.append(record)
+        with self._lock:
+            self._extractions.append(record)
 
     def on_token_usage(self, usage: TokenUsage) -> None:
         """Optional HarnessHook callback invoked when LLM token telemetry is emitted."""
-        self._token_usages.append(usage)
+        with self._lock:
+            self._token_usages.append(usage)
 
     # ------------------------------------------------------------------
     # Verdict & Evidence construction
     # ------------------------------------------------------------------
 
     def _aggregated_token_usage(self) -> TokenUsage | None:
-        if self._token_usages:
-            return _aggregate_usages(self._token_usages)
-        fallback: list[TokenUsage] = [
-            step.token_usage for step in self._steps if step.token_usage is not None
-        ]
-        fallback.extend(ext.token_usage for ext in self._extractions if ext.token_usage is not None)
+        with self._lock:
+            if self._token_usages:
+                return _aggregate_usages(list(self._token_usages))
+            fallback: list[TokenUsage] = [
+                step.token_usage for step in self._steps if step.token_usage is not None
+            ]
+            fallback.extend(
+                ext.token_usage for ext in self._extractions if ext.token_usage is not None
+            )
         return _aggregate_usages(fallback)
 
     def _collect_contract_violations(self) -> list[ContractViolation]:
-        violations: list[ContractViolation] = list(self._contract_violations)
+        with self._lock:
+            violations: list[ContractViolation] = list(self._contract_violations)
+            validators = list(self._openapi_validators)
+            network_snapshot = list(self._network_records)
+            ignore_http_urls = list(self._ignore_http_urls)
+            realtime_rules = list(self._realtime_rules)
+            ws_messages = list(self._ws_messages)
 
-        if self._openapi_validators:
+        if validators:
             checked_records = [
-                rec
-                for rec in self._network_records
-                if not _is_ignored(rec.url, self._ignore_http_urls)
+                rec for rec in network_snapshot if not _is_ignored(rec.url, ignore_http_urls)
             ]
-            for validator in self._openapi_validators:
+            for validator in validators:
                 for rec in checked_records:
                     violations.extend(validator.validate_record(rec))
 
-        if self._realtime_rules:
-            violations.extend(
-                RealtimeContractMatcher().evaluate(self._realtime_rules, self._ws_messages)
-            )
+        if realtime_rules:
+            violations.extend(RealtimeContractMatcher().evaluate(realtime_rules, ws_messages))
 
         return violations
 
     def evaluate(self) -> VerificationReport:
         """Deterministically evaluate all invariants, contracts, pillars, and assertions."""
-        if (
-            self._invariants.no_a11y_violations
-            and not self._a11y_reports
-            and not self._mobile_a11y_reports
-            and self._driver is not None
-        ):
-            with contextlib.suppress(Exception):
-                self.audit_a11y(min_impact=self._invariants.a11y_min_impact)
+        probe_violations: list[InvariantViolation] = []
+        with self._lock:
+            invariants = self._invariants
+            driver = self._driver
+            should_auto_a11y = (
+                invariants.no_a11y_violations
+                and not self._a11y_reports
+                and not self._mobile_a11y_reports
+                and driver is not None
+            )
+
+        if should_auto_a11y:
+            try:
+                self.audit_a11y(min_impact=invariants.a11y_min_impact)
+            except Exception as exc:
+                err_text = redact_inline_secrets(str(exc))
+                probe_violations.append(
+                    InvariantViolation(
+                        rule="no_a11y_violations",
+                        message=(
+                            "Accessibility audit failed while no_a11y_violations is active: "
+                            f"{type(exc).__name__}: {err_text}"
+                        ),
+                        details={
+                            "source": "audit_a11y",
+                            "error_type": type(exc).__name__,
+                            "error": err_text,
+                        },
+                    )
+                )
 
         cookies: list[dict[str, Any]] = []
         current_url = ""
         local_storage: dict[str, str] = {}
-        if self._driver is not None:
-            device_logs_fn = getattr(self._driver, "device_logs", None)
+        if driver is not None:
+            device_logs_fn = getattr(driver, "device_logs", None)
             if callable(device_logs_fn):
                 with contextlib.suppress(Exception):
                     try:
@@ -1783,54 +1930,126 @@ class AssertionHarness:
                     ]
                     if drained:
                         batch_sig = tuple(item.model_dump_json() for item in drained)
-                        if batch_sig != self._last_drained_log_batch:
-                            self._last_drained_log_batch = batch_sig
-                            self._app_logs.extend(drained)
+                        with self._lock:
+                            if batch_sig != self._last_drained_log_batch:
+                                self._last_drained_log_batch = batch_sig
+                                self._app_logs.extend(drained)
             try:
-                current_url = self._driver.current_url()
-            except Exception:
+                current_url = driver.current_url()
+            except Exception as exc:
                 current_url = ""
+                if invariants.https_only:
+                    err_text = redact_inline_secrets(str(exc))
+                    probe_violations.append(
+                        InvariantViolation(
+                            rule="https_only",
+                            message=(
+                                "Failed to inspect driver.current_url() while https_only is active: "
+                                f"{type(exc).__name__}: {err_text}"
+                            ),
+                            details={
+                                "source": "driver.current_url",
+                                "error_type": type(exc).__name__,
+                                "error": err_text,
+                            },
+                        )
+                    )
             try:
-                cookies = self._driver.cookies()
-            except Exception:
+                cookies = driver.cookies()
+            except Exception as exc:
                 cookies = []
+                if invariants.secure_cookies:
+                    err_text = redact_inline_secrets(str(exc))
+                    probe_violations.append(
+                        InvariantViolation(
+                            rule="secure_cookies",
+                            message=(
+                                "Failed to inspect driver.cookies() while secure_cookies is active: "
+                                f"{type(exc).__name__}: {err_text}"
+                            ),
+                            details={
+                                "source": "driver.cookies",
+                                "error_type": type(exc).__name__,
+                                "error": err_text,
+                            },
+                        )
+                    )
             try:
-                local_storage = self._driver.local_storage()
-            except Exception:
+                local_storage = driver.local_storage()
+            except Exception as exc:
                 local_storage = {}
+                if invariants.no_secret_leaks:
+                    err_text = redact_inline_secrets(str(exc))
+                    probe_violations.append(
+                        InvariantViolation(
+                            rule="no_secret_leaks",
+                            message=(
+                                "Failed to inspect driver.local_storage() while no_secret_leaks is active: "
+                                f"{type(exc).__name__}: {err_text}"
+                            ),
+                            details={
+                                "source": "driver.local_storage",
+                                "error_type": type(exc).__name__,
+                                "error": err_text,
+                            },
+                        )
+                    )
 
         contract_violations = self._collect_contract_violations()
+        with self._lock:
+            invariants_snap = self._invariants
+            network_records_snap = list(self._network_records)
+            network_rules_snap = list(self._network_rules)
+            console_errors_snap = list(self._console_errors)
+            page_errors_snap = list(self._page_errors)
+            steps_snap = list(self._steps)
+            assertions_snap = list(self._assertions)
+            ignore_http_snap = list(self._ignore_http_urls)
+            ignore_console_snap = list(self._ignore_console_patterns)
+            web_vitals_snap = list(self._web_vitals)
+            a11y_reports_snap = list(self._a11y_reports)
+            mobile_a11y_snap = list(self._mobile_a11y_reports)
+            security_reports_snap = list(self._security_reports)
+            visual_diffs_snap = list(self._visual_diffs)
+            load_results_snap = list(self._load_results)
+            app_logs_snap = list(self._app_logs)
+            auth_matrix_snap = list(self._auth_matrix_reports)
+            fuzz_reports_snap = list(self._fuzz_reports)
+            idempotency_snap = list(self._idempotency_reports)
+
         report = self._evaluator.evaluate(
-            invariants=self._invariants,
-            network_records=self._network_records,
-            network_rules=self._network_rules,
-            console_errors=self._console_errors,
-            page_errors=self._page_errors,
-            steps=self._steps,
-            assertions=self._assertions,
-            ignore_http_urls=self._ignore_http_urls,
-            ignore_console_patterns=self._ignore_console_patterns,
+            invariants=invariants_snap,
+            network_records=network_records_snap,
+            network_rules=network_rules_snap,
+            console_errors=console_errors_snap,
+            page_errors=page_errors_snap,
+            steps=steps_snap,
+            assertions=assertions_snap,
+            ignore_http_urls=ignore_http_snap,
+            ignore_console_patterns=ignore_console_snap,
             token_usage=self._aggregated_token_usage(),
-            web_vitals=self._web_vitals,
-            a11y_reports=self._a11y_reports,
-            mobile_a11y_reports=self._mobile_a11y_reports,
-            security_reports=self._security_reports,
+            web_vitals=web_vitals_snap,
+            a11y_reports=a11y_reports_snap,
+            mobile_a11y_reports=mobile_a11y_snap,
+            security_reports=security_reports_snap,
             contract_violations=contract_violations,
-            visual_diffs=self._visual_diffs,
-            sla_results=self._load_results,
+            visual_diffs=visual_diffs_snap,
+            sla_results=load_results_snap,
             cookies=cookies,
             current_url=current_url,
             local_storage=local_storage,
-            app_logs=self._app_logs,
+            app_logs=app_logs_snap,
+            extra_invariant_violations=probe_violations,
         )
         report = report.model_copy(
             update={
-                "auth_matrix_reports": list(self._auth_matrix_reports),
-                "fuzz_reports": list(self._fuzz_reports),
-                "idempotency_reports": list(self._idempotency_reports),
+                "auth_matrix_reports": auth_matrix_snap,
+                "fuzz_reports": fuzz_reports_snap,
+                "idempotency_reports": idempotency_snap,
             }
         )
-        self._last_report = report
+        with self._lock:
+            self._last_report = report
         return report
 
     def verify(self) -> VerificationReport:
@@ -1910,9 +2129,17 @@ class AssertionHarness:
         _security_invariant_rules = frozenset(
             {"no_secret_leaks", "require_security_headers", "https_only", "secure_cookies"}
         )
-        if active_buckets == ["security"] or (
-            set(active_buckets) == {"invariants", "security"}
-            and all(v.rule in _security_invariant_rules for v in report.invariant_violations)
+        all_assertions_security = bool(failed_assertions) and all(
+            a.category == "security" for a in failed_assertions
+        )
+        if (
+            set(active_buckets) <= {"security", "invariants", "assertions"}
+            and (bool(failed_sec_reports) or all_assertions_security)
+            and (
+                not has_invariants
+                or all(v.rule in _security_invariant_rules for v in report.invariant_violations)
+            )
+            and (not failed_assertions or all_assertions_security)
         ):
             sec_findings = [f for r in failed_sec_reports for f in r.findings]
             raise SecurityViolationError(
@@ -1958,39 +2185,40 @@ class AssertionHarness:
                 resolved_metadata.setdefault("viewport_width", int(vp["width"]))
                 resolved_metadata.setdefault("viewport_height", int(vp["height"]))
 
-        return TestEvidence(
-            test_name=self.test_name,
-            status=resolved_status,
-            started_at=self._started_at,
-            finished_at=finished_at,
-            duration_ms=duration_ms,
-            goals=list(self._goals),
-            steps=list(self._steps),
-            extractions=list(self._extractions),
-            network=[rec.without_raw_snapshot() for rec in self._network_records],
-            console_errors=list(self._console_errors),
-            page_errors=list(self._page_errors),
-            invariants=self._invariants.model_copy(deep=True),
-            network_expectations=list(self._network_expectations),
-            verification=report,
-            error_message=resolved_error,
-            metadata=resolved_metadata,
-            token_usage=self._aggregated_token_usage(),
-            ws_messages=list(self._ws_messages),
-            web_vitals=list(self._web_vitals),
-            load_results=list(self._load_results),
-            visual_diffs=list(report.visual_diffs),
-            contract_violations=list(report.contract_violations),
-            a11y_reports=list(report.a11y_reports),
-            mobile_a11y_reports=list(report.mobile_a11y_reports),
-            security_reports=list(report.security_reports),
-            auth_matrix_reports=list(report.auth_matrix_reports),
-            fuzz_reports=list(report.fuzz_reports),
-            idempotency_reports=list(report.idempotency_reports),
-            cdc_contracts=list(self._cdc_contracts),
-            app_logs=list(self._app_logs),
-            oracle_violations=list(self._oracle_violations),
-        )
+        with self._lock:
+            return TestEvidence(
+                test_name=self.test_name,
+                status=resolved_status,
+                started_at=self._started_at,
+                finished_at=finished_at,
+                duration_ms=duration_ms,
+                goals=list(self._goals),
+                steps=list(self._steps),
+                extractions=list(self._extractions),
+                network=[rec.without_raw_snapshot() for rec in self._network_records],
+                console_errors=list(self._console_errors),
+                page_errors=list(self._page_errors),
+                invariants=self._invariants.model_copy(deep=True),
+                network_expectations=list(self._network_expectations),
+                verification=report,
+                error_message=resolved_error,
+                metadata=resolved_metadata,
+                token_usage=self._aggregated_token_usage(),
+                ws_messages=list(self._ws_messages),
+                web_vitals=list(self._web_vitals),
+                load_results=list(self._load_results),
+                visual_diffs=list(report.visual_diffs),
+                contract_violations=list(report.contract_violations),
+                a11y_reports=list(report.a11y_reports),
+                mobile_a11y_reports=list(report.mobile_a11y_reports),
+                security_reports=list(report.security_reports),
+                auth_matrix_reports=list(report.auth_matrix_reports),
+                fuzz_reports=list(report.fuzz_reports),
+                idempotency_reports=list(report.idempotency_reports),
+                cdc_contracts=list(self._cdc_contracts),
+                app_logs=list(self._app_logs),
+                oracle_violations=list(self._oracle_violations),
+            )
 
 
 # Convenience alias

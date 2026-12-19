@@ -19,14 +19,10 @@ def matches_pattern(text: str, pattern: str) -> bool:
     if pattern in text:
         return True
 
-    has_glob = "*" in pattern or "?" in pattern
+    has_glob = "*" in pattern or "?" in pattern or ("[" in pattern and "]" in pattern)
     has_regex_only = any(tok in pattern for tok in _REGEX_ONLY_TOKENS)
-    if (
-        has_glob
-        and not has_regex_only
-        and (fnmatch.fnmatchcase(text, pattern) or fnmatch.fnmatchcase(text, f"*{pattern}*"))
-    ):
-        return True
+    if has_glob and not has_regex_only:
+        return fnmatch.fnmatchcase(text, pattern) or fnmatch.fnmatchcase(text, f"*{pattern}*")
 
     try:
         if re.search(pattern, text) is not None:
