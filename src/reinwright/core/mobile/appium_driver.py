@@ -17,7 +17,6 @@ import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
-from urllib.parse import urlparse
 
 import httpx
 
@@ -27,7 +26,12 @@ from reinwright.core.grounding import (
     draw_action_marker,
     draw_som_overlay,
 )
-from reinwright.core.mobile.fakes import FakeMobileDriver, default_mobile_marks
+from reinwright.core.mobile.fakes import (
+    FakeMobileDriver,
+    _resolve_target_mark,
+    _validate_deep_link_url,
+    default_mobile_marks,
+)
 from reinwright.core.mobile.grounding import MobileGrounding, extract_page_text_from_xml
 from reinwright.types import (
     ActionOutcome,
@@ -60,24 +64,7 @@ _WEBVIEW_LOCAL_STORAGE_SCRIPT = (
     "return out;"
 )
 
-_FORBIDDEN_DEEP_LINK_SCHEMES: frozenset[str] = frozenset(
-    {"javascript", "data", "vbscript", "file"}
-)
-
-
-def _validate_mobile_deep_link_url(url: str) -> str:
-    """Validate a mobile deep-link/navigation URL against empty or dangerous schemes."""
-    cleaned = (url or "").strip()
-    if not cleaned:
-        raise ValueError("Deep link URL must be a non-empty string")
-    scheme = urlparse(cleaned).scheme.lower()
-    if not scheme:
-        raise ValueError(f"Deep link URL requires an explicit scheme, got {url!r}")
-    if scheme in _FORBIDDEN_DEEP_LINK_SCHEMES:
-        raise ValueError(
-            f"Deep link blocked by Zero-Trust guardrail: scheme {scheme!r} is forbidden"
-        )
-    return cleaned
+_validate_mobile_deep_link_url = _validate_deep_link_url
 
 _W3C_KEY_CODES: dict[str, str] = {
     "enter": "\uE007",
@@ -154,33 +141,6 @@ def _parse_log_entry(raw: Any, platform: MobilePlatform) -> AppLogRecord:
     )
 
 
-def _resolve_target_mark(
-    action: AgentAction,
-    marks: Sequence[ElementMark],
-) -> tuple[ElementMark | None, float | None, float | None, str, str | None]:
-    """Resolve target `ElementMark` and center `(x, y)` coordinates."""
-    if action.mark_id is not None:
-        for mark in marks:
-            if mark.mark_id == action.mark_id:
-                label = mark.name or mark.text or mark.accessibility_id or mark.tag
-                desc = f"[{mark.mark_id}] <{mark.tag}> {label}".strip()
-                return mark, mark.bbox.center_x, mark.bbox.center_y, desc, None
-        if action.x is not None and action.y is not None:
-            return None, action.x, action.y, f"({action.x:.0f}, {action.y:.0f})", None
-        return (
-            None,
-            None,
-            None,
-            f"[{action.mark_id}]",
-            f"Element mark_id={action.mark_id} not found in current snapshot",
-        )
-
-    if action.x is not None and action.y is not None:
-        return None, action.x, action.y, f"({action.x:.0f}, {action.y:.0f})", None
-
-    return None, None, None, "", None
-
-
 class AppiumW3CDriver:
     """Zero-bloat synchronous Appium W3C WebDriver client implementing `MobileDriver`."""
 
@@ -215,6 +175,8 @@ class AppiumW3CDriver:
         self._resolved_bundle_id: str | None = config.bundle_id
         self._display_density: float | None = None
         self._display_density_probed: bool = False
+        self._pixel_ratio: float | None = None
+        self._device_screen_size: tuple[int, int] | None = None
         self._last_url = self._default_app_url()
         self._last_source = ""
         self._last_viewport: tuple[int, int] = (
@@ -374,8 +336,19 @@ class AppiumW3CDriver:
                 self._resolved_app_activity = cap_act.strip()
             if not self._resolved_bundle_id and isinstance(cap_bundle, str) and cap_bundle.strip():
                 self._resolved_bundle_id = cap_bundle.strip()
+            cap_pixel_ratio = caps.get("pixelRatio")
+            if (
+                isinstance(cap_pixel_ratio, (int, float))
+                and not isinstance(cap_pixel_ratio, bool)
+                and cap_pixel_ratio > 0
+            ):
+                self._pixel_ratio = float(cap_pixel_ratio)
             cap_density = caps.get("pixelRatio") or caps.get("deviceDensity")
-            if isinstance(cap_density, (int, float)) and cap_density > 0:
+            if (
+                isinstance(cap_density, (int, float))
+                and not isinstance(cap_density, bool)
+                and cap_density > 0
+            ):
                 self._display_density = (
                     float(cap_density) / 160.0 if float(cap_density) > 10.0 else float(cap_density)
                 )
@@ -386,6 +359,7 @@ class AppiumW3CDriver:
                 with contextlib.suppress(ValueError):
                     sw, sh = int(parts[0].strip()), int(parts[1].strip())
                     if sw > 0 and sh > 0:
+                        self._device_screen_size = (sw, sh)
                         self._last_viewport = (sw, sh)
             self._last_url = self._default_app_url()
         return sid
@@ -566,6 +540,16 @@ class AppiumW3CDriver:
         xml_source = self.page_source()
         screenshot_png = self._capture_raw_screenshot() if resolved_screenshot else None
 
+        vw_arg: int | None = None
+        vh_arg: int | None = None
+        if self._device_screen_size is not None and not (
+            self._config.platform == MobilePlatform.IOS
+            and self._pixel_ratio is not None
+            and self._pixel_ratio > 1.0
+            and screenshot_png is not None
+        ):
+            vw_arg, vh_arg = self._device_screen_size
+
         snap = self._grounding.build_snapshot(
             xml_source=xml_source,
             screenshot_png=screenshot_png,
@@ -573,6 +557,9 @@ class AppiumW3CDriver:
             title=self.title(),
             platform=self._config.platform,
             annotate_som=resolved_som,
+            viewport_width=vw_arg,
+            viewport_height=vh_arg,
+            scale_factor=self._pixel_ratio,
         )
         self._last_viewport = (snap.viewport_width, snap.viewport_height)
         return snap
@@ -879,8 +866,8 @@ class AppiumW3CDriver:
                     raise ValueError(f"Destination target_mark_id={action.target_mark_id} not found")
                 ex, ey = dest.bbox.center_x, dest.bbox.center_y
             else:
-                ex = float(action.target_x or sx)
-                ey = float(action.target_y or sy)
+                ex = float(action.target_x) if action.target_x is not None else sx
+                ey = float(action.target_y) if action.target_y is not None else sy
         else:
             sx = ctx.target_x if ctx.target_x is not None else vw / 2.0
             sy = ctx.target_y if ctx.target_y is not None else vh / 2.0

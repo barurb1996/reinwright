@@ -14,6 +14,7 @@ import xml.parsers.expat as expat
 from typing import Any
 
 DEFAULT_MAX_XML_BYTES = 10 * 1024 * 1024  # 10 MiB
+DEFAULT_MAX_XML_DEPTH = 256
 
 _FORBIDDEN_DECL_AT_OFFSET_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _DTD_FORBIDDEN_MSG = (
@@ -30,8 +31,8 @@ def _is_forbidden_decl_at_position(text: str, lineno: int, offset: int) -> bool:
     return _FORBIDDEN_DECL_AT_OFFSET_RE.match(tail) is not None
 
 
-def _validate_xml_no_dtd(text: str) -> None:
-    """Pre-validate XML with Expat, strictly forbidding DTD and entity declarations.
+def _validate_xml_no_dtd(text: str, *, max_depth: int = DEFAULT_MAX_XML_DEPTH) -> None:
+    """Pre-validate XML with Expat, strictly forbidding DTD/entity declarations and deep nesting.
 
     Because Expat parses real XML structure, properly escaped text content,
     attributes, CDATA sections, and comments containing literal ``<!DOCTYPE``
@@ -41,9 +42,25 @@ def _validate_xml_no_dtd(text: str) -> None:
     if hasattr(parser, "SetParamEntityParsing"):
         parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
 
+    depth = 0
+
+    def _on_start_element(_name: str, _attrs: dict[str, str]) -> None:
+        nonlocal depth
+        depth += 1
+        if depth > max_depth:
+            raise ValueError(
+                f"XML payload rejected: nesting depth ({depth}) exceeds limit of {max_depth}."
+            )
+
+    def _on_end_element(_name: str) -> None:
+        nonlocal depth
+        depth -= 1
+
     def _forbid(*_args: Any, **_kwargs: Any) -> int:
         raise ValueError(_DTD_FORBIDDEN_MSG)
 
+    parser.StartElementHandler = _on_start_element
+    parser.EndElementHandler = _on_end_element
     parser.StartDoctypeDeclHandler = _forbid
     parser.EntityDeclHandler = _forbid
     parser.UnparsedEntityDeclHandler = _forbid
@@ -68,16 +85,20 @@ def safe_parse_xml(
     xml_source: str | bytes,
     *,
     max_bytes: int = DEFAULT_MAX_XML_BYTES,
+    max_depth: int = DEFAULT_MAX_XML_DEPTH,
 ) -> ET.Element:
-    """Safely parse *xml_source* with stdlib ElementTree after blocking DTD/XXE/size abuse.
+    """Safely parse *xml_source* with stdlib ElementTree after blocking DTD/XXE/size/depth abuse.
 
     Raises:
-        ValueError: If *xml_source* exceeds *max_bytes*, contains null bytes,
-            or declares ``<!DOCTYPE`` or ``<!ENTITY`` (XXE / Billion Laughs).
+        ValueError: If *xml_source* exceeds *max_bytes*, exceeds *max_depth*,
+            contains null bytes, or declares ``<!DOCTYPE`` or ``<!ENTITY``
+            (XXE / Billion Laughs).
         ET.ParseError: If the XML syntax itself is malformed.
     """
     if max_bytes <= 0:
         raise ValueError("max_bytes must be a positive integer.")
+    if max_depth <= 0:
+        raise ValueError("max_depth must be a positive integer.")
 
     if isinstance(xml_source, (bytes, bytearray)):
         if len(xml_source) > max_bytes:
@@ -104,12 +125,13 @@ def safe_parse_xml(
     else:
         raise TypeError(f"xml_source must be str or bytes, got {type(xml_source).__name__}.")
 
-    _validate_xml_no_dtd(text)
+    _validate_xml_no_dtd(text, max_depth=max_depth)
 
     return ET.fromstring(text)  # noqa: S314
 
 
 __all__ = [
     "DEFAULT_MAX_XML_BYTES",
+    "DEFAULT_MAX_XML_DEPTH",
     "safe_parse_xml",
 ]

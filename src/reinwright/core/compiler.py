@@ -69,15 +69,18 @@ _INPUT_VALUE_ROLES: frozenset[str] = frozenset(
 _FORM_CONTROL_TAGS: frozenset[str] = frozenset({"input", "textarea", "select"})
 
 _TEST_ID_SELECTOR_RE = re.compile(
-    r"""\[\s*data-test(?:-id|id)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\]\s]+))\s*\]"""
+    r"""\[\s*(data-test(?:-id|id)?)\s*=\s*(?:"((?:\\.|[^"\\])+)"|'((?:\\.|[^'\\])+)'|([^\]\s]+))\s*\]"""
 )
+_CSS_HEX_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?")
+_CSS_CHAR_ESCAPE_RE = re.compile(r"\\([^\r\n\f0-9a-fA-F])")
 _DESCENDANT_COMBINATOR_RE = re.compile(r"[\s>+~]")
 _TARGET_DESC_RE = re.compile(r"^(?:\[\d+\]\s*)?<([A-Za-z][A-Za-z0-9_-]*)>\s*(.*)$")
 _COORD_DESC_RE = re.compile(r"^\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$")
 _NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
 _NON_ENV_RE = re.compile(r"[^A-Za-z0-9]+")
 _WHITESPACE_RE = re.compile(r"\s+")
-_SAFE_CSS_SELECTOR_RE = re.compile(r"^[#.\[:A-Za-z_*]")
+_RAW_FRAME_CSS_RE = re.compile(r"^(?:[#.\[:*]|(?:i?frame)(?:$|[#.\[:\s>+~]))", re.IGNORECASE)
+_SYNTHETIC_FRAME_RE = re.compile(r"^frame[_-](\d+)$", re.IGNORECASE)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
 
 
@@ -138,6 +141,8 @@ class _NormalizedStep:
     target_description: str = ""
     reason: str = ""
     recorded_at: float = 0.0
+    cache_path: str = ""
+    context_hash: str | None = None
 
 
 @dataclass
@@ -296,25 +301,56 @@ def _extract_coords_from_meta(
     return None
 
 
-def _extract_test_id(meta: Mapping[str, Any]) -> str:
-    """Extract a `data-testid` / `data-test-id` attribute value when directly targeting the element."""
-    for direct_key in ("test_id", "testid", "data_testid", "data_test_id"):
+def _unescape_css_ident(value: str) -> str:
+    """Reverse `CSS.escape()` sequences (e.g. `user\\.email` -> `user.email`, `\\31 23` -> `123`)."""
+    if "\\" not in value:
+        return value
+
+    def _replace_hex(match: re.Match[str]) -> str:
+        code = int(match.group(1), 16)
+        if code == 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+            return "\ufffd"
+        return chr(code)
+
+    unescaped = _CSS_HEX_ESCAPE_RE.sub(_replace_hex, value)
+    return _CSS_CHAR_ESCAPE_RE.sub(r"\1", unescaped)
+
+
+def _extract_test_id_attr(meta: Mapping[str, Any]) -> tuple[str, str]:
+    """Extract `(attr_name, unescaped_value)` for `data-testid`, `data-test-id`, or `data-test`."""
+    for direct_key, attr_name in (
+        ("test_id", "data-testid"),
+        ("testid", "data-testid"),
+        ("data_testid", "data-testid"),
+        ("data_test_id", "data-test-id"),
+        ("data_test", "data-test"),
+    ):
         val = str(meta.get(direct_key) or "").strip()
         if val:
-            return val
+            return attr_name, _unescape_css_ident(val)
 
     selector = str(meta.get("selector") or "").strip()
     if not selector:
-        return ""
+        return "", ""
     matches = list(_TEST_ID_SELECTOR_RE.finditer(selector))
     if not matches:
-        return ""
+        return "", ""
     last_match = matches[-1]
     # Ensure the testid belongs to the target element itself, not an ancestor
     trailing = selector[last_match.end() :]
     if _DESCENDANT_COMBINATOR_RE.search(trailing):
-        return ""
-    return (last_match.group(1) or last_match.group(2) or last_match.group(3) or "").strip()
+        return "", ""
+    attr_name = last_match.group(1).lower()
+    raw_val = (last_match.group(2) or last_match.group(3) or last_match.group(4) or "").strip()
+    if not raw_val:
+        return "", ""
+    return attr_name, _unescape_css_ident(raw_val)
+
+
+def _extract_test_id(meta: Mapping[str, Any]) -> str:
+    """Extract an unescaped `data-testid` value when directly targeting the element."""
+    attr_name, val = _extract_test_id_attr(meta)
+    return val if attr_name == "data-testid" else ""
 
 
 def _infer_semantic_role(tag: str, role: str, input_type: str) -> str:
@@ -434,15 +470,39 @@ def _parse_target_description(desc: str) -> tuple[dict[str, Any], tuple[float, f
     return {}, None
 
 
+def _format_frame_selector(raw_frame: str) -> str | None:
+    """Convert a `grounding.py` frame_path segment into a valid Playwright `frame_locator` selector."""
+    sel = str(raw_frame or "").strip()
+    if not sel:
+        return None
+    synth_match = _SYNTHETIC_FRAME_RE.match(sel)
+    if synth_match:
+        nth_idx = max(0, int(synth_match.group(1)) - 1)
+        return f"iframe >> nth={nth_idx}"
+    if _RAW_FRAME_CSS_RE.match(sel):
+        return sel
+    if sel.lower().startswith("about:"):
+        return "iframe >> nth=0"
+    if "://" in sel or sel.startswith(("/", "//")):
+        parsed = urlsplit(sel)
+        src_part = parsed.path if parsed.path and parsed.path != "/" else parsed.netloc
+        if not src_part:
+            return "iframe >> nth=0"
+        escaped_src = src_part.replace("\\", "\\\\").replace('"', '\\"')
+        return f'iframe[src*="{escaped_src}"]'
+    escaped_name = sel.replace("\\", "\\\\").replace('"', '\\"')
+    return f'iframe[name="{escaped_name}"]'
+
+
 def _build_receiver(page_var: str, meta: Mapping[str, Any]) -> str:
     """Apply optional `frame_locator(...)` chaining when valid iframe selectors exist."""
     receiver = page_var
     frame_path = meta.get("frame_path")
     if isinstance(frame_path, Sequence) and not isinstance(frame_path, (str, bytes)):
         for frame_sel in frame_path:
-            sel = str(frame_sel or "").strip()
-            if sel and not sel.startswith("frame-") and _SAFE_CSS_SELECTOR_RE.match(sel):
-                receiver = f"{receiver}.frame_locator({_py_str(sel)})"
+            formatted = _format_frame_selector(str(frame_sel or ""))
+            if formatted:
+                receiver = f"{receiver}.frame_locator({_py_str(formatted)})"
     return receiver
 
 
@@ -476,21 +536,35 @@ def resolve_playwright_locator(
     placeholder = str(meta.get("placeholder") or "").strip()
     selector = str(meta.get("selector") or "").strip()
 
+    # Inputs without a <label> or aria-label whose `name` only came from `placeholder`
+    # must use `get_by_placeholder(...)` instead of `get_by_label(...)` / `get_by_role(...)`.
+    is_placeholder_only_input = (
+        tag in _FORM_CONTROL_TAGS
+        and bool(placeholder)
+        and not aria_label
+        and not explicit_label
+        and (not name or name == placeholder)
+    )
+
     # 1. get_by_role
     effective_role = _infer_semantic_role(tag, role, input_type)
-    if effective_role:
+    if effective_role and not is_placeholder_only_input:
         if effective_role in _INPUT_VALUE_ROLES:
             role_name = aria_label or explicit_label or name
         else:
             role_name = aria_label or explicit_label or name or text
         if role_name:
             return (
-                f"{receiver}.get_by_role({_py_str(effective_role)}, name={_py_str(role_name)})",
+                f"{receiver}.get_by_role({_py_str(effective_role)}, name={_py_str(role_name)}, exact=True)",
                 "get_by_role",
             )
 
     # 2. get_by_label
-    label_text = aria_label or explicit_label or (name if tag in _FORM_CONTROL_TAGS else "")
+    label_text = (
+        ""
+        if is_placeholder_only_input
+        else (aria_label or explicit_label or (name if tag in _FORM_CONTROL_TAGS else ""))
+    )
     if label_text:
         return (f"{receiver}.get_by_label({_py_str(label_text)})", "get_by_label")
 
@@ -498,10 +572,17 @@ def resolve_playwright_locator(
     if placeholder:
         return (f"{receiver}.get_by_placeholder({_py_str(placeholder)})", "get_by_placeholder")
 
-    # 4. get_by_test_id
-    test_id = _extract_test_id(meta)
+    # 4. get_by_test_id (`data-testid` only; `data-test` / `data-test-id` use CSS locator)
+    test_attr, test_id = _extract_test_id_attr(meta)
     if test_id:
-        return (f"{receiver}.get_by_test_id({_py_str(test_id)})", "get_by_test_id")
+        if test_attr == "data-testid":
+            return (f"{receiver}.get_by_test_id({_py_str(test_id)})", "get_by_test_id")
+        escaped_val = test_id.replace("\\", "\\\\").replace('"', '\\"')
+        attr_selector = f'[{test_attr}="{escaped_val}"]'
+        return (
+            f"{receiver}.locator({_py_str(attr_selector)})",
+            "locator",
+        )
 
     # 5. get_by_text
     if text and len(text) <= 120 and "\n" not in text and "\r" not in text:
@@ -661,9 +742,23 @@ def _build_step_from_step_record(
 
     meta: dict[str, Any] = {}
     if mark_lookup is not None:
-        candidate_mark = mark_lookup.get(step.step_index)
-        if candidate_mark is None and action.mark_id is not None:
-            candidate_mark = mark_lookup.get(action.mark_id)
+        candidate_mark = (
+            mark_lookup.get(action.mark_id) if action.mark_id is not None else None
+        )
+        if candidate_mark is None:
+            fallback_mark = mark_lookup.get(step.step_index)
+            if fallback_mark is not None:
+                fb_id = (
+                    fallback_mark.mark_id
+                    if isinstance(fallback_mark, ElementMark)
+                    else (
+                        fallback_mark.get("mark_id")
+                        if isinstance(fallback_mark, Mapping)
+                        else None
+                    )
+                )
+                if action.mark_id is None or fb_id is None or fb_id == action.mark_id:
+                    candidate_mark = fallback_mark
         if candidate_mark is not None:
             meta = _normalize_meta_dict(candidate_mark)
 
@@ -836,6 +931,10 @@ def _step_from_cache_entry(
     url_after = str(meta_dict.get("url_after") or "")
     reason = parsed_action.reason if parsed_action is not None else str(action_source.get("reason") or "")
 
+    raw_ctx_hash = meta_dict.get("context_hash")
+    context_hash = str(raw_ctx_hash) if raw_ctx_hash is not None else None
+    cache_path = str(meta_dict.get("path") or url_before or "")
+
     return _NormalizedStep(
         action_name=action_name,
         action=parsed_action,
@@ -850,20 +949,39 @@ def _step_from_cache_entry(
         target_description=target_desc,
         reason=reason,
         recorded_at=recorded_at,
+        cache_path=cache_path,
+        context_hash=context_hash,
     )
 
 
 def _order_cache_steps(indexed_steps: list[tuple[str, int, _NormalizedStep]]) -> list[_NormalizedStep]:
     """Recover deterministic execution order from unordered dict-keyed ReplayCache entries.
 
-    Groups entries by `goal` (preserving multi-goal chronological order via earliest
-    `recorded_at`) and orders steps within each goal by `(step_index, recorded_at, key)`.
+    Deduplicates overwritten HEAL entries sharing `(goal, path, step_index, context_hash)`
+    by retaining only the latest recorded action, groups entries by `goal` (preserving
+    multi-goal chronological order via earliest `recorded_at`), and orders steps within
+    each goal by `(step_index, recorded_at, key)`.
     """
     if len(indexed_steps) <= 1:
         return [item[2] for item in indexed_steps]
 
+    # Deduplicate overwritten HEAL entries for the same (goal, path, step_index, context_hash)
+    deduped_by_slot: dict[tuple[str, str, int, str | None], tuple[str, int, _NormalizedStep]] = {}
+    passthrough: list[tuple[str, int, _NormalizedStep]] = []
+    for item in indexed_steps:
+        _, orig_idx, step = item
+        if step.step_index is None:
+            passthrough.append(item)
+            continue
+        slot = (step.goal, step.cache_path, step.step_index, step.context_hash)
+        existing = deduped_by_slot.get(slot)
+        if existing is None or (step.recorded_at, orig_idx) > (existing[2].recorded_at, existing[1]):
+            deduped_by_slot[slot] = item
+
+    deduped_items = [*deduped_by_slot.values(), *passthrough]
+
     groups: dict[str, list[tuple[str, int, _NormalizedStep]]] = {}
-    for entry_key, orig_idx, step in indexed_steps:
+    for entry_key, orig_idx, step in deduped_items:
         group_key = step.goal or "__default__"
         groups.setdefault(group_key, []).append((entry_key, orig_idx, step))
 
@@ -1168,12 +1286,25 @@ def _compile_single_test(
             dlg_action = (action.dialog_action if action is not None and action.dialog_action else "accept").strip().lower()
             prompt_text = action.dialog_prompt_text if action is not None else None
             if dlg_action == "dismiss":
-                body_lines.append('# Recorded dialog handling: dismiss')
-                if not options.async_mode:
+                body_lines.append("# Recorded dialog handling: dismiss")
+                if options.async_mode:
+                    handler_name = f"_handle_dialog_{idx}"
+                    body_lines.append(f"async def {handler_name}(dialog):")
+                    body_lines.append("    await dialog.dismiss()")
+                    body_lines.append(f'page.once("dialog", {handler_name})')
+                else:
                     body_lines.append('page.once("dialog", lambda dialog: dialog.dismiss())')
             else:
-                body_lines.append('# Recorded dialog handling: accept')
-                if not options.async_mode:
+                body_lines.append("# Recorded dialog handling: accept")
+                if options.async_mode:
+                    handler_name = f"_handle_dialog_{idx}"
+                    body_lines.append(f"async def {handler_name}(dialog):")
+                    if prompt_text is not None:
+                        body_lines.append(f"    await dialog.accept({_py_str(prompt_text)})")
+                    else:
+                        body_lines.append("    await dialog.accept()")
+                    body_lines.append(f'page.once("dialog", {handler_name})')
+                else:
                     if prompt_text is not None:
                         body_lines.append(
                             f'page.once("dialog", lambda dialog: dialog.accept({_py_str(prompt_text)}))'
@@ -1374,10 +1505,16 @@ def _compile_single_test(
             sig = f"{def_kw} {func_name}(page: Page, harness: AssertionHarness) -> None:"
     else:
         sig = f"{def_kw} {func_name}(page: Page) -> None:"
-    func_lines: list[str] = [
-        sig,
-        f'    """Ejected Playwright test compiled from {_sanitize_docstring(test_input.original_name)}."""',
-    ]
+    func_lines: list[str] = []
+    if options.async_mode:
+        used_imports.add("pytest")
+        func_lines.append("@pytest.mark.asyncio")
+    func_lines.extend(
+        [
+            sig,
+            f'    """Ejected Playwright test compiled from {_sanitize_docstring(test_input.original_name)}."""',
+        ]
+    )
 
     has_executable_stmt = any(line and not line.lstrip().startswith("#") for line in body_lines)
 
@@ -1483,6 +1620,9 @@ def _assemble_module(
         for imp in stdlib_imports:
             header_lines.append(f"import {imp}")
         header_lines.append("")
+
+    if "pytest" in used_imports:
+        header_lines.append("import pytest")
 
     pw_mod = "playwright.async_api" if options.async_mode else "playwright.sync_api"
     pw_symbols = ["Page"]

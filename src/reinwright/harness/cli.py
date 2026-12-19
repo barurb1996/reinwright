@@ -1439,7 +1439,11 @@ def _cmd_api_diff(args: argparse.Namespace) -> int:
 
 
 def _cmd_eject(args: argparse.Namespace) -> int:
-    from reinwright.core.compiler import EjectOptions, compile_cache_to_playwright
+    from reinwright.core.compiler import (
+        EjectOptions,
+        _atomic_write_text,
+        compile_cache_to_playwright,
+    )
     from reinwright.exceptions import ReplayCacheError
 
     source_path = Path(args.source)
@@ -1461,7 +1465,7 @@ def _cmd_eject(args: argparse.Namespace) -> int:
     try:
         result = compile_cache_to_playwright(
             source_path,
-            output_path=Path(output_opt) if write_to_disk and output_opt is not None else None,
+            output_path=None,
             options=options,
         )
     except (
@@ -1479,6 +1483,17 @@ def _cmd_eject(args: argparse.Namespace) -> int:
     if not result.test_names or result.step_count == 0:
         print(f"Error: no recorded steps found in {source_path}.", file=sys.stderr)
         return 2
+
+    if write_to_disk and output_opt is not None:
+        try:
+            written = _atomic_write_text(Path(output_opt), result.code)
+            result.output_path = str(written)
+        except OSError as exc:
+            print(
+                f"Error: failed to write ejected Playwright tests to {output_opt}: {exc}",
+                file=sys.stderr,
+            )
+            return 2
 
     locator_summary = (
         ", ".join(f"{strategy}={count}" for strategy, count in sorted(result.locator_stats.items()))

@@ -19,9 +19,22 @@ _NON_TEXT_ACTIONS: frozenset[ActionType] = frozenset(
 )
 
 
+_SCROLL_ACTIONS: frozenset[ActionType] = frozenset(
+    {
+        ActionType.SCROLL,
+        ActionType.SWIPE,
+    }
+)
+_SCROLL_WARN_THRESHOLD = 6
+_SCROLL_CRITICAL_THRESHOLD = 8
+
+
 def step_repeat_signature(step: StepRecord) -> tuple[Any, ...]:
     """Return a canonical signature used by the consecutive-repeat loop detector."""
     sig_text = None if step.action.action in _NON_TEXT_ACTIONS else step.action.text
+    file_paths_sig = (
+        tuple(step.action.file_paths) if step.action.file_paths is not None else None
+    )
     return (
         step.url_before,
         step.action.action,
@@ -34,6 +47,11 @@ def step_repeat_signature(step: StepRecord) -> tuple[Any, ...]:
         step.action.amount,
         step.action.url,
         step.action.target_mark_id,
+        step.action.target_x,
+        step.action.target_y,
+        file_paths_sig,
+        step.action.dialog_action,
+        step.action.dialog_prompt_text,
         step.action.tab_index,
     )
 
@@ -62,7 +80,12 @@ def build_loop_warning(
     repeat_count: int,
 ) -> str | None:
     """Build a corrective prompt warning when repeated no-progress steps are detected."""
-    if repeat_count >= 3:
+    is_scroll = last_step.action.action in _SCROLL_ACTIONS
+    warn_threshold = _SCROLL_WARN_THRESHOLD if is_scroll else 2
+    critical_threshold = _SCROLL_CRITICAL_THRESHOLD if is_scroll else 3
+    if repeat_count < warn_threshold:
+        return None
+    if repeat_count >= critical_threshold:
         return (
             f"CRITICAL LOOP WARNING ({repeat_count} repeats): The last "
             f"{repeat_count} consecutive steps repeated the identical action "
@@ -74,16 +97,14 @@ def build_loop_warning(
             "action='select' for <select> dropdowns, or return action='done' if "
             "the goal is already satisfied."
         )
-    if repeat_count == 2:
-        return (
-            f"LOOP WARNING: The last 2 consecutive steps repeated the identical action "
-            f"({last_step.action.action.value}, mark_id={last_step.action.mark_id}, "
-            f"text={last_step.action.text!r}) on {url_before!r} without changing the URL. "
-            "Switch strategy immediately (e.g., use action='select' with mark_id and "
-            "an option label/value on <select> elements instead of 'click', or return "
-            "action='done' if the goal is already complete)."
-        )
-    return None
+    return (
+        f"LOOP WARNING: The last {repeat_count} consecutive steps repeated the identical action "
+        f"({last_step.action.action.value}, mark_id={last_step.action.mark_id}, "
+        f"text={last_step.action.text!r}) on {url_before!r} without changing the URL. "
+        "Switch strategy immediately (e.g., use action='select' with mark_id and "
+        "an option label/value on <select> elements instead of 'click', or return "
+        "action='done' if the goal is already complete)."
+    )
 
 
 def annotate_loop_step(last_step: StepRecord, repeat_count: int) -> StepRecord:
@@ -198,11 +219,16 @@ def apply_loop_guard(
     repeat_count = count_consecutive_repeats(steps, url_before)
     if repeat_count >= 2:
         last_step = steps[-1]
-        loop_warning = build_loop_warning(last_step, url_before, repeat_count)
-        if loop_warning:
-            step_context = f"{step_context}\n\n{loop_warning}" if step_context else loop_warning
-        if repeat_count >= 3:
-            step_history[-1] = annotate_loop_step(last_step, repeat_count)
+        is_scroll = last_step.action.action in _SCROLL_ACTIONS
+        warn_threshold = _SCROLL_WARN_THRESHOLD if is_scroll else 2
+        critical_threshold = _SCROLL_CRITICAL_THRESHOLD if is_scroll else 3
+        if repeat_count >= warn_threshold:
+            loop_warning = build_loop_warning(last_step, url_before, repeat_count)
+            if loop_warning:
+                step_context = f"{step_context}\n\n{loop_warning}" if step_context else loop_warning
+            if repeat_count >= critical_threshold:
+                step_history[-1] = annotate_loop_step(last_step, repeat_count)
+            return step_context, step_history
         return step_context, step_history
 
     osc_cycles = count_oscillation_cycles(steps, url_before)

@@ -527,6 +527,38 @@ def _parse_ios_tree(
     return marks
 
 
+def _parse_marks_from_root(
+    root: ET.Element,
+    *,
+    platform: MobilePlatform,
+    max_elements: int = 120,
+    viewport_width: int | None = None,
+    viewport_height: int | None = None,
+) -> list[ElementMark]:
+    """Parse an already-parsed XML `ET.Element` root into numbered `ElementMark`s."""
+    vw, vh = viewport_width, viewport_height
+    if vw is None or vh is None:
+        win_vp = _infer_window_viewport_from_root(root, platform)
+        if win_vp is not None:
+            vw = vw if vw is not None else win_vp[0]
+            vh = vh if vh is not None else win_vp[1]
+
+    limit = max(1, int(max_elements))
+    if platform == MobilePlatform.IOS:
+        return _parse_ios_tree(
+            root,
+            max_elements=limit,
+            viewport_width=vw,
+            viewport_height=vh,
+        )
+    return _parse_android_tree(
+        root,
+        max_elements=limit,
+        viewport_width=vw,
+        viewport_height=vh,
+    )
+
+
 def parse_mobile_xml(
     xml_source: str,
     *,
@@ -544,42 +576,20 @@ def parse_mobile_xml(
         raise ValueError(f"Invalid mobile XML view hierarchy: {exc}") from exc
 
     resolved_platform = platform if platform is not None else detect_mobile_platform(xml_source)
-    vw, vh = viewport_width, viewport_height
-    if vw is None or vh is None:
-        win_vp = _infer_window_viewport_from_root(root, resolved_platform)
-        if win_vp is not None:
-            vw = vw if vw is not None else win_vp[0]
-            vh = vh if vh is not None else win_vp[1]
-
-    limit = max(1, int(max_elements))
-    if resolved_platform == MobilePlatform.IOS:
-        return _parse_ios_tree(
-            root,
-            max_elements=limit,
-            viewport_width=vw,
-            viewport_height=vh,
-        )
-    return _parse_android_tree(
+    return _parse_marks_from_root(
         root,
-        max_elements=limit,
-        viewport_width=vw,
-        viewport_height=vh,
+        platform=resolved_platform,
+        max_elements=max_elements,
+        viewport_width=viewport_width,
+        viewport_height=viewport_height,
     )
 
 
-def extract_page_text_from_xml(
-    xml_source: str,
-    platform: MobilePlatform | None = None,
+def _extract_page_text_from_root(
+    root: ET.Element,
+    platform: MobilePlatform,
 ) -> str:
-    """Deterministically extract visible screen text from a mobile XML view hierarchy."""
-    if not xml_source or not xml_source.strip():
-        return ""
-    try:
-        root = safe_parse_xml(xml_source)
-    except ET.ParseError:
-        return ""
-
-    resolved_platform = platform if platform is not None else detect_mobile_platform(xml_source)
+    """Deterministically extract visible screen text from a parsed XML `ET.Element` root."""
     lines: list[str] = []
 
     def _append_line(candidate: str) -> None:
@@ -589,7 +599,7 @@ def extract_page_text_from_xml(
         if not lines or lines[-1] != cleaned:
             lines.append(cleaned)
 
-    if resolved_platform == MobilePlatform.IOS:
+    if platform == MobilePlatform.IOS:
         def _walk_ios(elem: ET.Element) -> None:
             attrs = elem.attrib
             elem_type = (attrs.get("type") or elem.tag or "").strip()
@@ -647,18 +657,27 @@ def extract_page_text_from_xml(
     return "\n".join(lines)[:4000]
 
 
-def _infer_viewport_from_xml(
+def extract_page_text_from_xml(
     xml_source: str,
-    platform: MobilePlatform,
-) -> tuple[int, int] | None:
-    """Infer logical screen `(width, height)` by computing `max(x + w)` and `max(y + h)` across the XML tree."""
+    platform: MobilePlatform | None = None,
+) -> str:
+    """Deterministically extract visible screen text from a mobile XML view hierarchy."""
     if not xml_source or not xml_source.strip():
-        return None
+        return ""
     try:
         root = safe_parse_xml(xml_source)
     except ET.ParseError:
-        return None
+        return ""
 
+    resolved_platform = platform if platform is not None else detect_mobile_platform(xml_source)
+    return _extract_page_text_from_root(root, resolved_platform)
+
+
+def _infer_viewport_from_root(
+    root: ET.Element,
+    platform: MobilePlatform,
+) -> tuple[int, int] | None:
+    """Infer logical screen `(width, height)` by computing `max(x + w)` and `max(y + h)` on a parsed root."""
     if platform == MobilePlatform.IOS:
         win_w = 0
         win_h = 0
@@ -705,6 +724,20 @@ def _infer_viewport_from_xml(
     if max_w >= 50 and max_h >= 50:
         return max_w, max_h
     return None
+
+
+def _infer_viewport_from_xml(
+    xml_source: str,
+    platform: MobilePlatform,
+) -> tuple[int, int] | None:
+    """Infer logical screen `(width, height)` by computing `max(x + w)` and `max(y + h)` across the XML tree."""
+    if not xml_source or not xml_source.strip():
+        return None
+    try:
+        root = safe_parse_xml(xml_source)
+    except ET.ParseError:
+        return None
+    return _infer_viewport_from_root(root, platform)
 
 
 def _resolve_ios_logical_viewport(
@@ -834,7 +867,18 @@ class MobileGrounding:
             if platform is not None
             else (self.platform if self.platform is not None else detect_mobile_platform(xml_source))
         )
-        text_excerpt = self.extract_text(xml_source, platform=resolved_platform)
+
+        # Parse the XML view hierarchy ONCE and reuse the ElementTree root across all passes.
+        root: ET.Element | None = None
+        if xml_source and xml_source.strip():
+            try:
+                root = safe_parse_xml(xml_source)
+            except ET.ParseError as exc:
+                raise ValueError(f"Invalid mobile XML view hierarchy: {exc}") from exc
+
+        text_excerpt = (
+            _extract_page_text_from_root(root, resolved_platform) if root is not None else ""
+        )
 
         screenshot_size: tuple[int, int] | None = None
         if screenshot_png:
@@ -846,8 +890,10 @@ class MobileGrounding:
 
         vw, vh = viewport_width, viewport_height
         if vw is None or vh is None:
-            inferred = _infer_viewport_from_xml(xml_source, resolved_platform)
             if resolved_platform == MobilePlatform.IOS:
+                inferred = (
+                    _infer_viewport_from_root(root, resolved_platform) if root is not None else None
+                )
                 ios_vp = _resolve_ios_logical_viewport(
                     inferred_xml_vp=inferred,
                     screenshot_size=screenshot_size,
@@ -857,13 +903,12 @@ class MobileGrounding:
                     vw = vw if vw is not None else ios_vp[0]
                     vh = vh if vh is not None else ios_vp[1]
             else:
-                root_vp: tuple[int, int] | None = None
-                if xml_source and xml_source.strip():
-                    with contextlib.suppress(ET.ParseError):
-                        root_vp = _infer_window_viewport_from_root(
-                            safe_parse_xml(xml_source), resolved_platform
-                        )
-                chosen = root_vp or inferred
+                # On Android, UIAutomator2 bounds and screenshots share physical pixel coordinates;
+                # prefer screenshot_size over partial XML bounds when explicit dimensions are unset.
+                chosen = screenshot_size
+                if chosen is None and root is not None:
+                    root_vp = _infer_window_viewport_from_root(root, resolved_platform)
+                    chosen = root_vp or _infer_viewport_from_root(root, resolved_platform)
                 if chosen is not None:
                     vw = vw if vw is not None else chosen[0]
                     vh = vh if vh is not None else chosen[1]
@@ -877,11 +922,16 @@ class MobileGrounding:
             vw = vw if vw is not None else default_w
             vh = vh if vh is not None else default_h
 
-        marks = self.parse_marks(
-            xml_source,
-            platform=resolved_platform,
-            viewport_width=int(vw),
-            viewport_height=int(vh),
+        marks = (
+            _parse_marks_from_root(
+                root,
+                platform=resolved_platform,
+                max_elements=self.max_elements,
+                viewport_width=int(vw),
+                viewport_height=int(vh),
+            )
+            if root is not None
+            else []
         )
 
         screenshot_b64 = PageSnapshot.encode_png(screenshot_png)

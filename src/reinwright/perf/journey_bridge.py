@@ -9,7 +9,12 @@ from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
-from reinwright.redaction import is_sensitive_header_name, redact_inline_secrets, redact_url
+from reinwright.redaction import (
+    is_sensitive_header_name,
+    redact_body,
+    redact_inline_secrets,
+    redact_url,
+)
 from reinwright.types import LoadTarget, NetworkRecord
 
 _STATIC_RESOURCE_TYPES = frozenset(
@@ -399,12 +404,17 @@ def records_to_k6_script(
             continue
 
         if isinstance(record.request_body, (dict, list)):
-            json_body: Any = record.request_body
+            json_body: Any = redact_body(record.request_body)
             raw_body: str | None = None
             body_key = json.dumps(json_body, sort_keys=True, default=str)
         elif record.request_body is not None:
             json_body = None
-            raw_body = str(record.request_body)
+            redacted_raw = redact_body(str(record.request_body))
+            raw_body = (
+                redacted_raw
+                if isinstance(redacted_raw, str)
+                else redact_inline_secrets(str(redacted_raw))
+            )
             body_key = raw_body
         else:
             json_body = None

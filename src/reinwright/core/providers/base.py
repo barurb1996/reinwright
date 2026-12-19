@@ -167,17 +167,27 @@ def _load_env_pricing_overrides() -> dict[str, tuple[float, float]]:
     return merged
 
 
+_MODEL_BOUNDARY_CHARS: tuple[str, ...] = ("-", ":", ".")
+
+
+def _matches_model_prefix(normalized: str, prefix: str) -> bool:
+    """Return True if *normalized* equals *prefix* or extends it after a separator boundary."""
+    if not normalized.startswith(prefix):
+        return False
+    return len(normalized) == len(prefix) or normalized[len(prefix)] in _MODEL_BOUNDARY_CHARS
+
+
 def _lookup_model_rates(
     normalized: str,
     table: Mapping[str, tuple[float, float]],
 ) -> tuple[float, float] | None:
-    """Look up `(in_rate, out_rate)` by exact key or longest prefix match."""
+    """Look up `(in_rate, out_rate)` by exact key or longest boundary-aligned prefix match."""
     rates = table.get(normalized)
     if rates is not None:
         return rates
     best_key = ""
     for key in table:
-        if normalized.startswith(key) and len(key) > len(best_key):
+        if _matches_model_prefix(normalized, key) and len(key) > len(best_key):
             best_key = key
     if best_key:
         return table[best_key]
@@ -221,13 +231,23 @@ def _parse_retry_after_seconds(
         return None
     return min(seconds, max_delay_s)
 
+_OPENAI_HALF_PRICE_CACHE_PREFIXES: tuple[str, ...] = (
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-4",
+    "o1",
+    "o3",
+    "o4",
+)
+
+
 def _default_cache_read_multiplier(normalized_model: str) -> float:
     """Return cache-read input rate multiplier for *normalized_model*.
 
     OpenAI GPT-4o / GPT-4.1 / o-series bill cached prompt tokens at 50% of input
     cost, whereas Anthropic Claude and OpenAI GPT-5 bill cache reads at 10%.
     """
-    if normalized_model.startswith(("gpt-4", "o1", "o3", "o4")):
+    if any(_matches_model_prefix(normalized_model, p) for p in _OPENAI_HALF_PRICE_CACHE_PREFIXES):
         return 0.50
     return 0.10
 

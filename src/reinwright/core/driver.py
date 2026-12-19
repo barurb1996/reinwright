@@ -1758,9 +1758,27 @@ class PlaywrightDriver:
                 with contextlib.suppress(Exception):
                     remove_fn("requestfinished", self._handle_request_finished)
 
+    def _resolve_response_page(self, response: Any, request: Any) -> Any:
+        """Resolve the Playwright Page owning *response* (falling back to `self._page`)."""
+        for obj in (response, request):
+            if obj is None:
+                continue
+            try:
+                frame = getattr(obj, "frame", None)
+                if callable(frame):
+                    frame = frame()
+                page = getattr(frame, "page", None) if frame is not None else None
+                if callable(page):
+                    page = page()
+                if page is not None:
+                    return page
+            except Exception:
+                continue
+        return self._page
+
     def _track_pending_sse_response(self, request: Any, response: Any) -> None:
-        """Remember an open SSE response until `requestfinished` fires."""
-        if request is None:
+        """Remember an open SSE response until `requestfinished` fires on its owning page."""
+        if request is None or not self._ws_callbacks:
             return
         try:
             self._pending_sse_responses[request] = response
@@ -1769,8 +1787,8 @@ class PlaywrightDriver:
                 oldest_key = next(iter(self._pending_sse_responses_fallback))
                 self._pending_sse_responses_fallback.pop(oldest_key, None)
             self._pending_sse_responses_fallback[id(request)] = (request, response)
-        if self._ws_callbacks:
-            self._ensure_sse_finish_listener(self._page)
+        target_page = self._resolve_response_page(response, request)
+        self._ensure_sse_finish_listener(target_page)
 
     def _pop_pending_sse_response(self, request: Any) -> Any | None:
         """Retrieve and remove a tracked open SSE response."""
