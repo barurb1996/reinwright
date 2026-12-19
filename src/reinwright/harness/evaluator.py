@@ -163,6 +163,7 @@ class ZeroTrustEvaluator:
         cookies: Sequence[Mapping[str, Any]] = (),
         current_url: str = "",
         local_storage: Mapping[str, str] | None = None,
+        session_storage: Mapping[str, str] | None = None,
         app_logs: Sequence[AppLogRecord] = (),
         extra_invariant_violations: Sequence[InvariantViolation] = (),
     ) -> VerificationReport:
@@ -184,6 +185,7 @@ class ZeroTrustEvaluator:
             cookies=cookies,
             current_url=current_url,
             local_storage=local_storage,
+            session_storage=session_storage,
             app_logs=app_logs,
         )
         if extra_invariant_violations:
@@ -251,6 +253,7 @@ class ZeroTrustEvaluator:
         cookies: Sequence[Mapping[str, Any]] = (),
         current_url: str = "",
         local_storage: Mapping[str, str] | None = None,
+        session_storage: Mapping[str, str] | None = None,
         app_logs: Sequence[AppLogRecord] = (),
     ) -> list[InvariantViolation]:
         from reinwright.harness.invariants import (
@@ -349,6 +352,7 @@ class ZeroTrustEvaluator:
                 cookies=cookies,
                 current_url=current_url,
                 local_storage=local_storage,
+                session_storage=session_storage,
                 violations=violations,
             )
 
@@ -383,6 +387,7 @@ class ZeroTrustEvaluator:
         cookies: Sequence[Mapping[str, Any]],
         current_url: str,
         local_storage: Mapping[str, str] | None = None,
+        session_storage: Mapping[str, str] | None = None,
         violations: list[InvariantViolation],
     ) -> None:
         from reinwright.harness.invariants import check_security_invariants
@@ -399,6 +404,70 @@ class ZeroTrustEvaluator:
             local_storage=local_storage,
             violations=violations,
         )
+
+        if invariants.no_secret_leaks and session_storage:
+            from reinwright.audits.security import run_security_audit as _run_sec_audit
+
+            ss_rep = _run_sec_audit(
+                session_storage=session_storage,
+                check_headers=False,
+                check_cookies=False,
+                check_secrets=True,
+                check_https=False,
+            )
+            if ss_rep.findings:
+                new_items = [
+                    {
+                        "rule_id": f.rule_id,
+                        "location": _redact_inline_secrets(f.location),
+                        "redacted_evidence": _redact_inline_secrets(f.redacted_evidence),
+                    }
+                    for f in ss_rep.findings
+                ]
+                existing_idx = next(
+                    (idx for idx, v in enumerate(violations) if v.rule == "no_secret_leaks"),
+                    None,
+                )
+                if existing_idx is not None:
+                    existing_v = violations[existing_idx]
+                    merged_items = list(existing_v.details.get("findings", ()))
+                    seen = {
+                        (item.get("rule_id"), item.get("location"), item.get("redacted_evidence"))
+                        for item in merged_items
+                        if isinstance(item, Mapping)
+                    }
+                    for item in new_items:
+                        key = (item["rule_id"], item["location"], item["redacted_evidence"])
+                        if key not in seen:
+                            seen.add(key)
+                            merged_items.append(item)
+                    summary = ", ".join(
+                        f"{item.get('rule_id', '')} ({item.get('location') or 'unknown'})"
+                        for item in merged_items[:3]
+                    )
+                    violations[existing_idx] = InvariantViolation(
+                        rule="no_secret_leaks",
+                        message=(
+                            f"Detected {len(merged_items)} potential secret/stack leak(s): "
+                            f"{summary}"
+                        ),
+                        details={"count": len(merged_items), "findings": merged_items},
+                    )
+                else:
+                    summary = ", ".join(
+                        f"{item['rule_id']} ({item['location'] or 'unknown'})"
+                        for item in new_items[:3]
+                    )
+                    violations.append(
+                        InvariantViolation(
+                            rule="no_secret_leaks",
+                            message=(
+                                f"Detected {len(new_items)} potential secret/stack leak(s): "
+                                f"{summary}"
+                            ),
+                            details={"count": len(new_items), "findings": new_items},
+                        )
+                    )
 
     def _evaluate_network_rule(
         self,

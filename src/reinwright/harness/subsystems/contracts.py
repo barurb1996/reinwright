@@ -195,6 +195,9 @@ class ContractsSubsystem:
         include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
         fail_on_5xx: bool = True,
         fail_on_secret_leak: bool = True,
+        validate_responses: bool = True,
+        fail_on_schema_violation: bool = True,
+        spec_base_dir: str | Path | None = None,
         headers: Mapping[str, str] | None = None,
         name: str | None = None,
     ) -> FuzzReport:
@@ -238,6 +241,9 @@ class ContractsSubsystem:
                 include_methods=include_methods,
                 fail_on_5xx=fail_on_5xx,
                 fail_on_secret_leak=fail_on_secret_leak,
+                validate_responses=validate_responses,
+                fail_on_schema_violation=fail_on_schema_violation,
+                spec_base_dir=spec_base_dir,
             )
         with self._harness._lock:
             self._harness._fuzz_reports.append(report)

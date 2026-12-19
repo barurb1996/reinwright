@@ -17,21 +17,37 @@ import json
 import math
 import re
 import sqlite3
-import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError
 
-from reinwright.redaction import (
-    redact_headers as _shared_redact_headers,
+from reinwright.harness._http_server_common import (
+    DEFAULT_MAX_BODY_BYTES as _DEFAULT_MAX_WEBHOOK_BODY_BYTES,
 )
+from reinwright.harness._http_server_common import (
+    DEFAULT_SOCKET_TIMEOUT as _DEFAULT_SOCKET_TIMEOUT,
+)
+from reinwright.harness._http_server_common import (
+    BaseDispatchHTTPHandler,
+    PayloadTooLargeError,
+    create_silent_http_server,
+    decode_json_or_text,
+    format_http_url,
+    read_http_request_body,
+    send_http_response,
+    send_json_error,
+)
+from reinwright.harness._http_server_common import (
+    redact_http_headers as _redact_webhook_headers,
+)
+from reinwright.redaction import redact_body, redact_inline_secrets
 from reinwright.types import AssertionResult, utc_now
 
 __all__ = [
@@ -136,18 +152,11 @@ _NON_TRANSIENT_OPERATIONAL_MARKERS = (
     "readonly database",
 )
 
-_DEFAULT_MAX_WEBHOOK_BODY_BYTES = 10 * 1024 * 1024
-_DEFAULT_SOCKET_TIMEOUT = 10.0
-
 _ALLOWED_HMAC_ALGORITHMS: frozenset[str] = frozenset(
     name.lower()
     for name in (hashlib.algorithms_guaranteed | hashlib.algorithms_available)
     if not name.lower().startswith("shake_")
 )
-
-
-class _PayloadTooLargeError(Exception):
-    """Internal sentinel raised when an incoming webhook exceeds ``max_body_bytes``."""
 
 
 def _is_empty_params(params: Sequence[Any] | Mapping[str, Any] | None) -> bool:
@@ -307,7 +316,7 @@ class SQLOracle:
                     name=label,
                     category="state",
                     passed=False,
-                    message=f"SQL oracle query failed: {exc}",
+                    message=f"SQL oracle query failed: {redact_inline_secrets(str(exc))}",
                     expected=expected_summary,
                     actual=None,
                 ),
@@ -319,29 +328,34 @@ class SQLOracle:
         else:
             matched_rows = list(rows)
 
+        safe_expected = redact_body(dict(expected)) if expected is not None else None
+        safe_rows_preview = redact_body(rows[:3])
+        safe_matched_preview = redact_body(matched_rows[:3])
+        safe_rows_actual = redact_body(rows[:10])
+
         matched_count = len(matched_rows)
         errors: list[str] = []
 
         if matched_count < min_rows:
-            if expected is not None:
+            if safe_expected is not None:
                 if not rows:
                     errors.append(
-                        f"expected at least {min_rows} row(s) matching {dict(expected)!r}, "
+                        f"expected at least {min_rows} row(s) matching {safe_expected!r}, "
                         "but query returned 0 row(s)"
                     )
                 else:
                     errors.append(
-                        f"expected at least {min_rows} row(s) matching {dict(expected)!r}, "
+                        f"expected at least {min_rows} row(s) matching {safe_expected!r}, "
                         f"matched {matched_count} of {len(rows)} returned row(s); "
-                        f"actual rows: {rows[:3]!r}"
+                        f"actual rows: {safe_rows_preview!r}"
                     )
             else:
                 errors.append(f"expected at least {min_rows} row(s), returned {matched_count}")
 
         if max_rows is not None and matched_count > max_rows:
-            if expected is not None:
+            if safe_expected is not None:
                 errors.append(
-                    f"expected at most {max_rows} row(s) matching {dict(expected)!r}, "
+                    f"expected at most {max_rows} row(s) matching {safe_expected!r}, "
                     f"matched {matched_count}"
                 )
             else:
@@ -351,20 +365,22 @@ class SQLOracle:
             try:
                 predicate_ok = bool(predicate(matched_rows))
             except Exception as exc:
-                errors.append(f"predicate raised {type(exc).__name__}: {exc}")
+                errors.append(
+                    f"predicate raised {type(exc).__name__}: {redact_inline_secrets(str(exc))}"
+                )
             else:
                 if not predicate_ok:
                     errors.append(
                         f"predicate returned False for {matched_count} matched row(s): "
-                        f"{matched_rows[:3]!r}"
+                        f"{safe_matched_preview!r}"
                     )
 
         passed = len(errors) == 0
         if passed:
-            if expected is not None:
+            if safe_expected is not None:
                 message = (
                     f"SQL oracle matched {matched_count} row(s) satisfying "
-                    f"{dict(expected)!r} (out of {len(rows)} returned)."
+                    f"{safe_expected!r} (out of {len(rows)} returned)."
                 )
             else:
                 message = f"SQL oracle returned {matched_count} row(s) satisfying expectation."
@@ -374,7 +390,7 @@ class SQLOracle:
         actual_summary: dict[str, Any] = {
             "row_count": len(rows),
             "matched_count": matched_count,
-            "rows": rows[:10],
+            "rows": safe_rows_actual,
         }
         return (
             AssertionResult(
@@ -452,7 +468,7 @@ class SQLOracle:
         if max_rows is not None:
             expected_summary["max_rows"] = max_rows
         if expected is not None:
-            expected_summary["expected"] = dict(expected)
+            expected_summary["expected"] = redact_body(dict(expected))
 
         if timeout_s == 0.0:
             return cls._evaluate_expect_row(
@@ -471,7 +487,7 @@ class SQLOracle:
         deadline = start + timeout_s
         interval_s = poll_interval_ms / 1000.0
         attempts = 0
-        is_external_dbapi = not isinstance(connection_or_path, (str, Path, sqlite3.Connection))
+        has_live_connection = not isinstance(connection_or_path, (str, Path))
 
         while True:
             attempts += 1
@@ -499,7 +515,7 @@ class SQLOracle:
                     failed_fast=True,
                 )
 
-            if is_external_dbapi and rollback_on_retry:
+            if has_live_connection and rollback_on_retry:
                 rollback_fn = getattr(connection_or_path, "rollback", None)
                 if callable(rollback_fn):
                     with contextlib.suppress(Exception):
@@ -614,83 +630,6 @@ class WebhookCall(BaseModel):
         return hmac.compare_digest(sig_value.lower(), expected_hex)
 
 
-def _redact_webhook_headers(headers: Mapping[str, str] | Any) -> dict[str, str]:
-    """Lowercase header names and redact values for sensitive auth/secret headers."""
-    if isinstance(headers, Mapping):
-        return _shared_redact_headers(headers, lowercase_keys=True)
-    raw_items: Any = headers.items() if hasattr(headers, "items") else headers
-    return _shared_redact_headers(list(raw_items), lowercase_keys=True)
-
-
-def _read_exact_bytes(rfile: Any, length: int) -> bytes:
-    """Read up to *length* bytes from *rfile*, handling short reads cleanly."""
-    chunks: list[bytes] = []
-    remaining = length
-    while remaining > 0:
-        chunk = rfile.read(remaining)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _read_chunked_body(rfile: Any, max_body_bytes: int) -> bytes:
-    """Decode an HTTP/1.1 ``Transfer-Encoding: chunked`` request body with a size cap."""
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        size_line = rfile.readline(65536)
-        if not size_line:
-            break
-        size_token = size_line.split(b";", 1)[0].strip()
-        if not size_token:
-            continue
-        try:
-            chunk_size = int(size_token, 16)
-        except ValueError as exc:
-            raise ValueError(f"Invalid chunk size line: {size_line!r}") from exc
-        if chunk_size < 0:
-            raise ValueError(f"Negative chunk size: {chunk_size}")
-        if chunk_size == 0:
-            # Consume optional trailer headers until blank terminator line
-            while True:
-                trailer = rfile.readline(65536)
-                if not trailer or trailer in (b"\r\n", b"\n"):
-                    break
-            break
-        if total + chunk_size > max_body_bytes:
-            raise _PayloadTooLargeError(
-                f"Chunked webhook body exceeds max_body_bytes={max_body_bytes}"
-            )
-        data = _read_exact_bytes(rfile, chunk_size)
-        chunks.append(data)
-        total += len(data)
-        # Consume trailing CRLF after each chunk
-        rfile.readline(65536)
-    return b"".join(chunks)
-
-
-class _SilentThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-
-    def handle_error(self, request: Any, client_address: Any) -> None:
-        _, exc, _ = sys.exc_info()
-        if exc is None or isinstance(
-            exc,
-            (
-                BrokenPipeError,
-                ConnectionAbortedError,
-                ConnectionResetError,
-                TimeoutError,
-                OSError,
-            ),
-        ):
-            return None
-        super().handle_error(request, client_address)
-
-
 class WebhookCaptureServer:
     """Ephemeral local HTTP server capturing webhook calls for deterministic assertions."""
 
@@ -737,14 +676,15 @@ class WebhookCaptureServer:
     @property
     def port(self) -> int:
         """Return the bound port (or requested port before startup)."""
-        if self._bound_port is not None:
-            return self._bound_port
-        return self._requested_port
+        with self._lock:
+            if self._bound_port is not None:
+                return self._bound_port
+            return self._requested_port
 
     @property
     def url(self) -> str:
-        """Return the base HTTP URL (``http://<host>:<port>``)."""
-        return f"http://{self._host}:{self.port}"
+        """Return the base HTTP URL (``http://<host>:<port>``, bracketing IPv6)."""
+        return format_http_url(self._host, self.port)
 
     @property
     def calls(self) -> list[WebhookCall]:
@@ -786,157 +726,74 @@ class WebhookCaptureServer:
 
     def start(self) -> WebhookCaptureServer:
         """Start the local HTTP capture server in a background daemon thread."""
-        if self._server is not None:
-            return self
+        with self._lock:
+            if self._server is not None:
+                return self
 
-        owner = self
+            owner = self
 
-        class _WebhookHandler(BaseHTTPRequestHandler):
-            timeout = owner._socket_timeout
+            class _WebhookHandler(BaseDispatchHTTPHandler):
+                timeout = owner._socket_timeout
 
-            def _handle_request(self) -> None:
-                parsed = urlsplit(self.path)
-                raw_bytes = b""
-                transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
-                try:
-                    if "chunked" in transfer_encoding:
-                        raw_bytes = _read_chunked_body(self.rfile, owner._max_body_bytes)
+                def _handle_request(self) -> None:
+                    parsed = urlsplit(self.path)
+                    try:
+                        raw_bytes = read_http_request_body(
+                            self.rfile, self.headers, owner._max_body_bytes
+                        )
+                    except PayloadTooLargeError:
+                        send_json_error(self, 413, b'{"error": "payload too large"}')
+                        return
+                    except ValueError:
+                        send_json_error(self, 400, b'{"error": "bad request"}')
+                        return
+
+                    raw_body, body = decode_json_or_text(raw_bytes)
+                    call = WebhookCall(
+                        method=self.command.upper(),
+                        path=parsed.path,
+                        query=parsed.query,
+                        headers=_redact_webhook_headers(self.headers),
+                        body=body,
+                        raw_body=raw_body,
+                    )
+                    call._raw_headers = {str(k).lower(): str(v) for k, v in self.headers.items()}
+                    call._raw_body_bytes = raw_bytes
+                    owner._record_call(call)
+
+                    status_code = owner._response_status
+                    no_body_status = status_code in (204, 304) or 100 <= status_code < 200
+                    if no_body_status:
+                        send_http_response(self, status_code, b"")
                     else:
-                        content_length_hdr = self.headers.get("Content-Length")
-                        if content_length_hdr is not None:
-                            try:
-                                length = max(0, int(content_length_hdr))
-                            except ValueError:
-                                length = 0
-                            if length > owner._max_body_bytes:
-                                raise _PayloadTooLargeError(
-                                    f"Webhook body ({length} bytes) exceeds "
-                                    f"max_body_bytes={owner._max_body_bytes}"
-                                )
-                            if length > 0:
-                                raw_bytes = _read_exact_bytes(self.rfile, length)
-                except _PayloadTooLargeError:
-                    err_bytes = b'{"error": "payload too large"}'
-                    try:
-                        self.send_response(413)
-                        self.send_header("Content-Type", "application/json; charset=utf-8")
-                        self.send_header("Content-Length", str(len(err_bytes)))
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        if self.command.upper() != "HEAD":
-                            self.wfile.write(err_bytes)
-                    except (
-                        BrokenPipeError,
-                        ConnectionAbortedError,
-                        ConnectionResetError,
-                        TimeoutError,
-                    ):
-                        return
-                    return
-                except ValueError:
-                    err_bytes = b'{"error": "bad request"}'
-                    try:
-                        self.send_response(400)
-                        self.send_header("Content-Type", "application/json; charset=utf-8")
-                        self.send_header("Content-Length", str(len(err_bytes)))
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        if self.command.upper() != "HEAD":
-                            self.wfile.write(err_bytes)
-                    except (
-                        BrokenPipeError,
-                        ConnectionAbortedError,
-                        ConnectionResetError,
-                        TimeoutError,
-                    ):
-                        return
-                    return
-
-                raw_body = raw_bytes.decode("utf-8", errors="replace")
-                if raw_body:
-                    try:
-                        body: Any = json.loads(raw_body)
-                    except json.JSONDecodeError:
-                        body = raw_body
-                else:
-                    body = None
-
-                call = WebhookCall(
-                    method=self.command.upper(),
-                    path=parsed.path,
-                    query=parsed.query,
-                    headers=_redact_webhook_headers(self.headers),
-                    body=body,
-                    raw_body=raw_body,
-                )
-                call._raw_headers = {str(k).lower(): str(v) for k, v in self.headers.items()}
-                call._raw_body_bytes = raw_bytes
-                owner._record_call(call)
-
-                status_code = owner._response_status
-                no_body_status = status_code in (204, 304) or 100 <= status_code < 200
-                try:
-                    self.send_response(status_code)
-                    payload_bytes = b""
-                    if not no_body_status:
                         payload_bytes, content_type = owner._encode_response()
-                        self.send_header("Content-Type", content_type)
-                        self.send_header("Content-Length", str(len(payload_bytes)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    if not no_body_status and self.command.upper() != "HEAD" and payload_bytes:
-                        self.wfile.write(payload_bytes)
-                except (
-                    BrokenPipeError,
-                    ConnectionAbortedError,
-                    ConnectionResetError,
-                    TimeoutError,
-                ):
-                    return
+                        send_http_response(
+                            self,
+                            status_code,
+                            payload_bytes,
+                            headers=(("Content-Type", content_type),),
+                        )
 
-            def do_GET(self) -> None:
-                self._handle_request()
-
-            def do_POST(self) -> None:
-                self._handle_request()
-
-            def do_PUT(self) -> None:
-                self._handle_request()
-
-            def do_PATCH(self) -> None:
-                self._handle_request()
-
-            def do_DELETE(self) -> None:
-                self._handle_request()
-
-            def do_HEAD(self) -> None:
-                self._handle_request()
-
-            def do_OPTIONS(self) -> None:
-                self._handle_request()
-
-            def log_message(self, format: str, *args: Any) -> None:
-                return None
-
-        server = _SilentThreadingHTTPServer((self._host, self._requested_port), _WebhookHandler)
-        self._bound_port = int(server.server_address[1])
-        self._server = server
-        thread = threading.Thread(
-            target=server.serve_forever,
-            kwargs={"poll_interval": 0.05},
-            daemon=True,
-            name=f"reinwright-webhook-{self._bound_port}",
-        )
-        self._thread = thread
-        thread.start()
+            server = create_silent_http_server(self._host, self._requested_port, _WebhookHandler)
+            self._bound_port = int(server.server_address[1])
+            self._server = server
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+                name=f"reinwright-webhook-{self._bound_port}",
+            )
+            self._thread = thread
+            thread.start()
         return self
 
     def stop(self) -> None:
         """Stop the local HTTP capture server and join its daemon thread."""
-        server = self._server
-        thread = self._thread
-        self._server = None
-        self._thread = None
+        with self._lock:
+            server = self._server
+            thread = self._thread
+            self._server = None
+            self._thread = None
         try:
             if server is not None:
                 try:
@@ -976,7 +833,6 @@ class WebhookCaptureServer:
         name: str | None = None,
         timeout_s: float = 0.0,
         poll_interval_ms: int = 50,
-        rollback_on_retry: bool = False,
     ) -> AssertionResult:
         """Assert captured webhook calls match *path_pattern* and constraints.
 

@@ -25,8 +25,15 @@ from reinwright.harness.async_playwright_bridge import (
     AsyncPlaywrightZeroTrustBridge,
     attach_async_playwright_page,
 )
-from reinwright.redaction import redact_inline_secrets
+from reinwright.redaction import (
+    REDACTED,
+    is_sensitive_header_name,
+    is_sensitive_key,
+    redact_inline_secrets,
+)
 from reinwright.types import (
+    A11yImpact,
+    A11yReport,
     AssertionResult,
     InvariantConfig,
     InvariantViolation,
@@ -53,6 +60,29 @@ _LOCAL_STORAGE_JS = """() => {
   } catch (e) {}
   return out;
 }"""
+
+_SESSION_STORAGE_JS = """() => {
+  const out = {};
+  try {
+    for (let i = 0; i < window.sessionStorage.length; i++) {
+      const key = window.sessionStorage.key(i);
+      if (key !== null) {
+        out[key] = window.sessionStorage.getItem(key) ?? '';
+      }
+    }
+  } catch (e) {}
+  return out;
+}"""
+
+
+def _redact_storage_value(key: str, value: str | None) -> str | None:
+    """Redact sensitive cookie / storage values before embedding in messages or evidence."""
+    if value is None:
+        return None
+    if is_sensitive_key(key) or is_sensitive_header_name(key):
+        return REDACTED
+    return redact_inline_secrets(value)
+
 
 _PAGE_TEXT_JS = (
     "() => (document.body && document.body.innerText) ? document.body.innerText : ''"
@@ -137,6 +167,8 @@ class AsyncAssertionHarness:
     def set_playwright_bridge(self, bridge: Any | None) -> None:
         """Set or clear the active Playwright bridge reference."""
         self._async_bridge = bridge if isinstance(bridge, AsyncPlaywrightZeroTrustBridge) else None
+        if self._async_bridge is not None and self._page is None:
+            self._page = self._async_bridge.page
         self._sync.set_playwright_bridge(bridge)
 
     @property
@@ -215,12 +247,242 @@ class AsyncAssertionHarness:
             self._detach_api_clients()
         return False
 
-    async def afinalize(self) -> VerificationReport:
-        """Drain pending async bridge tasks and enforce Zero-Trust verification."""
+    async def audit_a11y(
+        self,
+        *,
+        min_impact: A11yImpact | None = None,
+        engine: Literal["axe", "minimal"] = "axe",
+        tags: Sequence[str] | None = None,
+        context: str | list[Any] | dict[str, Any] | None = None,
+        options: Mapping[str, Any] | None = None,
+        include_frames: bool = True,
+    ) -> A11yReport:
+        """Run a deterministic async WCAG accessibility audit on the attached async page."""
+        from reinwright.audits.a11y import (
+            A11Y_AUDIT_JS,
+            _build_axe_options,
+            _dedupe_raw_findings,
+            _extract_findings_from_payload,
+            evaluate_a11y_findings,
+            evaluate_axe_results,
+        )
+
+        if engine not in ("axe", "minimal"):
+            raise ValueError(f"Unsupported a11y engine {engine!r}; expected 'axe' or 'minimal'.")
+
+        page = self._require_page()
+        resolved_impact = (
+            min_impact if min_impact is not None else self._sync.invariant_config.a11y_min_impact
+        )
+        page_url = await self._read_page_url(page)
+
+        if engine == "axe":
+            try:
+                from axe_playwright_python.async_playwright import Axe as AsyncAxe
+            except ImportError as exc:
+                raise ImportError(
+                    "axe-core accessibility audits require the optional 'axe-playwright-python' "
+                    'package. Install it with: pip install "reinwright[a11y]" '
+                    '(or pass engine="minimal").'
+                ) from exc
+
+            axe = AsyncAxe()
+            if include_frames:
+                axe_script = getattr(axe, "axe_script", None)
+                frames = getattr(page, "frames", None)
+                main_frame = getattr(page, "main_frame", None)
+                if isinstance(axe_script, str) and axe_script and isinstance(frames, Sequence):
+                    for frame in frames:
+                        if main_frame is not None and frame is main_frame:
+                            continue
+                        frame_eval = getattr(frame, "evaluate", None)
+                        if callable(frame_eval):
+                            with contextlib.suppress(Exception):
+                                await _maybe_await(frame_eval(axe_script))
+            axe_options = _build_axe_options(tags=tags, options=options)
+            axe_results = await axe.run(page, context=context, options=axe_options)
+            report = evaluate_axe_results(axe_results, min_impact=resolved_impact)
+            if not report.url and page_url:
+                report = report.model_copy(update={"url": page_url})
+        else:
+            eval_fn = getattr(page, "evaluate", None)
+            if not callable(eval_fn):
+                raise ReinwrightError(
+                    "Attached async page does not expose `.evaluate(...)` for a11y audit."
+                )
+            raw_result = await _maybe_await(eval_fn(A11Y_AUDIT_JS))
+            url, combined = _extract_findings_from_payload(raw_result)
+            if include_frames:
+                frames = getattr(page, "frames", None)
+                main_frame = getattr(page, "main_frame", None)
+                if isinstance(frames, Sequence):
+                    for idx, frame in enumerate(frames):
+                        if main_frame is not None and frame is main_frame:
+                            continue
+                        frame_eval = getattr(frame, "evaluate", None)
+                        if not callable(frame_eval):
+                            continue
+                        with contextlib.suppress(Exception):
+                            raw_frame = await _maybe_await(frame_eval(A11Y_AUDIT_JS))
+                            frame_name = getattr(frame, "name", "") or f"frame-{idx}"
+                            _, extra = _extract_findings_from_payload(
+                                raw_frame,
+                                frame_prefix=f"iframe[{frame_name}] >>>",
+                            )
+                            combined.extend(extra)
+            report = evaluate_a11y_findings(
+                _dedupe_raw_findings(combined),
+                url=url or page_url,
+                min_impact=resolved_impact,
+            )
+
+        with self._sync._lock:
+            self._sync._a11y_reports.append(report)
+        return report
+
+    async def aevaluate(self) -> VerificationReport:
+        """Drain pending async bridge tasks, inspect async page state, and evaluate invariants."""
         if self._async_bridge is not None:
             with contextlib.suppress(Exception):
                 await self._async_bridge.adrain()
-        return self._sync.verify()
+
+        active_page = self._page or (
+            self._async_bridge.page if self._async_bridge is not None else None
+        )
+        if active_page is None:
+            return self._sync.evaluate()
+
+        invariants = self._sync.invariant_config
+        probe_violations: list[InvariantViolation] = []
+
+        with self._sync._lock:
+            should_auto_a11y = (
+                invariants.no_a11y_violations
+                and not self._sync._a11y_reports
+                and not self._sync._mobile_a11y_reports
+            )
+
+        if should_auto_a11y:
+            try:
+                await self.audit_a11y(min_impact=invariants.a11y_min_impact)
+            except Exception as exc:
+                err_text = redact_inline_secrets(str(exc))
+                probe_violations.append(
+                    InvariantViolation(
+                        rule="no_a11y_violations",
+                        message=(
+                            "Accessibility audit failed while no_a11y_violations is active: "
+                            f"{type(exc).__name__}: {err_text}"
+                        ),
+                        details={
+                            "source": "audit_a11y",
+                            "error_type": type(exc).__name__,
+                            "error": err_text,
+                        },
+                    )
+                )
+
+        current_url = ""
+        try:
+            current_url = await self._read_page_url(active_page)
+        except Exception as exc:
+            err_text = redact_inline_secrets(str(exc))
+            for rule_name, active in (
+                ("https_only", invariants.https_only),
+                ("allowed_domains", invariants.allowed_domains is not None),
+                ("forbidden_url_patterns", bool(invariants.forbidden_url_patterns)),
+            ):
+                if active:
+                    probe_violations.append(
+                        InvariantViolation(
+                            rule=rule_name,
+                            message=(
+                                f"Failed to inspect async page URL while {rule_name} is active: "
+                                f"{type(exc).__name__}: {err_text}"
+                            ),
+                            details={
+                                "source": "page.url",
+                                "error_type": type(exc).__name__,
+                                "error": err_text,
+                            },
+                        )
+                    )
+
+        cookies: list[dict[str, Any]] = []
+        try:
+            cookies = await self._read_cookies(active_page)
+        except Exception as exc:
+            if invariants.secure_cookies:
+                err_text = redact_inline_secrets(str(exc))
+                probe_violations.append(
+                    InvariantViolation(
+                        rule="secure_cookies",
+                        message=(
+                            "Failed to inspect async page cookies while secure_cookies is active: "
+                            f"{type(exc).__name__}: {err_text}"
+                        ),
+                        details={
+                            "source": "page.context.cookies",
+                            "error_type": type(exc).__name__,
+                            "error": err_text,
+                        },
+                    )
+                )
+
+        local_storage: dict[str, str] = {}
+        try:
+            local_storage = await self._read_local_storage(active_page)
+        except Exception as exc:
+            if invariants.no_secret_leaks:
+                err_text = redact_inline_secrets(str(exc))
+                probe_violations.append(
+                    InvariantViolation(
+                        rule="no_secret_leaks",
+                        message=(
+                            "Failed to inspect async page localStorage while no_secret_leaks is active: "
+                            f"{type(exc).__name__}: {err_text}"
+                        ),
+                        details={
+                            "source": "page.localStorage",
+                            "error_type": type(exc).__name__,
+                            "error": err_text,
+                        },
+                    )
+                )
+
+        session_storage: dict[str, str] = {}
+        try:
+            session_storage = await self._read_session_storage(active_page)
+        except Exception as exc:
+            if invariants.no_secret_leaks:
+                err_text = redact_inline_secrets(str(exc))
+                probe_violations.append(
+                    InvariantViolation(
+                        rule="no_secret_leaks",
+                        message=(
+                            "Failed to inspect async page sessionStorage while no_secret_leaks is active: "
+                            f"{type(exc).__name__}: {err_text}"
+                        ),
+                        details={
+                            "source": "page.sessionStorage",
+                            "error_type": type(exc).__name__,
+                            "error": err_text,
+                        },
+                    )
+                )
+
+        return self._sync._evaluate_with_browser_state(
+            current_url=current_url,
+            cookies=cookies,
+            local_storage=local_storage,
+            session_storage=session_storage,
+            extra_probe_violations=probe_violations,
+        )
+
+    async def afinalize(self) -> VerificationReport:
+        """Drain pending async bridge tasks and enforce Zero-Trust verification."""
+        report = await self.aevaluate()
+        return self._sync._verify_report(report)
 
     def finalize(self) -> VerificationReport:
         """Synchronously enforce Zero-Trust verification via the composed harness."""
@@ -372,13 +634,20 @@ class AsyncAssertionHarness:
     def assert_no_5xx(self) -> AssertionResult:
         """Assert that no non-ignored HTTP 5xx responses have been recorded."""
         from reinwright.harness.invariants._common import _is_ignored
+        from reinwright.harness.invariants.network import _is_expected_error_status
 
         ignore_urls = self._sync.invariant_config.ignore_http_urls
+        with self._sync._lock:
+            network_rules = list(self._sync._network_rules)
         bad: list[NetworkRecord] = []
         for rec in self._sync.network_records:
             if rec.is_negative_probe or rec.status is None:
                 continue
-            if 500 <= rec.status <= 599 and not _is_ignored(rec.url, ignore_urls):
+            if (
+                500 <= rec.status <= 599
+                and not _is_ignored(rec.url, ignore_urls)
+                and not _is_expected_error_status(rec, network_rules)
+            ):
                 bad.append(rec)
 
         passed = len(bad) == 0
@@ -550,9 +819,28 @@ class AsyncAssertionHarness:
         no_graphql_errors: bool = False,
     ) -> Any:
         """Deterministically validate an :class:`APIResponse` and record verdicts into the harness."""
+        has_callback_attr = hasattr(response, "_on_assertion")
         prev_callback = getattr(response, "_on_assertion", None)
-        if hasattr(response, "_on_assertion") and prev_callback is None:
-            response._on_assertion = self._sync.record_assertion_result
+        already_wired = False
+        if prev_callback is not None:
+            owner = getattr(prev_callback, "__self__", None)
+            observers = getattr(owner, "_assertion_observers", None)
+            if (
+                prev_callback == self._sync.record_assertion_result
+                or (
+                    isinstance(observers, list)
+                    and self._sync.record_assertion_result in observers
+                )
+            ):
+                already_wired = True
+
+        def _chained_on_assertion(res: AssertionResult) -> None:
+            if callable(prev_callback):
+                prev_callback(res)
+            self._sync.record_assertion_result(res)
+
+        if has_callback_attr and not already_wired:
+            response._on_assertion = _chained_on_assertion
         try:
             if status is not None:
                 response.expect_status(status)
@@ -584,8 +872,8 @@ class AsyncAssertionHarness:
             report = self._sync.evaluate()
             raise ZeroTrustViolationError(str(exc), report=report) from exc
         finally:
-            if hasattr(response, "_on_assertion") and prev_callback is None:
-                response._on_assertion = None
+            if has_callback_attr and not already_wired:
+                response._on_assertion = prev_callback
         return response
 
     # ------------------------------------------------------------------
@@ -732,6 +1020,21 @@ class AsyncAssertionHarness:
             return {str(k): str(v) for k, v in ls_attr.items()}
         return {}
 
+    async def _read_session_storage(self, page: Any) -> dict[str, str]:
+        eval_fn = getattr(page, "evaluate", None)
+        if callable(eval_fn):
+            raw = await _maybe_await(eval_fn(_SESSION_STORAGE_JS))
+            if isinstance(raw, Mapping):
+                return {str(k): str(v) for k, v in raw.items()}
+        ss_attr = getattr(page, "session_storage", None)
+        if callable(ss_attr):
+            raw = await _maybe_await(ss_attr())
+            if isinstance(raw, Mapping):
+                return {str(k): str(v) for k, v in raw.items()}
+        elif isinstance(ss_attr, Mapping):
+            return {str(k): str(v) for k, v in ss_attr.items()}
+        return {}
+
     async def assert_url(
         self,
         expected: str,
@@ -865,6 +1168,9 @@ class AsyncAssertionHarness:
             return actual_val == value, actual_val
 
         passed, actual_val = await self._poll(_check, timeout_s=timeout_s)
+        safe_actual = _redact_storage_value(
+            name, str(actual_val) if actual_val is not None else None
+        )
         if value is None:
             msg = (
                 f"Cookie {name!r} is present."
@@ -873,18 +1179,19 @@ class AsyncAssertionHarness:
             )
             expected_desc: Any = {"name": name, "exists": True}
         else:
+            safe_expected = _redact_storage_value(name, value)
             msg = (
-                f"Cookie {name!r} equals {value!r}."
+                f"Cookie {name!r} equals {safe_expected!r}."
                 if passed
-                else f"Expected cookie {name!r} == {value!r}, got {actual_val!r}."
+                else f"Expected cookie {name!r} == {safe_expected!r}, got {safe_actual!r}."
             )
-            expected_desc = value
+            expected_desc = safe_expected
         return self._record_and_raise_if_failed(
             name=f"cookie:{name}",
             passed=passed,
             message=msg,
             expected=expected_desc,
-            actual=actual_val,
+            actual=safe_actual,
         )
 
     async def assert_local_storage(
@@ -907,6 +1214,7 @@ class AsyncAssertionHarness:
             return actual_val == value, actual_val
 
         passed, actual_val = await self._poll(_check, timeout_s=timeout_s)
+        safe_actual = _redact_storage_value(key, actual_val)
         if value is None:
             msg = (
                 f"localStorage[{key!r}] is present."
@@ -915,18 +1223,63 @@ class AsyncAssertionHarness:
             )
             expected_desc: Any = {"key": key, "exists": True}
         else:
+            safe_expected = _redact_storage_value(key, value)
             msg = (
-                f"localStorage[{key!r}] equals {value!r}."
+                f"localStorage[{key!r}] equals {safe_expected!r}."
                 if passed
-                else f"Expected localStorage[{key!r}] == {value!r}, got {actual_val!r}."
+                else f"Expected localStorage[{key!r}] == {safe_expected!r}, got {safe_actual!r}."
             )
-            expected_desc = value
+            expected_desc = safe_expected
         return self._record_and_raise_if_failed(
             name=f"local_storage:{key}",
             passed=passed,
             message=msg,
             expected=expected_desc,
-            actual=actual_val,
+            actual=safe_actual,
+        )
+
+    async def assert_session_storage(
+        self,
+        key: str,
+        *,
+        value: str | None = None,
+        timeout_s: float = 0.0,
+    ) -> AssertionResult:
+        """Assert presence (and optional exact value) of ``window.sessionStorage[key]``."""
+        page = self._require_page()
+
+        async def _check() -> tuple[bool, str | None]:
+            storage = await self._read_session_storage(page)
+            if key not in storage:
+                return False, None
+            actual_val = storage[key]
+            if value is None:
+                return True, actual_val
+            return actual_val == value, actual_val
+
+        passed, actual_val = await self._poll(_check, timeout_s=timeout_s)
+        safe_actual = _redact_storage_value(key, actual_val)
+        if value is None:
+            msg = (
+                f"sessionStorage[{key!r}] is present."
+                if passed
+                else f"Expected sessionStorage[{key!r}] to exist, but it was missing."
+            )
+            expected_desc: Any = {"key": key, "exists": True}
+        else:
+            safe_expected = _redact_storage_value(key, value)
+            msg = (
+                f"sessionStorage[{key!r}] equals {safe_expected!r}."
+                if passed
+                else f"Expected sessionStorage[{key!r}] == {safe_expected!r}, got {safe_actual!r}."
+            )
+            expected_desc = safe_expected
+        return self._record_and_raise_if_failed(
+            name=f"session_storage:{key}",
+            passed=passed,
+            message=msg,
+            expected=expected_desc,
+            actual=safe_actual,
         )
 
     async def wait_until(

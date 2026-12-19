@@ -190,6 +190,10 @@ def attach_playwright_page(
         if not bridge.attached:
             bridge.attach()
     else:
+        if existing is not None:
+            detach_fn = getattr(existing, "detach", None)
+            if callable(detach_fn):
+                detach_fn()
         bridge = PlaywrightZeroTrustBridge(page, harness, auto_attach=True)
         harness.set_playwright_bridge(bridge)
 

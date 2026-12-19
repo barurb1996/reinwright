@@ -10,12 +10,14 @@ and enforces Zero-Trust verification via lazily-instantiated subsystems.
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import inspect
 import threading
 import weakref
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlparse
 
 from reinwright.exceptions import (
     AccessibilityViolationError,
@@ -95,6 +97,36 @@ def _format_failure_report(test_name: str, report: VerificationReport) -> str:
     return "\n".join(lines)
 
 
+def _matches_probe_url(record: NetworkRecord, pattern: str | None) -> bool:
+    """Return True when *record* matches a URL-scoped negative probe *pattern*."""
+    if pattern is None or pattern in ("", "*", "**", "**/*"):
+        return True
+    raw_url = record.unredacted_record().url
+    has_glob = "*" in pattern or "?" in pattern or ("[" in pattern and "]" in pattern)
+    norm_pat = pattern.split("?", 1)[0]
+    for candidate in (record.url, raw_url):
+        if not candidate:
+            continue
+        url_no_query = candidate.split("?", 1)[0]
+        path = urlparse(candidate).path
+        if has_glob:
+            if (
+                fnmatch.fnmatchcase(candidate, pattern)
+                or fnmatch.fnmatchcase(url_no_query, pattern)
+                or fnmatch.fnmatchcase(path, pattern)
+            ):
+                return True
+        else:
+            if (
+                candidate == pattern
+                or url_no_query == norm_pat
+                or path == norm_pat
+                or path.rstrip("/") == norm_pat.rstrip("/")
+            ):
+                return True
+    return False
+
+
 def _aggregate_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
     if not usages:
         return None
@@ -152,7 +184,9 @@ class AssertionHarness:
         self._update_contract_baselines = update_contract_baselines
         self._ignore_http_urls: list[str] = list(self._invariants.ignore_http_urls)
         self._ignore_console_patterns: list[str] = list(self._invariants.ignore_console_patterns)
-        self._negative_probe_depth: int = 0
+        self._probe_local = threading.local()
+        self._negative_probe_rules: list[tuple[int, str | None]] = []
+        self._next_probe_rule_id: int = 1
 
         self._network_expectations: list[NetworkExpectation] = []
         self._network_rules: list[RegisteredNetworkRule] = []
@@ -334,6 +368,8 @@ class AssertionHarness:
         finally:
             with self._lock:
                 self._unmark_driver_attached_unlocked(driver)
+                if self._driver is driver:
+                    self._driver = None
 
     def get_playwright_bridge(self) -> PlaywrightZeroTrustBridge | None:
         """Return the active :class:`PlaywrightZeroTrustBridge`, if any."""
@@ -597,21 +633,87 @@ class AssertionHarness:
         sla: SLABudget | None = None,
         name: str = "load_test",
         transport: Any | None = None,
+        transport_factory: Callable[[], Any] | None = None,
+        expected_statuses: Collection[int] | None = None,
+        lock_shared_transport: bool = True,
         include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
         exclude_static: bool = True,
         url_filter: str | None = None,
     ) -> LoadTestResult:
         """Run a concurrent HTTP load test (explicit targets or bridged from traffic)."""
-        return self.net.run_load_test(
-            targets,
+        if (
+            transport_factory is None
+            and expected_statuses is None
+            and lock_shared_transport is True
+        ):
+            return self.net.run_load_test(
+                targets,
+                config,
+                sla=sla,
+                name=name,
+                transport=transport,
+                include_methods=include_methods,
+                exclude_static=exclude_static,
+                url_filter=url_filter,
+            )
+
+        net_fn = self.net.run_load_test
+        net_params = inspect.signature(net_fn).parameters
+        if (
+            "transport_factory" in net_params
+            and "expected_statuses" in net_params
+            and "lock_shared_transport" in net_params
+        ):
+            return net_fn(  # type: ignore[call-arg]
+                targets,
+                config,
+                sla=sla,
+                name=name,
+                transport=transport,
+                transport_factory=transport_factory,
+                expected_statuses=expected_statuses,
+                lock_shared_transport=lock_shared_transport,
+                include_methods=include_methods,
+                exclude_static=exclude_static,
+                url_filter=url_filter,
+            )
+
+        resolved_targets: Sequence[LoadTarget] | LoadTarget
+        if targets is None:
+            from reinwright.perf.journey_bridge import records_to_load_targets
+
+            with self._lock:
+                records_snapshot = list(self._network_records)
+            bridged = records_to_load_targets(
+                records_snapshot,
+                include_methods=include_methods,
+                exclude_static=exclude_static,
+                url_filter=url_filter,
+            )
+            if not bridged:
+                raise ReinwrightError(
+                    "No HTTP requests captured to bridge into LoadTargets for run_load_test()."
+                )
+            resolved_targets = bridged
+        else:
+            resolved_targets = targets
+
+        from reinwright.perf.load_runner import LoadRunner
+
+        result = LoadRunner(
+            transport=transport,
+            transport_factory=transport_factory,
+            expected_statuses=expected_statuses,
+            lock_shared_transport=lock_shared_transport,
+        ).run(
+            resolved_targets,
             config,
             sla=sla,
             name=name,
-            transport=transport,
-            include_methods=include_methods,
-            exclude_static=exclude_static,
-            url_filter=url_filter,
         )
+        with self._lock:
+            self._load_results.append(result)
+        return result
 
     # ------------------------------------------------------------------
     # Browser state inspection helpers
@@ -1106,9 +1208,21 @@ class AssertionHarness:
         self,
         *,
         min_impact: A11yImpact | None = None,
+        engine: Literal["axe", "minimal"] = "axe",
+        tags: Sequence[str] | None = None,
+        context: str | list[Any] | dict[str, Any] | None = None,
+        options: Mapping[str, Any] | None = None,
+        include_frames: bool = True,
     ) -> A11yReport:
         """Run a deterministic WCAG 2.1 Level A/AA audit on the active browser."""
-        return self.audits.audit_a11y(min_impact=min_impact)
+        return self.audits.audit_a11y(
+            min_impact=min_impact,
+            engine=engine,
+            tags=tags,
+            context=context,
+            options=options,
+            include_frames=include_frames,
+        )
 
     def audit_mobile_a11y(
         self,
@@ -1141,6 +1255,9 @@ class AssertionHarness:
         check_cookies: bool = True,
         check_secrets: bool = True,
         check_https: bool = False,
+        trusted_origins: Sequence[str] | None = None,
+        httponly_exempt_cookies: Collection[str] | None = None,
+        auth_token_response_paths: Collection[str] | None = None,
     ) -> SecurityReport:
         """Run a deterministic security hygiene audit across browser & network artifacts."""
         return self.audits.audit_security(
@@ -1148,6 +1265,9 @@ class AssertionHarness:
             check_cookies=check_cookies,
             check_secrets=check_secrets,
             check_https=check_https,
+            trusted_origins=trusted_origins,
+            httponly_exempt_cookies=httponly_exempt_cookies,
+            auth_token_response_paths=auth_token_response_paths,
         )
 
     # ------------------------------------------------------------------
@@ -1164,6 +1284,9 @@ class AssertionHarness:
         include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
         fail_on_5xx: bool = True,
         fail_on_secret_leak: bool = True,
+        validate_responses: bool = True,
+        fail_on_schema_violation: bool = True,
+        spec_base_dir: str | Path | None = None,
         headers: Mapping[str, str] | None = None,
         name: str | None = None,
     ) -> FuzzReport:
@@ -1176,6 +1299,9 @@ class AssertionHarness:
             include_methods=include_methods,
             fail_on_5xx=fail_on_5xx,
             fail_on_secret_leak=fail_on_secret_leak,
+            validate_responses=validate_responses,
+            fail_on_schema_violation=fail_on_schema_violation,
+            spec_base_dir=spec_base_dir,
             headers=headers,
             name=name,
         )
@@ -1326,22 +1452,79 @@ class AssertionHarness:
     # Runtime observer callbacks & HarnessHook implementation
     # ------------------------------------------------------------------
 
-    @contextlib.contextmanager
-    def _negative_probe_scope(self) -> Iterator[None]:
-        """Mark all network records captured within this scope as ``is_negative_probe=True``."""
+    def _get_thread_probe_patterns(self) -> list[str | None]:
+        patterns: list[str | None] | None = getattr(self._probe_local, "patterns", None)
+        if patterns is None:
+            patterns = []
+            self._probe_local.patterns = patterns
+        return patterns
+
+    @property
+    def _negative_probe_depth(self) -> int:
         with self._lock:
-            self._negative_probe_depth += 1
+            return len(self._get_thread_probe_patterns()) + len(self._negative_probe_rules)
+
+    def _push_negative_probe_rule(self, url_pattern: str | None = None) -> int:
+        """Register a URL-scoped (cross-thread) negative probe rule and return its token."""
+        with self._lock:
+            token = self._next_probe_rule_id
+            self._next_probe_rule_id += 1
+            self._negative_probe_rules.append((token, url_pattern))
+            return token
+
+    def _pop_negative_probe_rule(self, token: int) -> None:
+        """Remove a previously registered URL-scoped negative probe rule by *token*."""
+        with self._lock:
+            self._negative_probe_rules = [
+                entry for entry in self._negative_probe_rules if entry[0] != token
+            ]
+
+    @contextlib.contextmanager
+    def _negative_probe_scope(
+        self,
+        url_pattern: str | None = None,
+        *,
+        cross_thread: bool = False,
+    ) -> Iterator[None]:
+        """Mark matching network records captured within this scope as ``is_negative_probe=True``.
+
+        By default, scopes are thread-local so concurrent probes never silence real errors
+        on other threads. Pass ``cross_thread=True`` with a specific ``url_pattern`` when
+        a probe executes across worker threads (e.g. concurrent idempotency probes).
+        """
+        if cross_thread:
+            token = self._push_negative_probe_rule(url_pattern)
+            try:
+                yield
+            finally:
+                self._pop_negative_probe_rule(token)
+            return
+
+        patterns = self._get_thread_probe_patterns()
+        patterns.append(url_pattern)
         try:
             yield
         finally:
-            with self._lock:
-                self._negative_probe_depth = max(0, self._negative_probe_depth - 1)
+            if patterns:
+                patterns.pop()
+
+    def _matches_active_negative_probe_unlocked(self, record: NetworkRecord) -> bool:
+        thread_patterns: Sequence[str | None] = getattr(self._probe_local, "patterns", ())
+        for pat in thread_patterns:
+            if _matches_probe_url(record, pat):
+                return True
+        for _, rule_pat in self._negative_probe_rules:
+            if _matches_probe_url(record, rule_pat):
+                return True
+        return False
 
     def record_network(self, record: NetworkRecord) -> None:
         """Record a captured HTTP request/response observed from browser or API client."""
         with self._lock:
-            if self._negative_probe_depth > 0 and not record.is_negative_probe:
-                record = record.model_copy(update={"is_negative_probe": True})
+            if not record.is_negative_probe and self._matches_active_negative_probe_unlocked(
+                record
+            ):
+                record.is_negative_probe = True
             self._network_records.append(record)
 
     def record_ws_message(self, message: WebSocketMessageRecord) -> None:
@@ -1450,123 +1633,16 @@ class AssertionHarness:
             return []
         return self.contracts.collect_violations()
 
-    def evaluate(self) -> VerificationReport:
-        """Deterministically evaluate all invariants, contracts, pillars, and assertions."""
-        probe_violations: list[InvariantViolation] = []
-        with self._lock:
-            invariants = self._invariants
-            driver = self._driver
-            should_auto_a11y = (
-                invariants.no_a11y_violations
-                and not self._a11y_reports
-                and not self._mobile_a11y_reports
-                and driver is not None
-            )
-
-        if should_auto_a11y:
-            try:
-                self.audit_a11y(min_impact=invariants.a11y_min_impact)
-            except Exception as exc:
-                err_text = redact_inline_secrets(str(exc))
-                probe_violations.append(
-                    InvariantViolation(
-                        rule="no_a11y_violations",
-                        message=(
-                            "Accessibility audit failed while no_a11y_violations is active: "
-                            f"{type(exc).__name__}: {err_text}"
-                        ),
-                        details={
-                            "source": "audit_a11y",
-                            "error_type": type(exc).__name__,
-                            "error": err_text,
-                        },
-                    )
-                )
-
-        cookies: list[dict[str, Any]] = []
-        current_url = ""
-        local_storage: dict[str, str] = {}
-        if driver is not None:
-            device_logs_fn = getattr(driver, "device_logs", None)
-            if callable(device_logs_fn):
-                with contextlib.suppress(Exception):
-                    try:
-                        drained_raw = device_logs_fn(clear=True)
-                    except TypeError:
-                        drained_raw = device_logs_fn()
-                    drained = [
-                        entry
-                        if isinstance(entry, AppLogRecord)
-                        else AppLogRecord.model_validate(entry)
-                        for entry in (drained_raw or ())
-                    ]
-                    if drained:
-                        batch_sig = tuple(item.model_dump_json() for item in drained)
-                        with self._lock:
-                            if batch_sig != self._last_drained_log_batch:
-                                self._last_drained_log_batch = batch_sig
-                                self._app_logs.extend(drained)
-            try:
-                current_url = driver.current_url()
-            except Exception as exc:
-                current_url = ""
-                if invariants.https_only:
-                    err_text = redact_inline_secrets(str(exc))
-                    probe_violations.append(
-                        InvariantViolation(
-                            rule="https_only",
-                            message=(
-                                "Failed to inspect driver.current_url() while https_only is active: "
-                                f"{type(exc).__name__}: {err_text}"
-                            ),
-                            details={
-                                "source": "driver.current_url",
-                                "error_type": type(exc).__name__,
-                                "error": err_text,
-                            },
-                        )
-                    )
-            try:
-                cookies = driver.cookies()
-            except Exception as exc:
-                cookies = []
-                if invariants.secure_cookies:
-                    err_text = redact_inline_secrets(str(exc))
-                    probe_violations.append(
-                        InvariantViolation(
-                            rule="secure_cookies",
-                            message=(
-                                "Failed to inspect driver.cookies() while secure_cookies is active: "
-                                f"{type(exc).__name__}: {err_text}"
-                            ),
-                            details={
-                                "source": "driver.cookies",
-                                "error_type": type(exc).__name__,
-                                "error": err_text,
-                            },
-                        )
-                    )
-            try:
-                local_storage = driver.local_storage()
-            except Exception as exc:
-                local_storage = {}
-                if invariants.no_secret_leaks:
-                    err_text = redact_inline_secrets(str(exc))
-                    probe_violations.append(
-                        InvariantViolation(
-                            rule="no_secret_leaks",
-                            message=(
-                                "Failed to inspect driver.local_storage() while no_secret_leaks is active: "
-                                f"{type(exc).__name__}: {err_text}"
-                            ),
-                            details={
-                                "source": "driver.local_storage",
-                                "error_type": type(exc).__name__,
-                                "error": err_text,
-                            },
-                        )
-                    )
-
+    def _evaluate_with_browser_state(
+        self,
+        *,
+        current_url: str = "",
+        cookies: Sequence[Mapping[str, Any]] = (),
+        local_storage: Mapping[str, str] | None = None,
+        session_storage: Mapping[str, str] | None = None,
+        extra_probe_violations: Sequence[InvariantViolation] = (),
+    ) -> VerificationReport:
+        """Run :class:`ZeroTrustEvaluator` using pre-collected browser state and cache the report."""
         contract_violations = self._collect_contract_violations()
         with self._lock:
             invariants_snap = self._invariants
@@ -1613,16 +1689,191 @@ class AssertionHarness:
             cookies=cookies,
             current_url=current_url,
             local_storage=local_storage,
+            session_storage=session_storage,
             app_logs=app_logs_snap,
-            extra_invariant_violations=probe_violations,
+            extra_invariant_violations=extra_probe_violations,
         )
         with self._lock:
             self._last_report = report
         return report
 
-    def verify(self) -> VerificationReport:
-        """Enforce Zero-Trust verification and raise a typed violation error on failure."""
-        report = self.evaluate()
+    def evaluate(self) -> VerificationReport:
+        """Deterministically evaluate all invariants, contracts, pillars, and assertions."""
+        probe_violations: list[InvariantViolation] = []
+        with self._lock:
+            invariants = self._invariants
+            driver = self._driver
+            should_auto_a11y = (
+                invariants.no_a11y_violations
+                and not self._a11y_reports
+                and not self._mobile_a11y_reports
+                and driver is not None
+            )
+
+        if should_auto_a11y:
+            try:
+                self.audit_a11y(min_impact=invariants.a11y_min_impact)
+            except Exception as exc:
+                err_text = redact_inline_secrets(str(exc))
+                probe_violations.append(
+                    InvariantViolation(
+                        rule="no_a11y_violations",
+                        message=(
+                            "Accessibility audit failed while no_a11y_violations is active: "
+                            f"{type(exc).__name__}: {err_text}"
+                        ),
+                        details={
+                            "source": "audit_a11y",
+                            "error_type": type(exc).__name__,
+                            "error": err_text,
+                        },
+                    )
+                )
+
+        cookies: list[dict[str, Any]] = []
+        current_url = ""
+        local_storage: dict[str, str] = {}
+        session_storage: dict[str, str] = {}
+        if driver is not None:
+            device_logs_fn = getattr(driver, "device_logs", None)
+            if callable(device_logs_fn):
+                try:
+                    try:
+                        drained_raw = device_logs_fn(clear=True)
+                    except TypeError:
+                        drained_raw = device_logs_fn()
+                    drained = [
+                        entry
+                        if isinstance(entry, AppLogRecord)
+                        else AppLogRecord.model_validate(entry)
+                        for entry in (drained_raw or ())
+                    ]
+                    if drained:
+                        batch_sig = tuple(item.model_dump_json() for item in drained)
+                        with self._lock:
+                            if batch_sig != self._last_drained_log_batch:
+                                self._last_drained_log_batch = batch_sig
+                                self._app_logs.extend(drained)
+                except Exception as exc:
+                    err_text = redact_inline_secrets(str(exc))
+                    for rule_name, active in (
+                        ("no_app_crashes", invariants.no_app_crashes),
+                        ("no_anr", invariants.no_anr),
+                    ):
+                        if active:
+                            probe_violations.append(
+                                InvariantViolation(
+                                    rule=rule_name,
+                                    message=(
+                                        f"Failed to inspect driver.device_logs() while {rule_name} "
+                                        f"is active: {type(exc).__name__}: {err_text}"
+                                    ),
+                                    details={
+                                        "source": "driver.device_logs",
+                                        "error_type": type(exc).__name__,
+                                        "error": err_text,
+                                    },
+                                )
+                            )
+            try:
+                current_url = driver.current_url()
+            except Exception as exc:
+                current_url = ""
+                err_text = redact_inline_secrets(str(exc))
+                for rule_name, active in (
+                    ("https_only", invariants.https_only),
+                    ("allowed_domains", invariants.allowed_domains is not None),
+                    ("forbidden_url_patterns", bool(invariants.forbidden_url_patterns)),
+                ):
+                    if active:
+                        probe_violations.append(
+                            InvariantViolation(
+                                rule=rule_name,
+                                message=(
+                                    f"Failed to inspect driver.current_url() while {rule_name} "
+                                    f"is active: {type(exc).__name__}: {err_text}"
+                                ),
+                                details={
+                                    "source": "driver.current_url",
+                                    "error_type": type(exc).__name__,
+                                    "error": err_text,
+                                },
+                            )
+                        )
+            try:
+                cookies = driver.cookies()
+            except Exception as exc:
+                cookies = []
+                if invariants.secure_cookies:
+                    err_text = redact_inline_secrets(str(exc))
+                    probe_violations.append(
+                        InvariantViolation(
+                            rule="secure_cookies",
+                            message=(
+                                "Failed to inspect driver.cookies() while secure_cookies is active: "
+                                f"{type(exc).__name__}: {err_text}"
+                            ),
+                            details={
+                                "source": "driver.cookies",
+                                "error_type": type(exc).__name__,
+                                "error": err_text,
+                            },
+                        )
+                    )
+            try:
+                local_storage = driver.local_storage()
+            except Exception as exc:
+                local_storage = {}
+                if invariants.no_secret_leaks:
+                    err_text = redact_inline_secrets(str(exc))
+                    probe_violations.append(
+                        InvariantViolation(
+                            rule="no_secret_leaks",
+                            message=(
+                                "Failed to inspect driver.local_storage() while no_secret_leaks is active: "
+                                f"{type(exc).__name__}: {err_text}"
+                            ),
+                            details={
+                                "source": "driver.local_storage",
+                                "error_type": type(exc).__name__,
+                                "error": err_text,
+                            },
+                        )
+                    )
+            session_storage_fn = getattr(driver, "session_storage", None)
+            if callable(session_storage_fn):
+                try:
+                    raw_ss = session_storage_fn()
+                    session_storage = dict(raw_ss) if isinstance(raw_ss, Mapping) else {}
+                except Exception as exc:
+                    session_storage = {}
+                    if invariants.no_secret_leaks:
+                        err_text = redact_inline_secrets(str(exc))
+                        probe_violations.append(
+                            InvariantViolation(
+                                rule="no_secret_leaks",
+                                message=(
+                                    "Failed to inspect driver.session_storage() while no_secret_leaks "
+                                    f"is active: {type(exc).__name__}: {err_text}"
+                                ),
+                                details={
+                                    "source": "driver.session_storage",
+                                    "error_type": type(exc).__name__,
+                                    "error": err_text,
+                                },
+                            )
+                        )
+
+        return self._evaluate_with_browser_state(
+            current_url=current_url,
+            cookies=cookies,
+            local_storage=local_storage,
+            session_storage=session_storage,
+            extra_probe_violations=probe_violations,
+        )
+
+    def _verify_report(self, report: VerificationReport) -> VerificationReport:
+        """Raise the appropriate typed Zero-Trust exception when *report* failed."""
         if report.passed:
             return report
 
@@ -1671,7 +1922,14 @@ class AssertionHarness:
                 failed_results=failed_network,
                 report=report,
             )
-        if active_buckets == ["contracts"]:
+        all_assertions_contract = bool(failed_assertions) and all(
+            a.category == "contract" for a in failed_assertions
+        )
+        if (
+            bool(contract_violations)
+            and set(active_buckets) <= {"contracts", "assertions"}
+            and (not failed_assertions or all_assertions_contract)
+        ):
             raise ContractViolationError(
                 message,
                 violations=contract_violations,
@@ -1722,10 +1980,22 @@ class AssertionHarness:
             )
             and (not failed_assertions or all_assertions_security)
         ):
-            sec_findings = [f for r in failed_sec_reports for f in r.findings]
-            if not sec_findings:
-                sec_findings.extend(f for r in failed_auth_matrix for f in r.security_findings)
-                sec_findings.extend(f for r in failed_fuzz for f in r.security_findings)
+            sec_findings: list[Any] = []
+            seen_sec: set[tuple[str, str, str, str]] = set()
+            for finding in (
+                *(f for r in failed_sec_reports for f in r.findings),
+                *(f for r in failed_auth_matrix for f in r.security_findings),
+                *(f for r in failed_fuzz for f in r.security_findings),
+            ):
+                key = (
+                    finding.rule_id,
+                    finding.location,
+                    finding.message,
+                    finding.redacted_evidence,
+                )
+                if key not in seen_sec:
+                    seen_sec.add(key)
+                    sec_findings.append(finding)
             raise SecurityViolationError(
                 message,
                 findings=sec_findings,
@@ -1733,6 +2003,10 @@ class AssertionHarness:
             )
 
         raise ZeroTrustViolationError(message, report=report)
+
+    def verify(self) -> VerificationReport:
+        """Enforce Zero-Trust verification and raise a typed violation error on failure."""
+        return self._verify_report(self.evaluate())
 
     def build_evidence(
         self,

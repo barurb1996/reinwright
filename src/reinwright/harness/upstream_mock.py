@@ -12,19 +12,34 @@ import fnmatch
 import json
 import math
 import random
-import sys
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from reinwright.redaction import (
-    redact_headers as _shared_redact_headers,
+from reinwright.harness._http_server_common import (
+    DEFAULT_MAX_BODY_BYTES as _DEFAULT_MAX_BODY_BYTES,
+)
+from reinwright.harness._http_server_common import (
+    DEFAULT_SOCKET_TIMEOUT as _DEFAULT_SOCKET_TIMEOUT,
+)
+from reinwright.harness._http_server_common import (
+    BaseDispatchHTTPHandler,
+    PayloadTooLargeError,
+    create_silent_http_server,
+    decode_json_or_text,
+    format_http_url,
+    read_http_request_body,
+    send_http_response,
+    send_json_error,
+)
+from reinwright.harness._http_server_common import (
+    redact_http_headers as _redact_headers,
 )
 from reinwright.types import utc_now
 
@@ -64,59 +79,6 @@ _DEFAULT_FAILURE_RATES: dict[str, float] = {
 }
 
 _MALFORMED_JSON_PAYLOAD: bytes = b'{"broken": [1, 2'
-_DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
-_DEFAULT_SOCKET_TIMEOUT = 10.0
-
-
-class _PayloadTooLargeError(Exception):
-    """Internal sentinel raised when an incoming request exceeds ``max_body_bytes``."""
-
-
-def _read_exact_bytes(rfile: Any, length: int) -> bytes:
-    """Read up to *length* bytes from *rfile*, handling short reads cleanly."""
-    chunks: list[bytes] = []
-    remaining = length
-    while remaining > 0:
-        chunk = rfile.read(remaining)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _read_chunked_body(rfile: Any, max_body_bytes: int) -> bytes:
-    """Decode an HTTP/1.1 ``Transfer-Encoding: chunked`` request body with a size cap."""
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        size_line = rfile.readline(65536)
-        if not size_line:
-            break
-        size_token = size_line.split(b";", 1)[0].strip()
-        if not size_token:
-            continue
-        try:
-            chunk_size = int(size_token, 16)
-        except ValueError as exc:
-            raise ValueError(f"Invalid chunk size line: {size_line!r}") from exc
-        if chunk_size < 0:
-            raise ValueError(f"Negative chunk size: {chunk_size}")
-        if chunk_size == 0:
-            while True:
-                trailer = rfile.readline(65536)
-                if not trailer or trailer in (b"\r\n", b"\n"):
-                    break
-            break
-        if total + chunk_size > max_body_bytes:
-            raise _PayloadTooLargeError(
-                f"Chunked request body exceeds max_body_bytes={max_body_bytes}"
-            )
-        data = _read_exact_bytes(rfile, chunk_size)
-        chunks.append(data)
-        total += len(data)
-        rfile.readline(65536)
-    return b"".join(chunks)
 
 
 class UpstreamRequest(BaseModel):
@@ -144,34 +106,6 @@ class _MockRoute:
     payload: bytes
     content_type: str | None
     headers: tuple[tuple[str, str], ...]
-
-
-def _redact_headers(headers: Mapping[str, str] | Any) -> dict[str, str]:
-    """Lowercase header names and redact values for sensitive auth/secret headers."""
-    if isinstance(headers, Mapping):
-        return _shared_redact_headers(headers, lowercase_keys=True)
-    raw_items: Any = headers.items() if hasattr(headers, "items") else headers
-    return _shared_redact_headers(list(raw_items), lowercase_keys=True)
-
-
-class _SilentThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-
-    def handle_error(self, request: Any, client_address: Any) -> None:
-        _, exc, _ = sys.exc_info()
-        if exc is None or isinstance(
-            exc,
-            (
-                BrokenPipeError,
-                ConnectionAbortedError,
-                ConnectionResetError,
-                TimeoutError,
-                OSError,
-            ),
-        ):
-            return None
-        super().handle_error(request, client_address)
 
 
 class UpstreamMockServer:
@@ -259,14 +193,15 @@ class UpstreamMockServer:
     @property
     def port(self) -> int:
         """Return the bound port (or requested port before startup)."""
-        if self._bound_port is not None:
-            return self._bound_port
-        return self._requested_port
+        with self._lock:
+            if self._bound_port is not None:
+                return self._bound_port
+            return self._requested_port
 
     @property
     def url(self) -> str:
-        """Return the base HTTP URL (``http://<host>:<port>``)."""
-        return f"http://{self._host}:{self.port}"
+        """Return the base HTTP URL (``http://<host>:<port>``, bracketing IPv6)."""
+        return format_http_url(self._host, self.port)
 
     @property
     def requests(self) -> list[UpstreamRequest]:
@@ -513,160 +448,67 @@ class UpstreamMockServer:
 
     def start(self) -> UpstreamMockServer:
         """Start the local upstream mock HTTP server in a background daemon thread."""
-        if self._server is not None:
-            return self
+        with self._lock:
+            if self._server is not None:
+                return self
 
-        self._stop_event.clear()
-        owner = self
+            self._stop_event.clear()
+            owner = self
 
-        class _UpstreamHandler(BaseHTTPRequestHandler):
-            timeout = owner._socket_timeout
+            class _UpstreamHandler(BaseDispatchHTTPHandler):
+                timeout = owner._socket_timeout
 
-            def _handle_request(self) -> None:
-                parsed = urlsplit(self.path)
-                raw_bytes = b""
-                transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
-                try:
-                    if "chunked" in transfer_encoding:
-                        raw_bytes = _read_chunked_body(self.rfile, owner._max_body_bytes)
-                    else:
-                        content_length_hdr = self.headers.get("Content-Length")
-                        if content_length_hdr is not None:
-                            try:
-                                length = max(0, int(content_length_hdr))
-                            except ValueError:
-                                length = 0
-                            if length > owner._max_body_bytes:
-                                raise _PayloadTooLargeError(
-                                    f"Request body ({length} bytes) exceeds "
-                                    f"max_body_bytes={owner._max_body_bytes}"
-                                )
-                            if length > 0:
-                                raw_bytes = _read_exact_bytes(self.rfile, length)
-                except _PayloadTooLargeError:
-                    err_bytes = b'{"error": "payload too large"}'
+                def _handle_request(self) -> None:
+                    parsed = urlsplit(self.path)
                     try:
-                        self.send_response(413)
-                        self.send_header("Content-Type", "application/json; charset=utf-8")
-                        self.send_header("Content-Length", str(len(err_bytes)))
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        if self.command.upper() != "HEAD":
-                            self.wfile.write(err_bytes)
-                    except (
-                        BrokenPipeError,
-                        ConnectionAbortedError,
-                        ConnectionResetError,
-                        TimeoutError,
-                    ):
+                        raw_bytes = read_http_request_body(
+                            self.rfile, self.headers, owner._max_body_bytes
+                        )
+                    except PayloadTooLargeError:
+                        send_json_error(self, 413, b'{"error": "payload too large"}')
                         return None
-                    return None
-                except ValueError:
-                    err_bytes = b'{"error": "bad request"}'
-                    try:
-                        self.send_response(400)
-                        self.send_header("Content-Type", "application/json; charset=utf-8")
-                        self.send_header("Content-Length", str(len(err_bytes)))
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        if self.command.upper() != "HEAD":
-                            self.wfile.write(err_bytes)
-                    except (
-                        BrokenPipeError,
-                        ConnectionAbortedError,
-                        ConnectionResetError,
-                        TimeoutError,
-                    ):
+                    except ValueError:
+                        send_json_error(self, 400, b'{"error": "bad request"}')
                         return None
+
+                    raw_body, body = decode_json_or_text(raw_bytes)
+                    method = self.command.upper()
+                    status_code, payload, response_headers, delay_ms = owner._plan_and_record(
+                        method=method,
+                        path=parsed.path,
+                        query=parsed.query,
+                        headers=_redact_headers(self.headers),
+                        body=body,
+                        raw_body=raw_body,
+                    )
+
+                    if delay_ms > 0.0:
+                        owner._stop_event.wait(timeout=delay_ms / 1000.0)
+
+                    send_http_response(self, status_code, payload, headers=response_headers)
                     return None
 
-                raw_body = raw_bytes.decode("utf-8", errors="replace")
-                if raw_body:
-                    try:
-                        body: Any = json.loads(raw_body)
-                    except json.JSONDecodeError:
-                        body = raw_body
-                else:
-                    body = None
-
-                method = self.command.upper()
-                status_code, payload, response_headers, delay_ms = owner._plan_and_record(
-                    method=method,
-                    path=parsed.path,
-                    query=parsed.query,
-                    headers=_redact_headers(self.headers),
-                    body=body,
-                    raw_body=raw_body,
-                )
-
-                if delay_ms > 0.0:
-                    owner._stop_event.wait(timeout=delay_ms / 1000.0)
-
-                no_body_status = status_code in (204, 304) or 100 <= status_code < 200
-                try:
-                    self.send_response(status_code)
-                    for header_key, header_val in response_headers:
-                        if no_body_status and header_key.lower() == "content-length":
-                            continue
-                        self.send_header(header_key, header_val)
-                    if not no_body_status:
-                        self.send_header("Content-Length", str(len(payload)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    if method != "HEAD" and not no_body_status and payload:
-                        self.wfile.write(payload)
-                except (
-                    BrokenPipeError,
-                    ConnectionAbortedError,
-                    ConnectionResetError,
-                    TimeoutError,
-                ):
-                    return None
-
-            def do_GET(self) -> None:
-                self._handle_request()
-
-            def do_POST(self) -> None:
-                self._handle_request()
-
-            def do_PUT(self) -> None:
-                self._handle_request()
-
-            def do_PATCH(self) -> None:
-                self._handle_request()
-
-            def do_DELETE(self) -> None:
-                self._handle_request()
-
-            def do_HEAD(self) -> None:
-                self._handle_request()
-
-            def do_OPTIONS(self) -> None:
-                self._handle_request()
-
-            def log_message(self, format: str, *args: Any) -> None:
-                return None
-
-        server = _SilentThreadingHTTPServer((self._host, self._requested_port), _UpstreamHandler)
-        self._bound_port = int(server.server_address[1])
-        self._server = server
-        thread = threading.Thread(
-            target=server.serve_forever,
-            kwargs={"poll_interval": 0.05},
-            daemon=True,
-            name=f"reinwright-upstream-mock-{self._bound_port}",
-        )
-        self._thread = thread
-        thread.start()
+            server = create_silent_http_server(self._host, self._requested_port, _UpstreamHandler)
+            self._bound_port = int(server.server_address[1])
+            self._server = server
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+                name=f"reinwright-upstream-mock-{self._bound_port}",
+            )
+            self._thread = thread
+            thread.start()
         return self
 
     def stop(self) -> None:
         """Stop the local mock server and join its daemon thread."""
         self._stop_event.set()
-        server = self._server
-        thread = self._thread
-        self._server = None
-        self._thread = None
+        with self._lock:
+            server = self._server
+            thread = self._thread
+            self._server = None
+            self._thread = None
         try:
             if server is not None:
                 try:

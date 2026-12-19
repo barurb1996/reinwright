@@ -7,7 +7,7 @@ import io
 import re
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from reinwright.exceptions import AccessibilityViolationError, ReinwrightError
 from reinwright.types import (
@@ -146,6 +146,11 @@ class AuditsSubsystem:
         self,
         *,
         min_impact: A11yImpact | None = None,
+        engine: Literal["axe", "minimal"] = "axe",
+        tags: Sequence[str] | None = None,
+        context: str | list[Any] | dict[str, Any] | None = None,
+        options: Mapping[str, Any] | None = None,
+        include_frames: bool = True,
     ) -> A11yReport:
         """Run a deterministic WCAG 2.1 Level A/AA audit on the active browser."""
         from reinwright.audits.a11y import run_a11y_audit
@@ -153,7 +158,15 @@ class AuditsSubsystem:
         resolved_impact = (
             min_impact if min_impact is not None else self._harness._invariants.a11y_min_impact
         )
-        report = run_a11y_audit(self._harness._require_driver(), min_impact=resolved_impact)
+        report = run_a11y_audit(
+            self._harness._require_driver(),
+            min_impact=resolved_impact,
+            engine=engine,
+            tags=tags,
+            context=context,
+            options=options,
+            include_frames=include_frames,
+        )
         with self._harness._lock:
             self._harness._a11y_reports.append(report)
         return report
@@ -240,6 +253,9 @@ class AuditsSubsystem:
         check_cookies: bool = True,
         check_secrets: bool = True,
         check_https: bool = False,
+        trusted_origins: Sequence[str] | None = None,
+        httponly_exempt_cookies: Collection[str] | None = None,
+        auth_token_response_paths: Collection[str] | None = None,
     ) -> SecurityReport:
         """Run a deterministic security hygiene audit across browser & network artifacts."""
         from reinwright.audits.security import run_security_audit
@@ -247,10 +263,16 @@ class AuditsSubsystem:
         url = ""
         cookies: list[dict[str, Any]] = []
         local_storage: dict[str, str] = {}
+        session_storage: dict[str, str] = {}
         if self._harness._driver is not None:
             url = self._harness._driver.current_url()
             cookies = self._harness._driver.cookies()
             local_storage = self._harness._driver.local_storage()
+            session_storage_fn = getattr(self._harness._driver, "session_storage", None)
+            if callable(session_storage_fn):
+                raw_ss = session_storage_fn()
+                if isinstance(raw_ss, Mapping):
+                    session_storage = dict(raw_ss)
 
         with self._harness._lock:
             network_snapshot = list(self._harness._network_records)
@@ -262,12 +284,16 @@ class AuditsSubsystem:
             network_records=network_snapshot,
             cookies=cookies,
             local_storage=local_storage,
+            session_storage=session_storage,
             console_errors=console_snapshot,
             page_errors=page_snapshot,
             check_headers=check_headers,
             check_cookies=check_cookies,
             check_secrets=check_secrets,
             check_https=check_https,
+            trusted_origins=trusted_origins,
+            httponly_exempt_cookies=httponly_exempt_cookies,
+            auth_token_response_paths=auth_token_response_paths,
         )
         with self._harness._lock:
             self._harness._security_reports.append(report)
