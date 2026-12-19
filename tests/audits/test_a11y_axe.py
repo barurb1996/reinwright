@@ -456,6 +456,12 @@ class TestAxeResultMappingAndSarif:
         assert "A11Y_AUDIT_JS" not in top_assign_names
         assert isinstance(A11Y_AUDIT_JS, str) and "img-alt" in A11Y_AUDIT_JS
 
+        # Package reinwright.audits must also forward A11Y_AUDIT_JS lazily (PEP 562)
+        import reinwright.audits as audits_pkg
+
+        assert "A11Y_AUDIT_JS" not in audits_pkg.__dict__
+        assert audits_pkg.A11Y_AUDIT_JS == A11Y_AUDIT_JS
+
         # Minimal engine must not duplicate findings from same-origin child frames already walked by JS
         same_origin_evals = 0
         cross_origin_evals = 0

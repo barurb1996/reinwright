@@ -641,79 +641,19 @@ class AssertionHarness:
         url_filter: str | None = None,
     ) -> LoadTestResult:
         """Run a concurrent HTTP load test (explicit targets or bridged from traffic)."""
-        if (
-            transport_factory is None
-            and expected_statuses is None
-            and lock_shared_transport is True
-        ):
-            return self.net.run_load_test(
-                targets,
-                config,
-                sla=sla,
-                name=name,
-                transport=transport,
-                include_methods=include_methods,
-                exclude_static=exclude_static,
-                url_filter=url_filter,
-            )
-
-        net_fn = self.net.run_load_test
-        net_params = inspect.signature(net_fn).parameters
-        if (
-            "transport_factory" in net_params
-            and "expected_statuses" in net_params
-            and "lock_shared_transport" in net_params
-        ):
-            return net_fn(  # type: ignore[call-arg]
-                targets,
-                config,
-                sla=sla,
-                name=name,
-                transport=transport,
-                transport_factory=transport_factory,
-                expected_statuses=expected_statuses,
-                lock_shared_transport=lock_shared_transport,
-                include_methods=include_methods,
-                exclude_static=exclude_static,
-                url_filter=url_filter,
-            )
-
-        resolved_targets: Sequence[LoadTarget] | LoadTarget
-        if targets is None:
-            from reinwright.perf.journey_bridge import records_to_load_targets
-
-            with self._lock:
-                records_snapshot = list(self._network_records)
-            bridged = records_to_load_targets(
-                records_snapshot,
-                include_methods=include_methods,
-                exclude_static=exclude_static,
-                url_filter=url_filter,
-            )
-            if not bridged:
-                raise ReinwrightError(
-                    "No HTTP requests captured to bridge into LoadTargets for run_load_test()."
-                )
-            resolved_targets = bridged
-        else:
-            resolved_targets = targets
-
-        from reinwright.perf.load_runner import LoadRunner
-
-        result = LoadRunner(
+        return self.net.run_load_test(
+            targets,
+            config,
+            sla=sla,
+            name=name,
             transport=transport,
             transport_factory=transport_factory,
             expected_statuses=expected_statuses,
             lock_shared_transport=lock_shared_transport,
-        ).run(
-            resolved_targets,
-            config,
-            sla=sla,
-            name=name,
+            include_methods=include_methods,
+            exclude_static=exclude_static,
+            url_filter=url_filter,
         )
-        with self._lock:
-            self._load_results.append(result)
-        return result
 
     # ------------------------------------------------------------------
     # Browser state inspection helpers

@@ -47,7 +47,6 @@ _SCHEMA_MAP_CONTAINER_KEYS = frozenset(
 )
 # Schema keywords whose values are literal JSON data and must never be normalized.
 _LITERAL_VALUE_KEYS = frozenset({"const", "enum", "default", "example"})
-_REMOVED_LEGACY_EXPORTS = frozenset({"_json_equal", "_matches_json_type", "_validate_string_format"})
 _INT32_MIN, _INT32_MAX, _INT64_MIN, _INT64_MAX = -(2**31), 2**31 - 1, -(2**63), 2**63 - 1
 _FLOAT32_MAX = 3.4028234663852886e38
 
@@ -69,12 +68,6 @@ _VALIDATION_STATE: contextvars.ContextVar[_ValidationRunState | None] = contextv
     "reinwright_openapi_validation_state", default=None
 )
 _VALIDATOR_CLASS_CACHE: dict[type[Any], tuple[type[Any], Any]] = {}
-
-
-def __getattr__(name: str) -> Any:
-    if name in _REMOVED_LEGACY_EXPORTS:
-        return None
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _import_jsonschema() -> tuple[Any, Any]:
@@ -669,7 +662,6 @@ def validate_schema(
     doc_dir: Path | None = None,
     depth: int = 0,
     direction: Literal["request", "response"] | None = None,
-    **_legacy_kwargs: Any,
 ) -> list[ContractViolation]:
     """Validate *value* against an OpenAPI 3.0/3.1 (JSON Schema Draft 2020-12) schema."""
     exceeded = _check_value_depth(value, max_depth=_MAX_VALIDATION_DEPTH, depth=depth)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from reinwright.exceptions import ReinwrightError
@@ -164,6 +164,9 @@ class NetworkSubsystem:
         sla: SLABudget | None = None,
         name: str = "load_test",
         transport: Any | None = None,
+        transport_factory: Callable[[], Any] | None = None,
+        expected_statuses: Collection[int] | None = None,
+        lock_shared_transport: bool = True,
         include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
         exclude_static: bool = True,
         url_filter: str | None = None,
@@ -191,7 +194,12 @@ class NetworkSubsystem:
 
         from reinwright.perf.load_runner import LoadRunner
 
-        result = LoadRunner(transport=transport).run(
+        result = LoadRunner(
+            transport=transport,
+            transport_factory=transport_factory,
+            expected_statuses=expected_statuses,
+            lock_shared_transport=lock_shared_transport,
+        ).run(
             resolved_targets,
             config,
             sla=sla,

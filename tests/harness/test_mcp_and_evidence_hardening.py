@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -81,17 +82,32 @@ class TestMCPSsrfProtection:
             probe_url_zero_trust(blocked_url)
 
     @pytest.mark.parametrize(
-        "allowed_url",
+        "loopback_url",
         [
             "http://127.0.0.1:8000",
             "http://127.0.0.1:8000/api/health",
             "http://localhost:3000/checkout",
             "https://localhost:8443/",
             "http://[::1]:8000/status",
-            "https://app.example.com/dashboard",
         ],
     )
-    def test_validate_http_url_allows_localhost_and_public_urls(self, allowed_url: str) -> None:
+    def test_validate_http_url_blocks_loopback_by_default_and_allows_with_opt_in(
+        self, loopback_url: str
+    ) -> None:
+        with pytest.raises(ValueError, match="SSRF|Blocked"):
+            _validate_http_url(loopback_url)
+        assert _validate_http_url(loopback_url, allow_private_network=True) == loopback_url
+
+    def test_validate_http_url_allows_public_urls(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fake_getaddrinfo(
+            host: str, port: Any, *args: Any, **kwargs: Any
+        ) -> list[tuple[Any, ...]]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+        allowed_url = "https://app.example.com/dashboard"
         assert _validate_http_url(allowed_url) == allowed_url
 
 
@@ -293,6 +309,10 @@ class TestMCPTraceAndFlags:
         }
         assert expected_new_flags.issubset(_VALUE_PYTEST_FLAGS)
 
+        # Loopback API base URL is blocked by default (P0 SSRF) and allowed with explicit opt-in
+        with pytest.raises(ValueError, match="SSRF|Blocked"):
+            _validate_extra_args(["--reinwright-api-base-url=http://127.0.0.1:8000"])
+
         validated = _validate_extra_args(
             [
                 "--reinwright-oracle-guard=strict",
@@ -307,7 +327,8 @@ class TestMCPTraceAndFlags:
                 "--reinwright-model=claude-sonnet-4-6",
                 "-n",
                 "auto",
-            ]
+            ],
+            allow_private_network=True,
         )
         assert validated == [
             "--reinwright-oracle-guard=strict",

@@ -687,8 +687,19 @@ class TestMCPServerHardening:
         ],
     )
     def test_private_networks_blocked_by_default_and_allowed_with_opt_in(
-        self, private_url: str
+        self, private_url: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        def fake_getaddrinfo(
+            host: str, port: Any, *args: Any, **kwargs: Any
+        ) -> list[tuple[Any, ...]]:
+            if host == "10.0.0.1.nip.io":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", int(port)))]
+            if host == "192-168-1-1.sslip.io":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.1", int(port)))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
         with pytest.raises(ValueError, match="SSRF|Blocked"):
             _validate_http_url(private_url)
         with pytest.raises(ValueError, match="SSRF|Blocked"):

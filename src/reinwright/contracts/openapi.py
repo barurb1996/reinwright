@@ -66,15 +66,6 @@ from reinwright.contracts.openapi_schema import (
     _is_number_like as _is_number_like,
 )
 from reinwright.contracts.openapi_schema import (
-    _json_equal as _json_equal,
-)
-from reinwright.contracts.openapi_schema import (
-    _matches_json_type as _matches_json_type,
-)
-from reinwright.contracts.openapi_schema import (
-    _validate_string_format as _validate_string_format,
-)
-from reinwright.contracts.openapi_schema import (
     validate_schema,
 )
 from reinwright.exceptions import ContractSchemaError
@@ -343,7 +334,6 @@ class OpenAPIValidator:
                     endpoint=template,
                     method=method,
                     json_path="requestBody",
-                    seen_refs=frozenset(),
                     doc=req_res.doc,
                     doc_dir=req_res.doc_dir,
                     depth=0,
@@ -457,7 +447,6 @@ class OpenAPIValidator:
                     endpoint=template,
                     method=method,
                     json_path="responseBody",
-                    seen_refs=frozenset(),
                     doc=resp_res.doc,
                     doc_dir=resp_res.doc_dir,
                     depth=0,
@@ -677,7 +666,6 @@ class OpenAPIValidator:
         endpoint: str,
         method: str,
         json_path: str,
-        seen_refs: frozenset[str],
         doc: Any = None,
         doc_dir: Path | None = None,
         depth: int = 0,
@@ -690,7 +678,6 @@ class OpenAPIValidator:
             endpoint=endpoint,
             method=method,
             json_path=json_path,
-            seen_refs=seen_refs,
             doc=doc,
             doc_dir=doc_dir,
             depth=depth,

@@ -1030,6 +1030,18 @@ class TestSwarm55HarnessHardening:
         assert load_res.sla_passed is True
         assert factory_calls["n"] >= 1
 
+        # Also verify direct NetworkSubsystem.run_load_test signature parity
+        net_res = h.net.run_load_test(
+            LoadTarget(url="https://api.test/jobs", method="POST"),
+            LoadTestConfig(profile=LoadProfile.FIXED_ITERATIONS, vus=2, iterations=2),
+            transport_factory=_make_transport,
+            expected_statuses={202},
+            lock_shared_transport=False,
+        )
+        assert net_res.total_requests == 2
+        assert net_res.status_counts == {"202": 2}
+        assert net_res.sla_passed is True
+
     def test_bridge_detach_listener_leak_driver_clear_and_oracles_hardening(self) -> None:
         import inspect
         import io
