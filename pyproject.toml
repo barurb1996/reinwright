@@ -24,7 +24,7 @@ keywords = [
     "qa",
 ]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Framework :: Pytest",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
@@ -37,20 +37,41 @@ classifiers = [
     "Topic :: Software Development :: Testing",
 ]
 dependencies = [
-    "playwright>=1.45.0",
     "pydantic>=2.7.0",
     "httpx>=0.27.0",
-    "pillow>=10.3.0",
 ]
 
 [project.optional-dependencies]
+web = [
+    "playwright>=1.45.0",
+    "pillow>=10.3.0",
+]
+a11y = [
+    "axe-playwright-python>=0.1.5",
+]
+openapi = [
+    "jsonschema>=4.23.0",
+    "pyyaml>=6.0",
+]
+contracts = [
+    "jsonschema>=4.23.0",
+    "pyyaml>=6.0",
+]
+mcp = [
+    "mcp>=1.0.0",
+]
+all = [
+    "playwright>=1.45.0",
+    "pillow>=10.3.0",
+    "axe-playwright-python>=0.1.5",
+    "jsonschema>=4.23.0",
+    "pyyaml>=6.0",
+    "mcp>=1.0.0",
+]
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.6.0",
     "mypy>=1.11.0",
-]
-contracts = [
-    "pyyaml>=6.0",
 ]
 
 [project.scripts]
