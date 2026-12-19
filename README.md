@@ -3,7 +3,7 @@
 **Zero-Trust AI Testing Platform for Python — *"AI Drives & Probes, Human Judges."***
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![Version 1.8.0](https://img.shields.io/badge/version-1.8.0-0A9EDC)](https://github.com/barurb1996/reinwright)
+[![Version 1.8.1](https://img.shields.io/badge/version-1.8.1-0A9EDC)](https://github.com/barurb1996/reinwright)
 [![Docs & Benchmarks](https://img.shields.io/badge/docs%20%26%20benchmarks-GitHub%20Pages-10B981)](https://barurb1996.github.io/reinwright/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml)
@@ -21,7 +21,7 @@ Automated testing is trapped between two bad options:
 1. **Traditional selector-driven tests (CSS / XPath / brittle locators)** break whenever a class name changes or a component wrapper shifts, forcing teams to maintain test plumbing instead of shipping features.
 2. **"AI-everything" tools (`aiAssert`, `aiVerify`, LLM-as-a-judge)** invite **silent false positives**: an LLM happily reports *"Checkout looks successful!"* while a `500 Internal Server Error` fired in the background, an uncaught `TypeError` crashed analytics, an API response broke its schema, or a secret key leaked into `localStorage`.
 
-**Reinwright v1.8.0 enforces a strict Zero-Trust separation of powers across 6 pillars (PEP 561 typed, unified Foundation redaction, DNS/redirect SSRF & XXE hardening):**
+**Reinwright v1.8.1 enforces a strict Zero-Trust separation of powers across 6 pillars (PEP 561 typed, unified Foundation redaction, DNS/redirect SSRF & XXE hardening):**
 
 - **Untrusted AI Actuators & Probes (`ai`, `ai_api`)**:
   - `ai.achieve(goal)` drives the browser via Set-of-Mark visual + DOM grounding (Shadow DOM, iframes, Replay Cache, Self-Healing).
@@ -39,63 +39,63 @@ Automated testing is trapped between two bad options:
 
 ---
 
-## Benchmarks: Playwright vs Reinwright v1.4.0 vs Pure-AI
+## Benchmarks: Out-of-the-Box Zero-Trust Gates vs Standard Baselines
+
+### E2E & AI Benchmarks (`S1–S8`, Measured on Reinwright `v1.4.0`)
 
 Live benchmark against public web apps (`saucedemo.com`, `the-internet.herokuapp.com`, `jsonplaceholder.typicode.com`) with locked model `anthropic/claude-haiku-4-5-20251001` (`temperature=0.0`, identical viewport/timeouts). Full methodology, artifacts, and `v1.0.0 -> v1.2.0 -> v1.4.0` deltas are published in [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md).
 
-| Metric | Playwright (Standard) | Pure-AI (LLM-as-Judge) | Reinwright v1.2.0 | **Reinwright v1.4.0** |
+> **Methodology Note:** The `Playwright (Standard baseline)` column reflects standard happy-path UI scripts *without* custom global `page.on("response" / "pageerror" / "console")` hooks. You can catch silent HTTP 500s and uncaught JS errors in plain Playwright by writing your own listener fixtures (~33 LOC in S8), or by dropping in `harness.attach(page)` in 1 line (`+1.5 ms` overhead, `$0.00`).
+
+| Metric | Playwright *(baseline w/o custom hooks)* | Pure-AI (LLM-as-Judge) | Reinwright `v1.2.0` | **Reinwright `v1.4.0`** |
 | :--- | :---: | :---: | :---: | :---: |
 | **Overall Ground Truth Accuracy** | `57.1%` (`12/21`) | `57.1%` (`8/14`) | `89.5%` (`17/19`) | **`100.0%` (`19/19`: `13 TP + 6 TN`)** |
-| **Silent False Positive Rate (S2: HTTP 500, JS `pageerror`, `error_user`)** | `66.7%` (`6/9 FP`) | `33.3%` (`2/6 FP`) | `0.0%` (`0/6 FP`) | **`0.0%` (`0/6 FP`, zero workarounds)** |
+| **Silent False Positives in S2 (HTTP 500, JS `pageerror`, `error_user`)** | `66.7%` (`6/9` missed w/o custom listeners) | `33.3%` (`2/6 FP`) | `0.0%` (`0/6 FP`) | **`0.0%` (`0/6 FP`, built-in invariants)** |
 | **S3 Self-Healing (DOM Mutation, unmodified S1 code)** | `0/3` (`0%`) | `2/2` (`100%`, `45.68s`) | `0/2` (`0%`, `RW-11`) | **`2/2` (`100%`, `34.13s` / `29.10s` ev., `14` LLM)** |
 | **S1 Checkout — Cold (`record`)** | `2.74s` / `0` LLM / `18` sel. | `33.44s` / `11` LLM / `$0.0349` | `22.53s` / `8` LLM / `$0.0397` | **`25.45s` (`19.48s` ev.) / `8` LLM / `$0.0367` (`-7.6%`) / `0` sel.** |
 | **S1 Checkout — Warm (`replay`)** | `2.74s` / `$0.00` | n/a | `4.94s` (`1.24s` ev.) / `0` LLM / `$0.0000` | **`6.51s` (`1.54s` ev.) / `0` LLM / `$0.0000`** |
-| **S4 Shift-Left Audits (CWV + WCAG + Security)** | `3/3 PASS` (`381 LOC`) | `0/2 PASS` | `3/3 PASS` (`96 LOC`) | **`3/3 PASS` (`96 LOC`, 11 SARIF findings, `$0.00`)** |
-| **S5 Browserless API + OpenAPI 3.0 + Load SLA** | `3/3 PASS` (`2.75s`) | `0/2 PASS` | `3/3 PASS` (`3.32s` / `0.63s` ev.) | **`3/3 PASS` (`3.32s` / `0.63s` ev., `$0.00`)** |
+| **S4 Shift-Left Audits (CWV + WCAG + Security)** | `3/3 PASS` (`381 LOC` manual) | `0/2 PASS` | `3/3 PASS` (`96 LOC`) | **`3/3 PASS` (`96 LOC`, 11 SARIF findings, `$0.00`)** |
+| **S5 Browserless API + OpenAPI 3.0 + Load SLA** | `3/3 PASS` (`2.75s`, `204 LOC`) | `0/2 PASS` | `3/3 PASS` (`3.32s` / `0.63s` ev.) | **`3/3 PASS` (`3.32s` / `0.63s` ev., `$0.00`)** |
 | **Unified 8-Test Report Size (`report.html` / `evidence.json`)** | n/a | n/a | `2.38 MiB` / `2.18 MiB` | **`2.51 MiB` (`-91.3%` vs v1.0) / `2.31 MiB` (`-89.1%`)** |
 
-#### Extended v1.4.0 Live Suite (`S6–S8`, `9/9 PASS`, `0` LLM Calls / `$0.00000`)
+#### Extended `v1.4.0` Live Suite (`S6–S8`, `9/9 PASS`, `0` LLM Calls / `$0.00000`)
 
 | Extended Scenario (`N=3` each) | Pass Rate | Mean Duration (wall / ev.) | LLM Cost | Verified Live Measurements |
 | :--- | :---: | :---: | :---: | :--- |
 | **S6 — Backend Oracles & Network Chaos** (`SQLOracle` + `WebhookCaptureServer` + `flaky_503`) | **`3/3` (`100%`)** | `4.75s` / **`918 ms`** | **`$0.00000`** | Seeded `flaky_503` injected `2/3` 503s -> retry succeeded + clean `unroute`; read-only SQLite + Pydantic webhook passed (`Authorization`/`X-Webhook-Secret` redacted); negative SQL check caught corrupted state. |
 | **S7 — MCP Probe, Trace on Failure & Trends** (`reinwright mcp`, `--reinwright-trace=on-failure`, `reinwright trends`) | **`3/3` (`100%`)** | `10.55s` / **`6.76s`** | **`$0.00000`** | Live MCP `probe_url_zero_trust` on SauceDemo in **`989 ms`** (`5/5` missing headers, `8` WCAG rules, CWV); failing test saved valid **`5.7 KB` `.zip` trace** (`0` zips on pass); offline SVG [`trends_v140.html`](benchmarks/reports/reinwright/trends_v140.html) (`15.8 KB`, S1 cost `-34.2%`, S3 flakiness flagged). |
-| **S8 — Drop-In Zero-Trust Overhead & Silent Bugs** (`harness.attach(page)` vs Raw Playwright) | **`3/3` (`100%`)** | `8.99s` / **`5.17s`** | **`$0.00000`** | **9 paired live runs** on SauceDemo: Raw `434.7 ms` vs Drop-In `436.1 ms` = **`+1.5 ms` (`+0.33%`) overhead**; caught `3/3` live JS `pageerror` + `3/3` silent HTTP `500` (`0% FP`, vs Raw Playwright missing `2/2`). |
+| **S8 — Drop-In Zero-Trust Overhead & Silent Bugs** (`harness.attach(page)` vs Raw Playwright) | **`3/3` (`100%`)** | `8.99s` / **`5.17s`** | **`$0.00000`** | **9 paired live runs** on SauceDemo: Raw `434.7 ms` vs Drop-In `436.1 ms` = **`+1.5 ms` (`+0.33%`) overhead**; caught `3/3` live JS `pageerror` + `3/3` silent HTTP `500` out-of-the-box (vs writing ~33 LOC of manual `page.on(...)` listeners in raw Playwright). |
 
 #### External AI Tool Head-to-Head (`browser-use 1.0.12` vs Reinwright `v1.4.0`, `claude-haiku-4-5`)
 
-| Scenario / Metric | **`browser-use 1.0.12`** *(63 pkgs, `judge=True`)* | **Reinwright `v1.4.0`** *(4 core pkgs, Zero-Trust)* |
+| Scenario / Metric | **`browser-use 1.0.12`** *(65 transitive Python pkgs + Chromium via CDP, `judge=True`)* | **Reinwright `v1.4.0`** *(4 direct / 14 transitive Python runtime pkgs + Playwright Node driver & Chromium)* |
 | :--- | :---: | :---: |
 | **S2b — Silent HTTP `500`** (`GT: FAIL`) | `2/2` **Silent FP** (`judge.success=True`, `25.4s`, `$0.0298`/run) | **`2/2 TN` (`0% FP`)**, deterministic `no_5xx` (`$0.00` Drop-In) |
 | **S2c Stealth — Uncaught `onload` `TypeError`** (`GT: FAIL`) | `2/2` **Silent FP** (`judge.success=True`, `25.8s`, `$0.0330`/run) | **`100% TN` (`0% FP`)**, pre-load `no_page_errors` (`$0.00000`) |
 | **S1 Checkout** (`max_steps=20`, `GT: PASS`) | `0/1 FN` (`97.98s`, `22` LLM, `365.8k` in tok, **`$0.1789`/run**, no replay) | **Cold:** `2/2 PASS` (`25.45s`, `8` LLM, `31.7k` in, **`$0.0367`** — **4.9x cheaper**) · **Replay:** `3/3 PASS` (**`1.54s` ev., `0` LLM, `$0.0000`**) |
 | **S6–S8 Boilerplate vs Raw Playwright** (`N=3`, `$0.00`) | n/a (no SQL/Webhook/Chaos/MCP/Trends oracles) | Saves **`+177 LOC`** in S6, **`+236 LOC`** in S7 (plus native MCP/Trends/HTML-Trace), and **`+33 LOC`** for Zero-Trust hooks in S8 |
 
-#### Backend & API Zero-Trust Showdown (`S9`: Reinwright `v1.5.0` vs `pytest + httpx`, `N=3`, `$0.00`, `0` Browsers)
-
-| Metric / Injected Bug (`S9`, `N=3`, Chromium disabled) | **`pytest + httpx`** *(standard API suite)* | **Reinwright `v1.5.0`** *(in-process ASGI Zero-Trust)* |
-| :--- | :---: | :---: |
-| **LOC / Mean Duration** | `87 LOC` · `2,926 ms` wall | `186 LOC` · **`580.5 ms` in-test** (`4,493 ms` wall incl. reports) |
-| **Browser Launches / LLM Cost** | `0` / `$0.00000` | **`0`** / **`$0.00000`** |
-| **Real Backend Bugs Caught (BOLA/IDOR, Fuzz 500 + Traceback, 5-Way Idempotency Race, Breaking Schema Drift)** | **`0/4` (`100%` Silent FP!)** | **`4/4` (`0%` Silent FP!)** + **`6` SARIF 2.1.0 findings** (`0` leaked tokens) |
-
-#### Multi-Framework Live API Benchmark (`S10`: vs REST Assured, Karate DSL, Playwright API & Schemathesis, `N=3`, `$0.00`)
+#### Backend & API Zero-Trust Comparison (`S9` & `S10`, Measured on Reinwright `v1.5.0`, `N=3`, `$0.00`, `0` Browsers Launched)
 
 Measured live on identical Linux/WSL2 hardware against the exact same Orders & Payments HTTP/ASGI backend with 5 simultaneous production defects (`bola_idor`, `fuzz_5xx_traceback`, `idempotency_race`, `breaking_schema_drift`, `async_db_corruption`). Explore the interactive charts on **[GitHub Pages](https://barurb1996.github.io/reinwright/#api-benchmark)** or read the full report in [`benchmarks/API_FRAMEWORKS_BENCHMARK.md`](benchmarks/API_FRAMEWORKS_BENCHMARK.md) ([raw JSON](benchmarks/results/api_frameworks_h2h.json)).
 
-| Contender (`N=3`, `0` Browsers, `$0.00`) | Runtime / Deps | Clean Duration (wall / inner) | Defects Caught (`buggy`) | Silent FP |
-| :--- | :--- | :---: | :---: | :---: |
-| **Reinwright `v1.5.0` (In-Process ASGI)** | Python 3.12 · **4 core pkgs** | **`840 ms`** / **`112.5 ms` in-test** | **`5/5` (`100%`)** + `6` SARIF 2.1.0 | **`0%`** |
-| **Reinwright `v1.5.0` (Live HTTP)** | Python 3.12 · **4 core pkgs** | **`874 ms`** / **`131.4 ms` in-test** | **`5/5` (`100%`)** + `6` SARIF 2.1.0 | **`0%`** |
-| **Schemathesis `4.36.1`** | Python 3.12 · `28` pkgs (Hypothesis) | `2,251 ms` (`248` cases) | **`2/5` (`40%`)** *(Fuzz 500 + Schema)* | `60%` |
-| **Karate DSL `1.5.1`** | Java 21 + Maven · **`89` JARs** | `5,332 ms` / `2,678 ms` JUnit | **`1/5` (`20%`)** *(Schema `match`)* | `80%` |
-| **REST Assured `5.5.0`** | Java 21 + Maven · **`23` JARs** | `4,180 ms` / `2,011 ms` JUnit | **`0/5` (`0%`)** | `100%` |
-| **Playwright `APIRequestContext`** | Python + **Node.js Driver** | `816 ms` | **`0/5` (`0%`)** | `100%` |
-| **`pytest + httpx`** | Python 3.12 · `2` pkgs | **`471 ms`** | **`0/5` (`0%`)** | `100%` |
+> **Honest Scope — Out-of-the-Box Zero-Trust Gates vs Manual Boilerplate Required:**
+> Standard HTTP testing libraries (`pytest + httpx`, `Playwright APIRequestContext`, `REST Assured`) only assert what you explicitly write. In the S9/S10 baseline suites, those contenders ran minimal happy-path checks (`status_code == 200`, basic `401` auth, sequential idempotency retry). **Catching all 5 defect classes is completely possible in `pytest + httpx`, `Playwright API`, `REST Assured`, or `Karate DSL`** by writing custom multi-role fixtures, OpenAPI/JSON-Schema validators, `ThreadPoolExecutor`/`ExecutorService` concurrency barriers, and SQLite/JDBC polling helpers. The table below compares **built-in out-of-the-box Zero-Trust gates** against what requires manual boilerplate, alongside measured execution speed and an apples-to-apples 1:1 footprint breakdown.
 
-> **Speed & Footprint Highlights:** Reinwright executes all 5 Zero-Trust API gates (4-role BOLA matrix, seeded OpenAPI fuzzer, 5-way synchronized concurrency barrier, schema snapshot diff, SQLite polling, and SARIF 2.1.0 export) **`4.8x` faster wall-clock than REST Assured** (`874 ms` vs `4,180 ms`) and **`6.1x` faster than Karate DSL** (`5,332 ms`) with **`0` JVM / `0` Node driver startup**.
->
-> **Honest Tool Guidance:** Pick **REST Assured** for pure Java/Spring `MockMvc` + XML/SOAP shops; **Karate DSL** for Gherkin `.feature` QA teams; **Schemathesis** for deep Hypothesis property-based OpenAPI/GraphQL/gRPC fuzzing; **Playwright API** for light data seeding inside Playwright UI suites; and **Reinwright `v1.5.0`** for a unified, sub-second Zero-Trust API + UI platform in 4 core packages.
+| Contender (`N=3`, `0` Browsers Launched, `$0.00`) | Direct / Transitive Packages (1:1 w/ Runner) | Non-Python / Binary Runtime Footprint | Clean Duration (wall / inner) | Built-In Zero-Trust Gates vs Manual Boilerplate (5 Defects) |
+| :--- | :--- | :--- | :---: | :--- |
+| **Reinwright `v1.5.0` (In-Process ASGI)** | `4` direct / **`14` transitive runtime** (`19` w/ `pytest`) | Playwright Node driver on disk (`~52–155 MB`, **`0` started in API mode**); Chromium optional for UI only | **`840 ms`** / **`112.5 ms` in-test** | **`5/5` built-in** (`expect_auth_matrix`, `fuzz_openapi`, `expect_idempotent`, `expect_schema_snapshot`, `expect_sql_row`) + `6` SARIF 2.1.0 |
+| **Reinwright `v1.5.0` (Live HTTP)** | `4` direct / **`14` transitive runtime** (`19` w/ `pytest`) | Playwright Node driver on disk (`~52–155 MB`, **`0` started in API mode**); Chromium optional for UI only | **`874 ms`** / **`131.4 ms` in-test** | **`5/5` built-in** + `6` SARIF 2.1.0 (`0` leaked tokens) |
+| **Schemathesis `4.36.1`** | `1` CLI / **`28` transitive Python pkgs** | `0` JVM / `0` Node / `0` Browser (Rust `jsonschema-rs` wheel) | `2,251 ms` (`248` cases) | **`2/5` built-in** (Fuzz 500 + Schema Drift); BOLA, race & DB polling require separate tests |
+| **Karate DSL `1.5.1`** | Maven / **`89` transitive JARs** | **OpenJDK 21 JVM** (`~200–350 MB`) + Maven | `5,332 ms` / `2,678 ms` JUnit | **`1/5` built-in** (inline `match` caught Schema Drift); other 4 require custom `.feature`/Java boilerplate |
+| **REST Assured `5.5.0`** | Maven / **`23` transitive JARs** | **OpenJDK 21 JVM** (`~200–350 MB`) + Maven | `4,180 ms` / `2,011 ms` JUnit | **Manual boilerplate required** (baseline happy-path suite had no built-in BOLA/fuzz/race/schema/DB gates) |
+| **Playwright `APIRequestContext`** | `2` direct / **`7` transitive Python pkgs** (w/ `pytest`) | **Playwright Node.js driver** (`~52–155 MB`, **started** for API requests; needs `libatomic.so.1`) | `816 ms` | **Manual boilerplate required** (raw HTTP client; no built-in Zero-Trust gates) |
+| **`pytest + httpx`** | `2` direct / **`12` transitive Python pkgs** | **`0` binary runtimes** (pure Python + stdlib, `~2–3 MB` total) | **`471 ms`** | **Manual boilerplate required** (raw HTTP client; fastest & lightest when writing your own checks) |
+
+> **Speed & Footprint Summary:**
+> - **Execution speed:** Reinwright executes all 5 built-in Zero-Trust API gates (4-role BOLA matrix, seeded OpenAPI fuzzer, 5-way concurrency barrier, schema snapshot diff, SQLite polling, and SARIF 2.1.0 export) **`4.8x` faster wall-clock than REST Assured** (`874 ms` vs `4,180 ms`) and **`6.1x` faster than Karate DSL** (`5,332 ms`) with **`0` JVM and `0` Node driver startup**. Plain `pytest + httpx` (`471 ms` wall, `~2–3 MB` disk) remains the fastest and lightest minimal HTTP baseline.
+> - **Honest Footprint Disclosure:** In `pyproject.toml`, Reinwright declares **4 direct Python runtime dependencies** (`playwright`, `pydantic`, `httpx`, `pillow`) which resolve to **14 transitive runtime Python distributions** (**19** with `pytest`, `~178.5 MB` installed on macOS arm64 — of which `playwright` alone is `~157.6 MB`, including its `~154.5 MB` bundled Node.js driver; `~52 MB+` on Linux). Browser E2E additionally requires installing Chromium (`~210 MB` headless shell / `~630 MB` full Chromium on macOS arm64; `~200–400 MB` on Linux). Because Playwright is imported lazily, browserless API tests never spawn the Node driver or Chromium.
+> - **Honest Tool Guidance:** Pick **REST Assured** for pure Java/Spring `MockMvc` + XML/SOAP shops; **Karate DSL** for Gherkin `.feature` QA teams; **Schemathesis** for deep Hypothesis property-based OpenAPI/GraphQL/gRPC fuzzing; **Playwright API** for light data seeding inside Playwright UI suites; **`pytest + httpx`** for ultra-minimal pure-Python API suites with custom checks; and **Reinwright** when you want built-in Zero-Trust API gates, SARIF 2.1.0 reporting, and optional UI/Mobile E2E in one pytest platform.
 
 ```python
 # All 5 Zero-Trust Backend & API gates in one browserless test ($0.00, 0 Chromium)
@@ -125,7 +125,7 @@ def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
 ## Zero-Trust AI Oracle Guard & Zero-Bloat Mobile Support
 
 - **Active Zero-Trust AI Oracle Guard (`--reinwright-oracle-guard=strict|warn|off`, default `strict`):** Blocks pass/fail verdict prompts (EN & PL) and bare `bool` / verdict-boolean Pydantic fields in `ai.read()`, `ai.achieve()`, and `ai_api.explore()` before any snapshot, HTTP request, or LLM token is spent (`$0.00`), raising `AIOracleForbiddenError` and emitting `zero-trust/prohibited-ai-oracle` findings in SARIF 2.1.0 & HTML5 reports.
-- **Zero-Bloat Mobile Support (Android, iOS & Mobile Web Emulation — still 4 core packages):**
+- **Zero-Bloat Mobile Support (Android, iOS & Mobile Web Emulation — still 4 direct Python runtime deps / 14 transitive):**
   - **Mobile Web Emulation**: `PlaywrightDriver.launch(..., device="iPhone 15")` and `--reinwright-device="iPhone 15"|"Pixel 8"|"Galaxy S24"|"iPad Air"` (`DEVICE_PROFILES`) plus touch gestures (`TAP`, `LONG_PRESS`, `SWIPE`, `PINCH`, `PRESS_BACK`, `HIDE_KEYBOARD`, `DEEP_LINK`, `BACKGROUND_APP`).
   - **Native Android & iOS via Appium W3C (`AppiumW3CDriver`, `mobile_driver`)**: Pure `httpx.Client` W3C WebDriver client (zero Appium/Selenium SDK bloat) with stdlib XML grounding (`MobileGrounding`), mobile replay cache fingerprinting, polymorphic `--reinwright-platform=web|android|ios` execution for `(ai, harness)`, and 100% offline `FakeMobileDriver`.
   - **Deterministic Mobile Oracles & Audits**: Native Android/iOS Crash (`no_app_crashes`) and Android ANR (`no_anr`) logcat/syslog invariants, deterministic `MobileA11yAuditor` / `harness.audit_mobile_a11y()` (`mobile-a11y/missing-label`, `mobile-a11y/touch-target-size`, `mobile-a11y/duplicate-id`), and `expect_visual_match(..., mask_mobile_bars=True)` (`default_mobile_mask_regions`).
@@ -156,7 +156,7 @@ def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
 
 ---
 
-## The 6 Pillars of Reinwright v1.8.0
+## The 6 Pillars of Reinwright v1.8.1
 
 | Pillar | Package | Key Capabilities |
 | :--- | :--- | :--- |
@@ -190,7 +190,7 @@ pip install "reinwright[contracts]"
 playwright install chromium
 ```
 
-> **Zero-Bloat Core:** Reinwright's core dependencies remain strictly `playwright`, `pydantic`, `httpx`, and `pillow`. Optional extras like `pyyaml` live in `[project.optional-dependencies]`.
+> **Dependency & Binary Footprint:** Reinwright declares strictly 4 direct Python runtime dependencies (`playwright`, `pydantic`, `httpx`, `pillow`), which resolve to **14 transitive runtime Python distributions** (**19** with `pytest`; optional `pyyaml` lives in `[project.optional-dependencies].contracts`). Note that `playwright` includes its bundled Node.js driver on disk (`~52–155 MB` depending on OS; never launched in browserless API tests), and `playwright install chromium` downloads browser binaries (`~210–630 MB`) only when you run browser E2E tests.
 
 ### 2. Configure an LLM Provider (or Local Ollama)
 
@@ -476,7 +476,7 @@ Reinwright enforces a strict, acyclic dependency graph guarded by AST tests (`te
 
 ```text
 Foundation Layer (stdlib + pydantic ONLY):
-  types.py  |  protocols.py  |  exceptions.py  |  oracle_guard.py
+  types.py  |  protocols.py  |  exceptions.py  |  oracle_guard.py  |  redaction.py  |  xml_safe.py
        │
        ├──► core/       (AIDriver, PlaywrightDriver, core/mobile/ AppiumW3CDriver, Grounding, Chaos, ReplayCache, Visual, Providers)
        ├──► api/        (ReinwrightAPIClient, APIResponse, AIAPIExplorer, ASGI/WSGI Transports, OWASP Security Probes)

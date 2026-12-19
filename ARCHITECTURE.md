@@ -1,4 +1,4 @@
-# Reinwright Architecture Specification (v1.8.0)
+# Reinwright Architecture Specification (v1.8.1)
 
 > **Philosophy: "AI Drives & Probes, Human Judges" (Zero-Trust Toward AI)**
 >
@@ -21,9 +21,10 @@
    - Automatically verifies at `pytest` teardown—so forgetting `harness.verify()` never creates a silent false positive.
 3. **Synchronous-First Pytest Ergonomics**
    - All public APIs (`PlaywrightDriver`, `AIDriver`, `ReinwrightAPIClient`, `AIAPIExplorer`, `AssertionHarness`, `LoadRunner`, `LLMProvider`) are synchronous, matching `pytest` and `playwright.sync_api` without `async`/`await` boilerplate.
-4. **Zero-Bloat Packaging & Native Adapters**
-   - `[project].dependencies` in `pyproject.toml` contains strictly 4 packages: `playwright`, `pydantic`, `httpx`, and `pillow`.
+4. **Zero-Bloat Packaging, Honest Footprint & Native Adapters**
+   - `[project].dependencies` in `pyproject.toml` declares strictly **4 direct Python runtime dependencies**: `playwright`, `pydantic`, `httpx`, and `pillow`, resolving to **14 transitive runtime Python distributions** (`annotated-types`, `anyio`, `certifi`, `greenlet`, `h11`, `httpcore`, `httpx`, `idna`, `pillow`, `playwright`, `pydantic`, `pydantic-core`, `typing-extensions`, `typing-inspection`; **19** total when running under `pytest`).
    - Optional dependencies (such as `pyyaml` for YAML OpenAPI specs) live strictly in `[project.optional-dependencies]`.
+   - **Non-Python Binary Footprint Disclosure:** Installing `playwright` brings its bundled Node.js driver onto disk (`~52–155 MB` depending on OS; `~154.5 MB` measured on macOS arm64, out of `~178.5 MB` total for all 14 runtime distributions), and running browser E2E requires installing Chromium (`~210 MB` headless shell / `~630 MB` full Chromium on macOS arm64; `~200–400 MB` on Linux). Because `playwright` is imported lazily, browserless API tests never spawn the Node.js driver or a browser process.
    - OpenAI, Anthropic Claude, Google Gemini, and local Ollama adapters communicate directly over REST via `httpx.Client`, accepting `transport: httpx.BaseTransport | None = None` for 100% offline testability.
 5. **Strict Acyclic Dependency Graph (Enforced by AST Guard)**
    - **Foundation** (`types.py`, `protocols.py`, `exceptions.py`, `oracle_guard.py`, `redaction.py`, `xml_safe.py`): depends ONLY on Python stdlib + `pydantic` + foundation modules. `__init__.py` top-level runtime imports never eagerly load pillar or harness modules (using `TYPE_CHECKING` + `_LAZY_EXPORTS`). Ships PEP 561 `py.typed` with 0 `mypy` errors across `src/reinwright`.
