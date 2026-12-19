@@ -6,9 +6,12 @@ import asyncio
 import contextlib
 import http.server
 import json
+import os
 import socketserver
+import sys
 import threading
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -39,6 +42,21 @@ from reinwright.harness.async_playwright_bridge import (
 from reinwright.types import NetworkRecord
 
 pytest_plugins = ["pytester"]
+
+_REAL_USER_HOME = Path.home()
+_REAL_PW_BROWSERS_PATH = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+
+
+def _resolve_playwright_browsers_path() -> str | None:
+    if _REAL_PW_BROWSERS_PATH:
+        return _REAL_PW_BROWSERS_PATH
+    if sys.platform == "darwin":
+        candidate = _REAL_USER_HOME / "Library" / "Caches" / "ms-playwright"
+    elif sys.platform == "win32":
+        candidate = _REAL_USER_HOME / "AppData" / "Local" / "ms-playwright"
+    else:
+        candidate = _REAL_USER_HOME / ".cache" / "ms-playwright"
+    return str(candidate) if candidate.exists() else None
 
 
 # ---------------------------------------------------------------------------
@@ -1139,8 +1157,13 @@ class TestAsyncChromiumEndToEnd:
             server.server_close()
             thread.join(timeout=2.0)
 
-    def test_real_chromium_zero_trust_cli_dropin(self, pytester: pytest.Pytester) -> None:
+    def test_real_chromium_zero_trust_cli_dropin(
+        self, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         pytest.importorskip("playwright.sync_api")
+        pw_browsers = _resolve_playwright_browsers_path()
+        if pw_browsers is not None:
+            monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", pw_browsers)
         server, base_url, thread = _start_local_test_server()
         try:
             pytester.makeconftest(
