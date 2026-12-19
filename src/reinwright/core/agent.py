@@ -242,6 +242,20 @@ def _annotate_step_screenshot(
         return base_b64
 
 
+def _inspect_accepted_kwargs(
+    fn: Any,
+    names: Sequence[str],
+) -> tuple[bool, ...]:
+    """Return a boolean tuple indicating whether *fn* accepts each keyword argument in *names*."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return tuple(False for _ in names)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return tuple(True for _ in names)
+    return tuple(name in sig.parameters for name in names)
+
+
 def _sum_token_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
     """Sum token usages across retry attempts for a single step or extraction."""
     if not usages:
@@ -338,29 +352,7 @@ def _prepare_step_screenshots(
 
 def _aggregate_token_usage(steps: Sequence[StepRecord]) -> TokenUsage | None:
     """Aggregate per-step `TokenUsage` into a single `GoalResult.token_usage` summary."""
-    usages = [s.token_usage for s in steps if s.token_usage is not None]
-    if not usages:
-        return None
-    prompt_tokens = sum(u.prompt_tokens for u in usages)
-    completion_tokens = sum(u.completion_tokens for u in usages)
-    total_tokens = sum(u.total_tokens for u in usages)
-    cost_usd = sum(u.cost_usd for u in usages)
-    cache_creation_tokens = sum(u.cache_creation_tokens for u in usages)
-    cache_read_tokens = sum(u.cache_read_tokens for u in usages)
-    model = next((u.model for u in reversed(usages) if u.model), "")
-    provider = next((u.provider for u in reversed(usages) if u.provider), "")
-    all_cached = all(u.cached for u in usages)
-    return TokenUsage(
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        total_tokens=total_tokens,
-        cost_usd=cost_usd,
-        model=model,
-        provider=provider,
-        cached=all_cached,
-        cache_creation_tokens=cache_creation_tokens,
-        cache_read_tokens=cache_read_tokens,
-    )
+    return _sum_token_usages([s.token_usage for s in steps if s.token_usage is not None])
 
 
 @dataclass
@@ -438,6 +430,57 @@ class AIDriver:
         else:
             self._cache_store = cache_store
 
+        self._cached_driver_ref: Any = None
+        self._driver_supports_snapshot_include_screenshot: bool = False
+        self._driver_supports_snapshot_annotate_som: bool = False
+        self._driver_supports_capture_screenshot: bool = False
+        self._driver_supports_goto_wait_until: bool = False
+        self._driver_supports_open_deep_link: bool = False
+        self._refresh_driver_capabilities()
+
+        self._cached_provider_ref: Any = None
+        self._provider_supports_decide_actions: bool = False
+        self._refresh_provider_capabilities()
+
+    def _refresh_driver_capabilities(self) -> None:
+        """Compute driver optional parameter/method support once per driver object."""
+        driver = self.driver
+        (
+            self._driver_supports_snapshot_include_screenshot,
+            self._driver_supports_snapshot_annotate_som,
+        ) = _inspect_accepted_kwargs(
+            getattr(driver, "snapshot", None),
+            ("include_screenshot", "annotate_som"),
+        )
+        (self._driver_supports_capture_screenshot,) = _inspect_accepted_kwargs(
+            getattr(driver, "execute_action", None),
+            ("capture_screenshot",),
+        )
+        (self._driver_supports_goto_wait_until,) = _inspect_accepted_kwargs(
+            getattr(driver, "goto", None),
+            ("wait_until",),
+        )
+        self._driver_supports_open_deep_link = callable(getattr(driver, "open_deep_link", None))
+        self._cached_driver_ref = driver
+
+    def _ensure_driver_capabilities(self) -> None:
+        """Refresh cached driver capability flags only if `self.driver` was swapped."""
+        if self.driver is not self._cached_driver_ref:
+            self._refresh_driver_capabilities()
+
+    def _refresh_provider_capabilities(self) -> None:
+        """Compute provider optional capability support once per provider object."""
+        provider = self.provider
+        self._provider_supports_decide_actions = callable(
+            getattr(provider, "decide_actions", None)
+        )
+        self._cached_provider_ref = provider
+
+    def _ensure_provider_capabilities(self) -> None:
+        """Refresh cached provider capability flags only if `self.provider` was swapped."""
+        if self.provider is not self._cached_provider_ref:
+            self._refresh_provider_capabilities()
+
     def add_hook(self, hook: HarnessHook) -> None:
         """Register an additional lifecycle hook."""
         self._hooks.append(hook)
@@ -507,20 +550,12 @@ class AIDriver:
         if include_screenshot is None and annotate_som is None:
             return self.driver.snapshot()
 
+        self._ensure_driver_capabilities()
         kwargs: dict[str, Any] = {}
-        try:
-            sig = inspect.signature(self.driver.snapshot)
-            has_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-            if include_screenshot is not None and (
-                has_var_kw or "include_screenshot" in sig.parameters
-            ):
-                kwargs["include_screenshot"] = include_screenshot
-            if annotate_som is not None and (has_var_kw or "annotate_som" in sig.parameters):
-                kwargs["annotate_som"] = annotate_som
-        except (TypeError, ValueError):
-            kwargs = {}
+        if include_screenshot is not None and self._driver_supports_snapshot_include_screenshot:
+            kwargs["include_screenshot"] = include_screenshot
+        if annotate_som is not None and self._driver_supports_snapshot_annotate_som:
+            kwargs["annotate_som"] = annotate_som
 
         if kwargs:
             return self.driver.snapshot(**kwargs)
@@ -600,8 +635,8 @@ class AIDriver:
                     url_after=self.driver.current_url() or url_before,
                     duration_ms=0.0,
                 )
-            supports_native_deep_link = callable(getattr(self.driver, "open_deep_link", None))
-            if not supports_native_deep_link and scheme not in ("http", "https"):
+            self._ensure_driver_capabilities()
+            if not self._driver_supports_open_deep_link and scheme not in ("http", "https"):
                 return ActionOutcome(
                     success=False,
                     error=(
@@ -612,15 +647,8 @@ class AIDriver:
                     duration_ms=0.0,
                 )
         if capture_screenshot is not None:
-            accepts_capture = False
-            try:
-                sig = inspect.signature(self.driver.execute_action)
-                accepts_capture = "capture_screenshot" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                )
-            except (TypeError, ValueError):
-                accepts_capture = False
-            if accepts_capture:
+            self._ensure_driver_capabilities()
+            if self._driver_supports_capture_screenshot:
                 return self.driver.execute_action(
                     action,
                     snapshot.marks,
@@ -640,42 +668,31 @@ class AIDriver:
             if callable(cb):
                 cb(usage)
 
-    def _decide_action_with_retry(
+    def _call_provider_with_retry(
         self,
+        invoke: Callable[[str | None], T],
         *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None,
-    ) -> tuple[AgentAction, TokenUsage | None]:
-        """Call `provider.decide_action` with `finally` token emission and parse-error retries."""
+        initial_text: str | None,
+        retry_instruction: str,
+    ) -> tuple[T, TokenUsage | None]:
+        """Call a provider operation with `finally` token emission and parse-error retries."""
         max_retries = max(0, int(self.config.max_parse_retries))
-        attempt_context = context
+        attempt_text = initial_text
         usages: list[TokenUsage] = []
 
         for attempt in range(max_retries + 1):
             prev_usage = self._read_provider_token_usage()
             prev_total = getattr(self.provider, "total_token_usage", None)
             try:
-                action = self.provider.decide_action(
-                    goal=goal,
-                    snapshot=snapshot,
-                    history=history,
-                    context=attempt_context,
-                )
+                result = invoke(attempt_text)
             except ProviderError as exc:
                 if (
                     attempt < max_retries
                     and getattr(exc, "retryable", False)
                     and exc.status_code is None
                 ):
-                    note = (
-                        f"FORMAT ERROR ON PREVIOUS ATTEMPT ({exc}): "
-                        "Return ONLY a single valid JSON object matching the required action schema."
-                    )
-                    attempt_context = (
-                        f"{attempt_context}\n\n{note}" if attempt_context else note
-                    )
+                    note = f"FORMAT ERROR ON PREVIOUS ATTEMPT ({exc}): {retry_instruction}"
+                    attempt_text = f"{attempt_text}\n\n{note}" if attempt_text else note
                     continue
                 raise
             finally:
@@ -688,9 +705,31 @@ class AIDriver:
                 if is_new and cur_usage is not None:
                     self._emit_token_usage(cur_usage)
                     usages.append(cur_usage)
-            return action, _sum_token_usages(usages)
+            return result, _sum_token_usages(usages)
 
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def _decide_action_with_retry(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None,
+    ) -> tuple[AgentAction, TokenUsage | None]:
+        """Call `provider.decide_action` with `finally` token emission and parse-error retries."""
+        return self._call_provider_with_retry(
+            lambda attempt_context: self.provider.decide_action(
+                goal=goal,
+                snapshot=snapshot,
+                history=history,
+                context=attempt_context,
+            ),
+            initial_text=context,
+            retry_instruction=(
+                "Return ONLY a single valid JSON object matching the required action schema."
+            ),
+        )
 
     def _decide_actions_with_retry(
         self,
@@ -702,50 +741,23 @@ class AIDriver:
         max_actions: int,
     ) -> tuple[list[AgentAction], TokenUsage | None]:
         """Call `provider.decide_actions` with `finally` token emission and parse-error retries."""
-        max_retries = max(0, int(self.config.max_parse_retries))
-        attempt_context = context
-        usages: list[TokenUsage] = []
         decide_actions_fn = self.provider.decide_actions  # type: ignore[attr-defined]
-
-        for attempt in range(max_retries + 1):
-            prev_usage = self._read_provider_token_usage()
-            prev_total = getattr(self.provider, "total_token_usage", None)
-            try:
-                actions = decide_actions_fn(
+        actions, usage = self._call_provider_with_retry(
+            lambda attempt_context: list(
+                decide_actions_fn(
                     goal=goal,
                     snapshot=snapshot,
                     history=history,
                     context=attempt_context,
                     max_actions=max_actions,
                 )
-            except ProviderError as exc:
-                if (
-                    attempt < max_retries
-                    and getattr(exc, "retryable", False)
-                    and exc.status_code is None
-                ):
-                    note = (
-                        f"FORMAT ERROR ON PREVIOUS ATTEMPT ({exc}): "
-                        'Return ONLY a valid JSON object {"actions": [...]} matching the schema.'
-                    )
-                    attempt_context = (
-                        f"{attempt_context}\n\n{note}" if attempt_context else note
-                    )
-                    continue
-                raise
-            finally:
-                cur_usage = self._read_provider_token_usage()
-                cur_total = getattr(self.provider, "total_token_usage", None)
-                is_new = cur_usage is not None and (
-                    (cur_usage is not prev_usage)
-                    or (cur_total is not None and cur_total != prev_total)
-                )
-                if is_new and cur_usage is not None:
-                    self._emit_token_usage(cur_usage)
-                    usages.append(cur_usage)
-            return list(actions), _sum_token_usages(usages)
-
-        raise AssertionError("unreachable")  # pragma: no cover
+            ),
+            initial_text=context,
+            retry_instruction=(
+                'Return ONLY a valid JSON object {"actions": [...]} matching the schema.'
+            ),
+        )
+        return actions, usage
 
     def _extract_with_retry(
         self,
@@ -756,46 +768,18 @@ class AIDriver:
         include_screenshot: bool,
     ) -> tuple[Any, TokenUsage | None]:
         """Call `provider.extract` with `finally` token emission and parse-error retries."""
-        max_retries = max(0, int(self.config.max_parse_retries))
-        attempt_prompt = prompt
-        usages: list[TokenUsage] = []
-
-        for attempt in range(max_retries + 1):
-            prev_usage = self._read_provider_token_usage()
-            prev_total = getattr(self.provider, "total_token_usage", None)
-            try:
-                raw_output = self.provider.extract(
-                    prompt=attempt_prompt,
-                    json_schema=json_schema,
-                    snapshot=snapshot,
-                    include_screenshot=include_screenshot,
-                )
-            except ProviderError as exc:
-                if (
-                    attempt < max_retries
-                    and getattr(exc, "retryable", False)
-                    and exc.status_code is None
-                ):
-                    note = (
-                        f"FORMAT ERROR ON PREVIOUS ATTEMPT ({exc}): "
-                        "Return ONLY valid JSON strictly matching the target JSON Schema."
-                    )
-                    attempt_prompt = f"{attempt_prompt}\n\n{note}"
-                    continue
-                raise
-            finally:
-                cur_usage = self._read_provider_token_usage()
-                cur_total = getattr(self.provider, "total_token_usage", None)
-                is_new = cur_usage is not None and (
-                    (cur_usage is not prev_usage)
-                    or (cur_total is not None and cur_total != prev_total)
-                )
-                if is_new and cur_usage is not None:
-                    self._emit_token_usage(cur_usage)
-                    usages.append(cur_usage)
-            return raw_output, _sum_token_usages(usages)
-
-        raise AssertionError("unreachable")  # pragma: no cover
+        return self._call_provider_with_retry(
+            lambda attempt_prompt: self.provider.extract(
+                prompt=attempt_prompt if attempt_prompt is not None else "",
+                json_schema=json_schema,
+                snapshot=snapshot,
+                include_screenshot=include_screenshot,
+            ),
+            initial_text=prompt,
+            retry_instruction=(
+                "Return ONLY valid JSON strictly matching the target JSON Schema."
+            ),
+        )
 
     def goto(
         self,
@@ -808,16 +792,8 @@ class AIDriver:
             self.driver.goto(url)
             return
 
-        accepts_wait_until = False
-        try:
-            sig = inspect.signature(self.driver.goto)
-            accepts_wait_until = "wait_until" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-        except (TypeError, ValueError):
-            accepts_wait_until = False
-
-        if accepts_wait_until:
+        self._ensure_driver_capabilities()
+        if self._driver_supports_goto_wait_until:
             self.driver.goto(url, wait_until=wait_until)  # type: ignore[call-arg]
         else:
             self.driver.goto(url)
@@ -1314,10 +1290,11 @@ class AIDriver:
             url_before=url_before,
             context=state.effective_context,
         )
+        self._ensure_provider_capabilities()
         can_batch = (
             self.config.batching_enabled
             and state.cache_mode != CacheMode.REPLAY
-            and callable(getattr(self.provider, "decide_actions", None))
+            and self._provider_supports_decide_actions
         )
 
         chosen_action: AgentAction | None = None
