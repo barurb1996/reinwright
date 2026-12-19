@@ -17,6 +17,7 @@ import json
 import math
 import re
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -58,7 +59,7 @@ def _matches_pattern(text: str, pattern: str) -> bool:
     if pattern in text:
         return True
 
-    has_glob = "*" in pattern or "?" in pattern
+    has_glob = "*" in pattern or "?" in pattern or ("[" in pattern and "]" in pattern)
     has_regex_only = any(tok in pattern for tok in _REGEX_ONLY_TOKENS)
     if has_glob and not has_regex_only:
         return fnmatch.fnmatchcase(text, pattern) or fnmatch.fnmatchcase(text, f"*{pattern}*")
@@ -136,6 +137,13 @@ _NON_TRANSIENT_OPERATIONAL_MARKERS = (
 )
 
 _DEFAULT_MAX_WEBHOOK_BODY_BYTES = 10 * 1024 * 1024
+_DEFAULT_SOCKET_TIMEOUT = 10.0
+
+_ALLOWED_HMAC_ALGORITHMS: frozenset[str] = frozenset(
+    name.lower()
+    for name in (hashlib.algorithms_guaranteed | hashlib.algorithms_available)
+    if not name.lower().startswith("shake_")
+)
 
 
 class _PayloadTooLargeError(Exception):
@@ -159,15 +167,14 @@ def _is_non_transient_sql_error(exc: Exception) -> bool:
         return True
 
     msg = str(exc).lower()
+    if any(marker in msg for marker in _NON_TRANSIENT_OPERATIONAL_MARKERS):
+        return True
+
     if any(marker in msg for marker in _TRANSIENT_SQL_MARKERS):
         return False
 
     mro_names = {cls.__name__ for cls in type(exc).__mro__}
-    if "ProgrammingError" in mro_names:
-        return True
-    return "OperationalError" in mro_names and any(
-        marker in msg for marker in _NON_TRANSIENT_OPERATIONAL_MARKERS
-    )
+    return "ProgrammingError" in mro_names
 
 
 def _with_polling_metadata(
@@ -423,6 +430,7 @@ class SQLOracle:
         name: str | None = None,
         timeout_s: float = 0.0,
         poll_interval_ms: int = 50,
+        rollback_on_retry: bool = False,
     ) -> AssertionResult:
         """Execute *query* and deterministically assert row content, counts, and predicates.
 
@@ -491,7 +499,7 @@ class SQLOracle:
                     failed_fast=True,
                 )
 
-            if is_external_dbapi:
+            if is_external_dbapi and rollback_on_retry:
                 rollback_fn = getattr(connection_or_path, "rollback", None)
                 if callable(rollback_fn):
                     with contextlib.suppress(Exception):
@@ -516,6 +524,7 @@ def expect_sql_row(
     name: str | None = None,
     timeout_s: float = 0.0,
     poll_interval_ms: int = 50,
+    rollback_on_retry: bool = False,
 ) -> AssertionResult:
     """Convenience wrapper delegating to :meth:`SQLOracle.expect_row`."""
     return SQLOracle.expect_row(
@@ -529,6 +538,7 @@ def expect_sql_row(
         name=name,
         timeout_s=timeout_s,
         poll_interval_ms=poll_interval_ms,
+        rollback_on_retry=rollback_on_retry,
     )
 
 
@@ -562,6 +572,12 @@ class WebhookCall(BaseModel):
         bytes so verification works even though ``self.headers`` remains
         strictly redacted for persistence and reporting.
         """
+        if not isinstance(algorithm, str):
+            raise ValueError(f"Unsupported HMAC algorithm: {algorithm!r}")
+        alg_name = algorithm.strip().lower()
+        if not alg_name or alg_name not in _ALLOWED_HMAC_ALGORITHMS:
+            raise ValueError(f"Unsupported HMAC algorithm: {algorithm!r}")
+
         header_key = header.strip().lower()
         provided = self._raw_headers.get(header_key)
         if provided is None:
@@ -578,13 +594,10 @@ class WebhookCall(BaseModel):
             else self.raw_body.encode("utf-8")
         )
 
-        alg_name = algorithm.strip().lower()
         try:
-            digestmod = getattr(hashlib, alg_name)
-        except AttributeError as exc:
+            expected_hex = hmac.new(key_bytes, payload_bytes, alg_name).hexdigest().lower()
+        except (TypeError, ValueError) as exc:
             raise ValueError(f"Unsupported HMAC algorithm: {algorithm!r}") from exc
-
-        expected_hex = hmac.new(key_bytes, payload_bytes, digestmod).hexdigest().lower()
         sig_value = provided.strip()
 
         if prefix is not None:
@@ -662,6 +675,21 @@ class _SilentThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc, _ = sys.exc_info()
+        if exc is None or isinstance(
+            exc,
+            (
+                BrokenPipeError,
+                ConnectionAbortedError,
+                ConnectionResetError,
+                TimeoutError,
+                OSError,
+            ),
+        ):
+            return None
+        super().handle_error(request, client_address)
+
 
 class WebhookCaptureServer:
     """Ephemeral local HTTP server capturing webhook calls for deterministic assertions."""
@@ -675,9 +703,16 @@ class WebhookCaptureServer:
         response_body: dict[str, Any] | str = '{"ok": true}',
         on_assertion: Callable[[AssertionResult], Any] | None = None,
         max_body_bytes: int = _DEFAULT_MAX_WEBHOOK_BODY_BYTES,
+        socket_timeout: float = _DEFAULT_SOCKET_TIMEOUT,
     ) -> None:
         if isinstance(max_body_bytes, bool) or max_body_bytes < 0:
             raise ValueError("max_body_bytes must be a non-negative integer.")
+        if (
+            isinstance(socket_timeout, bool)
+            or not math.isfinite(socket_timeout)
+            or socket_timeout <= 0.0
+        ):
+            raise ValueError("socket_timeout must be a finite number > 0.0.")
         self._host = host
         self._requested_port = port
         self._bound_port: int | None = None
@@ -685,6 +720,7 @@ class WebhookCaptureServer:
         self._response_body = response_body
         self._on_assertion = on_assertion
         self._max_body_bytes = max_body_bytes
+        self._socket_timeout = float(socket_timeout)
 
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
@@ -756,6 +792,8 @@ class WebhookCaptureServer:
         owner = self
 
         class _WebhookHandler(BaseHTTPRequestHandler):
+            timeout = owner._socket_timeout
+
             def _handle_request(self) -> None:
                 parsed = urlsplit(self.path)
                 raw_bytes = b""
@@ -779,13 +817,39 @@ class WebhookCaptureServer:
                                 raw_bytes = _read_exact_bytes(self.rfile, length)
                 except _PayloadTooLargeError:
                     err_bytes = b'{"error": "payload too large"}'
-                    self.send_response(413)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Length", str(len(err_bytes)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    if self.command.upper() != "HEAD":
-                        self.wfile.write(err_bytes)
+                    try:
+                        self.send_response(413)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(err_bytes)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        if self.command.upper() != "HEAD":
+                            self.wfile.write(err_bytes)
+                    except (
+                        BrokenPipeError,
+                        ConnectionAbortedError,
+                        ConnectionResetError,
+                        TimeoutError,
+                    ):
+                        return
+                    return
+                except ValueError:
+                    err_bytes = b'{"error": "bad request"}'
+                    try:
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(err_bytes)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        if self.command.upper() != "HEAD":
+                            self.wfile.write(err_bytes)
+                    except (
+                        BrokenPipeError,
+                        ConnectionAbortedError,
+                        ConnectionResetError,
+                        TimeoutError,
+                    ):
+                        return
                     return
 
                 raw_body = raw_bytes.decode("utf-8", errors="replace")
@@ -809,14 +873,26 @@ class WebhookCaptureServer:
                 call._raw_body_bytes = raw_bytes
                 owner._record_call(call)
 
-                payload_bytes, content_type = owner._encode_response()
-                self.send_response(owner._response_status)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(payload_bytes)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                if self.command.upper() != "HEAD":
-                    self.wfile.write(payload_bytes)
+                status_code = owner._response_status
+                no_body_status = status_code in (204, 304) or 100 <= status_code < 200
+                try:
+                    self.send_response(status_code)
+                    payload_bytes = b""
+                    if not no_body_status:
+                        payload_bytes, content_type = owner._encode_response()
+                        self.send_header("Content-Type", content_type)
+                        self.send_header("Content-Length", str(len(payload_bytes)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if not no_body_status and self.command.upper() != "HEAD" and payload_bytes:
+                        self.wfile.write(payload_bytes)
+                except (
+                    BrokenPipeError,
+                    ConnectionAbortedError,
+                    ConnectionResetError,
+                    TimeoutError,
+                ):
+                    return
 
             def do_GET(self) -> None:
                 self._handle_request()
@@ -861,11 +937,15 @@ class WebhookCaptureServer:
         thread = self._thread
         self._server = None
         self._thread = None
-        if server is not None:
-            server.shutdown()
-            server.server_close()
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+        try:
+            if server is not None:
+                try:
+                    server.shutdown()
+                finally:
+                    server.server_close()
+        finally:
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2.0)
 
     def __enter__(self) -> WebhookCaptureServer:
         return self.start()
@@ -896,6 +976,7 @@ class WebhookCaptureServer:
         name: str | None = None,
         timeout_s: float = 0.0,
         poll_interval_ms: int = 50,
+        rollback_on_retry: bool = False,
     ) -> AssertionResult:
         """Assert captured webhook calls match *path_pattern* and constraints.
 

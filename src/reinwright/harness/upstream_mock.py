@@ -12,6 +12,7 @@ import fnmatch
 import json
 import math
 import random
+import sys
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -63,6 +64,59 @@ _DEFAULT_FAILURE_RATES: dict[str, float] = {
 }
 
 _MALFORMED_JSON_PAYLOAD: bytes = b'{"broken": [1, 2'
+_DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
+_DEFAULT_SOCKET_TIMEOUT = 10.0
+
+
+class _PayloadTooLargeError(Exception):
+    """Internal sentinel raised when an incoming request exceeds ``max_body_bytes``."""
+
+
+def _read_exact_bytes(rfile: Any, length: int) -> bytes:
+    """Read up to *length* bytes from *rfile*, handling short reads cleanly."""
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = rfile.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_chunked_body(rfile: Any, max_body_bytes: int) -> bytes:
+    """Decode an HTTP/1.1 ``Transfer-Encoding: chunked`` request body with a size cap."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        size_line = rfile.readline(65536)
+        if not size_line:
+            break
+        size_token = size_line.split(b";", 1)[0].strip()
+        if not size_token:
+            continue
+        try:
+            chunk_size = int(size_token, 16)
+        except ValueError as exc:
+            raise ValueError(f"Invalid chunk size line: {size_line!r}") from exc
+        if chunk_size < 0:
+            raise ValueError(f"Negative chunk size: {chunk_size}")
+        if chunk_size == 0:
+            while True:
+                trailer = rfile.readline(65536)
+                if not trailer or trailer in (b"\r\n", b"\n"):
+                    break
+            break
+        if total + chunk_size > max_body_bytes:
+            raise _PayloadTooLargeError(
+                f"Chunked request body exceeds max_body_bytes={max_body_bytes}"
+            )
+        data = _read_exact_bytes(rfile, chunk_size)
+        chunks.append(data)
+        total += len(data)
+        rfile.readline(65536)
+    return b"".join(chunks)
 
 
 class UpstreamRequest(BaseModel):
@@ -105,7 +159,19 @@ class _SilentThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def handle_error(self, request: Any, client_address: Any) -> None:
-        return None
+        _, exc, _ = sys.exc_info()
+        if exc is None or isinstance(
+            exc,
+            (
+                BrokenPipeError,
+                ConnectionAbortedError,
+                ConnectionResetError,
+                TimeoutError,
+                OSError,
+            ),
+        ):
+            return None
+        super().handle_error(request, client_address)
 
 
 class UpstreamMockServer:
@@ -124,6 +190,8 @@ class UpstreamMockServer:
         status_code: int = 503,
         host: str = "127.0.0.1",
         port: int = 0,
+        max_body_bytes: int = _DEFAULT_MAX_BODY_BYTES,
+        socket_timeout: float = _DEFAULT_SOCKET_TIMEOUT,
     ) -> None:
         if profile not in _VALID_PROFILES:
             raise ValueError(
@@ -152,6 +220,14 @@ class UpstreamMockServer:
             raise ValueError("retry_after_s must be >= 0.")
         if isinstance(status_code, bool) or not (100 <= status_code <= 599):
             raise ValueError("status_code must be a valid HTTP status code (100..599).")
+        if isinstance(max_body_bytes, bool) or max_body_bytes < 0:
+            raise ValueError("max_body_bytes must be a non-negative integer.")
+        if (
+            isinstance(socket_timeout, bool)
+            or not math.isfinite(socket_timeout)
+            or socket_timeout <= 0.0
+        ):
+            raise ValueError("socket_timeout must be a finite number > 0.0.")
 
         self._profile: UpstreamChaosProfile = profile
         self._seed = seed
@@ -164,6 +240,8 @@ class UpstreamMockServer:
         self._host = host
         self._requested_port = port
         self._bound_port: int | None = None
+        self._max_body_bytes = max_body_bytes
+        self._socket_timeout = float(socket_timeout)
 
         self._lock = threading.Lock()
         self._rng = random.Random(seed)
@@ -442,17 +520,65 @@ class UpstreamMockServer:
         owner = self
 
         class _UpstreamHandler(BaseHTTPRequestHandler):
+            timeout = owner._socket_timeout
+
             def _handle_request(self) -> None:
                 parsed = urlsplit(self.path)
                 raw_bytes = b""
-                content_length_hdr = self.headers.get("Content-Length")
-                if content_length_hdr is not None:
+                transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+                try:
+                    if "chunked" in transfer_encoding:
+                        raw_bytes = _read_chunked_body(self.rfile, owner._max_body_bytes)
+                    else:
+                        content_length_hdr = self.headers.get("Content-Length")
+                        if content_length_hdr is not None:
+                            try:
+                                length = max(0, int(content_length_hdr))
+                            except ValueError:
+                                length = 0
+                            if length > owner._max_body_bytes:
+                                raise _PayloadTooLargeError(
+                                    f"Request body ({length} bytes) exceeds "
+                                    f"max_body_bytes={owner._max_body_bytes}"
+                                )
+                            if length > 0:
+                                raw_bytes = _read_exact_bytes(self.rfile, length)
+                except _PayloadTooLargeError:
+                    err_bytes = b'{"error": "payload too large"}'
                     try:
-                        length = max(0, int(content_length_hdr))
-                    except ValueError:
-                        length = 0
-                    if length > 0:
-                        raw_bytes = self.rfile.read(length)
+                        self.send_response(413)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(err_bytes)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        if self.command.upper() != "HEAD":
+                            self.wfile.write(err_bytes)
+                    except (
+                        BrokenPipeError,
+                        ConnectionAbortedError,
+                        ConnectionResetError,
+                        TimeoutError,
+                    ):
+                        return None
+                    return None
+                except ValueError:
+                    err_bytes = b'{"error": "bad request"}'
+                    try:
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(err_bytes)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        if self.command.upper() != "HEAD":
+                            self.wfile.write(err_bytes)
+                    except (
+                        BrokenPipeError,
+                        ConnectionAbortedError,
+                        ConnectionResetError,
+                        TimeoutError,
+                    ):
+                        return None
+                    return None
 
                 raw_body = raw_bytes.decode("utf-8", errors="replace")
                 if raw_body:
@@ -476,16 +602,25 @@ class UpstreamMockServer:
                 if delay_ms > 0.0:
                     owner._stop_event.wait(timeout=delay_ms / 1000.0)
 
+                no_body_status = status_code in (204, 304) or 100 <= status_code < 200
                 try:
                     self.send_response(status_code)
                     for header_key, header_val in response_headers:
+                        if no_body_status and header_key.lower() == "content-length":
+                            continue
                         self.send_header(header_key, header_val)
-                    self.send_header("Content-Length", str(len(payload)))
+                    if not no_body_status:
+                        self.send_header("Content-Length", str(len(payload)))
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    if method != "HEAD" and payload:
+                    if method != "HEAD" and not no_body_status and payload:
                         self.wfile.write(payload)
-                except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                except (
+                    BrokenPipeError,
+                    ConnectionAbortedError,
+                    ConnectionResetError,
+                    TimeoutError,
+                ):
                     return None
 
             def do_GET(self) -> None:
@@ -532,13 +667,15 @@ class UpstreamMockServer:
         thread = self._thread
         self._server = None
         self._thread = None
-        if server is not None:
-            try:
-                server.shutdown()
-            finally:
-                server.server_close()
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+        try:
+            if server is not None:
+                try:
+                    server.shutdown()
+                finally:
+                    server.server_close()
+        finally:
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2.0)
 
     def __enter__(self) -> UpstreamMockServer:
         return self.start()

@@ -56,11 +56,15 @@ def _is_expected_error_status(
     """Return True if *rec* has a 4xx/5xx status explicitly expected by an ``expect_network`` rule."""
     if rec.status is None or not (400 <= rec.status <= 599):
         return False
+    raw_url = rec.unredacted_record().url
     for rule in network_rules:
         exp = rule.expectation
         if exp.method is not None and rec.method.upper() != exp.method.upper():
             continue
-        if not matches_pattern(rec.url, exp.url_pattern):
+        if not (
+            matches_pattern(rec.url, exp.url_pattern)
+            or matches_pattern(raw_url, exp.url_pattern)
+        ):
             continue
         if exp.status is not None and rec.status == exp.status:
             return True

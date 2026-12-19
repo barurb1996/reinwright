@@ -184,6 +184,7 @@ class ZeroTrustEvaluator:
         current_url: str = "",
         local_storage: Mapping[str, str] | None = None,
         app_logs: Sequence[AppLogRecord] = (),
+        extra_invariant_violations: Sequence[InvariantViolation] = (),
     ) -> VerificationReport:
         """Evaluate all invariants, network contracts, pillars, and human assertions."""
         invariant_violations = self._evaluate_invariants(
@@ -205,6 +206,8 @@ class ZeroTrustEvaluator:
             local_storage=local_storage,
             app_logs=app_logs,
         )
+        if extra_invariant_violations:
+            invariant_violations.extend(extra_invariant_violations)
         network_results = [
             self._evaluate_network_rule(rule, network_records) for rule in network_rules
         ]
