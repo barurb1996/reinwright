@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Reinwright v1.8.0 — Zero-Trust AI, API &amp; Mobile Testing Platform for Python</title>
+  <title>Reinwright v1.8.1 — Zero-Trust AI, API &amp; Mobile Testing Platform for Python</title>
   <meta name="description" content="Zero-Trust AI, API & Mobile Testing Platform for Python: AI Drives & Probes, Human Judges. AI Oracle Guard, Android/iOS Appium + Mobile Web, Unified Redaction, PEP 561 typing, and live benchmarks." />
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -13,7 +13,7 @@
       <a class="brand" href="#">
         <span class="brand-mark">R</span>
         <span>Reinwright</span>
-        <span class="version-pill">v1.8.0</span>
+        <span class="version-pill">v1.8.1</span>
       </a>
       <nav class="nav-links">
         <a href="#api-benchmark">API Benchmarks</a>
@@ -29,10 +29,10 @@
   <main>
     <section class="hero" style="border-top:none">
       <div class="container">
-        <div class="eyebrow">Zero-Trust Testing · AI Oracle Guard · Android/iOS &amp; Web · Unified Redaction · 4 Core Deps</div>
+        <div class="eyebrow">Zero-Trust Testing · AI Oracle Guard · Android/iOS &amp; Web · Unified Redaction · 4 Direct Deps (14 Transitive)</div>
         <h1><span class="gradient-text">AI Drives &amp; Probes.</span><br />Human Code Judges.</h1>
         <p class="hero-sub">
-          Reinwright v1.8.0 unifies browserless Zero-Trust API testing (in-process ASGI/WSGI, OWASP BOLA/IDOR matrices, deterministic OpenAPI fuzzing, concurrency race probes, schema snapshots, upstream chaos &amp; SQL/Webhook polling), self-healing Web &amp; Native Mobile E2E (Android UIAutomator2, iOS XCUITest &amp; Mobile Web), AI Oracle Guard, Unified Redaction with two-phase verification, zero-dep <code>.env</code> auto-loading, PEP 561 type safety, and native SARIF 2.1.0 reporting.
+          Reinwright v1.8.1 unifies browserless Zero-Trust API testing (in-process ASGI/WSGI, OWASP BOLA/IDOR matrices, deterministic OpenAPI fuzzing, concurrency race probes, schema snapshots, upstream chaos &amp; SQL/Webhook polling), self-healing Web &amp; Native Mobile E2E (Android UIAutomator2, iOS XCUITest &amp; Mobile Web), AI Oracle Guard, Unified Redaction with two-phase verification, zero-dep <code>.env</code> auto-loading, PEP 561 type safety, and native SARIF 2.1.0 reporting.
         </p>
 
         <div>
@@ -44,30 +44,30 @@
 
         <div class="hero-actions">
           <a class="btn btn-primary" href="#api-benchmark">Explore Live API Benchmarks</a>
-          <a class="btn" href="#code">See 15-Line Zero-Trust Example</a>
+          <a class="btn" href="#code">See Zero-Trust API Example</a>
           <a class="btn" href="https://github.com/barurb1996/reinwright" target="_blank" rel="noreferrer">View on GitHub</a>
         </div>
 
         <div class="kpi-grid">
           <div class="kpi-card">
-            <div class="kpi-value green">5 / 5 (0% FP)</div>
-            <div class="kpi-label">Backend Defects Caught (S10)</div>
-            <div class="kpi-note">vs 2/5 Schemathesis · 1/5 Karate · 0/5 REST Assured, Playwright &amp; httpx</div>
+            <div class="kpi-value green">5 / 5 Built-In</div>
+            <div class="kpi-label">Out-of-the-Box Zero-Trust Gates (S10, v1.5.0)</div>
+            <div class="kpi-note">BOLA, OpenAPI fuzz, race barrier, schema drift &amp; SQL polling built in — no custom boilerplate needed</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-value blue">112.5 ms</div>
-            <div class="kpi-label">In-Process ASGI Zero-Trust Run</div>
-            <div class="kpi-note">4.8x faster wall-clock than REST Assured &amp; 6.1x faster than Karate DSL</div>
+            <div class="kpi-label">In-Process ASGI Zero-Trust Run (v1.5.0)</div>
+            <div class="kpi-note">840 ms wall (4.8x faster than REST Assured &amp; 6.1x faster than Karate DSL; 0 JVM startup)</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-value green">100% (19/19)</div>
-            <div class="kpi-label">E2E Ground Truth Accuracy</div>
+            <div class="kpi-label">E2E Ground Truth Accuracy (v1.4.0)</div>
             <div class="kpi-note">0% Silent FP · 100% S3 Self-Healing · $0.00 Turbo Replay in 1.54s</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-value purple">4 Core Pkgs</div>
-            <div class="kpi-label">Zero-Bloat Architecture</div>
-            <div class="kpi-note">playwright, pydantic, httpx, pillow · 0 JVM, 0 Node driver in API tests</div>
+            <div class="kpi-value purple">4 Direct / 14 Transitive</div>
+            <div class="kpi-label">Honest Runtime Footprint (19 w/ pytest)</div>
+            <div class="kpi-note">playwright, pydantic, httpx, pillow · Playwright Node driver (~52–155 MB) on disk, 0 launched in API mode</div>
           </div>
         </div>
       </div>
@@ -76,19 +76,20 @@
     <section id="api-benchmark">
       <div class="container">
         <div class="section-head">
-          <h2>API Frameworks Showdown (S10 — Measured Live, $0.00)</h2>
+          <h2>API Frameworks Benchmark (S10 — Measured on v1.5.0, $0.00)</h2>
           <p>
             Seven real API testing stacks executed live (<code>N=3</code>) on identical Linux/WSL2 hardware against the exact same Orders &amp; Payments backend in <code>clean</code> (100% pass across all 7) and <code>buggy</code> modes with 5 realistic production defects injected simultaneously.
+            <strong>Methodology disclosure:</strong> This compares <em>built-in out-of-the-box Zero-Trust gates</em> in Reinwright against <em>minimal happy-path baseline suites</em> (<code>status == 200</code>, basic 401 auth, sequential retry) in standard HTTP clients (<code>REST Assured</code>, <code>Playwright API</code>, <code>pytest + httpx</code>), Karate DSL inline <code>match</code>, and Schemathesis CLI fuzzing. Standard HTTP clients only enforce assertions you write — catching all 5 defect classes is completely possible in any of them with custom fixtures, concurrency barriers, schema validators, and DB helpers.
           </p>
         </div>
 
         <div class="defect-grid" id="defect-cards"></div>
 
         <div class="tabs" role="tablist" aria-label="API benchmark metrics">
-          <button type="button" class="tab-btn active" data-api-metric="bugs">Defects Caught (X/5)</button>
+          <button type="button" class="tab-btn active" data-api-metric="bugs">Out-of-the-Box Gates Caught (X/5)</button>
           <button type="button" class="tab-btn" data-api-metric="wall">Wall-Clock Time (ms)</button>
           <button type="button" class="tab-btn" data-api-metric="inner">Inner Test Time (ms)</button>
-          <button type="button" class="tab-btn" data-api-metric="footprint">Dependency Footprint</button>
+          <button type="button" class="tab-btn" data-api-metric="footprint">Transitive Packages / JARs (1:1)</button>
         </div>
 
         <div class="panel">
@@ -104,14 +105,16 @@
             </table>
           </div>
           <p class="env-note">
-            Source data: <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/results/api_frameworks_h2h.json" target="_blank" rel="noreferrer">benchmarks/results/api_frameworks_h2h.json</a> ·
+            <strong>1:1 Footprint Disclosure:</strong> Package counts include transitive dependencies and the test runner (<code>pytest</code> or JUnit/Maven). Reinwright declares <strong>4 direct</strong> Python runtime dependencies (<code>playwright</code>, <code>pydantic</code>, <code>httpx</code>, <code>pillow</code>) resolving to <strong>14 transitive runtime</strong> distributions (<strong>19</strong> with <code>pytest</code>), and installs Playwright's bundled Node.js driver on disk (<code>~52–155 MB</code> depending on OS; <code>~154.5 MB</code> on macOS arm64; 0 launched in API mode; Chromium <code>~210–630 MB</code> is optional for browser E2E only). By comparison, <code>pytest + httpx</code> is pure Python (2 direct / 12 transitive, <code>~2–3 MB</code>, 0 binary drivers).
+            <br />
+            Source data (measured on <code>v1.5.0</code>): <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/results/api_frameworks_h2h.json" target="_blank" rel="noreferrer">benchmarks/results/api_frameworks_h2h.json</a> ·
             Full engineering report: <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/API_FRAMEWORKS_BENCHMARK.md" target="_blank" rel="noreferrer">benchmarks/API_FRAMEWORKS_BENCHMARK.md</a>
           </p>
         </div>
 
         <div class="section-head" style="margin-top:36px">
           <h2>Honest Guidance: When to Pick Each Framework</h2>
-          <p>Every tool has a sweet spot — here is an objective breakdown based on our live runs.</p>
+          <p>Every tool has a sweet spot — here is an objective breakdown of built-in coverage vs custom boilerplate based on our live runs.</p>
         </div>
         <div class="cards-grid" id="pick-cards"></div>
       </div>
@@ -120,9 +123,9 @@
     <section id="e2e-benchmark">
       <div class="container">
         <div class="section-head">
-          <h2>E2E &amp; AI Benchmark Highlights (S1–S8 &amp; vs browser-use)</h2>
+          <h2>E2E &amp; AI Benchmark Highlights (S1–S8 &amp; vs browser-use — Measured on v1.4.0)</h2>
           <p>
-            Measured live against public web apps (SauceDemo, The-Internet, JSONPlaceholder) with locked <code>claude-haiku-4-5-20251001</code>. Reinwright separates untrusted AI actuation from deterministic verification — eliminating silent false positives while replaying CI flows at <code>$0.00</code>.
+            Measured live on Reinwright <code>v1.4.0</code> against public web apps (SauceDemo, The-Internet, JSONPlaceholder) with locked <code>claude-haiku-4-5-20251001</code>. Reinwright separates untrusted AI actuation from deterministic verification — eliminating silent false positives compared to standard happy-path Playwright scripts without custom listeners and LLM-as-Judge agents, while replaying CI flows at <code>$0.00</code>.
           </p>
         </div>
 
@@ -130,13 +133,15 @@
           <button type="button" class="tab-btn active" data-e2e-metric="gt">Ground Truth Accuracy (%)</button>
           <button type="button" class="tab-btn" data-e2e-metric="fp">Silent False Positive Rate (%)</button>
           <button type="button" class="tab-btn" data-e2e-metric="replay">CI Replay Time &amp; Cost</button>
-          <button type="button" class="tab-btn" data-e2e-metric="pkgs">Core Dependency Footprint</button>
+          <button type="button" class="tab-btn" data-e2e-metric="pkgs">Transitive Python Pkgs (1:1)</button>
         </div>
 
         <div class="panel">
           <div id="e2e-chart"></div>
           <p class="env-note">
-            Drop-In Playwright Zero-Trust (<code>harness.attach(page)</code>, S8 live paired runs): <strong>+1.5 ms (+0.33%) overhead</strong> · 100% detection of silent HTTP 500 &amp; uncaught JS <code>pageerror</code> at <strong>$0.00</strong>.
+            <strong>E2E Binary Footprint Disclosure:</strong> All browser E2E stacks require a Chromium binary (<code>~210 MB</code> headless shell / <code>~630 MB</code> full Chromium on macOS arm64; <code>~200–400 MB</code> on Linux), and Playwright-backed stacks (Reinwright, Playwright, Pure-AI) also include Playwright's bundled Node.js driver (<code>~52–155 MB</code>). Package bars above show apples-to-apples <strong>transitive runtime Python distributions</strong> (Reinwright: 4 direct / 14 transitive; Playwright: 1 direct / 2 transitive; Pure-AI: 3 direct / 10 transitive; <code>browser-use 1.0.12</code>: 65 transitive in isolated <code>uv</code> env).
+            <br />
+            Drop-In Playwright Zero-Trust (<code>harness.attach(page)</code>, S8 live paired runs on <code>v1.4.0</code>): <strong>+1.5 ms (+0.33%) overhead</strong> · automatic detection of silent HTTP 500 &amp; uncaught JS <code>pageerror</code> at <strong>$0.00</strong> (replacing ~33 LOC of manual <code>page.on(...)</code> boilerplate).
             Full report: <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/BENCHMARK_REPORT.md" target="_blank" rel="noreferrer">benchmarks/BENCHMARK_REPORT.md</a>.
           </p>
         </div>
@@ -169,8 +174,8 @@
     <section id="pillars">
       <div class="container">
         <div class="section-head">
-          <h2>The 6 Acyclic Pillars of Reinwright v1.8.0</h2>
-          <p>Enforced by an AST Architecture Guard &amp; PEP 561 Mypy on every commit: zero circular imports across pillars, Foundation <code>reinwright.redaction</code> + hardened XML parsing, AI Oracle Guard blocking LLM-as-Judge anti-patterns, and strictly 4 core dependencies.</p>
+          <h2>The 6 Acyclic Pillars of Reinwright v1.8.1</h2>
+          <p>Enforced by an AST Architecture Guard &amp; PEP 561 Mypy on every commit: zero circular imports across pillars, Foundation <code>reinwright.redaction</code> + hardened XML parsing, AI Oracle Guard blocking LLM-as-Judge anti-patterns, and strictly 4 direct Python runtime dependencies (14 transitive).</p>
         </div>
 
         <div class="cards-grid">
@@ -206,7 +211,7 @@
   <footer>
     <div class="container footer-inner">
       <div>
-        <strong>Reinwright v1.8.0</strong> · MIT License · "AI Drives &amp; Probes, Human Judges."
+        <strong>Reinwright v1.8.1</strong> · MIT License · "AI Drives &amp; Probes, Human Judges."
       </div>
       <div>
         <a href="https://github.com/barurb1996/reinwright" target="_blank" rel="noreferrer">GitHub</a> ·

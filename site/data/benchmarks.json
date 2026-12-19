@@ -1,7 +1,11 @@
 {
-  "version": "1.8.0",
-  "updated_at": "2026-12-17",
-  "environment": "Linux WSL2 (x86_64) · Python 3.12.3 · OpenJDK 21 LTS · Maven 3.9.9 (-o) · N=3 · $0.00 LLM · 0 Browsers",
+  "version": "1.5.0",
+  "measured_on_version": "1.5.0",
+  "e2e_measured_on_version": "1.4.0",
+  "current_release": "1.8.1",
+  "updated_at": "2026-12-19",
+  "environment": "API (S10) measured on Reinwright v1.5.0 (E2E S1–S8 on v1.4.0; current release: v1.8.1) · Linux WSL2 (x86_64) · Python 3.12.3 · OpenJDK 21 LTS · Maven 3.9.9 (-o) · N=3 · $0.00 LLM · 0 Browsers launched · Compares built-in out-of-the-box Zero-Trust gates against minimal happy-path baseline suites (all 5 defect classes can be caught in any HTTP client by writing custom fixtures/boilerplate).",
+  "methodology_note": "S10 compares Reinwright's built-in Zero-Trust API gates (expect_auth_matrix, fuzz_openapi, expect_idempotent, expect_schema_snapshot, expect_sql_row) against standard happy-path baseline suites (status checks, basic 401 auth, sequential retry) in REST Assured, Karate DSL, Playwright API, and pytest+httpx, plus Schemathesis CLI fuzzing. Standard HTTP clients only enforce assertions you explicitly code; catching all 5 defect classes in REST Assured, Playwright API, or pytest+httpx is fully achievable with manual boilerplate, schema validators, concurrency barriers, and DB helpers.",
   "api_defects": [
     {
       "id": "bola_idor",
@@ -37,12 +41,16 @@
   "api_contenders": [
     {
       "id": "reinwright_asgi",
-      "name": "Reinwright v1.8.0 (In-Process ASGI)",
+      "name": "Reinwright v1.5.0 (In-Process ASGI)",
       "short": "Reinwright ASGI",
       "highlight": true,
-      "runtime": "Python 3.12 · 4 core pkgs",
-      "footprint_num": 4,
-      "footprint_label": "4 core pkgs (0 JVM / 0 Node)",
+      "runtime": "Python 3.12 · 4 direct / 14 transitive runtime (19 w/ pytest)",
+      "direct_deps": 4,
+      "transitive_deps": 19,
+      "transitive_runtime_deps": 14,
+      "binary_footprint": "Playwright Node.js driver on disk (~52–155 MB depending on OS; 0 started in API mode); Chromium (~210–630 MB) optional for browser E2E only",
+      "footprint_num": 19,
+      "footprint_label": "4 direct / 14 runtime (19 w/ pytest) + Playwright Node driver on disk (0 started in API mode)",
       "loc_test": 186,
       "loc_config": 0,
       "wall_ms": 840.34,
@@ -57,16 +65,20 @@
         "breaking_schema_drift": true,
         "async_db_corruption": true
       },
-      "best_for": "Python & full-stack teams wanting sub-second in-process API Zero-Trust (BOLA, Fuzz, Race, Schema Drift, SQL/Webhook polling, Upstream Chaos, SARIF 2.1.0) + UI E2E in 4 core deps."
+      "best_for": "Python & full-stack teams wanting built-in Zero-Trust API gates (BOLA, OpenAPI fuzz, race barrier, schema snapshots, SQL/Webhook polling, upstream chaos, SARIF 2.1.0) without assembling external test libraries. Note: installs Playwright's Node.js driver on disk (unused in API mode)."
     },
     {
       "id": "reinwright_http",
-      "name": "Reinwright v1.8.0 (Live HTTP)",
+      "name": "Reinwright v1.5.0 (Live HTTP)",
       "short": "Reinwright HTTP",
       "highlight": true,
-      "runtime": "Python 3.12 · 4 core pkgs",
-      "footprint_num": 4,
-      "footprint_label": "4 core pkgs (0 JVM / 0 Node)",
+      "runtime": "Python 3.12 · 4 direct / 14 transitive runtime (19 w/ pytest)",
+      "direct_deps": 4,
+      "transitive_deps": 19,
+      "transitive_runtime_deps": 14,
+      "binary_footprint": "Playwright Node.js driver on disk (~52–155 MB depending on OS; 0 started in API mode); Chromium (~210–630 MB) optional for browser E2E only",
+      "footprint_num": 19,
+      "footprint_label": "4 direct / 14 runtime (19 w/ pytest) + Playwright Node driver on disk (0 started in API mode)",
       "loc_test": 186,
       "loc_config": 0,
       "wall_ms": 874.09,
@@ -81,16 +93,19 @@
         "breaking_schema_drift": true,
         "async_db_corruption": true
       },
-      "best_for": "Language-agnostic live HTTP/GraphQL Zero-Trust testing against any backend (Go, Rust, Java, Node, Python) with identical 5/5 detection and SARIF output."
+      "best_for": "Language-agnostic live HTTP/GraphQL Zero-Trust testing against any backend (Go, Rust, Java, Node, Python) with built-in gates and SARIF output."
     },
     {
       "id": "schemathesis",
       "name": "Schemathesis 4.36.1 (OpenAPI Fuzzer)",
       "short": "Schemathesis 4.36",
       "highlight": false,
-      "runtime": "Python 3.12 · 28 pkgs (Hypothesis)",
+      "runtime": "Python 3.12 · 28 transitive pkgs (Hypothesis + Rust jsonschema)",
+      "direct_deps": 1,
+      "transitive_deps": 28,
+      "binary_footprint": "0 JVM / 0 Node / 0 Browser (compiled Rust jsonschema wheel)",
       "footprint_num": 28,
-      "footprint_label": "28 Python pkgs (+ Rust jsonschema)",
+      "footprint_label": "28 transitive Python pkgs (+ Rust jsonschema; 0 JVM / 0 Node)",
       "loc_test": 1,
       "loc_config": 0,
       "wall_ms": 2251.18,
@@ -105,23 +120,26 @@
         "breaking_schema_drift": true,
         "async_db_corruption": false
       },
-      "best_for": "Deep specialist property-based OpenAPI / GraphQL / gRPC fuzzing with Hypothesis shrinking and stateful link generation."
+      "best_for": "Deep specialist property-based OpenAPI / GraphQL / gRPC fuzzing with Hypothesis shrinking and stateful link generation. Automatically catches schema and 5xx fuzz defects; pair with custom checks for BOLA, concurrency races, and DB state."
     },
     {
       "id": "karate",
       "name": "Karate DSL 1.5.1 (Java 21 + .feature)",
       "short": "Karate DSL 1.5",
       "highlight": false,
-      "runtime": "Java 21 + Maven · 89 JARs",
+      "runtime": "OpenJDK 21 JVM + Maven · 89 transitive JARs",
+      "direct_deps": 1,
+      "transitive_deps": 89,
+      "binary_footprint": "OpenJDK 21 JVM (~200–350 MB) + Maven",
       "footprint_num": 89,
-      "footprint_label": "JVM 21 + 89 JARs",
+      "footprint_label": "OpenJDK 21 JVM (~200–350 MB) + 89 transitive JARs",
       "loc_test": 68,
       "loc_config": 42,
       "wall_ms": 5331.68,
       "inner_ms": 2678.0,
       "bugs_caught": 1,
       "silent_fp_pct": 80,
-      "sarif": "HTML / Cucumber JSON (no SARIF)",
+      "sarif": "HTML / Cucumber JSON (no native SARIF)",
       "defects": {
         "bola_idor": false,
         "fuzz_5xx_traceback": false,
@@ -129,23 +147,26 @@
         "breaking_schema_drift": true,
         "async_db_corruption": false
       },
-      "best_for": "BDD/QA teams preferring Gherkin `.feature` readability, inline `match response ==` JSON schema validation, built-in mocks, and Gatling load integration."
+      "best_for": "BDD/QA teams preferring Gherkin .feature readability, inline match response == JSON schema assertions (caught Schema Drift out-of-the-box), built-in mocks, and Gatling load integration. Remaining 4 defect classes require additional .feature scenarios / Java interop."
     },
     {
       "id": "restassured",
-      "name": "REST Assured 5.5.0 (Java 21 + JUnit 5)",
+      "name": "REST Assured 5.5.0 (Baseline Happy-Path)",
       "short": "REST Assured 5.5",
       "highlight": false,
-      "runtime": "Java 21 + Maven · 23 JARs",
+      "runtime": "OpenJDK 21 JVM + Maven · 23 transitive JARs",
+      "direct_deps": 2,
+      "transitive_deps": 23,
+      "binary_footprint": "OpenJDK 21 JVM (~200–350 MB) + Maven",
       "footprint_num": 23,
-      "footprint_label": "JVM 21 + 23 JARs",
+      "footprint_label": "OpenJDK 21 JVM (~200–350 MB) + 23 transitive JARs",
       "loc_test": 88,
       "loc_config": 46,
       "wall_ms": 4180.18,
       "inner_ms": 2011.0,
       "bugs_caught": 0,
       "silent_fp_pct": 100,
-      "sarif": "JUnit XML (no native SARIF)",
+      "sarif": "JUnit XML (custom code/plugins for SARIF)",
       "defects": {
         "bola_idor": false,
         "fuzz_5xx_traceback": false,
@@ -153,23 +174,26 @@
         "breaking_schema_drift": false,
         "async_db_corruption": false
       },
-      "best_for": "Pure Java / Spring Boot teams needing fluent `given/when/then` syntax, Spring `MockMvc`, and XML/SOAP/XPath support."
+      "best_for": "Pure Java / Spring Boot teams needing fluent given/when/then syntax, Spring MockMvc, and XML/SOAP/XPath support. Standard happy-path tests only enforce what you code; catching all 5 defect classes is fully possible with manual ExecutorService, JSON Schema/OpenAPI validators, JDBC polling, and custom auth tests."
     },
     {
       "id": "playwright_api",
-      "name": "Playwright APIRequestContext",
+      "name": "Playwright APIRequestContext (Baseline Happy-Path)",
       "short": "Playwright API",
       "highlight": false,
-      "runtime": "Python + Node.js Driver",
-      "footprint_num": 12,
-      "footprint_label": "Node.js Driver (~52 MB + libatomic)",
+      "runtime": "Python 3.12 · 2 direct / 7 transitive pkgs (w/ pytest) + Node.js Driver",
+      "direct_deps": 2,
+      "transitive_deps": 7,
+      "binary_footprint": "Playwright Node.js driver (~52–155 MB, started for API requests; requires libatomic.so.1 on Linux)",
+      "footprint_num": 7,
+      "footprint_label": "2 direct / 7 transitive pkgs (w/ pytest) + Node.js Driver (~52–155 MB, started in API mode)",
       "loc_test": 61,
       "loc_config": 0,
       "wall_ms": 816.26,
       "inner_ms": 420.0,
       "bugs_caught": 0,
       "silent_fp_pct": 100,
-      "sarif": "No native SARIF / redaction",
+      "sarif": "Custom code required for SARIF / redaction",
       "defects": {
         "bola_idor": false,
         "fuzz_5xx_traceback": false,
@@ -177,23 +201,26 @@
         "breaking_schema_drift": false,
         "async_db_corruption": false
       },
-      "best_for": "Lightweight data seeding inside existing Playwright UI test suites (still starts Node.js driver subprocess & needs OS libs like libatomic.so.1)."
+      "best_for": "Lightweight data seeding inside existing Playwright UI test suites. Like any raw HTTP client, catching all 5 defect classes requires writing custom auth-matrix, fuzzing, concurrency, schema-diff, and DB-polling boilerplate."
     },
     {
       "id": "pytest_httpx",
-      "name": "pytest + httpx (Baseline)",
+      "name": "pytest + httpx (Baseline Happy-Path)",
       "short": "pytest + httpx",
       "highlight": false,
-      "runtime": "Python 3.12 · 2 pkgs",
-      "footprint_num": 2,
-      "footprint_label": "2 Python pkgs (pytest, httpx)",
+      "runtime": "Python 3.12 · 2 direct / 12 transitive pkgs (0 JVM / 0 Node)",
+      "direct_deps": 2,
+      "transitive_deps": 12,
+      "binary_footprint": "0 JVM / 0 Node / 0 Browser (pure Python + stdlib, ~2–3 MB total)",
+      "footprint_num": 12,
+      "footprint_label": "2 direct / 12 transitive Python pkgs (0 JVM / 0 Node / 0 Browser)",
       "loc_test": 57,
       "loc_config": 0,
       "wall_ms": 470.66,
       "inner_ms": 45.0,
       "bugs_caught": 0,
       "silent_fp_pct": 100,
-      "sarif": "None (custom code required)",
+      "sarif": "Custom code / plugins required",
       "defects": {
         "bola_idor": false,
         "fuzz_5xx_traceback": false,
@@ -201,12 +228,12 @@
         "breaking_schema_drift": false,
         "async_db_corruption": false
       },
-      "best_for": "Ultra-minimal Python unit tests when you don't need built-in BOLA security matrices, OpenAPI fuzzing, race probes, schema diff gates, or SARIF/HTML5 reports."
+      "best_for": "Fastest, lightest Python HTTP stack (~2–3 MB, 0 binary drivers) for unit/API tests. Catching all 5 defect classes is completely possible by writing custom fixtures, ThreadPoolExecutor barriers, Pydantic/OpenAPI validators, and SQLite helpers."
     }
   ],
   "e2e_contenders": [
     {
-      "name": "Reinwright v1.8.0 (Zero-Trust)",
+      "name": "Reinwright v1.4.0 (Zero-Trust)",
       "highlight": true,
       "gt_accuracy": 100.0,
       "silent_fp": 0.0,
@@ -214,10 +241,13 @@
       "s1_cold_usd": 0.0367,
       "s1_replay_usd": 0.0,
       "s1_replay_s": 1.54,
-      "core_pkgs": 4
+      "core_pkgs": 14,
+      "direct_pkgs": 4,
+      "transitive_pkgs_with_pytest": 19,
+      "binary_footprint": "Playwright Node.js driver (~52–155 MB) + Chromium (~210–630 MB)"
     },
     {
-      "name": "Playwright (Standard)",
+      "name": "Playwright (Standard, Baseline)",
       "highlight": false,
       "gt_accuracy": 57.1,
       "silent_fp": 66.7,
@@ -225,7 +255,10 @@
       "s1_cold_usd": 0.0,
       "s1_replay_usd": 0.0,
       "s1_replay_s": 2.74,
-      "core_pkgs": 1
+      "core_pkgs": 2,
+      "direct_pkgs": 1,
+      "transitive_pkgs_with_pytest": 7,
+      "binary_footprint": "Playwright Node.js driver (~52–155 MB) + Chromium (~210–630 MB)"
     },
     {
       "name": "Pure-AI (LLM-as-Judge)",
@@ -236,7 +269,10 @@
       "s1_cold_usd": 0.0349,
       "s1_replay_usd": 0.0349,
       "s1_replay_s": 33.44,
-      "core_pkgs": 8
+      "core_pkgs": 10,
+      "direct_pkgs": 3,
+      "transitive_pkgs_with_pytest": 15,
+      "binary_footprint": "Playwright Node.js driver (~52–155 MB) + Chromium (~210–630 MB)"
     },
     {
       "name": "browser-use 1.0.12",
@@ -247,7 +283,10 @@
       "s1_cold_usd": 0.1789,
       "s1_replay_usd": 0.1789,
       "s1_replay_s": 97.98,
-      "core_pkgs": 63
+      "core_pkgs": 65,
+      "direct_pkgs": null,
+      "transitive_pkgs_with_pytest": 65,
+      "binary_footprint": "Chromium binary (~210–630 MB) via CDP"
     }
   ]
 }
