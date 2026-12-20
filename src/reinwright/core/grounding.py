@@ -12,6 +12,7 @@ import functools
 import importlib.resources
 import io
 import logging
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -315,6 +316,9 @@ def compress_vision_screenshot_b64(
         return b64_data
 
 
+_SELECTOR_HTML_NAME_RE = re.compile(r"""\[name=(?:"([^"]+)"|'([^']+)')\]""")
+
+
 def format_marks_for_prompt(marks: Sequence[ElementMark]) -> str:
     """Format grounded `ElementMark` objects into a compact prompt table for LLMs."""
     if not marks:
@@ -340,6 +344,12 @@ def format_marks_for_prompt(marks: Sequence[ElementMark]) -> str:
         label = mark.name or mark.text
         if label:
             parts.append(f'label="{label}"')
+        elif mark.selector:
+            name_match = _SELECTOR_HTML_NAME_RE.search(mark.selector)
+            if name_match:
+                raw_html_name = (name_match.group(1) or name_match.group(2) or "").strip()
+                if raw_html_name:
+                    parts.append(f'name="{raw_html_name}"')
         if mark.context and mark.context.lower() not in label.lower():
             parts.append(f'(in: "{mark.context}")')
         if mark.placeholder and mark.placeholder != label:

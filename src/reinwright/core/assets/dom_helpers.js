@@ -10,18 +10,31 @@ const queryRoot = (el) => {
   return (root && typeof root.querySelectorAll === 'function') ? root : document;
 };
 
+const isEphemeralId = (id) => {
+  if (!id || typeof id !== 'string') return false;
+  const trimmed = id.trim();
+  if (!trimmed) return true;
+  if (/^:r[0-9a-zA-Z_-]+:/.test(trimmed)) return true;
+  if (/^mui-\d+/i.test(trimmed)) return true;
+  if (/^radix-/i.test(trimmed)) return true;
+  if (/(?:^|[-_])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:$|[-_])/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+};
+
 const buildSelector = (el, options) => {
   const opts = options || {};
   const rootNode = opts.useDocument ? document : queryRoot(el);
   const testAttrs = Array.isArray(opts.testAttrs)
     ? opts.testAttrs
-    : ['data-testid', 'data-test'];
+    : ['data-testid', 'data-test-id', 'data-test'];
   const includeName = opts.includeName !== false;
   const maxDepth = typeof opts.maxDepth === 'number' ? opts.maxDepth : 5;
   const stopAtBody = Boolean(opts.stopAtBody);
   const requireUnique = Boolean(opts.requireUnique);
 
-  if (el.id) {
+  if (el.id && !isEphemeralId(el.id)) {
     const sel = '#' + escapeCss(el.id);
     try {
       if (rootNode.querySelectorAll(sel).length === 1) return sel;
@@ -50,7 +63,7 @@ const buildSelector = (el, options) => {
   let depth = 0;
   while (cur && cur.nodeType === 1 && (!stopAtBody || cur !== document.body) && depth < maxDepth) {
     const tag = cur.tagName.toLowerCase();
-    if (cur.id) {
+    if (cur.id && !isEphemeralId(cur.id)) {
       parts.unshift('#' + escapeCss(cur.id));
       break;
     }

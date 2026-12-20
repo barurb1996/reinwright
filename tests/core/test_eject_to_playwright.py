@@ -163,9 +163,16 @@ def _populate_login_cache(
 
 class TestLocatorResolution:
     def test_priority_order_all_strategies(self) -> None:
-        # 1. get_by_role (explicit + implicit) with exact=True
+        # 1. Explicit test IDs (`data-testid` / `data-test-id` / `data-test`) beat potentially ambiguous get_by_role
         expr, strat = resolve_playwright_locator(
             _mark(1, tag="button", text="Login", selector='[data-testid="login-btn"]')
+        )
+        assert strat == "get_by_test_id"
+        assert expr == 'page.get_by_test_id("login-btn")'
+
+        # 2. get_by_role (explicit + implicit) with exact=True when no test ID exists
+        expr, strat = resolve_playwright_locator(
+            _mark(1, tag="button", text="Login", selector="#login-btn")
         )
         assert strat == "get_by_role"
         assert expr == 'page.get_by_role("button", name="Login", exact=True)'
