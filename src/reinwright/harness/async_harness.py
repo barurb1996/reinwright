@@ -252,24 +252,22 @@ class AsyncAssertionHarness:
         self,
         *,
         min_impact: A11yImpact | None = None,
-        engine: Literal["axe", "minimal"] = "axe",
+        engine: Literal["axe"] = "axe",
         tags: Sequence[str] | None = None,
         context: str | list[Any] | dict[str, Any] | None = None,
         options: Mapping[str, Any] | None = None,
         include_frames: bool = True,
     ) -> A11yReport:
-        """Run a deterministic async WCAG accessibility audit on the attached async page."""
+        """Run a deterministic async WCAG accessibility audit via axe-core on the attached page."""
         from reinwright.audits.a11y import (
-            A11Y_AUDIT_JS,
             _build_axe_options,
-            _dedupe_raw_findings,
-            _extract_findings_from_payload,
-            evaluate_a11y_findings,
             evaluate_axe_results,
         )
 
-        if engine not in ("axe", "minimal"):
-            raise ValueError(f"Unsupported a11y engine {engine!r}; expected 'axe' or 'minimal'.")
+        if engine != "axe":
+            raise ValueError(
+                f"Unsupported a11y engine {engine!r}; only 'axe' (axe-core) is supported."
+            )
 
         page = self._require_page()
         resolved_impact = (
@@ -277,65 +275,36 @@ class AsyncAssertionHarness:
         )
         page_url = await self._read_page_url(page)
 
-        if engine == "axe":
-            try:
-                from axe_playwright_python.async_playwright import Axe as AsyncAxe
-            except ImportError as exc:
-                raise ImportError(
-                    "axe-core accessibility audits require the optional 'axe-playwright-python' "
-                    'package. Install it with: pip install "reinwright[a11y]" '
-                    '(or pass engine="minimal").'
-                ) from exc
+        try:
+            from axe_playwright_python.async_playwright import Axe as AsyncAxe
+        except ImportError as exc:
+            raise ImportError(
+                "axe-core accessibility audits require the optional 'axe-playwright-python' "
+                'package. Install it with: pip install "reinwright[a11y]".'
+            ) from exc
 
-            axe = AsyncAxe()
-            if include_frames:
-                axe_script = getattr(axe, "axe_script", None)
-                frames = getattr(page, "frames", None)
-                main_frame = getattr(page, "main_frame", None)
-                if isinstance(axe_script, str) and axe_script and isinstance(frames, Sequence):
-                    for frame in frames:
-                        if main_frame is not None and frame is main_frame:
-                            continue
-                        frame_eval = getattr(frame, "evaluate", None)
-                        if callable(frame_eval):
-                            with contextlib.suppress(Exception):
-                                await _maybe_await(frame_eval(axe_script))
-            axe_options = _build_axe_options(tags=tags, options=options)
-            axe_results = await axe.run(page, context=context, options=axe_options)
-            report = evaluate_axe_results(axe_results, min_impact=resolved_impact)
-            if not report.url and page_url:
-                report = report.model_copy(update={"url": page_url})
-        else:
-            eval_fn = getattr(page, "evaluate", None)
-            if not callable(eval_fn):
-                raise ReinwrightError(
-                    "Attached async page does not expose `.evaluate(...)` for a11y audit."
-                )
-            raw_result = await _maybe_await(eval_fn(A11Y_AUDIT_JS))
-            url, combined = _extract_findings_from_payload(raw_result)
-            if include_frames:
-                frames = getattr(page, "frames", None)
-                main_frame = getattr(page, "main_frame", None)
-                if isinstance(frames, Sequence):
-                    for idx, frame in enumerate(frames):
-                        if main_frame is not None and frame is main_frame:
-                            continue
-                        frame_eval = getattr(frame, "evaluate", None)
-                        if not callable(frame_eval):
-                            continue
+        axe = AsyncAxe()
+        if include_frames:
+            axe_script = getattr(axe, "axe_script", None)
+            frames = getattr(page, "frames", None)
+            main_frame = getattr(page, "main_frame", None)
+            if isinstance(axe_script, str) and axe_script and isinstance(frames, Sequence):
+                for frame in frames:
+                    if main_frame is not None and frame is main_frame:
+                        continue
+                    frame_eval = getattr(frame, "evaluate", None)
+                    if callable(frame_eval):
                         with contextlib.suppress(Exception):
-                            raw_frame = await _maybe_await(frame_eval(A11Y_AUDIT_JS))
-                            frame_name = getattr(frame, "name", "") or f"frame-{idx}"
-                            _, extra = _extract_findings_from_payload(
-                                raw_frame,
-                                frame_prefix=f"iframe[{frame_name}] >>>",
-                            )
-                            combined.extend(extra)
-            report = evaluate_a11y_findings(
-                _dedupe_raw_findings(combined),
-                url=url or page_url,
-                min_impact=resolved_impact,
-            )
+                            await _maybe_await(frame_eval(axe_script))
+        axe_options = _build_axe_options(
+            tags=tags,
+            options=options,
+            include_frames=include_frames,
+        )
+        axe_results = await axe.run(page, context=context, options=axe_options)
+        report = evaluate_axe_results(axe_results, min_impact=resolved_impact)
+        if not report.url and page_url:
+            report = report.model_copy(update={"url": page_url})
 
         with self._sync._lock:
             self._sync._a11y_reports.append(report)

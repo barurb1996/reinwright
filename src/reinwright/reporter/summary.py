@@ -41,7 +41,6 @@ from reinwright.types import (
     A11yReport,
     AssertionResult,
     AuthMatrixReport,
-    CDCContract,
     ContractViolation,
     FuzzReport,
     IdempotencyReport,
@@ -414,76 +413,6 @@ def _sanitize_load_results(
             )
         else:
             out.append(res)
-    return out, changed
-
-
-def _sanitize_cdc_contracts(
-    contracts: Sequence[CDCContract],
-) -> tuple[list[CDCContract], bool]:
-    out: list[CDCContract] = []
-    changed = False
-    for contract in contracts:
-        red_consumer = _redact_inline_secrets(contract.consumer)
-        red_provider = _redact_inline_secrets(contract.provider)
-        red_version = _redact_inline_secrets(contract.version)
-        new_interactions = []
-        inter_changed = False
-        for inter in contract.interactions:
-            red_desc = _redact_inline_secrets(inter.description)
-            red_path = _redact_url(inter.path)
-            red_query = _redact_body(inter.query) if inter.query else inter.query
-            red_req_h = _redact_header_map(inter.request_headers)
-            red_resp_h = _redact_header_map(inter.response_headers)
-            red_req_body = (
-                _redact_body(inter.request_body) if inter.request_body is not None else None
-            )
-            red_resp_body = (
-                _redact_body(inter.response_body) if inter.response_body is not None else None
-            )
-            if (
-                red_desc != inter.description
-                or red_path != inter.path
-                or red_query != inter.query
-                or red_req_h != inter.request_headers
-                or red_resp_h != inter.response_headers
-                or red_req_body != inter.request_body
-                or red_resp_body != inter.response_body
-            ):
-                inter_changed = True
-                new_interactions.append(
-                    inter.model_copy(
-                        update={
-                            "description": red_desc,
-                            "path": red_path,
-                            "query": red_query,
-                            "request_headers": red_req_h,
-                            "response_headers": red_resp_h,
-                            "request_body": red_req_body,
-                            "response_body": red_resp_body,
-                        }
-                    )
-                )
-            else:
-                new_interactions.append(inter)
-        if (
-            red_consumer != contract.consumer
-            or red_provider != contract.provider
-            or red_version != contract.version
-            or inter_changed
-        ):
-            changed = True
-            out.append(
-                contract.model_copy(
-                    update={
-                        "consumer": red_consumer,
-                        "provider": red_provider,
-                        "version": red_version,
-                        "interactions": new_interactions,
-                    }
-                )
-            )
-        else:
-            out.append(contract)
     return out, changed
 
 
@@ -992,12 +921,6 @@ def _sanitize_evidence_for_disk(
                 changed = True
                 ev_updates["metadata"] = red_metadata
 
-        if working.cdc_contracts:
-            red_cdc, cdc_changed = _sanitize_cdc_contracts(working.cdc_contracts)
-            if cdc_changed:
-                changed = True
-                ev_updates["cdc_contracts"] = red_cdc
-
         if working.network_expectations:
             new_exps = []
             exps_changed = False
@@ -1162,20 +1085,48 @@ def _load_single_json_file(file_path: Path) -> list[TestEvidence]:
 
 
 def load_evidence(path: str | Path) -> list[TestEvidence]:
-    """Load `TestEvidence` records from a JSON file or directory of JSON files.
+    """Load `TestEvidence` records from a JSON file or report directory.
 
     Accepts:
     - A single `TestEvidence` JSON object file
     - A JSON array of `TestEvidence` objects
-    - A directory containing `*.json` evidence files
+    - A report directory containing ``evidence.json`` or worker shards
+      (``evidence.*.json`` and legacy ``workers/*.json``), ignoring unrelated
+      ``*.json`` files such as ``results.sarif.json`` or ``trends.json``.
     """
     target = Path(path)
     if not target.exists():
         raise FileNotFoundError(f"Evidence path does not exist: {target}")
 
     if target.is_dir():
+        unified = target / "evidence.json"
+        if unified.is_file():
+            return _load_single_json_file(unified)
+
+        shard_files: list[Path] = []
+        seen: set[Path] = set()
+        for candidate in sorted(target.glob("evidence.*.json")):
+            if (
+                candidate.is_file()
+                and candidate.name != "evidence.json"
+                and not candidate.name.startswith(".")
+            ):
+                resolved = candidate.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    shard_files.append(candidate)
+
+        workers_dir = target / "workers"
+        if workers_dir.is_dir():
+            for candidate in sorted(workers_dir.glob("*.json")):
+                if candidate.is_file() and not candidate.name.startswith("."):
+                    resolved = candidate.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        shard_files.append(candidate)
+
         collected: list[TestEvidence] = []
-        for json_file in sorted(target.glob("*.json")):
+        for json_file in shard_files:
             collected.extend(_load_single_json_file(json_file))
         return collected
 
