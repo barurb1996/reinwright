@@ -229,7 +229,7 @@ class TestPlaywrightDriverUIPro:
         assert drag_outcome.success
         assert ("move", 30.0, 20.0) in page_1.mouse.events
         assert ("down",) in page_1.mouse.events
-        assert ("move", 240.0, 120.0) in page_1.mouse.events
+        assert ("move", 240.0, 120.0, {"steps": 10}) in page_1.mouse.events
         assert ("up",) in page_1.mouse.events
 
         upload_outcome = driver.execute_action(
@@ -403,13 +403,13 @@ class TestPlaywrightDriverUIPro:
             ("#region", {"label": None, "value": "us", "timeout": 10_000})
         ]
 
-        # Main-frame select falls back to page locator when evaluate doesn't report ok=True.
+        # Main-frame select uses locator-first directly without falling back to coordinate JS.
         outcome_main = driver.execute_action(
             AgentAction(action=ActionType.SELECT, mark_id=3, text="EUR"),
             marks,
         )
         assert outcome_main.success
-        assert len(page.evaluate_calls) == 1
+        assert page.evaluate_calls == []
         assert page.selected_options == [
             ("#currency", {"label": "EUR", "value": None, "timeout": 2_000})
         ]
