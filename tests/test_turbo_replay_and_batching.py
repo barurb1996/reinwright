@@ -236,12 +236,11 @@ class TestPlaywrightDriverTurboHooks:
         assert extract_calls[-1]["include_screenshot"] is False
         assert extract_calls[-1]["annotate_som"] is False
 
-        marks = default_element_marks()
-
-        # FILL with capture_screenshot=False skips page.screenshot and types with delay=0
+        # Use selector-less coordinate targets so keyboard fallback (delay=0) is exercised
+        # consistently alongside capture_screenshot overrides regardless of locator-first dispatch.
         fill_outcome = driver.execute_action(
-            AgentAction(action=ActionType.FILL, mark_id=1, text="standard_user"),
-            marks,
+            AgentAction(action=ActionType.FILL, x=50.0, y=20.0, text="standard_user"),
+            [],
             capture_screenshot=False,
         )
         assert fill_outcome.success is True
@@ -251,8 +250,8 @@ class TestPlaywrightDriverTurboHooks:
 
         # TYPE also uses delay=0 and captures screenshot when capture_screenshot is omitted
         type_outcome = driver.execute_action(
-            AgentAction(action=ActionType.TYPE, mark_id=2, text="secret"),
-            marks,
+            AgentAction(action=ActionType.TYPE, x=50.0, y=50.0, text="secret"),
+            [],
         )
         assert type_outcome.success is True
         assert type_outcome.screenshot_b64 is not None
