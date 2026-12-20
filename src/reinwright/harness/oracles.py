@@ -446,13 +446,18 @@ class SQLOracle:
         name: str | None = None,
         timeout_s: float = 0.0,
         poll_interval_ms: int = 50,
-        rollback_on_retry: bool = False,
+        rollback_on_retry: bool | None = None,
     ) -> AssertionResult:
         """Execute *query* and deterministically assert row content, counts, and predicates.
 
         When *timeout_s* is greater than ``0.0``, polls at *poll_interval_ms* intervals
         until the expectation passes or the deadline expires, retrying transient SQL
         errors (such as missing database files, missing tables, or lock contention).
+
+        When *rollback_on_retry* is ``None`` (default), automatically rolls back
+        non-``sqlite3`` DB-API connections between polling attempts so Postgres/MySQL
+        ``REPEATABLE READ`` snapshots observe newly committed rows, while skipping
+        rollback on ``sqlite3.Connection`` instances unless explicitly enabled.
         """
         if min_rows < 0:
             raise ValueError("min_rows must be >= 0.")
@@ -488,6 +493,11 @@ class SQLOracle:
         interval_s = poll_interval_ms / 1000.0
         attempts = 0
         has_live_connection = not isinstance(connection_or_path, (str, Path))
+        should_rollback = (
+            not isinstance(connection_or_path, sqlite3.Connection)
+            if rollback_on_retry is None
+            else bool(rollback_on_retry)
+        )
 
         while True:
             attempts += 1
@@ -515,7 +525,7 @@ class SQLOracle:
                     failed_fast=True,
                 )
 
-            if has_live_connection and rollback_on_retry:
+            if has_live_connection and should_rollback:
                 rollback_fn = getattr(connection_or_path, "rollback", None)
                 if callable(rollback_fn):
                     with contextlib.suppress(Exception):
@@ -540,7 +550,7 @@ def expect_sql_row(
     name: str | None = None,
     timeout_s: float = 0.0,
     poll_interval_ms: int = 50,
-    rollback_on_retry: bool = False,
+    rollback_on_retry: bool | None = None,
 ) -> AssertionResult:
     """Convenience wrapper delegating to :meth:`SQLOracle.expect_row`."""
     return SQLOracle.expect_row(
@@ -749,13 +759,23 @@ class WebhookCaptureServer:
                         return
 
                     raw_body, body = decode_json_or_text(raw_bytes)
+                    redacted_body = redact_body(body)
+                    if raw_body:
+                        redacted_raw = redact_body(raw_body)
+                        safe_raw_body = (
+                            redacted_raw
+                            if isinstance(redacted_raw, str)
+                            else redact_inline_secrets(str(redacted_raw))
+                        )
+                    else:
+                        safe_raw_body = ""
                     call = WebhookCall(
                         method=self.command.upper(),
                         path=parsed.path,
                         query=parsed.query,
                         headers=_redact_webhook_headers(self.headers),
-                        body=body,
-                        raw_body=raw_body,
+                        body=redacted_body,
+                        raw_body=safe_raw_body,
                     )
                     call._raw_headers = {str(k).lower(): str(v) for k, v in self.headers.items()}
                     call._raw_body_bytes = raw_bytes

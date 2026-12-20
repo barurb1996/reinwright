@@ -130,14 +130,19 @@ class SyncASGITransport(httpx.BaseTransport):
             return self._ensure_loop_locked()
 
     async def _start_lifespan_coro(self) -> None:
+        self._lifespan_shutdown_error = None
         receive_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         startup_complete = asyncio.Event()
         shutdown_complete = asyncio.Event()
         startup_failed_msg: list[str] = []
-        shutdown_failed_msg: list[str] = []
+        startup_received = False
 
         async def _receive() -> dict[str, Any]:
-            return await receive_queue.get()
+            nonlocal startup_received
+            msg = await receive_queue.get()
+            if msg.get("type") == "lifespan.startup":
+                startup_received = True
+            return msg
 
         async def _send(message: dict[str, Any]) -> None:
             msg_type = message.get("type")
@@ -149,7 +154,6 @@ class SyncASGITransport(httpx.BaseTransport):
             elif msg_type == "lifespan.shutdown.complete":
                 shutdown_complete.set()
             elif msg_type == "lifespan.shutdown.failed":
-                shutdown_failed_msg.append(str(message.get("message", "")))
                 self._lifespan_shutdown_error = str(message.get("message", ""))
                 shutdown_complete.set()
 
@@ -185,7 +189,9 @@ class SyncASGITransport(httpx.BaseTransport):
                     task.exception()
             detail = startup_failed_msg[0]
             raise RuntimeError(
-                f"ASGI lifespan startup failed: {detail}" if detail else "ASGI lifespan startup failed."
+                f"ASGI lifespan startup failed: {detail}"
+                if detail
+                else "ASGI lifespan startup failed."
             )
 
         if startup_complete.is_set():
@@ -196,11 +202,13 @@ class SyncASGITransport(httpx.BaseTransport):
             return
 
         if task in done:
-            # App returned or raised without sending lifespan.startup.complete/failed:
-            # treat as a non-lifespan ASGI app and skip lifespan gracefully.
-            with contextlib.suppress(BaseException):
-                task.exception()
             self._lifespan_active = False
+            exc = task.exception() if not task.cancelled() else None
+            if exc is not None and startup_received:
+                # The app accepted lifespan.startup via receive() and then crashed.
+                raise exc
+            # Otherwise the app rejected scope["type"] == "lifespan" before receiving
+            # or returned without sending any lifespan event -> lifespan unsupported.
             return
 
         # Startup timed out without completing or exiting
@@ -225,8 +233,17 @@ class SyncASGITransport(httpx.BaseTransport):
         if task is None or receive_queue is None or shutdown_event is None:
             return
         if task.done():
-            with contextlib.suppress(BaseException):
-                task.exception()
+            exc = task.exception() if not task.cancelled() else None
+            if self._lifespan_shutdown_error is not None:
+                detail = self._lifespan_shutdown_error
+                self._lifespan_shutdown_error = None
+                raise RuntimeError(
+                    f"ASGI lifespan shutdown failed: {detail}"
+                    if detail
+                    else "ASGI lifespan shutdown failed."
+                )
+            if exc is not None:
+                raise exc
             return
 
         await receive_queue.put({"type": "lifespan.shutdown"})
@@ -243,16 +260,40 @@ class SyncASGITransport(httpx.BaseTransport):
                 with contextlib.suppress(asyncio.CancelledError):
                     await shutdown_waiter
 
+        timed_out = False
         if not task.done():
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=min(1.0, self._lifespan_timeout_s))
+                await asyncio.wait_for(
+                    asyncio.shield(task),
+                    timeout=min(1.0, self._lifespan_timeout_s),
+                )
             except TimeoutError:
+                timed_out = not shutdown_event.is_set()
                 task.cancel()
-                with contextlib.suppress(BaseException):
+                with contextlib.suppress(asyncio.CancelledError):
                     await task
-        else:
-            with contextlib.suppress(BaseException):
-                task.exception()
+
+        if self._lifespan_shutdown_error is not None:
+            if task.done() and not task.cancelled():
+                with contextlib.suppress(BaseException):
+                    task.exception()
+            detail = self._lifespan_shutdown_error
+            self._lifespan_shutdown_error = None
+            raise RuntimeError(
+                f"ASGI lifespan shutdown failed: {detail}"
+                if detail
+                else "ASGI lifespan shutdown failed."
+            )
+
+        if task.done() and not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                raise exc
+
+        if timed_out:
+            raise TimeoutError(
+                f"ASGI lifespan shutdown timed out after {self._lifespan_timeout_s}s."
+            )
 
     def _ensure_started(self) -> asyncio.AbstractEventLoop:
         with self._startup_lock:
@@ -344,13 +385,16 @@ class SyncASGITransport(httpx.BaseTransport):
             self._loop = None
             self._thread = None
 
+        shutdown_exc: BaseException | None = None
         if loop is not None and loop.is_running():
             if self._lifespan_active:
-                with contextlib.suppress(Exception):
-                    shutdown_future = asyncio.run_coroutine_threadsafe(
-                        self._shutdown_lifespan_coro(), loop
-                    )
+                shutdown_future = asyncio.run_coroutine_threadsafe(
+                    self._shutdown_lifespan_coro(), loop
+                )
+                try:
                     shutdown_future.result(timeout=self._lifespan_timeout_s + 1.0)
+                except BaseException as exc:
+                    shutdown_exc = exc
             with contextlib.suppress(Exception):
                 close_future = asyncio.run_coroutine_threadsafe(
                     self._asgi_transport.aclose(), loop
@@ -361,6 +405,9 @@ class SyncASGITransport(httpx.BaseTransport):
 
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5.0)
+
+        if shutdown_exc is not None:
+            raise shutdown_exc
 
     def __del__(self) -> None:
         with contextlib.suppress(Exception):

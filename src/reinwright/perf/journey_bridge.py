@@ -167,6 +167,7 @@ def records_to_load_targets(
     same_origin_only: bool = True,
     origin: str | None = None,
     auth_headers: Mapping[str, str] | Callable[[NetworkRecord], Mapping[str, str]] | None = None,
+    deduplicate: bool = True,
 ) -> list[LoadTarget]:
     """Convert observed `NetworkRecord` entries into deduplicated `LoadTarget` templates.
 
@@ -230,10 +231,11 @@ def records_to_load_targets(
             body = None
             body_key = ""
 
-        dedup_key = (method, record.url, body_key)
-        if dedup_key in seen_keys:
-            continue
-        seen_keys.add(dedup_key)
+        if deduplicate:
+            dedup_key = (method, record.url, body_key)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
 
         headers = {
             k: v
@@ -288,6 +290,8 @@ def _format_k6_header_value(
     *,
     redact_auth_headers: bool,
     auth_env_var: str | None,
+    basic_auth_env_var: str | None = None,
+    unredacted_value: str | None = None,
 ) -> str | None:
     """Return a JS expression for a k6 request header value, or ``None`` to omit it."""
     lower = header_name.lower()
@@ -297,12 +301,31 @@ def _format_k6_header_value(
     if is_sensitive or is_redacted_placeholder:
         if not redact_auth_headers and not is_redacted_placeholder:
             return json.dumps(raw_value)
+        if lower == "authorization":
+            scheme_probe = (
+                unredacted_value
+                if is_redacted_placeholder and unredacted_value is not None
+                else raw_value
+            )
+            probe_lower = scheme_probe.strip().lower()
+            is_basic = probe_lower.startswith("basic ") or probe_lower == "basic"
+            if is_basic:
+                resolved_env: str | None
+                if basic_auth_env_var is not None:
+                    resolved_env = basic_auth_env_var
+                elif auth_env_var == "API_TOKEN":
+                    resolved_env = "API_BASIC_AUTH"
+                else:
+                    resolved_env = auth_env_var
+                if not resolved_env:
+                    return None
+                return f"`Basic ${{{_js_env_expr(resolved_env)} || ''}}`"
+            if not auth_env_var:
+                return None
+            return f"`Bearer ${{{_js_env_expr(auth_env_var)} || ''}}`"
         if not auth_env_var:
             return None
         env_expr = _js_env_expr(auth_env_var)
-        if lower == "authorization":
-            scheme = "Basic" if raw_value.strip().lower().startswith("basic ") else "Bearer"
-            return f"`{scheme} ${{{env_expr} || ''}}`"
         if lower in _TOKEN_ENV_HEADERS:
             return f"{env_expr} || ''"
         return None
@@ -349,13 +372,17 @@ def records_to_k6_script(
     origin: str | None = None,
     auth_headers: Mapping[str, str] | Callable[[NetworkRecord], Mapping[str, str]] | None = None,
     auth_env_var: str | None = "API_TOKEN",
+    basic_auth_env_var: str | None = None,
     redact_auth_headers: bool = True,
+    deduplicate: bool = True,
 ) -> str:
     """Export captured `NetworkRecord` journey traffic into a runnable k6 JavaScript script.
 
-    Filters and deduplicates records using the same rules as :func:`records_to_load_targets`,
-    substitutes sensitive auth headers with ``__ENV.<auth_env_var>`` when
-    ``redact_auth_headers=True``, and emits per-request ``check(...)`` status assertions.
+    Filters and optionally deduplicates records (controlled by ``deduplicate=True``)
+    using the same rules as :func:`records_to_load_targets`, substitutes sensitive auth
+    headers with ``__ENV.<auth_env_var>`` (or ``__ENV.API_BASIC_AUTH`` for ``Basic``
+    auth by default) when ``redact_auth_headers=True``, and emits per-request
+    ``check(...)`` status assertions.
     """
     if vus < 1:
         raise ValueError("vus must be >= 1")
@@ -376,7 +403,9 @@ def records_to_k6_script(
                 url_filter=url_filter,
             )
 
-    steps: list[tuple[str, str, dict[str, str], Any, str | None, str, int | None]] = []
+    steps: list[
+        tuple[str, str, dict[str, str], dict[str, str], Any, str | None, str, int | None]
+    ] = []
     for record in records:
         if skip_failed and record.failed:
             continue
@@ -421,10 +450,11 @@ def records_to_k6_script(
             raw_body = None
             body_key = ""
 
-        dedup_key = (method, record.url, body_key)
-        if dedup_key in seen_keys:
-            continue
-        seen_keys.add(dedup_key)
+        if deduplicate:
+            dedup_key = (method, record.url, body_key)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
 
         raw_headers = {
             k: v
@@ -435,12 +465,29 @@ def records_to_k6_script(
             extra = auth_headers(record) if callable(auth_headers) else auth_headers
             raw_headers = _merge_auth_headers(raw_headers, extra)
 
+        unredacted_headers = {
+            k.lower(): v
+            for k, v in record.unredacted_record().request_headers.items()
+            if k.lower() not in _HOP_BY_HOP_HEADERS
+        }
+
         if json_body is not None and not any(k.lower() == "content-type" for k in raw_headers):
             raw_headers["Content-Type"] = "application/json"
 
         safe_url = redact_url(record.url) if redact_auth_headers else record.url
         step_name = f"{method} {parsed.path or '/'}"
-        steps.append((method, safe_url, raw_headers, json_body, raw_body, step_name, record.status))
+        steps.append(
+            (
+                method,
+                safe_url,
+                raw_headers,
+                unredacted_headers,
+                json_body,
+                raw_body,
+                step_name,
+                record.status,
+            )
+        )
 
     resolved_thresholds: dict[str, list[str]]
     if thresholds is None:
@@ -467,9 +514,16 @@ def records_to_k6_script(
     if not steps:
         lines.append("  // No matching HTTP requests captured.")
     else:
-        for idx, (method, safe_url, raw_headers, json_body, raw_body, step_name, status) in enumerate(
-            steps, start=1
-        ):
+        for idx, (
+            method,
+            safe_url,
+            raw_headers,
+            unredacted_headers,
+            json_body,
+            raw_body,
+            step_name,
+            status,
+        ) in enumerate(steps, start=1):
             js_header_entries: list[str] = []
             for h_key, h_val in raw_headers.items():
                 formatted = _format_k6_header_value(
@@ -477,6 +531,8 @@ def records_to_k6_script(
                     h_val,
                     redact_auth_headers=redact_auth_headers,
                     auth_env_var=auth_env_var,
+                    basic_auth_env_var=basic_auth_env_var,
+                    unredacted_value=unredacted_headers.get(h_key.lower()),
                 )
                 if formatted is not None:
                     js_header_entries.append(f"      {json.dumps(h_key)}: {formatted},")
