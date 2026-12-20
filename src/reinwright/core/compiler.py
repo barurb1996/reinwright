@@ -301,19 +301,24 @@ def _extract_coords_from_meta(
     return None
 
 
+_CSS_SINGLE_PASS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f]))")
+
+
 def _unescape_css_ident(value: str) -> str:
-    """Reverse `CSS.escape()` sequences (e.g. `user\\.email` -> `user.email`, `\\31 23` -> `123`)."""
+    """Reverse `CSS.escape()` sequences in a single pass (e.g. `user\\.email` -> `user.email`, `\\31 23` -> `123`)."""
     if "\\" not in value:
         return value
 
-    def _replace_hex(match: re.Match[str]) -> str:
-        code = int(match.group(1), 16)
-        if code == 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
-            return "\ufffd"
-        return chr(code)
+    def _replace_escape(match: re.Match[str]) -> str:
+        hex_digits = match.group(1)
+        if hex_digits is not None:
+            code = int(hex_digits, 16)
+            if code == 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                return "\ufffd"
+            return chr(code)
+        return match.group(2)
 
-    unescaped = _CSS_HEX_ESCAPE_RE.sub(_replace_hex, value)
-    return _CSS_CHAR_ESCAPE_RE.sub(r"\1", unescaped)
+    return _CSS_SINGLE_PASS_ESCAPE_RE.sub(_replace_escape, value)
 
 
 def _extract_test_id_attr(meta: Mapping[str, Any]) -> tuple[str, str]:
@@ -327,7 +332,7 @@ def _extract_test_id_attr(meta: Mapping[str, Any]) -> tuple[str, str]:
     ):
         val = str(meta.get(direct_key) or "").strip()
         if val:
-            return attr_name, _unescape_css_ident(val)
+            return attr_name, val
 
     selector = str(meta.get("selector") or "").strip()
     if not selector:

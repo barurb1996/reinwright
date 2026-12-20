@@ -11,7 +11,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 from reinwright.redaction import (
     REDACTED,
@@ -485,7 +485,7 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
                 _validate_http_url(req_url, allow_private_network=allow_private_network)
             except ValueError as exc:
                 blocked_urls.append(_redact_text(req_url))
-                _stderr_log(f"SSRF route guard blocked {_redact_text(req_url)}: {exc}")
+                _stderr_log(f"SSRF route guard blocked {_redact_text(req_url)}: {_redact_text(str(exc))}")
                 _abort_route(route)
                 return
         elif scheme and scheme not in {"data", "blob", "about"}:
@@ -502,16 +502,44 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
         fulfill_fn = getattr(route, "fulfill", None)
         if callable(fetch_fn) and callable(fulfill_fn):
             current_url = req_url
+            initial_origin = (urlsplit(req_url).scheme.lower(), urlsplit(req_url).netloc.lower())
             current_method = str(getattr(req, "method", "GET") or "GET").upper()
+            drop_body_on_hop = False
+            req_headers_raw = getattr(req, "headers", None)
+            base_headers: dict[str, str] = (
+                {str(k): str(v) for k, v in req_headers_raw.items()}
+                if isinstance(req_headers_raw, Mapping)
+                else {}
+            )
             for hop in range(_MAX_REDIRECT_HOPS + 1):
                 try:
-                    resp = (
-                        fetch_fn(max_redirects=0)
-                        if hop == 0
-                        else fetch_fn(url=current_url, method=current_method, max_redirects=0)
-                    )
+                    if hop == 0:
+                        resp = fetch_fn(max_redirects=0)
+                    else:
+                        hop_origin = (
+                            urlsplit(current_url).scheme.lower(),
+                            urlsplit(current_url).netloc.lower(),
+                        )
+                        hop_kwargs: dict[str, Any] = {
+                            "url": current_url,
+                            "method": current_method,
+                            "max_redirects": 0,
+                        }
+                        if hop_origin != initial_origin and base_headers:
+                            hop_kwargs["headers"] = {
+                                k: v
+                                for k, v in base_headers.items()
+                                if k.lower()
+                                not in {"authorization", "proxy-authorization", "cookie"}
+                            }
+                        if drop_body_on_hop:
+                            hop_kwargs["post_data"] = ""
+                        resp = fetch_fn(**hop_kwargs)
                 except Exception as exc:
-                    _stderr_log(f"SSRF route guard fetch failed for {_redact_text(current_url)}: {exc}")
+                    _stderr_log(
+                        f"SSRF route guard fetch failed for {_redact_text(current_url)}: "
+                        f"{_redact_text(str(exc))}"
+                    )
                     _abort_route(route, "failed")
                     return
                 status = int(getattr(resp, "status", 0) or 0)
@@ -527,16 +555,22 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
                     _validate_http_url(next_url, allow_private_network=allow_private_network)
                 except ValueError as exc:
                     blocked_urls.append(_redact_text(next_url))
-                    _stderr_log(f"SSRF route guard blocked redirect target {_redact_text(next_url)}: {exc}")
+                    _stderr_log(
+                        f"SSRF route guard blocked redirect target {_redact_text(next_url)}: "
+                        f"{_redact_text(str(exc))}"
+                    )
                     _abort_route(route)
                     return
                 if hop >= _MAX_REDIRECT_HOPS:
                     blocked_urls.append(_redact_text(next_url))
-                    _stderr_log(f"SSRF route guard blocked excessive redirects at {_redact_text(next_url)}")
+                    _stderr_log(
+                        f"SSRF route guard blocked excessive redirects at {_redact_text(next_url)}"
+                    )
                     _abort_route(route)
                     return
                 if status == 303 or (status in {301, 302} and current_method == "POST"):
                     current_method = "GET"
+                    drop_body_on_hop = True
                 current_url = next_url
 
         if callable(getattr(route, "continue_", None)):

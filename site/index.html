@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Reinwright v1.8.1 — Zero-Trust AI, API &amp; Mobile Testing Platform for Python</title>
+  <title>Reinwright v2.0.0 — Zero-Trust AI, API &amp; Mobile Testing Platform for Python</title>
   <meta name="description" content="Zero-Trust AI, API & Mobile Testing Platform for Python: AI Drives & Probes, Human Judges. AI Oracle Guard, Android/iOS Appium + Mobile Web, Unified Redaction, PEP 561 typing, and live benchmarks." />
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -13,7 +13,7 @@
       <a class="brand" href="#">
         <span class="brand-mark">R</span>
         <span>Reinwright</span>
-        <span class="version-pill">v1.8.1</span>
+        <span class="version-pill">v2.0.0</span>
       </a>
       <nav class="nav-links">
         <a href="#api-benchmark">API Benchmarks</a>
@@ -32,7 +32,7 @@
         <div class="eyebrow">Zero-Trust Testing · AI Oracle Guard · Async &amp; Drop-In · Eject to Playwright · 2 Core Deps + Optional Extras</div>
         <h1><span class="gradient-text">AI Drives &amp; Probes.</span><br />Human Code Judges.</h1>
         <p class="hero-sub">
-          Reinwright v1.8.1 unifies browserless Zero-Trust API testing (sync &amp; async ASGI/WSGI, OWASP BOLA/IDOR matrices, deterministic OpenAPI fuzzing, concurrency race probes, schema snapshots, upstream chaos &amp; SQL/Webhook polling), self-healing Web &amp; Native Mobile E2E with <code>reinwright eject</code> and zero-config <code>--reinwright-zero-trust</code>, <code>axe-core</code> WCAG &amp; <code>jsonschema</code> OpenAPI gates, official MCP SDK Verification Gate tools, Unified Redaction, and native SARIF 2.1.0 reporting.
+          Reinwright v2.0.0 unifies browserless Zero-Trust API testing (sync &amp; async ASGI/WSGI, OWASP BOLA/IDOR matrices, deterministic OpenAPI fuzzing, concurrency race probes, schema snapshots, upstream chaos &amp; SQL/Webhook polling), self-healing Web &amp; Native Mobile E2E with <code>reinwright eject</code> and zero-config <code>--reinwright-zero-trust</code>, <code>axe-core</code> WCAG &amp; <code>jsonschema</code> OpenAPI gates, official MCP SDK Verification Gate tools, Unified Redaction, and native SARIF 2.1.0 reporting.
         </p>
 
         <div>
@@ -108,7 +108,7 @@
             </table>
           </div>
           <p class="env-note">
-            <strong>1:1 Footprint Disclosure:</strong> Package counts include transitive dependencies and the test runner (<code>pytest</code> or JUnit/Maven). In current <code>v1.8.1</code>, core <code>reinwright</code> declares strictly <strong>2 direct</strong> Python dependencies (<code>pydantic</code>, <code>httpx</code>) resolving to <strong>11 transitive runtime</strong> distributions (<strong>16</strong> with <code>pytest</code>) and <strong>0 Node.js / 0 browser binaries</strong>. Optional extras (<code>[web]</code>, <code>[a11y]</code>, <code>[openapi]</code>/<code>[contracts]</code>, <code>[mcp]</code>, <code>[all]</code>) install Playwright (<code>~52–155 MB</code> Node driver + optional Chromium), Pillow, <code>axe-playwright-python</code>, <code>jsonschema</code>/<code>pyyaml</code>, or the official <code>mcp</code> SDK only when needed. (S10 timings were measured on <code>v1.5.0</code> when Playwright was a direct dependency: 4 direct / 14 runtime / 19 w/ <code>pytest</code>, 0 launched in API mode.) By comparison, <code>pytest + httpx</code> is pure Python (2 direct / 12 transitive, <code>~2–3 MB</code>, 0 binary drivers).
+            <strong>1:1 Footprint Disclosure:</strong> Package counts include transitive dependencies and the test runner (<code>pytest</code> or JUnit/Maven). In current <code>v2.0.0</code>, core <code>reinwright</code> declares strictly <strong>2 direct</strong> Python dependencies (<code>pydantic</code>, <code>httpx</code>) resolving to <strong>11 transitive runtime</strong> distributions (<strong>16</strong> with <code>pytest</code>) and <strong>0 Node.js / 0 browser binaries</strong>. Optional extras (<code>[web]</code>, <code>[a11y]</code>, <code>[openapi]</code>/<code>[contracts]</code>, <code>[mcp]</code>, <code>[all]</code>) install Playwright (<code>~52–155 MB</code> Node driver + optional Chromium), Pillow, <code>axe-playwright-python</code>, <code>jsonschema</code>/<code>pyyaml</code>, or the official <code>mcp</code> SDK only when needed. (S10 timings were measured on <code>v1.5.0</code> when Playwright was a direct dependency: 4 direct / 14 runtime / 19 w/ <code>pytest</code>, 0 launched in API mode.) By comparison, <code>pytest + httpx</code> is pure Python (2 direct / 12 transitive, <code>~2–3 MB</code>, 0 binary drivers).
             <br />
             Source data (measured on <code>v1.5.0</code>): <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/results/api_frameworks_h2h.json" target="_blank" rel="noreferrer">benchmarks/results/api_frameworks_h2h.json</a> ·
             Full engineering report: <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/API_FRAMEWORKS_BENCHMARK.md" target="_blank" rel="noreferrer">benchmarks/API_FRAMEWORKS_BENCHMARK.md</a>
@@ -142,7 +142,7 @@
         <div class="panel">
           <div id="e2e-chart"></div>
           <p class="env-note">
-            <strong>E2E Binary Footprint Disclosure:</strong> All browser E2E stacks require a Chromium binary (<code>~210 MB</code> headless shell / <code>~630 MB</code> full Chromium on macOS arm64; <code>~200–400 MB</code> on Linux), and Playwright-backed stacks (Reinwright <code>[web]</code>, Playwright, Pure-AI) also include Playwright's bundled Node.js driver (<code>~52–155 MB</code>). Package bars above show apples-to-apples <strong>transitive runtime Python distributions</strong> measured in S1–S8 (Reinwright <code>v1.4.0</code>: 4 direct / 14 transitive; <code>v1.8.1</code> core: 2 direct / 11 transitive with Playwright in <code>[web]</code>; Playwright: 1 direct / 2 transitive; Pure-AI: 3 direct / 10 transitive; <code>browser-use 1.0.12</code>: 65 transitive in isolated <code>uv</code> env).
+            <strong>E2E Binary Footprint Disclosure:</strong> All browser E2E stacks require a Chromium binary (<code>~210 MB</code> headless shell / <code>~630 MB</code> full Chromium on macOS arm64; <code>~200–400 MB</code> on Linux), and Playwright-backed stacks (Reinwright <code>[web]</code>, Playwright, Pure-AI) also include Playwright's bundled Node.js driver (<code>~52–155 MB</code>). Package bars above show apples-to-apples <strong>transitive runtime Python distributions</strong> measured in S1–S8 (Reinwright <code>v1.4.0</code>: 4 direct / 14 transitive; <code>v2.0.0</code> core: 2 direct / 11 transitive with Playwright in <code>[web]</code>; Playwright: 1 direct / 2 transitive; Pure-AI: 3 direct / 10 transitive; <code>browser-use 1.0.12</code>: 65 transitive in isolated <code>uv</code> env).
             <br />
             Drop-In Playwright Zero-Trust (<code>harness.attach(page)</code>, S8 live paired runs on <code>v1.4.0</code>): <strong>+1.5 ms (+0.33%) overhead</strong> · automatic detection of silent HTTP 500 &amp; uncaught JS <code>pageerror</code> at <strong>$0.00</strong> (replacing ~33 LOC of manual <code>page.on(...)</code> boilerplate).
             Full report: <a href="https://github.com/barurb1996/reinwright/blob/main/benchmarks/BENCHMARK_REPORT.md" target="_blank" rel="noreferrer">benchmarks/BENCHMARK_REPORT.md</a>.
@@ -177,7 +177,7 @@
     <section id="pillars">
       <div class="container">
         <div class="section-head">
-          <h2>The 6 Acyclic Pillars of Reinwright v1.8.1</h2>
+          <h2>The 6 Acyclic Pillars of Reinwright v2.0.0</h2>
           <p>Enforced by an AST Architecture Guard &amp; PEP 561 Mypy on every commit: zero circular imports across pillars, Foundation <code>reinwright.redaction</code> + hardened XML parsing, AI Oracle Guard blocking LLM-as-Judge anti-patterns, and strictly 2 core Python runtime dependencies (<code>pydantic</code>, <code>httpx</code>) with lazy optional extras.</p>
         </div>
 
@@ -214,7 +214,7 @@
   <footer>
     <div class="container footer-inner">
       <div>
-        <strong>Reinwright v1.8.1</strong> · MIT License · "AI Drives &amp; Probes, Human Judges."
+        <strong>Reinwright v2.0.0</strong> · MIT License · "AI Drives &amp; Probes, Human Judges."
       </div>
       <div>
         <a href="https://github.com/barurb1996/reinwright" target="_blank" rel="noreferrer">GitHub</a> ·

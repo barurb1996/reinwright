@@ -53,7 +53,7 @@ def test_existing_playwright_with_zero_trust(page, harness):
     page.goto("https://your-app.example.com/checkout")
     page.get_by_role("button", name="Pay Now").click()
     # Async tests also supported via async_harness (AsyncAssertionHarness):
-    #   await async_harness.attach(async_page)`,
+    #   async_harness.attach_async_page(async_page)`,
 
   e2e: `from pydantic import BaseModel
 
@@ -74,14 +74,15 @@ def test_self_healing_checkout(ai, harness):
     assert round(totals.subtotal + totals.tax, 2) == totals.total
     # AI Oracle Guard (strict by default) rejects LLM-as-Judge prompts like "verify checkout worked"!`,
 
-  mobile: `from reinwright import MobileDeviceConfig, MobilePlatform
+  mobile: `def test_native_android_checkout(ai, harness):
+    """Zero-Bloat W3C Appium (Android UIAutomator2 / iOS XCUITest) + Mobile A11y & Crash Invariants.
 
-def test_native_android_checkout(mobile_ai, harness):
-    """Zero-Bloat W3C Appium (Android UIAutomator2 / iOS XCUITest) + Mobile A11y & Crash Invariants."""
+    Run with: pytest --reinwright-platform=android --reinwright-app=./app.apk
+    """
     # Auto-loads .env (APPIUM_URL, API keys) without overriding shell env vars!
     harness.invariants(no_app_crashes=True, no_anr=True, no_secret_leaks=True)
 
-    mobile_ai.achieve("Tap Login, enter credentials, and open the Cart tab")
+    ai.achieve("Tap Login, enter credentials, and open the Cart tab")
     harness.audit_mobile_a11y(min_impact="moderate")   # XXE-hardened XML parser + touch target checks
     harness.expect_visual_match("android_cart", mask_mobile_bars=True)
     # Also supports Mobile Web emulation: pytest --reinwright-device="iPhone 15"`,
@@ -305,7 +306,7 @@ function renderWhenToPick(contenders) {
     .map(
       (c) => `
       <div class="card ${c.highlight ? "featured" : ""}">
-        <h3>${escapeHtml(c.highlight ? "Reinwright v1.5.0 (ASGI + Live HTTP)" : c.name)}</h3>
+        <h3>${escapeHtml(c.highlight ? "Reinwright v2.0.0 (ASGI + Live HTTP; S10 measured on v1.5.0)" : c.name)}</h3>
         <p>${escapeHtml(c.best_for)}</p>
       </div>`
     )

@@ -3,7 +3,7 @@
 **Zero-Trust AI Testing Platform for Python — *"AI Drives & Probes, Human Judges."***
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![Version 1.8.1](https://img.shields.io/badge/version-1.8.1-0A9EDC)](https://github.com/barurb1996/reinwright)
+[![Version 2.0.0](https://img.shields.io/badge/version-2.0.0-0A9EDC)](https://github.com/barurb1996/reinwright)
 [![Docs & Benchmarks](https://img.shields.io/badge/docs%20%26%20benchmarks-GitHub%20Pages-10B981)](https://barurb1996.github.io/reinwright/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml)
@@ -21,7 +21,7 @@ Automated testing is trapped between two bad options:
 1. **Traditional selector-driven tests (CSS / XPath / brittle locators)** break whenever a class name changes or a component wrapper shifts, forcing teams to maintain test plumbing instead of shipping features.
 2. **"AI-everything" tools (`aiAssert`, `aiVerify`, LLM-as-a-judge)** invite **silent false positives**: an LLM happily reports *"Checkout looks successful!"* while a `500 Internal Server Error` fired in the background, an uncaught `TypeError` crashed analytics, an API response broke its schema, or a secret key leaked into `localStorage`.
 
-**Reinwright v1.8.1 enforces a strict Zero-Trust separation of powers across 6 pillars (PEP 561 typed, unified Foundation redaction, DNS/redirect SSRF & XXE hardening):**
+**Reinwright v2.0.0 enforces a strict Zero-Trust separation of powers across 6 modular pillars — lightweight 2-dep core (`pydantic`, `httpx`) + optional extras, native async + `--reinwright-zero-trust`, `reinwright eject`, `axe-core` WCAG, Draft 2020-12 `jsonschema` OpenAPI, official MCP SDK Verification Gate, unified redaction, and PEP 561 typing ([v1 → v2 Migration Guide](MIGRATION.md)):**
 
 - **Untrusted AI Actuators & Probes (`ai`, `ai_api`)**:
   - `ai.achieve(goal)` drives the browser via Set-of-Mark visual + DOM grounding (Shadow DOM, iframes, Replay Cache, Self-Healing).
@@ -68,7 +68,7 @@ Live benchmark against public web apps (`saucedemo.com`, `the-internet.herokuapp
 
 #### External AI Tool Head-to-Head (`browser-use 1.0.12` vs Reinwright `v1.4.0`, `claude-haiku-4-5`)
 
-| Scenario / Metric | **`browser-use 1.0.12`** *(65 transitive Python pkgs + Chromium via CDP, `judge=True`)* | **Reinwright `v1.4.0`** *(measured w/ 4 direct / 14 transitive; `v1.8.1` core is 2 direct / 11 transitive, Playwright in `[web]`)* |
+| Scenario / Metric | **`browser-use 1.0.12`** *(65 transitive Python pkgs + Chromium via CDP, `judge=True`)* | **Reinwright `v1.4.0`** *(measured w/ 4 direct / 14 transitive; `v2.0.0` core is 2 direct / 11 transitive, Playwright in `[web]`)* |
 | :--- | :---: | :---: |
 | **S2b — Silent HTTP `500`** (`GT: FAIL`) | `2/2` **Silent FP** (`judge.success=True`, `25.4s`, `$0.0298`/run) | **`2/2 TN` (`0% FP`)**, deterministic `no_5xx` (`$0.00` Drop-In) |
 | **S2c Stealth — Uncaught `onload` `TypeError`** (`GT: FAIL`) | `2/2` **Silent FP** (`judge.success=True`, `25.8s`, `$0.0330`/run) | **`100% TN` (`0% FP`)**, pre-load `no_page_errors` (`$0.00000`) |
@@ -94,7 +94,7 @@ Measured live on identical Linux/WSL2 hardware against the exact same Orders & P
 
 > **Speed & Footprint Summary:**
 > - **Execution speed:** Reinwright executes all 5 built-in Zero-Trust API gates (4-role BOLA matrix, seeded OpenAPI fuzzer, 5-way concurrency barrier, schema snapshot diff, SQLite polling, and SARIF 2.1.0 export) **`4.8x` faster wall-clock than REST Assured** (`874 ms` vs `4,180 ms`) and **`6.1x` faster than Karate DSL** (`5,332 ms`) with **`0` JVM and `0` Node driver startup**. Plain `pytest + httpx` (`471 ms` wall, `~2–3 MB` disk) remains the fastest and lightest minimal HTTP baseline.
-> - **Honest Footprint Disclosure:** The `v1.5.0` S10 benchmark rows above were measured when `playwright` and `pillow` were core dependencies (`4` direct / `14` transitive runtime dists; `19` with `pytest`). In current `v1.8.1`, `pyproject.toml` declares strictly **2 core direct Python dependencies** (`pydantic`, `httpx`; **11** transitive runtime dists on Python 3.11+ POSIX, **16** with `pytest`, **0 Node.js driver / 0 Chromium binaries** for browserless API runs). Heavy runtime packages live in lazy optional extras: `[web]` (`playwright`, `pillow`), `[a11y]` (`axe-playwright-python`), `[openapi]`/`[contracts]` (`jsonschema`, `pyyaml`), `[mcp]` (`mcp`), and `[all]`. Browser E2E with `[web]` adds Playwright's bundled Node.js driver (`~52–155 MB`) and Chromium (`~210–630 MB`).
+> - **Honest Footprint Disclosure:** The `v1.5.0` S10 benchmark rows above were measured when `playwright` and `pillow` were core dependencies (`4` direct / `14` transitive runtime dists; `19` with `pytest`). In current `v2.0.0`, `pyproject.toml` declares strictly **2 core direct Python dependencies** (`pydantic`, `httpx`; **11** transitive runtime dists on Python 3.11+ POSIX, **16** with `pytest`, **0 Node.js driver / 0 Chromium binaries** for browserless API runs). Heavy runtime packages live in lazy optional extras: `[web]` (`playwright`, `pillow`), `[a11y]` (`axe-playwright-python`), `[openapi]`/`[contracts]` (`jsonschema`, `pyyaml`), `[mcp]` (`mcp`), and `[all]`. Browser E2E with `[web]` adds Playwright's bundled Node.js driver (`~52–155 MB`) and Chromium (`~210–630 MB`).
 > - **Honest Tool Guidance:** Pick **REST Assured** for pure Java/Spring `MockMvc` + XML/SOAP shops; **Karate DSL** for Gherkin `.feature` QA teams; **Schemathesis** for deep Hypothesis property-based OpenAPI/GraphQL/gRPC fuzzing; **Playwright API** for light data seeding inside Playwright UI suites; **`pytest + httpx`** for ultra-minimal pure-Python API suites with custom checks; and **Reinwright** when you want built-in Zero-Trust API gates, SARIF 2.1.0 reporting, and optional UI/Mobile E2E in one pytest platform.
 
 ```python
@@ -156,7 +156,7 @@ def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
 
 ---
 
-## The 6 Pillars of Reinwright v1.8.1
+## The 6 Pillars of Reinwright v2.0.0
 
 | Pillar | Package | Key Capabilities |
 | :--- | :--- | :--- |
@@ -268,7 +268,7 @@ def test_existing_playwright_flow_with_zero_trust(zero_trust_page, harness):
     assert harness.audit_security().passed
 ```
 
-Or attach manually via `harness.attach(page)` (sync) / `await async_harness.attach(page)` (async `AsyncAssertionHarness`). See [`examples/dropin_playwright_zero_trust.py`](examples/dropin_playwright_zero_trust.py) and [`docs/CI_SELF_HEALING.md`](docs/CI_SELF_HEALING.md).
+Or attach manually via `harness.attach(page)` (sync) / `async_harness.attach_async_page(page)` (async `AsyncAssertionHarness`). See [`examples/dropin_playwright_zero_trust.py`](examples/dropin_playwright_zero_trust.py) and [`docs/CI_SELF_HEALING.md`](docs/CI_SELF_HEALING.md).
 
 ### Hybrid UI + API + Contracts + Performance + A11y/Security
 

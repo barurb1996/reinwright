@@ -188,7 +188,7 @@ class ReinwrightMCPServer:
             with _redirect_thread_stdout_to_stderr():
                 output = handler(**validated_args)
         except Exception as exc:
-            _stderr_log(f"tool {name!r} failed: {exc}")
+            _stderr_log(f"tool {name!r} failed: {_redact_text(str(exc))}")
             error_text = json.dumps({"error": _redact_text(str(exc))}, indent=2)
             return {
                 "content": [{"type": "text", "text": error_text}],

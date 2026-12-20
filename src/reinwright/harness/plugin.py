@@ -560,6 +560,20 @@ def _ensure_reinwright_session_initialized(config: pytest.Config) -> None:
         cleanup_stale_shards(report_dir)
 
 
+def _is_xdist_controller(config: pytest.Config) -> bool:
+    """Return True when running as the pytest-xdist controller process (not a worker)."""
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        return False
+    numproc: Any = None
+    try:
+        numproc = config.getoption("numprocesses")
+    except (ValueError, KeyError, AttributeError, TypeError):
+        numproc = getattr(getattr(config, "option", None), "numprocesses", None)
+    if numproc is None or numproc is False:
+        return False
+    return str(numproc).strip().lower() not in {"", "0", "false", "none"}
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Initialize per-session evidence storage and markers (deferring `.env`/shard I/O until active)."""
     _stash_set(config, _STASH_EVIDENCES, [], legacy_attr=_EVIDENCES_KEY)
@@ -572,6 +586,12 @@ def pytest_configure(config: pytest.Config) -> None:
 
     if _has_reinwright_config_options(config):
         _ensure_reinwright_session_initialized(config)
+    elif _is_xdist_controller(config) and not _is_collect_only(config):
+        # xdist controllers do not execute collection hooks or fixtures, so clear stale
+        # worker shards upfront without mutating os.environ (.env) on unrelated suites.
+        from reinwright.harness.xdist_merge import cleanup_stale_shards
+
+        cleanup_stale_shards(_resolve_report_dir(config))
 
 
 def pytest_collection_modifyitems(
@@ -1095,7 +1115,11 @@ def pytest_runtest_setup(item: pytest.Item) -> Generator[None, Any, None]:
         existing_bridge = existing_harness.get_playwright_bridge()
         if existing_bridge is not None and getattr(existing_bridge, "page", None) is page:
             return
-        bridge = _attach_zero_trust_page_bridge(page, existing_harness)
+        target_harness: Any = existing_harness
+        async_arg = funcargs.get("async_harness")
+        if async_arg is not None and getattr(async_arg, "sync_harness", None) is existing_harness:
+            target_harness = async_arg
+        bridge = _attach_zero_trust_page_bridge(page, target_harness)
         _stash_set(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, bridge)
         _stash_set(item, _STASH_ZERO_TRUST_OWNED_HARNESS, False)
         _stash_set(item, _STASH_DROPIN_MODE, True, legacy_attr="_reinwright_dropin_mode")
@@ -1146,7 +1170,17 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
         legacy_attr="_reinwright_verified_in_call",
     )
     try:
-        active_harness.verify()
+        funcargs = getattr(item, "funcargs", None)
+        async_arg = funcargs.get("async_harness") if isinstance(funcargs, Mapping) else None
+        async_report = (
+            getattr(async_arg, "_last_async_report", None)
+            if async_arg is not None and getattr(async_arg, "sync_harness", None) is active_harness
+            else None
+        )
+        if async_report is not None:
+            active_harness._verify_report(async_report)
+        else:
+            active_harness.verify()
     except ZeroTrustViolationError as exc:
         _stash_set(
             item,
@@ -1436,6 +1470,8 @@ def pytest_runtest_teardown(
                 with contextlib.suppress(Exception):
                     evaluated = active_harness.evaluate()
                     _stash_set(item, _STASH_TEARDOWN_REPORT, evaluated)
+        elif existing_cached is None and active_harness._last_report is not None:
+            _stash_set(item, _STASH_TEARDOWN_REPORT, active_harness._last_report)
         with contextlib.suppress(Exception):
             active_bridge.detach()
     elif auto_bridge is not None:
@@ -2211,10 +2247,12 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         [],
         legacy_attr=_EVIDENCES_KEY,
     )
+    is_xdist_ctrl = _is_xdist_controller(session.config)
     if (
         not evidences
         and not _stash_get(session.config, _STASH_SESSION_INITIALIZED, False)
         and not _has_reinwright_config_options(session.config)
+        and not is_xdist_ctrl
     ):
         return
 
@@ -2301,7 +2339,11 @@ def pytest_terminal_summary(
         [],
         legacy_attr=_EVIDENCES_KEY,
     )
-    if not evidences:
+    if not evidences and (
+        _stash_get(config, _STASH_SESSION_INITIALIZED, False)
+        or _has_reinwright_config_options(config)
+        or _is_xdist_controller(config)
+    ):
         from reinwright.harness.xdist_merge import discover_worker_shards, merge_worker_shards
 
         report_dir = _resolve_report_dir(config)

@@ -212,7 +212,11 @@ def _normalize_openapi_schema(node: Any, *, _is_map_container: bool = False) -> 
         if "const" in normalized and normalized["const"] is not None:
             return normalized
         if any(kw in normalized for kw in ("$ref", "allOf", "anyOf", "oneOf", "not", "if")):
-            return {"if": {"not": {"type": "null"}}, "then": normalized}
+            wrapper: dict[str, Any] = {"if": {"not": {"type": "null"}}, "then": normalized}
+            for access_flag in ("readOnly", "writeOnly"):
+                if access_flag in normalized:
+                    wrapper[access_flag] = normalized[access_flag]
+            return wrapper
         raw_type = normalized.get("type")
         if isinstance(raw_type, str) and raw_type != "null":
             normalized["type"] = [raw_type, "null"]

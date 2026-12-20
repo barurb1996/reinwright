@@ -97,15 +97,15 @@ _UNQUOTED_UI_LABEL_RE = re.compile(
 _UNQUOTED_SELECT_FROM_UI_RE = re.compile(
     r"(?P<prefix>\b(?:select(?:ing)?|choose|choosing|pick(?:ing)?|click(?:ing)?|tap(?:ping)?|"
     r"press(?:ing)?|filter(?:ing)?\s+by)\s+)"
-    r"(?P<inner>(?:(?!(?:that|if|whether|from|in|into|on)\b)[^\s,.;:!?]+\s+){1,4})"
+    r"(?P<inner>(?:(?!(?:that|if|whether|from|in|into|on|and|then|verif(?:y|ying|ies)|assert(?:ing|s)?|judg(?:e|ing|es)|validat(?:e|ing|es))\b)[^\s,.;:!?]+\s+){1,4})"
     rf"(?P<suffix>(?:from|in|into|on)\s+(?:the|a|an)\s+(?:[A-Za-z0-9_-]+\s+){{0,3}}{_UI_NOUN}\b)",
     re.IGNORECASE,
 )
 _DIRECT_UI_CLICK_RE = re.compile(
     r"(?P<prefix>\b(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|hover(?:ing)?(?:\s+over)?|"
     r"focus(?:ing)?(?:\s+on)?)\s+)"
-    r"(?P<inner>(?!(?:that|if|whether|to|the|a|an)\b)[A-Za-z0-9_-]+"
-    r"(?:\s+(?!(?:that|if|whether|and|or|to)\b)[A-Za-z0-9_-]+){0,2})"
+    r"(?P<inner>(?!(?:that|if|whether|to|the|a|an|and|then|or)\b)[A-Za-z0-9_-]+"
+    r"(?:\s+(?!(?:that|if|whether|and|then|or|to)\b)[A-Za-z0-9_-]+){0,2})"
     r"(?=\s*(?:$|[.,;!?)])|\s+(?:and|then)\b)",
     re.IGNORECASE,
 )

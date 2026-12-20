@@ -952,8 +952,10 @@ class TestCLIHardening:
         assert "Chromium" in out_missing
         assert ".env" in out_missing
 
-    def test_cli_version_is_1_8_1(self, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_cli_version_matches_package_version(self, capsys: pytest.CaptureFixture[str]) -> None:
+        import reinwright
+
         with pytest.raises(SystemExit) as exc_info:
             cli_main(["--version"])
         assert exc_info.value.code == 0
-        assert "1.8.1" in capsys.readouterr().out
+        assert reinwright.__version__ in capsys.readouterr().out

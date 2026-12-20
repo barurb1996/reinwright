@@ -257,7 +257,12 @@ URL_USERINFO_PAIR_RE = re.compile(
 URL_USERINFO_USER_RE = re.compile(
     rf"(?i)((?:{_URI_SCHEME_PATTERN})://)([^/@?#\s:'\"<>]+)@"
 )
-BEARER_BASIC_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{4,})")
+BEARER_BASIC_RE = re.compile(
+    r"(?i)\b(Bearer|Basic|Token|ApiKey)\s+([A-Za-z0-9._~+/=-]{4,})"
+)
+_MASKED_SECRET_OUTPUT_RE = re.compile(
+    r"^[A-Za-z0-9._~+/=-]{3,4}\*{3}[A-Za-z0-9._~+/=-]{2,4}$"
+)
 BEARER_BASIC_SCAN_RE = re.compile(r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})")
 QUERY_SECRET_SCAN_RE = re.compile(
     r"(?i)([?&](?:api[_-]?key|apikey|token|access_token|refresh_token|id_token|auth|"
@@ -427,6 +432,10 @@ def is_placeholder_value(raw: str) -> bool:
     if lower in PLACEHOLDER_SECRETS:
         return True
     if set(stripped) <= {"*", ".", "-"}:
+        return True
+    if _MASKED_SECRET_OUTPUT_RE.match(stripped) is not None:
+        return True
+    if stripped == "-----BEGIN...[REDACTED]...PRIVATE KEY-----":
         return True
     if (stripped.startswith("${") and stripped.endswith("}")) or (
         stripped.startswith("{{") and stripped.endswith("}}")
@@ -638,7 +647,7 @@ def _replace_inline_kv_secret(
     if (
         not is_sensitive_key(key_name)
         or is_placeholder_value(val)
-        or val.lower() in {"bearer", "basic"}
+        or val.lower() in {"bearer", "basic", "token", "apikey"}
     ):
         return match.group(0)
     if quote is None and len(val) < 4:

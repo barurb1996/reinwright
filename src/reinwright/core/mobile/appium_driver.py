@@ -542,13 +542,14 @@ class AppiumW3CDriver:
 
         vw_arg: int | None = None
         vh_arg: int | None = None
-        if self._device_screen_size is not None and not (
-            self._config.platform == MobilePlatform.IOS
-            and self._pixel_ratio is not None
-            and self._pixel_ratio > 1.0
-            and screenshot_png is not None
-        ):
-            vw_arg, vh_arg = self._device_screen_size
+        if self._device_screen_size is not None and screenshot_png is None:
+            raw_w, raw_h = self._device_screen_size
+            if self._config.platform == MobilePlatform.IOS:
+                if self._pixel_ratio is not None and self._pixel_ratio > 1.0:
+                    vw_arg = int(round(raw_w / self._pixel_ratio))
+                    vh_arg = int(round(raw_h / self._pixel_ratio))
+            else:
+                vw_arg, vh_arg = raw_w, raw_h
 
         snap = self._grounding.build_snapshot(
             xml_source=xml_source,

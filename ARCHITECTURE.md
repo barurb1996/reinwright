@@ -1,4 +1,4 @@
-# Reinwright Architecture Specification (v1.8.1)
+# Reinwright Architecture Specification (v2.0.0)
 
 > **Philosophy: "AI Drives & Probes, Human Judges" (Zero-Trust Toward AI)**
 >

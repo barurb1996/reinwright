@@ -46,7 +46,7 @@ jobs:
 
       - name: Install dependencies and Playwright Chromium
         run: |
-          uv pip install --system -e ".[dev,contracts]" pytest-xdist
+          uv pip install --system -e ".[dev,all]" pytest-xdist
           playwright install --with-deps chromium
 
       - name: Run parallel Zero-Trust replay suite ($0.00 LLM cost)
@@ -157,7 +157,7 @@ jobs:
 
       - name: Install dependencies and Playwright Chromium
         run: |
-          uv pip install --system -e ".[dev,contracts]" pytest-xdist
+          uv pip install --system -e ".[dev,all]" pytest-xdist
           playwright install --with-deps chromium
 
       - name: Run parallel Self-Heal suite (LLM repairs broken steps only)

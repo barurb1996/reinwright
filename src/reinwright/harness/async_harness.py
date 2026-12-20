@@ -135,6 +135,7 @@ class AsyncAssertionHarness:
         self._page: Any | None = None
         self._async_bridge: AsyncPlaywrightZeroTrustBridge | None = None
         self._attached_api_clients: list[Any] = []
+        self._last_async_report: VerificationReport | None = None
 
     # ------------------------------------------------------------------
     # Core composition & lifecycle
@@ -174,7 +175,7 @@ class AsyncAssertionHarness:
     @property
     def evidence(self) -> TestEvidence:
         """Build and return a :class:`TestEvidence` snapshot from the composed harness."""
-        return self._sync.build_evidence()
+        return self._sync.build_evidence(report=self._last_async_report)
 
     @property
     def invariant_config(self) -> InvariantConfig:
@@ -471,13 +472,15 @@ class AsyncAssertionHarness:
                     )
                 )
 
-        return self._sync._evaluate_with_browser_state(
+        report = self._sync._evaluate_with_browser_state(
             current_url=current_url,
             cookies=cookies,
             local_storage=local_storage,
             session_storage=session_storage,
             extra_probe_violations=probe_violations,
         )
+        self._last_async_report = report
+        return report
 
     async def afinalize(self) -> VerificationReport:
         """Drain pending async bridge tasks and enforce Zero-Trust verification."""
@@ -508,6 +511,7 @@ class AsyncAssertionHarness:
             status=status,
             error_message=error_message,
             metadata=metadata,
+            report=self._last_async_report,
         )
 
     # ------------------------------------------------------------------

@@ -1954,9 +1954,10 @@ class AssertionHarness:
         status: TestStatus | None = None,
         error_message: str | None = None,
         metadata: dict[str, Any] | None = None,
+        report: VerificationReport | None = None,
     ) -> TestEvidence:
         """Assemble a complete :class:`TestEvidence` snapshot for reporting."""
-        report = self.evaluate()
+        report = report if report is not None else self.evaluate()
         finished_at = utc_now()
         duration_ms = max(0.0, (finished_at - self._started_at).total_seconds() * 1000.0)
 

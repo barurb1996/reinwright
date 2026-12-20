@@ -1,6 +1,6 @@
 # Reinwright Examples
 
-These examples showcase Reinwright v1.8.0's **"AI Drives & Probes, Human Judges"** Zero-Trust architecture across all 6 platform pillars:
+These examples showcase Reinwright v2.0.0's **"AI Drives & Probes, Human Judges"** Zero-Trust architecture across all 6 platform pillars:
 
 - `ai.achieve(...)` drives the browser via Set-of-Mark vision + DOM grounding (zero CSS/XPath selectors).
 - `ai.read(..., schema)` extracts typed data validated strictly by Pydantic v2.
@@ -21,10 +21,10 @@ These examples showcase Reinwright v1.8.0's **"AI Drives & Probes, Human Judges"
 
 ## Prerequisites
 
-1. Install Reinwright (including `[contracts]` if loading YAML OpenAPI specs) and Chromium:
+1. Install Reinwright (with `[all]` extras for Web/Playwright, `axe-core`, OpenAPI/YAML, and MCP) and Chromium:
 
 ```bash
-uv pip install -e ".[dev,contracts]"
+uv pip install -e ".[dev,all]"
 playwright install chromium
 ```
 
@@ -101,7 +101,7 @@ pytest examples/test_saucedemo.py --reinwright-platform=web --reinwright-device=
 pytest tests/ --reinwright-platform=android --reinwright-app=./app-debug.apk --reinwright-udid=emulator-5554
 ```
 
-## CLI Commands (v1.8.0)
+## CLI Commands (v2.0.0)
 
 ```bash
 # Scaffold starter UI, API, mobile, or full Zero-Trust tests

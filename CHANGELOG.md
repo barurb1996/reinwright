@@ -5,6 +5,45 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-20
+
+### Breaking Changes — Modular Core + Optional Extras (See `MIGRATION.md`)
+- **2-Dependency Core (`pydantic`, `httpx`)**: Moved heavy runtime packages out of `[project].dependencies` into lazy `[project.optional-dependencies]`:
+  - `reinwright[web]` (`playwright`, `pillow`)
+  - `reinwright[a11y]` (`axe-playwright-python`)
+  - `reinwright[openapi]` / `reinwright[contracts]` (`jsonschema`, `pyyaml`)
+  - `reinwright[mcp]` (`mcp`)
+  - `reinwright[all]` (installs all extras)
+- **Slimmed Public Surface (`reinwright.__all__`)**: Reduced top-level `__all__` from 154 symbols to 30 primary entrypoints while preserving cached lazy `__getattr__` access for full backward compatibility.
+- **Default A11y Engine (`axe-core`)**: `run_a11y_audit()` / `harness.audit_a11y()` now default to `engine="axe"` via `reinwright[a11y]` (90+ WCAG 2.1/2.2 rules) and fail closed instead of silently passing when invoked without a live page; pass `engine="minimal"` for the legacy lightweight JS fallback.
+- **OpenAPI 3.0 / 3.1 Validation (`jsonschema`)**: `OpenAPIValidator` now delegates schema validation to Draft 2020-12 `jsonschema` via `reinwright[openapi]` / `reinwright[contracts]`.
+
+### Added
+- **Native Async Support & Zero-Config Drop-In (`reinwright.api.async_client`, `reinwright.harness.async_harness`, `async_playwright_bridge`)**:
+  - Added `AsyncReinwrightAPIClient` (direct `httpx.AsyncClient` + `httpx.ASGITransport` with ASGI 3.0 lifespan management and streaming SSE), `AsyncAssertionHarness` (with `aevaluate()`/`afinalize()`, `attach_async_page()`, and preserved async verification reports in `evidence`/`build_evidence()`), and `AsyncPlaywrightZeroTrustBridge`.
+  - Added zero-config CLI flag `pytest --reinwright-zero-trust` to automatically attach Zero-Trust runtime invariants (`no_5xx`, `no_page_errors`, `no_console_errors`, secret redaction, HTML/SARIF reporting) to existing `pytest-playwright` `page` fixtures (sync or async).
+- **Eject-to-Playwright Compiler (`reinwright.core.compiler`, `reinwright eject`)**:
+  - Added `compile_cache_to_playwright()` / `compile_steps_to_playwright()` and CLI command `reinwright eject <cache_or_dir> -o tests/test_ejected.py` compiling recorded/healed AI steps into clean, reviewable, AST-validated Playwright Python code (`get_by_role(..., exact=True)`, `get_by_placeholder`, `get_by_test_id`, `frame_locator`, and `harness` assertions).
+- **Official MCP SDK & Coding-Agent Verification Gate (`reinwright.harness.mcp`)**:
+  - Decomposed `mcp_server.py` (4,318 LOC) into a modular `reinwright.harness.mcp` package (`server.py`, `ssrf.py`, `framing.py`, `tools_verify.py`, `tools_diff.py`, `tools_diagnose.py`) with a thin backward-compatible `mcp_server.py` facade.
+  - Added official `mcp` SDK stdio transport (`asyncio.to_thread` dispatch + per-thread stdout isolation) and 4 coding-agent verification gate tools: `verify_url`, `verify_flow`, `diff_api_contract` (including `requestBody` and `parameters` breaking-change detection), and `inspect_failure`.
+- **k6 Load Script Export & Hardened Real-Browser CI**:
+  - Added `records_to_k6_script()` (with full header, query, and request-body secret redaction) in `reinwright.perf.journey_bridge`.
+  - Added real headless Chromium integration suites (`tests/browser_e2e/`, `tests/async/`, `tests/audits/test_a11y_axe.py`, `tests/core/test_eject_to_playwright.py`, `tests/harness/test_mcp_verification_gate.py`) and wired `browser-integration` + `core-only-install` jobs into `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+- **Migration Guide**: Added `MIGRATION.md` covering upgrades from `v1.x` to `v2.0.0`.
+
+### Changed & Refactored
+- **Modular Subsystems & Asset Extraction**:
+  - Decomposed `AssertionHarness` into lazy subsystems (`harness/subsystems/`: `network.py`, `audits.py`, `oracles.py`, `chaos.py`, `contracts.py`) and passed all Stage 4/5 options through cleanly.
+  - Extracted ~2,900 lines of embedded JS/CSS/pricing blobs into real package asset files (`core/assets/*.js`, `audits/assets/a11y_audit.js`, `perf/assets/web_vitals.js`, `reporter/assets/*.css|js`, `core/providers/pricing.json`).
+  - Slimmed `contracts/openapi_schema.py` (-43% to 732 LOC) and `oracle_guard.py` (-45% to 639 LOC), refactored `PlaywrightDriver`/`AppiumW3CDriver` action dispatch tables, moved `FakeMobileDriver` to `core/mobile/fakes.py`, and consolidated test doubles into `tests/fakes.py`.
+- **Honest Benchmarks & Footprint Disclosure**: Updated `README.md`, `site/`, and `benchmarks/API_FRAMEWORKS_BENCHMARK.md` with apples-to-apples direct/transitive/binary footprint disclosures and honest out-of-the-box vs boilerplate framing.
+
+### Fixed & Security Hardening
+- **Zero-Trust Fail-Closed & Concurrency**: Eliminated silent false passes in `AssertionHarness.evaluate()` (including `audit_a11y`, `current_url`, `cookies`, `local_storage`, `session_storage`, and `device_logs`), fixed `verify()` exception routing (`SecurityViolationError`, `ContractViolationError`), scoped `_negative_probe` per thread & URL pattern, and fixed `pytest-xdist` controller shard merging without explicit CLI flags.
+- **End-to-End Redaction & SSRF / XXE Protection**: Closed secret redaction gaps (`access_tokens`/`refresh_tokens`, JSON apostrophes, quoted `k=v`, 3-digit `cvv`/`cvc`, `Authorization: Token`/`ApiKey`, DB URIs, PEM blocks >8 KB, double-masking prevention, and `records_to_k6_script` bodies); upgraded `xml_safe.py` to single-pass Expat with nesting depth cap (256); hardened MCP SSRF with `context.route`, RFC 1918 / CGNAT blocking, HTTP 301/302/303/307/308 `max_redirects=0` validation, cross-origin header/body stripping, and redacted `stderr` logging; fixed GitHub Actions `inputs.test_path` shell injection in `examples/ci/github-actions-reinwright.yml`.
+- **Core Engine, Replay Cache, OpenAPI & Mobile**: Made `ReplayCacheStore` reads lockless (read-only CI safe) with legacy cache migration and `replace_stale` pruning on heal; fixed `extraction_recipes` anchor/fallback/visibility bugs; fixed `openapi_schema` Draft 2020-12 `$anchor`, `const`/`enum` normalization, `nullable` + `readOnly`/`writeOnly` hoisting, `allOf` + `readOnly`, and invalid `patternProperties` regex crashes; fixed Android landscape rotation & iOS Turbo Replay viewport scaling and single-pass XML parsing in `core/mobile/`.
+
 ## [1.8.1] - 2026-12-19
 
 ### Fixed — Live Mobile (Android / Appium 2 / UIAutomator2), Replay Cache, Web & Contracts (20 Fixes)

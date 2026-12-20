@@ -455,7 +455,6 @@ class TestReporterSecretRedactionAndVersion:
         sarif = render_sarif_report(ev)
 
         driver = sarif["runs"][0]["tool"]["driver"]
-        assert driver["semanticVersion"] == "1.8.1"
         assert driver["semanticVersion"] == reinwright.__version__
 
         # Explicit override still works
@@ -468,7 +467,7 @@ class TestReporterSecretRedactionAndVersion:
         for path in (out1, out2):
             text = path.read_text(encoding="utf-8")
             parsed = json.loads(text)
-            assert parsed["runs"][0]["tool"]["driver"]["semanticVersion"] == "1.8.1"
+            assert parsed["runs"][0]["tool"]["driver"]["semanticVersion"] == reinwright.__version__
             for secret in _ALL_RAW_SECRETS:
                 assert secret not in text, f"Raw secret leaked to SARIF {path.name}: {secret!r}"
 
@@ -494,8 +493,8 @@ class TestReporterSecretRedactionAndVersion:
             assert secret not in disk_xml, f"Raw secret leaked to JUnit XML: {secret!r}"
         assert "[REDACTED]" in disk_xml
 
-    def test_package_version_is_1_8_1(self) -> None:
-        assert reinwright.__version__ == "1.8.1"
+    def test_package_version_is_2_0_0(self) -> None:
+        assert reinwright.__version__ == "2.0.0"
         assert os.environ.get("REINWRIGHT_MCP_ROOT") is None or isinstance(
             os.environ["REINWRIGHT_MCP_ROOT"], str
         )
