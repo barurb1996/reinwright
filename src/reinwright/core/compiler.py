@@ -71,8 +71,13 @@ _FORM_CONTROL_TAGS: frozenset[str] = frozenset({"input", "textarea", "select"})
 _TEST_ID_SELECTOR_RE = re.compile(
     r"""\[\s*(data-test(?:-id|id)?)\s*=\s*(?:"((?:\\.|[^"\\])+)"|'((?:\\.|[^'\\])+)'|([^\]\s]+))\s*\]"""
 )
-_CSS_HEX_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?")
-_CSS_CHAR_ESCAPE_RE = re.compile(r"\\([^\r\n\f0-9a-fA-F])")
+_HTML_NAME_SELECTOR_RE = re.compile(
+    r"""\[\s*name\s*=\s*(?:"((?:\\.|[^"\\])+)"|'((?:\\.|[^'\\])+)'|([^\]\s]+))\s*\]"""
+)
+_CONTEXT_PRICE_SUFFIX_RE = re.compile(
+    r"\s+-\s+(?:[$€£¥₹₩₽₺₴₫₿¢]\s*)?\d[\d.,\s]*(?:\s*[$€£¥₹₩₽₺₴₫₿¢])?$"
+)
+_CONTAINER_TAG_RE = re.compile(r"(?:^|[\s>+~])(article|tr|li)(?:$|[#.\[:\s>+~])", re.IGNORECASE)
 _DESCENDANT_COMBINATOR_RE = re.compile(r"[\s>+~]")
 _TARGET_DESC_RE = re.compile(r"^(?:\[\d+\]\s*)?<([A-Za-z][A-Za-z0-9_-]*)>\s*(.*)$")
 _COORD_DESC_RE = re.compile(r"^\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$")
@@ -143,6 +148,8 @@ class _NormalizedStep:
     recorded_at: float = 0.0
     cache_path: str = ""
     context_hash: str | None = None
+    session_id: str | None = None
+    disambiguate_nth: int | None = None
 
 
 @dataclass
@@ -358,6 +365,73 @@ def _extract_test_id(meta: Mapping[str, Any]) -> str:
     return val if attr_name == "data-testid" else ""
 
 
+def _extract_html_name_attr(meta: Mapping[str, Any]) -> str:
+    """Extract an unescaped HTML `name="..."` attribute value when present on the target."""
+    for direct_key in ("html_name", "attr_name"):
+        val = str(meta.get(direct_key) or "").strip()
+        if val:
+            return val
+
+    selector = str(meta.get("selector") or "").strip()
+    if not selector:
+        return ""
+    matches = list(_HTML_NAME_SELECTOR_RE.finditer(selector))
+    if not matches:
+        return ""
+    last_match = matches[-1]
+    trailing = selector[last_match.end() :]
+    if _DESCENDANT_COMBINATOR_RE.search(trailing):
+        return ""
+    raw_val = (last_match.group(1) or last_match.group(2) or last_match.group(3) or "").strip()
+    if not raw_val:
+        return ""
+    return _unescape_css_ident(raw_val)
+
+
+def _clean_context_scope_text(context: str) -> str:
+    """Strip synthesized ` - <price>` suffixes from grounding `context` for DOM text matching."""
+    cleaned = str(context or "").strip()
+    if not cleaned:
+        return ""
+    stripped = _CONTEXT_PRICE_SUFFIX_RE.sub("", cleaned).strip()
+    return stripped or cleaned
+
+
+def _apply_context_scope(
+    receiver: str,
+    target_call: str,
+    meta: Mapping[str, Any],
+    *,
+    own_label: str,
+) -> str:
+    """Scope a potentially repeated locator to its enclosing card/row container via `context`."""
+    raw_context = str(meta.get("context") or "").strip()
+    if not raw_context:
+        return f"{receiver}.{target_call}"
+    scope_text = _clean_context_scope_text(raw_context)
+    if not scope_text or (own_label and scope_text.lower() in own_label.lower()):
+        return f"{receiver}.{target_call}"
+
+    selector = str(meta.get("selector") or "").strip()
+    ancestor_part = selector.rsplit(">", 1)[0] if ">" in selector else ""
+    tag_matches = _CONTAINER_TAG_RE.findall(ancestor_part) if ancestor_part else []
+    if tag_matches:
+        container_tag = tag_matches[-1].lower()
+        return (
+            f"{receiver}.locator({_py_str(container_tag)})"
+            f".filter(has_text={_py_str(scope_text)})"
+            f".{target_call}"
+        )
+
+    generic_container = 'article, li, tr, [role="listitem"], [role="row"], [role="article"], section, div'
+    return (
+        f"{receiver}.locator({_py_str(generic_container)})"
+        f".filter(has_text={_py_str(scope_text)})"
+        f".filter(has={receiver}.{target_call})"
+        f".last.{target_call}"
+    )
+
+
 def _infer_semantic_role(tag: str, role: str, input_type: str) -> str:
     """Return an explicit or implicit ARIA role suitable for Playwright `get_by_role`."""
     explicit = role.strip().lower()
@@ -516,16 +590,17 @@ def resolve_playwright_locator(
     *,
     page_var: str = "page",
     fallback_coords: tuple[float, float] | None = None,
+    nth: int | None = None,
 ) -> tuple[str, str]:
     """Resolve an `ElementMark` or fingerprint dict to `(playwright_locator_expr, strategy)`.
 
     Resolution priority:
-      1. `get_by_role`: semantic explicit or implicit ARIA role with accessible name
-      2. `get_by_label`: `aria_label` / `label` (or form-control `name` without role)
-      3. `get_by_placeholder`: `placeholder` attribute
-      4. `get_by_test_id`: `[data-testid="..."]` or `[data-test-id="..."]`
+      1. `get_by_test_id` / `data-test*`: `[data-testid="..."]`, `[data-test-id="..."]`, `[data-test="..."]`
+      2. `get_by_role`: semantic explicit or implicit ARIA role with true accessible name (scoped via `context` if present)
+      3. `get_by_label`: `aria_label` / `<label>` (true label, never HTML `name="..."` attribute)
+      4. `get_by_placeholder`: `placeholder` attribute
       5. `get_by_text`: visible element text (`exact=True`)
-      6. `locator`: CSS selector fallback
+      6. `locator`: CSS selector fallback (including `input[name="..."]` from HTML `name` attribute)
       7. `coordinate`: coordinate fallback marker (`x, y`) when no locator metadata exists
     """
     meta = _normalize_meta_dict(mark_or_meta)
@@ -536,72 +611,107 @@ def resolve_playwright_locator(
     input_type = str(meta.get("input_type") or "").strip().lower()
     aria_label = str(meta.get("aria_label") or "").strip()
     explicit_label = str(meta.get("label") or "").strip()
+    explicit_accessible_name = str(meta.get("accessible_name") or "").strip()
     name = str(meta.get("name") or "").strip()
     text = str(meta.get("text") or "").strip()
     placeholder = str(meta.get("placeholder") or "").strip()
     selector = str(meta.get("selector") or "").strip()
+    html_name = _extract_html_name_attr(meta)
 
-    # Inputs without a <label> or aria-label whose `name` only came from `placeholder`
-    # must use `get_by_placeholder(...)` instead of `get_by_label(...)` / `get_by_role(...)`.
-    is_placeholder_only_input = (
+    def _with_nth(expr: str) -> str:
+        if nth is not None and nth >= 0:
+            return f"{expr}.nth({int(nth)})"
+        return expr
+
+    # 1. Explicit test hooks (`data-testid`, `data-test-id`, `data-test`) first —
+    # unambiguous even on pages with repeated roles/text (avoids Playwright strict-mode errors).
+    test_attr, test_id = _extract_test_id_attr(meta)
+    if test_id:
+        if test_attr == "data-testid":
+            return (_with_nth(f"{receiver}.get_by_test_id({_py_str(test_id)})"), "get_by_test_id")
+        escaped_val = test_id.replace("\\", "\\\\").replace('"', '\\"')
+        attr_selector = f'[{test_attr}="{escaped_val}"]'
+        return (
+            _with_nth(f"{receiver}.locator({_py_str(attr_selector)})"),
+            "locator",
+        )
+
+    # Separate true accessible name (`aria-label`, `<label>`, explicit `accessible_name`,
+    # button/link text) from non-accessible form-control fallbacks (`placeholder` or HTML `name="..."`).
+    name_is_placeholder_only = (
         tag in _FORM_CONTROL_TAGS
         and bool(placeholder)
         and not aria_label
         and not explicit_label
+        and not explicit_accessible_name
         and (not name or name == placeholder)
     )
-
-    # 1. get_by_role
-    effective_role = _infer_semantic_role(tag, role, input_type)
-    if effective_role and not is_placeholder_only_input:
-        if effective_role in _INPUT_VALUE_ROLES:
-            role_name = aria_label or explicit_label or name
-        else:
-            role_name = aria_label or explicit_label or name or text
-        if role_name:
-            return (
-                f"{receiver}.get_by_role({_py_str(effective_role)}, name={_py_str(role_name)}, exact=True)",
-                "get_by_role",
-            )
-
-    # 2. get_by_label
-    label_text = (
+    name_is_html_name_only = (
+        tag in _FORM_CONTROL_TAGS
+        and bool(html_name)
+        and not aria_label
+        and not explicit_label
+        and not explicit_accessible_name
+        and name == html_name
+    )
+    trusted_form_name = (
         ""
-        if is_placeholder_only_input
-        else (aria_label or explicit_label or (name if tag in _FORM_CONTROL_TAGS else ""))
+        if (name_is_placeholder_only or name_is_html_name_only)
+        else (aria_label or explicit_label or explicit_accessible_name or name)
+    )
+
+    # 2. get_by_role (with optional context scoping when inside a repeated card/row)
+    effective_role = _infer_semantic_role(tag, role, input_type)
+    if effective_role:
+        if effective_role in _INPUT_VALUE_ROLES or tag in _FORM_CONTROL_TAGS:
+            role_name = trusted_form_name
+        else:
+            role_name = aria_label or explicit_label or explicit_accessible_name or name or text
+        if role_name:
+            call = f"get_by_role({_py_str(effective_role)}, name={_py_str(role_name)}, exact=True)"
+            scoped = _apply_context_scope(receiver, call, meta, own_label=role_name)
+            return (_with_nth(scoped), "get_by_role")
+
+    # 3. get_by_label (true aria-label / <label> only; never HTML `name="..."` or placeholder-only)
+    label_text = (
+        trusted_form_name
+        if tag in _FORM_CONTROL_TAGS
+        else (aria_label or explicit_label or explicit_accessible_name)
     )
     if label_text:
-        return (f"{receiver}.get_by_label({_py_str(label_text)})", "get_by_label")
+        call = f"get_by_label({_py_str(label_text)})"
+        scoped = _apply_context_scope(receiver, call, meta, own_label=label_text)
+        return (_with_nth(scoped), "get_by_label")
 
-    # 3. get_by_placeholder
+    # 4. get_by_placeholder
     if placeholder:
-        return (f"{receiver}.get_by_placeholder({_py_str(placeholder)})", "get_by_placeholder")
-
-    # 4. get_by_test_id (`data-testid` only; `data-test` / `data-test-id` use CSS locator)
-    test_attr, test_id = _extract_test_id_attr(meta)
-    if test_id:
-        if test_attr == "data-testid":
-            return (f"{receiver}.get_by_test_id({_py_str(test_id)})", "get_by_test_id")
-        escaped_val = test_id.replace("\\", "\\\\").replace('"', '\\"')
-        attr_selector = f'[{test_attr}="{escaped_val}"]'
-        return (
-            f"{receiver}.locator({_py_str(attr_selector)})",
-            "locator",
-        )
+        call = f"get_by_placeholder({_py_str(placeholder)})"
+        scoped = _apply_context_scope(receiver, call, meta, own_label=placeholder)
+        return (_with_nth(scoped), "get_by_placeholder")
 
     # 5. get_by_text
     if text and len(text) <= 120 and "\n" not in text and "\r" not in text:
-        return (f"{receiver}.get_by_text({_py_str(text)}, exact=True)", "get_by_text")
+        call = f"get_by_text({_py_str(text)}, exact=True)"
+        scoped = _apply_context_scope(receiver, call, meta, own_label=text)
+        return (_with_nth(scoped), "get_by_text")
 
-    # 6. locator (CSS selector fallback)
+    # 6. locator (CSS selector fallback, or synthesized tag[name="..."] when html_name is known)
     if selector:
-        return (f"{receiver}.locator({_py_str(selector)})", "locator")
+        return (_with_nth(f"{receiver}.locator({_py_str(selector)})"), "locator")
+
+    if html_name:
+        escaped_name = html_name.replace("\\", "\\\\").replace('"', '\\"')
+        name_tag = tag or "input"
+        name_selector = f'{name_tag}[name="{escaped_name}"]'
+        return (_with_nth(f"{receiver}.locator({_py_str(name_selector)})"), "locator")
 
     # Fallback: if text was multi-line or long and no selector existed, still prefer get_by_text over coords
     if text:
         compact_text = _WHITESPACE_RE.sub(" ", text).strip()
         if compact_text:
-            return (f"{receiver}.get_by_text({_py_str(compact_text)})", "get_by_text")
+            call = f"get_by_text({_py_str(compact_text)})"
+            scoped = _apply_context_scope(receiver, call, meta, own_label=compact_text)
+            return (_with_nth(scoped), "get_by_text")
 
     # 7. coordinate fallback
     coords = _extract_coords_from_meta(meta, fallback=fallback_coords)
@@ -662,6 +772,7 @@ def _derive_secret_env_name(meta: Mapping[str, Any], target_description: str) ->
         str(meta.get("aria_label") or ""),
         str(meta.get("label") or ""),
         str(meta.get("name") or ""),
+        _extract_html_name_attr(meta),
         str(meta.get("placeholder") or ""),
         str(meta.get("input_type") or ""),
         target_description,
@@ -706,6 +817,7 @@ def _is_sensitive_fill(
         str(meta.get("aria_label") or ""),
         str(meta.get("label") or ""),
         str(meta.get("name") or ""),
+        _extract_html_name_attr(meta),
         str(meta.get("placeholder") or ""),
         str(meta.get("selector") or ""),
         target_description,
@@ -746,6 +858,7 @@ def _build_step_from_step_record(
     outcome = step.outcome
 
     meta: dict[str, Any] = {}
+    disambiguate_nth: int | None = None
     if mark_lookup is not None:
         candidate_mark = (
             mark_lookup.get(action.mark_id) if action.mark_id is not None else None
@@ -766,6 +879,23 @@ def _build_step_from_step_record(
                     candidate_mark = fallback_mark
         if candidate_mark is not None:
             meta = _normalize_meta_dict(candidate_mark)
+            # Detect repeated marks sharing the same bare Playwright locator so emitted
+            # tests never trigger Playwright strict-mode multi-element violations.
+            target_expr, target_strat = resolve_playwright_locator(meta)
+            if target_expr and target_strat not in ("coordinate", "none", "get_by_test_id"):
+                matching_keys: list[int] = []
+                for mk, mv in sorted(mark_lookup.items()):
+                    other_expr, _ = resolve_playwright_locator(mv)
+                    if other_expr == target_expr:
+                        matching_keys.append(mk)
+                if len(matching_keys) > 1:
+                    chosen_key = (
+                        action.mark_id
+                        if action.mark_id in matching_keys
+                        else (step.step_index if step.step_index in matching_keys else None)
+                    )
+                    if chosen_key is not None:
+                        disambiguate_nth = matching_keys.index(chosen_key)
 
     parsed_desc_meta, parsed_desc_coords = _parse_target_description(outcome.target_description)
     if not meta and parsed_desc_meta:
@@ -805,6 +935,7 @@ def _build_step_from_step_record(
         target_description=outcome.target_description,
         reason=action.reason,
         recorded_at=step.timestamp.timestamp(),
+        disambiguate_nth=disambiguate_nth,
     )
 
 
@@ -862,11 +993,15 @@ def _step_from_cache_entry(
             "selector",
             "role",
             "name",
+            "html_name",
+            "context",
             "placeholder",
             "aria_label",
             "tag",
             "input_type",
             "bbox",
+            "session_id",
+            "run_id",
         ):
             if hint_key in raw_entry and hint_key not in meta_dict:
                 meta_dict[hint_key] = raw_entry[hint_key]
@@ -885,15 +1020,19 @@ def _step_from_cache_entry(
             "tag",
             "role",
             "name",
+            "html_name",
+            "accessible_name",
             "text",
             "placeholder",
             "aria_label",
             "label",
             "input_type",
             "selector",
+            "context",
             "test_id",
             "data_testid",
             "data_test_id",
+            "data_test",
             "bbox",
             "frame_path",
         }
@@ -938,6 +1077,8 @@ def _step_from_cache_entry(
 
     raw_ctx_hash = meta_dict.get("context_hash")
     context_hash = str(raw_ctx_hash) if raw_ctx_hash is not None else None
+    raw_session = meta_dict.get("session_id") or meta_dict.get("run_id")
+    session_id = str(raw_session) if raw_session is not None else None
     cache_path = str(meta_dict.get("path") or url_before or "")
 
     return _NormalizedStep(
@@ -956,51 +1097,109 @@ def _step_from_cache_entry(
         recorded_at=recorded_at,
         cache_path=cache_path,
         context_hash=context_hash,
+        session_id=session_id,
     )
+
+
+_TERMINAL_ACTIONS: frozenset[str] = frozenset(
+    {ActionType.DONE.value, ActionType.FAIL.value, "abort"}
+)
 
 
 def _order_cache_steps(indexed_steps: list[tuple[str, int, _NormalizedStep]]) -> list[_NormalizedStep]:
     """Recover deterministic execution order from unordered dict-keyed ReplayCache entries.
 
-    Deduplicates overwritten HEAL entries sharing `(goal, path, step_index, context_hash)`
-    by retaining only the latest recorded action, groups entries by `goal` (preserving
-    multi-goal chronological order via earliest `recorded_at`), and orders steps within
-    each goal by `(step_index, recorded_at, key)`.
+    Deduplicates overwritten HEAL entries sharing `(goal, path, step_index, context_hash, session_id)`
+    by retaining only the latest recorded action, then partitions entries chronologically into
+    distinct goal execution sessions so repeating the same `goal` twice in one test preserves
+    recording order and never interleaves steps across runs.
     """
     if len(indexed_steps) <= 1:
         return [item[2] for item in indexed_steps]
 
-    # Deduplicate overwritten HEAL entries for the same (goal, path, step_index, context_hash)
-    deduped_by_slot: dict[tuple[str, str, int, str | None], tuple[str, int, _NormalizedStep]] = {}
+    # Deduplicate overwritten HEAL entries for the same (goal, path, step_index, context_hash, session_id)
+    deduped_by_slot: dict[
+        tuple[str, str, int, str | None, str | None], tuple[str, int, _NormalizedStep]
+    ] = {}
     passthrough: list[tuple[str, int, _NormalizedStep]] = []
     for item in indexed_steps:
         _, orig_idx, step = item
         if step.step_index is None:
             passthrough.append(item)
             continue
-        slot = (step.goal, step.cache_path, step.step_index, step.context_hash)
+        slot = (step.goal, step.cache_path, step.step_index, step.context_hash, step.session_id)
         existing = deduped_by_slot.get(slot)
         if existing is None or (step.recorded_at, orig_idx) > (existing[2].recorded_at, existing[1]):
             deduped_by_slot[slot] = item
 
     deduped_items = [*deduped_by_slot.values(), *passthrough]
 
-    groups: dict[str, list[tuple[str, int, _NormalizedStep]]] = {}
-    for entry_key, orig_idx, step in deduped_items:
-        group_key = step.goal or "__default__"
-        groups.setdefault(group_key, []).append((entry_key, orig_idx, step))
+    # Sort chronologically first so separate executions of the same goal remain separated in time.
+    # Entries without timestamps (`recorded_at <= 0.0`) preserve their original order after timed entries.
+    chronological = sorted(
+        deduped_items,
+        key=lambda item: (
+            0 if item[2].recorded_at > 0.0 else 1,
+            item[2].recorded_at if item[2].recorded_at > 0.0 else float("inf"),
+            item[1],
+            item[0],
+        ),
+    )
 
-    def _group_sort_key(group_items: list[tuple[str, int, _NormalizedStep]]) -> tuple[float, int, str]:
-        timed = [s.recorded_at for _, _, s in group_items if s.recorded_at > 0.0]
-        earliest_ts = min(timed) if timed else float("inf")
-        min_idx = min(orig_idx for _, orig_idx, _ in group_items)
-        min_key = min(k for k, _, _ in group_items)
-        return (earliest_ts, min_idx, min_key)
+    # Partition into execution sessions without interleaving repeated invocations of the same goal.
+    @dataclass
+    class _GoalSession:
+        identity: tuple[str, str | None, str | None]
+        items: list[tuple[str, int, _NormalizedStep]] = field(default_factory=list)
+        seen_indices: set[int] = field(default_factory=set)
+        closed: bool = False
 
-    ordered_groups = sorted(groups.values(), key=_group_sort_key)
+        def add(self, item: tuple[str, int, _NormalizedStep]) -> None:
+            step = item[2]
+            self.items.append(item)
+            if step.step_index is not None:
+                self.seen_indices.add(step.step_index)
+            if step.action_name in _TERMINAL_ACTIONS:
+                self.closed = True
+
+        def accepts_healed_slot(self, step: _NormalizedStep) -> bool:
+            if step.step_index is None or not self.seen_indices:
+                return False
+            if step.step_index in self.seen_indices:
+                return False
+            return step.step_index < max(self.seen_indices)
+
+    sessions: list[_GoalSession] = []
+    for item in chronological:
+        _, _, step = item
+        ident = (step.goal or "__default__", step.context_hash, step.session_id)
+
+        if sessions and sessions[-1].identity == ident:
+            cur = sessions[-1]
+            idx_collides = step.step_index is not None and step.step_index in cur.seen_indices
+            if not idx_collides and (not cur.closed or cur.accepts_healed_slot(step)):
+                cur.add(item)
+                continue
+
+        # If a single earlier step of a previous session was healed later (so its `recorded_at`
+        # is newer than the rest of that session), merge it back into that session rather than
+        # splitting it off as a trailing orphan step.
+        merged = False
+        for prev in reversed(sessions):
+            if prev.identity == ident and prev.accepts_healed_slot(step):
+                prev.add(item)
+                merged = True
+                break
+        if merged:
+            continue
+
+        new_session = _GoalSession(identity=ident)
+        new_session.add(item)
+        sessions.append(new_session)
+
     ordered: list[_NormalizedStep] = []
-    for group_items in ordered_groups:
-        group_items.sort(
+    for session in sessions:
+        session.items.sort(
             key=lambda item: (
                 item[2].step_index if item[2].step_index is not None else 10**9,
                 item[2].recorded_at if item[2].recorded_at > 0.0 else float("inf"),
@@ -1008,7 +1207,7 @@ def _order_cache_steps(indexed_steps: list[tuple[str, int, _NormalizedStep]]) ->
                 item[0],
             )
         )
-        ordered.extend(item[2] for item in group_items)
+        ordered.extend(item[2] for item in session.items)
     return ordered
 
 
@@ -1328,6 +1527,7 @@ def _compile_single_test(
         locator_expr, strategy = resolve_playwright_locator(
             step.target_meta,
             fallback_coords=step.target_coords,
+            nth=step.disambiguate_nth,
         )
         if strategy != "none":
             locator_counts[strategy] += 1

@@ -81,11 +81,9 @@ def scalar_kind_and_needles(value: Any) -> tuple[str, list[str]] | None:
 def value_regex_for_kind(kind: str, matched_needle: str, has_suffix: bool) -> str:
     """Return an anchored capture regex for the extracted scalar kind."""
     if kind == "int":
-        return (
-            r"(?<!\d)(?<!\d\.)(-?\d+(?:,\d{3})*)(?![\d,])(?!\.\d)"
-            if "," in matched_needle
-            else r"(?<!\d)(?<!\d\.)(-?\d+)(?!\d|\.\d)"
-        )
+        # Always accept both plain integers (e.g. `500`) and comma-grouped integers
+        # (e.g. `1,200`, `1,234,567`) while blocking decimal/malformed numeric tails.
+        return r"(?<!\d)(?<!\d\.)(?<!\d,)(-?(?:\d{1,3}(?:,\d{3})+|\d+))(?!\d|,\d|\.\d)"
     if kind == "float":
         return _FLOAT_VALUE_PATTERN
     if kind == "bool":
@@ -299,8 +297,8 @@ def anchor_in_text(
                 line_end = len(norm)
             prefix = norm[max(line_start, idx - 24) : idx]
             suffix = norm[end : min(line_end, end + 16)]
-            # Keep suffix compact when prefix already has an alphanumeric label.
-            has_label_prefix = any(ch.isalnum() for ch in prefix)
+            # Keep suffix compact when prefix already has an alphabetic label.
+            has_label_prefix = any(ch.isalpha() for ch in prefix)
             if has_label_prefix and kind in ("int", "float", "bool"):
                 suffix = ""
             pattern = value_regex_for_kind(kind, needle, bool(suffix))
@@ -323,7 +321,7 @@ def anchor_in_text(
                 prev_nl = norm.rfind("\n", 0, prev_anchor_start - 1)
                 prev_anchor_start = prev_nl + 1 if prev_nl >= 0 else 0
                 cand_prefix = norm[max(prev_anchor_start, idx - 64) : idx]
-                cand_has_label = any(ch.isalnum() for ch in cand_prefix)
+                cand_has_label = any(ch.isalpha() for ch in cand_prefix)
                 cand_suffix = "" if cand_has_label and kind in ("int", "float", "bool") else suffix
                 cand_pattern = value_regex_for_kind(kind, needle, bool(cand_suffix))
                 cand_spec = {
@@ -331,10 +329,17 @@ def anchor_in_text(
                     "suffix": cand_suffix,
                     "pattern": cand_pattern,
                 }
-                if match_anchored_text(norm, {**cand_spec, "kind": kind}) == needle:
+                if cand_has_label and match_anchored_text(norm, {**cand_spec, "kind": kind}) == needle:
                     return cand_spec
 
             if match_anchored_text(norm, {**spec, "kind": kind}) == needle:
+                # Reject unanchored/label-less specs when the pattern matches multiple
+                # occurrences in the text (fail-closed against ambiguous short scalars).
+                if not any(ch.isalpha() for ch in spec["prefix"] + spec["suffix"]):
+                    flags = re.IGNORECASE if kind == "bool" else 0
+                    if len(re.findall(spec["pattern"], norm, flags)) > 1:
+                        start = idx + 1
+                        continue
                 return spec
             start = idx + 1
     return None
@@ -384,12 +389,26 @@ def _load_extraction_recipes_js() -> str:
 _EXTRACTION_RECIPES_JS: str = _load_extraction_recipes_js()
 
 
-def find_dom_locator_via_page(page: Any, needles: list[str]) -> dict[str, Any] | None:
+def find_dom_locator_via_page(
+    page: Any,
+    needles: list[str],
+    *,
+    kind: str | None = None,
+    anchor: str | None = None,
+    container: str | None = None,
+) -> dict[str, Any] | None:
     """Locate the deepest visible DOM element containing a needle via 1-arg `page.evaluate`."""
     eval_fn = getattr(page, "evaluate", None)
     if not callable(eval_fn):
         return None
-    params_json = json.dumps({"action": "find", "needles": needles})
+    params: dict[str, Any] = {"action": "find", "needles": needles}
+    if kind is not None:
+        params["kind"] = kind
+    if anchor is not None:
+        params["anchor"] = anchor
+    if container is not None:
+        params["container"] = container
+    params_json = json.dumps(params)
     script = f"({_EXTRACTION_RECIPES_JS})({params_json})"
     try:
         res = eval_fn(script)
@@ -445,7 +464,7 @@ def synthesize_extraction_recipe(
         kind, needles = scalar_info
 
         dom_spec: dict[str, Any] | None = None
-        dom_hit = find_dom_locator_via_page(page, needles) if page is not None else None
+        dom_hit = find_dom_locator_via_page(page, needles, kind=kind) if page is not None else None
         if dom_hit is not None:
             dom_anchor = anchor_in_text(str(dom_hit.get("txt") or ""), needles, kind)
             if dom_anchor is not None:

@@ -41,6 +41,22 @@
 
   const getLabelText = (el) => {
     const rootNode = queryRoot(el);
+    const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+    if (labelledBy) {
+      const refTexts = [];
+      for (const refId of labelledBy.split(/\s+/)) {
+        if (!refId) continue;
+        try {
+          const refEl = (rootNode.querySelector && rootNode.querySelector(`#${escapeCss(refId)}`))
+            || document.getElementById(refId);
+          if (refEl) {
+            const refTxt = (refEl.innerText || refEl.textContent || '').replace(/\s+/g, ' ').trim();
+            if (refTxt) refTexts.push(refTxt);
+          }
+        } catch (e) {}
+      }
+      if (refTexts.length > 0) return refTexts.join(' ');
+    }
     if (el.id) {
       try {
         const lbl = (rootNode.querySelector && rootNode.querySelector(`label[for="${escapeCss(el.id)}"]`))
@@ -61,11 +77,13 @@
       'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
       '[class*="title"]', '[class*="name"]', '[class*="heading"]',
       '[data-testid*="title"]', '[data-testid*="name"]',
+      '[data-test-id*="title"]', '[data-test-id*="name"]',
       '[data-test*="name"]'
     ].join(', ');
     const priceSelectors = [
       '[class*="price"]',
       '[data-testid*="price"]',
+      '[data-test-id*="price"]',
       '[data-test*="price"]'
     ].join(', ');
 
@@ -113,6 +131,7 @@
       const cls = typeof cur.className === 'string' ? cur.className.toLowerCase() : '';
       const dt = (
         cur.getAttribute('data-testid') ||
+        cur.getAttribute('data-test-id') ||
         cur.getAttribute('data-test') ||
         ''
       ).toLowerCase();
@@ -161,6 +180,124 @@
     return '';
   };
 
+  const DIALOG_SELECTOR = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+
+  const isVisibleDialog = (dlg) => {
+    if (!dlg || dlg.nodeType !== 1) return false;
+    if (dlg.hidden || dlg.getAttribute('aria-hidden') === 'true') return false;
+    const st = window.getComputedStyle(dlg);
+    if (
+      !st ||
+      st.display === 'none' ||
+      st.visibility === 'hidden' ||
+      parseFloat(st.opacity || '1') === 0
+    ) {
+      return false;
+    }
+    const r = dlg.getBoundingClientRect();
+    return r.width >= 2 && r.height >= 2 && r.right > 0 && r.left < vw && r.bottom > 0 && r.top < vh;
+  };
+
+  const isSameOrDescendant = (ancestor, node) => {
+    if (!ancestor || !node) return false;
+    if (ancestor === node) return true;
+    if (typeof ancestor.contains === 'function' && ancestor.contains(node)) return true;
+    let cur = node;
+    let guard = 0;
+    while (cur && guard < 32) {
+      if (cur === ancestor) return true;
+      if (cur.parentElement) {
+        cur = cur.parentElement;
+      } else {
+        const root = cur.getRootNode ? cur.getRootNode() : null;
+        cur = (root && root.host) ? root.host : null;
+      }
+      guard += 1;
+    }
+    return false;
+  };
+
+  const isLabelForControl = (candidate, control) => {
+    if (!candidate || candidate.nodeType !== 1) return false;
+    const lbl = candidate.tagName === 'LABEL'
+      ? candidate
+      : (typeof candidate.closest === 'function' ? candidate.closest('label') : null);
+    if (!lbl) return false;
+    if (lbl.control === control) return true;
+    if (control.id && lbl.getAttribute('for') === control.id) return true;
+    return typeof lbl.contains === 'function' && lbl.contains(control);
+  };
+
+  const isInsideOpenDialog = (el) => {
+    let cur = el;
+    let guard = 0;
+    while (cur && guard < 32) {
+      if (cur.nodeType === 1 && typeof cur.matches === 'function' && cur.matches(DIALOG_SELECTOR)) {
+        if (isVisibleDialog(cur)) return true;
+      }
+      if (cur.parentElement) {
+        cur = cur.parentElement;
+      } else {
+        const root = cur.getRootNode ? cur.getRootNode() : null;
+        cur = (root && root.host) ? root.host : null;
+      }
+      guard += 1;
+    }
+    return false;
+  };
+
+  let activeTopLayerModal = null;
+  try {
+    const openDialogs = document.querySelectorAll('dialog[open]');
+    for (const dlg of openDialogs) {
+      if (typeof dlg.matches === 'function' && dlg.matches(':modal') && isVisibleDialog(dlg)) {
+        activeTopLayerModal = dlg;
+      }
+    }
+  } catch (e) {}
+
+  const isOccluded = (el, visLeft, visTop, visW, visH, inShadow) => {
+    if (activeTopLayerModal && !isSameOrDescendant(activeTopLayerModal, el)) {
+      return true;
+    }
+    if (typeof document.elementsFromPoint !== 'function') return false;
+    const cx = Math.min(vw - 1, Math.max(0, visLeft + visW / 2));
+    const cy = Math.min(vh - 1, Math.max(0, visTop + visH / 2));
+    let stack;
+    try {
+      stack = document.elementsFromPoint(cx, cy);
+    } catch (e) {
+      return false;
+    }
+    if (!Array.isArray(stack) || stack.length === 0) return false;
+
+    const topHit = stack[0];
+    if (!topHit) return false;
+
+    if (isSameOrDescendant(el, topHit) || isLabelForControl(topHit, el)) {
+      return false;
+    }
+
+    if (inShadow && isSameOrDescendant(topHit, el)) {
+      const root = el.getRootNode ? el.getRootNode() : null;
+      if (root && typeof root.elementsFromPoint === 'function') {
+        try {
+          const shadowStack = root.elementsFromPoint(cx, cy);
+          if (Array.isArray(shadowStack) && shadowStack.length > 0) {
+            const sTop = shadowStack[0];
+            if (isSameOrDescendant(el, sTop) || isLabelForControl(sTop, el)) {
+              return false;
+            }
+            return true;
+          }
+        } catch (e) {}
+      }
+      return false;
+    }
+
+    return true;
+  };
+
   const seen = new Set();
   const candidates = [];
   const collectFromRoot = (root, inShadow) => {
@@ -181,11 +318,25 @@
   };
   collectFromRoot(document, false);
 
+  // Prioritize interactive elements inside open modals/dialogs before enforcing maxElements.
+  const modalCandidates = [];
+  const pageCandidates = [];
+  for (const entry of candidates) {
+    if (isInsideOpenDialog(entry.el)) {
+      modalCandidates.push(entry);
+    } else {
+      pageCandidates.push(entry);
+    }
+  }
+  const orderedCandidates = modalCandidates.length > 0
+    ? modalCandidates.concat(pageCandidates)
+    : candidates;
+
   const elements = [];
   const offscreenItems = [];
   const MAX_OFFSCREEN_SCAN = 250;
 
-  for (const entry of candidates) {
+  for (const entry of orderedCandidates) {
     const needVisible = elements.length < maxElements;
     const needOffscreen = offscreenItems.length < MAX_OFFSCREEN_SCAN;
     if (!needVisible && !needOffscreen) break;
@@ -289,6 +440,7 @@
     const visW = visRight - visLeft;
     const visH = visBottom - visTop;
     if (visW < 2 || visH < 2) continue;
+    if (isOccluded(el, visLeft, visTop, visW, visH, inShadow)) continue;
 
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute('role') || '';
@@ -324,24 +476,35 @@
       }
     }
 
+    const inputBtnVal = (
+      tag === 'input' &&
+      (inputType.toLowerCase() === 'submit' || inputType.toLowerCase() === 'button' || inputType.toLowerCase() === 'reset')
+    )
+      ? String(el.value || '').replace(/\s+/g, ' ').trim().slice(0, 120)
+      : '';
+
+    // True accessible name only (aria-label, <label>/aria-labelledby, visible text,
+    // submit/button input value, title, alt) — intentionally excludes HTML `name="..."`,
+    // `placeholder`, and `<select>` option value so Playwright get_by_role / get_by_label
+    // never emit broken locators from non-accessible attributes.
     const accessibleName = (
       ariaLabel ||
       labelText ||
       rawText ||
-      placeholder ||
+      inputBtnVal ||
       titleAttr ||
-      altAttr ||
-      nameAttr ||
-      (tag === 'select' ? value : '')
+      altAttr
     ).slice(0, 120);
 
     const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
-    const context = getContainerContext(el, rawText || accessibleName);
+    const context = getContainerContext(el, rawText || accessibleName || placeholder);
 
     elements.push({
       tag,
       role,
       name: accessibleName,
+      html_name: nameAttr,
+      label: labelText,
       text: rawText,
       placeholder,
       aria_label: ariaLabel,
