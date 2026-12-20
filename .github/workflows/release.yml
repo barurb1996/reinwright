@@ -59,6 +59,8 @@ jobs:
         run: playwright install --with-deps chromium
 
       - name: Run headless Chromium browser test suite
+        env:
+          REINWRIGHT_REQUIRE_BROWSER: "1"
         run: pytest -m browser -v
 
   build:

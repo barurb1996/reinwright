@@ -1,11 +1,11 @@
 # Reinwright Examples
 
-These examples showcase Reinwright v2.0.0's **"AI Drives & Probes, Human Judges"** Zero-Trust architecture across all 6 platform pillars:
+These examples showcase Reinwright v2.1.0's **"AI Drives & Probes, Human Judges"** Zero-Trust architecture across all 6 platform pillars:
 
 - `ai.achieve(...)` drives the browser via Set-of-Mark vision + DOM grounding (zero CSS/XPath selectors).
 - `ai.read(..., schema)` extracts typed data validated strictly by Pydantic v2.
 - `api` (`ReinwrightAPIClient`) & `ai_api` (`AIAPIExplorer`) probe REST & GraphQL APIs without launching Playwright.
-- `harness` (`AssertionHarness`) deterministically enforces runtime invariants, OpenAPI/CDC/WebSocket contracts, Visual Diff, Web Vitals & Load SLA budgets, WCAG 2.1 A/AA Accessibility, and Security/Secret-Leak guardrails.
+- `harness` (`AssertionHarness`) deterministically enforces runtime invariants, OpenAPI/WebSocket contracts, Visual Diff, Web Vitals & Load SLA budgets, WCAG 2.1 A/AA Accessibility (`axe-core`), and Security/Secret-Leak guardrails.
 
 ## Included Examples
 
@@ -16,7 +16,7 @@ These examples showcase Reinwright v2.0.0's **"AI Drives & Probes, Human Judges"
 | `test_saucedemo.py` | UI Pro + Typed Sensing | Login, add to cart, checkout form, typed `CheckoutSummary` extraction + deterministic subtotal/tax/total math assertions. |
 | `test_the_internet.py` | UI + Zero-Trust Proof | Form auth, dynamic loading, and **Zero-Trust proof**: catching HTTP 500 and uncaught JS `pageerror` even when AI reports `completed=True`. |
 | `test_todomvc.py` | UI + State Persistence | Adding, completing, and filtering todos + deterministic `localStorage` JSON persistence verification. |
-| `test_api_and_contracts.py` | API, GraphQL & Contracts | Browserless `(api, harness)` testing, Bearer header redaction, Pydantic & OpenAPI 3.0 conformance, CDC `record_contract` + `ContractVerifier`, and bounded `AIAPIExplorer`. |
+| `test_api_and_contracts.py` | API, GraphQL & Contracts | Browserless `(api, harness)` testing, Bearer header redaction, Pydantic & OpenAPI 3.0 conformance, k6 export via `records_to_k6_script()`, and bounded `AIAPIExplorer`. |
 | `test_hybrid_ui_api_perf.py` | All 6 Pillars Hybrid | API seed -> UI driving with Replay Cache -> Visual Diff -> Web Vitals & bridged Load SLA -> WCAG 2.1 A11y & Security audits. |
 
 ## Prerequisites
@@ -101,7 +101,7 @@ pytest examples/test_saucedemo.py --reinwright-platform=web --reinwright-device=
 pytest tests/ --reinwright-platform=android --reinwright-app=./app-debug.apk --reinwright-udid=emulator-5554
 ```
 
-## CLI Commands (v2.0.0)
+## CLI Commands (v2.1.0)
 
 ```bash
 # Scaffold starter UI, API, mobile, or full Zero-Trust tests
@@ -119,8 +119,8 @@ reinwright summary --evidence .reinwright-report/evidence.json --format markdown
 # Track multi-run flakiness, latency, Web Vitals, and LLM cost trends (+ CI gates)
 reinwright trends --history ci-history/ --format html -o .reinwright-report/trends.html --fail-on-flaky
 
-# Verify a recorded CDC contract or OpenAPI spec deterministically against a provider
-reinwright verify-contract web-to-orders.cdc.json --base-url https://api.example.com
+# Verify an OpenAPI 3.0/3.1 spec deterministically against a provider
+reinwright verify-contract openapi.yaml --base-url https://api.example.com
 
 # Diff API traffic schema snapshots (or evidence.json) and fail CI on breaking changes
 reinwright api-diff baseline_snapshot.json .reinwright-report/evidence.json --fail-on-breaking

@@ -176,7 +176,7 @@ Use Reinwright's 4 **Verification Gate** tools to build a deterministic edit-ver
 
 ### 1. `verify_url`
 
-Fast deterministic verification gate for coding agents at **`$0.00` LLM cost** (`llm_cost_usd: 0.0`). Checks HTTP 4xx/5xx, transport/connection failures (`network_failure`, never misclassified as `http_4xx`), `console.error`, uncaught `pageerror`, `axe-core` WCAG 2.1 A/AA accessibility (gracefully falling back to Reinwright's built-in minimal engine if `reinwright[a11y]` is not installed), security headers & hygiene, and Core Web Vitals with optional `max_lcp_ms` / `max_cls` ceilings.
+Fast deterministic verification gate for coding agents at **`$0.00` LLM cost** (`llm_cost_usd: 0.0`). Checks HTTP 4xx/5xx, transport/connection failures (`network_failure`, never misclassified as `http_4xx`), `console.error`, uncaught `pageerror`, `axe-core` WCAG 2.1 A/AA accessibility (failing closed with actionable install guidance if `reinwright[a11y]` / `reinwright[web]` is not installed), security headers & hygiene, and Core Web Vitals with optional `max_lcp_ms` / `max_cls` ceilings.
 
 > **Fail-Closed Audits:** If `audit_a11y`, `audit_security`, or `collect_web_vitals` raises an error while its `check_*` flag is enabled, `verify_url` (and `probe_url_zero_trust`) fails closed (`gate_status: "FAIL"`, `passed: false`) with an `audit_error` description rather than silently returning `PASS`.
 
