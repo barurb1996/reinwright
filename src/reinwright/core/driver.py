@@ -181,10 +181,56 @@ def build_device_context_options(
     return options
 
 _SELECT_BY_POINT_JS = """([x, y, desired]) => {
-  const target = document.elementFromPoint(x, y);
+  const deepestElementFromPoint = (px, py) => {
+    let root = document;
+    let current = null;
+    let depth = 0;
+    while (root && depth < 16) {
+      let hit = null;
+      if (typeof root.elementsFromPoint === 'function') {
+        const stack = root.elementsFromPoint(px, py);
+        if (Array.isArray(stack) && stack.length > 0) {
+          hit = stack[0];
+        }
+      }
+      if (!hit && typeof root.elementFromPoint === 'function') {
+        hit = root.elementFromPoint(px, py);
+      }
+      if (!hit || hit === current) break;
+      current = hit;
+      if (hit.shadowRoot) {
+        root = hit.shadowRoot;
+        depth += 1;
+      } else {
+        break;
+      }
+    }
+    return current;
+  };
+
+  const findSelect = (el) => {
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 32) {
+      if (cur.tagName && cur.tagName.toLowerCase() === 'select') return cur;
+      if (typeof cur.closest === 'function') {
+        const found = cur.closest('select');
+        if (found) return found;
+      }
+      const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
+      cur = (root && root.host) ? root.host : null;
+      depth += 1;
+    }
+    return null;
+  };
+
+  const target = deepestElementFromPoint(x, y);
   if (!target) return { ok: false, error: 'No element at target coordinates' };
-  const selectEl = target.tagName.toLowerCase() === 'select' ? target : target.closest('select');
+  const selectEl = findSelect(target);
   if (!selectEl) return { ok: false, error: 'Target element is not a <select>' };
+  if (selectEl.disabled || selectEl.getAttribute('aria-disabled') === 'true') {
+    return { ok: false, error: 'Target <select> element is disabled' };
+  }
   const needle = String(desired || '').trim();
   const needleLower = needle.toLowerCase();
   let matched = null;
@@ -207,10 +253,196 @@ _SELECT_BY_POINT_JS = """([x, y, desired]) => {
   }
   selectEl.value = matched.value;
   matched.selected = true;
-  selectEl.dispatchEvent(new Event('input', { bubbles: true }));
-  selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+  selectEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  selectEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   return { ok: true };
 }"""
+
+_SPA_ACTIVITY_TRACKER_JS = """() => {
+  if (window.__rwSpaTrackerInstalled) return true;
+  window.__rwSpaTrackerInstalled = true;
+  window.__rwInflightCount = 0;
+  const origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+  if (origFetch) {
+    window.fetch = function(...args) {
+      let isSse = false;
+      try {
+        const init = args[1];
+        const hdrs = init && init.headers;
+        if (hdrs) {
+          if (typeof hdrs.get === 'function') {
+            isSse = String(hdrs.get('accept') || '').toLowerCase().includes('text/event-stream');
+          } else if (typeof hdrs === 'object') {
+            for (const [k, v] of Object.entries(hdrs)) {
+              if (String(k).toLowerCase() === 'accept' && String(v).toLowerCase().includes('text/event-stream')) {
+                isSse = true;
+              }
+            }
+          }
+        }
+      } catch (e) {}
+      if (isSse) return origFetch(...args);
+      window.__rwInflightCount += 1;
+      const done = () => {
+        window.__rwInflightCount = Math.max(0, Number(window.__rwInflightCount || 0) - 1);
+      };
+      try {
+        const p = origFetch(...args);
+        if (p && typeof p.then === 'function') {
+          p.then(done, done);
+          return p;
+        }
+        done();
+        return p;
+      } catch (err) {
+        done();
+        throw err;
+      }
+    };
+  }
+  if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && XMLHttpRequest.prototype.send) {
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function(...args) {
+      let counted = false;
+      const done = () => {
+        if (!counted) return;
+        counted = false;
+        window.__rwInflightCount = Math.max(0, Number(window.__rwInflightCount || 0) - 1);
+      };
+      try {
+        window.__rwInflightCount += 1;
+        counted = true;
+        this.addEventListener('loadend', done, { once: true });
+        return origSend.apply(this, args);
+      } catch (err) {
+        done();
+        throw err;
+      }
+    };
+  }
+  return true;
+}"""
+
+_SPA_SETTLE_JS = """(opts) => new Promise((resolve) => {
+  const quietMs = Math.max(10, Number((opts && opts.quietMs) || 40));
+  const maxWaitMs = Math.max(quietMs, Math.min(1500, Number((opts && opts.maxWaitMs) || 1200)));
+  const start = Date.now();
+  let settled = false;
+  let observer = null;
+  let quietTimer = null;
+  let hardTimer = null;
+  let pollTimer = null;
+  let rafCount = 0;
+
+  const finish = (reason) => {
+    if (settled) return;
+    settled = true;
+    if (quietTimer) clearTimeout(quietTimer);
+    if (hardTimer) clearTimeout(hardTimer);
+    if (pollTimer) clearTimeout(pollTimer);
+    if (observer) {
+      try { observer.disconnect(); } catch (e) {}
+    }
+    resolve({ settled: true, reason, elapsedMs: Date.now() - start });
+  };
+
+  const isBusy = () => {
+    if (document.readyState === 'loading') return true;
+    return Number(window.__rwInflightCount || 0) > 0;
+  };
+
+  const scheduleQuietCheck = () => {
+    if (settled) return;
+    if (quietTimer) clearTimeout(quietTimer);
+    quietTimer = setTimeout(() => {
+      quietTimer = null;
+      if (settled) return;
+      if (isBusy() || rafCount < 2) {
+        scheduleQuietCheck();
+        return;
+      }
+      finish('quiet');
+    }, quietMs);
+  };
+
+  hardTimer = setTimeout(() => finish('timeout'), maxWaitMs);
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => {
+      if (!settled) scheduleQuietCheck();
+    }, { once: true });
+  }
+
+  const root = document.documentElement || document.body;
+  if (root && typeof MutationObserver !== 'undefined') {
+    try {
+      observer = new MutationObserver(() => {
+        if (!settled) scheduleQuietCheck();
+      });
+      observer.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true,
+      });
+    } catch (e) {}
+  }
+
+  const stepRaf = () => {
+    if (settled) return;
+    rafCount += 1;
+    if (rafCount < 2 && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(stepRaf);
+    } else {
+      rafCount = Math.max(rafCount, 2);
+      if (!quietTimer) scheduleQuietCheck();
+    }
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(stepRaf);
+  } else {
+    rafCount = 2;
+  }
+
+  const pollBusy = () => {
+    if (settled) return;
+    if (isBusy()) {
+      pollTimer = setTimeout(pollBusy, 25);
+    } else if (rafCount >= 2 && !quietTimer) {
+      scheduleQuietCheck();
+    }
+  };
+  if (isBusy()) {
+    pollTimer = setTimeout(pollBusy, 25);
+  } else {
+    scheduleQuietCheck();
+  }
+})"""
+
+MAX_ROUTE_DELAY_MS: int = 30_000
+_SPA_SETTLE_QUIET_MS: int = 40
+_SPA_SETTLE_MAX_WAIT_MS: int = 1_200
+
+_FRAME_INDEX_RE = re.compile(r"^frame_(\d+)$")
+_IFRAME_NTH_RE = re.compile(r"^iframe\s*>>\s*nth=(\d+)$", re.IGNORECASE)
+_IFRAME_NTH_OF_TYPE_RE = re.compile(r"^iframe:nth-of-type\((\d+)\)$", re.IGNORECASE)
+_IFRAME_ID_RE = re.compile(r"^iframe#(.+)$", re.IGNORECASE)
+_IFRAME_ATTR_RE = re.compile(
+    r"""^iframe\[([A-Za-z0-9_-]+)=["']([^"']+)["']\]$""",
+    re.IGNORECASE,
+)
+
+_DISABLED_GUARDED_ACTIONS: frozenset[ActionType] = frozenset(
+    {
+        ActionType.CLICK,
+        ActionType.FILL,
+        ActionType.TYPE,
+        ActionType.DOUBLE_CLICK,
+        ActionType.RIGHT_CLICK,
+        ActionType.SELECT,
+        ActionType.DRAG_AND_DROP,
+    }
+)
 
 _LOCAL_STORAGE_JS = """() => {
   const out = {};
@@ -410,17 +642,14 @@ def _is_open_sse_response(response: Any, resp_headers: Mapping[str, str]) -> boo
     """Return True if a `text/event-stream` response appears to be an open/unfinished stream.
 
     Calling `response.text()` on an open Playwright SSE response blocks indefinitely
-    waiting for EOF. We detect open streams via Playwright's internal `_finished_promise`,
-    Playwright-shaped `.finished()` methods prior to `requestfinished`, explicit stream
-    flags, or chunked transfer-encoding without `Content-Length`.
+    waiting for EOF. We detect open streams strictly via public attributes and HTTP
+    headers (never Playwright private internals): `Content-Type: text/event-stream`,
+    explicit `is_open`/`streaming` flags, Playwright's public `.finished()` lifecycle
+    prior to `requestfinished`, or chunked transfer-encoding without `Content-Length`.
     """
-    impl = getattr(response, "_impl_obj", None)
-    if impl is not None:
-        finished_promise = getattr(impl, "_finished_promise", None)
-        done_fn = getattr(finished_promise, "done", None)
-        if callable(done_fn):
-            return not bool(done_fn())
-        return True
+    content_type = resp_headers.get("content-type", "").lower()
+    if content_type and "text/event-stream" not in content_type:
+        return False
 
     if getattr(response, "is_open", False) or getattr(response, "streaming", False):
         return True
@@ -432,6 +661,54 @@ def _is_open_sse_response(response: Any, resp_headers: Mapping[str, str]) -> boo
 
     transfer_encoding = resp_headers.get("transfer-encoding", "").lower()
     return "chunked" in transfer_encoding and "content-length" not in resp_headers
+
+
+def _is_raw_frame_selector(segment: str) -> bool:
+    """Return True if a `frame_path` segment is already a CSS/Playwright iframe selector."""
+    low = segment.lower()
+    if ">>" in segment:
+        return True
+    if low == "iframe" or low.startswith(("iframe[", "iframe#", "iframe.", "iframe:", "iframe ")):
+        return True
+    if low.startswith(("frame[", "frame#", "frame.", "frame:", "frame ")):
+        return True
+    return segment.startswith(("#", "[", "."))
+
+
+def _segment_to_frame_locator_selector(segment: str) -> str:
+    """Translate a normalized `frame_path` segment into a Playwright `frame_locator` selector."""
+    idx_match = _FRAME_INDEX_RE.match(segment)
+    if idx_match:
+        idx = int(idx_match.group(1))
+        if idx < 1:
+            raise ValueError(f"Invalid 1-based frame index segment: {segment!r}")
+        return f"iframe >> nth={idx - 1}"
+    if _is_raw_frame_selector(segment):
+        return segment
+    low = segment.lower()
+    if low == "about:srcdoc":
+        return "iframe[srcdoc]"
+    if low == "about:blank":
+        return 'iframe[src="about:blank"], iframe:not([src])'
+    if "://" in segment or segment.startswith("/"):
+        return f"iframe[src={json.dumps(segment)}]"
+    escaped = json.dumps(segment)
+    return f"iframe[name={escaped}], frame[name={escaped}]"
+
+
+def _call_locator_with_timeout(
+    fn: Callable[..., Any],
+    *args: Any,
+    timeout_ms: int,
+    **kwargs: Any,
+) -> Any:
+    """Invoke a Playwright Locator action passing `timeout=timeout_ms` when supported."""
+    try:
+        return fn(*args, timeout=timeout_ms, **kwargs)
+    except TypeError as exc:
+        if "timeout" in str(exc):
+            return fn(*args, **kwargs)
+        raise
 
 
 def _exceeds_byte_limit(raw: str | bytes | bytearray, max_bytes: int) -> bool:
@@ -850,6 +1127,8 @@ class PlaywrightDriver:
         self._pending_sse_responses_fallback: dict[int, tuple[Any, Any]] = {}
         self._sse_finish_listener_pages: weakref.WeakSet[Any] = weakref.WeakSet()
         self._sse_finish_listener_pages_fallback: dict[int, Any] = {}
+        self._spa_init_script_pages: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._spa_init_script_pages_fallback: dict[int, Any] = {}
         self._pending_dialog_listener: tuple[Any, Callable[[Any], None], list[bool]] | None = None
         self._registered_routes: list[tuple[Any, Any]] = []
         self._registered_route_targets: list[tuple[Any, Any, Any]] = []
@@ -1036,16 +1315,39 @@ class PlaywrightDriver:
         return PageSnapshot.encode_png(png_bytes)
 
     def _action_click(self, ctx: _ActionContext) -> str | None:
+        loc = self._resolve_mark_locator(ctx.mark, required_methods=("click",))
+        if loc is not None:
+            self._arm_spa_activity_tracker()
+            _call_locator_with_timeout(loc.click, timeout_ms=self._action_timeout_ms)
+            self._settle_after_navigation()
+            return None
         if ctx.target_x is None or ctx.target_y is None:
             raise ValueError("CLICK action requires a valid mark_id or (x, y) coordinates")
+        _LOGGER.debug(
+            "CLICK using controlled coordinate fallback at (%.1f, %.1f) for %s",
+            ctx.target_x,
+            ctx.target_y,
+            ctx.target_desc or "(coordinates)",
+        )
+        self._arm_spa_activity_tracker()
         self._page.mouse.click(ctx.target_x, ctx.target_y)
         self._settle_after_navigation()
         return None
 
     def _action_fill(self, ctx: _ActionContext) -> str | None:
+        text = "" if ctx.action.text is None else ctx.action.text
+        loc = self._resolve_mark_locator(ctx.mark, required_methods=("fill",))
+        if loc is not None:
+            _call_locator_with_timeout(loc.fill, text, timeout_ms=self._action_timeout_ms)
+            return None
         if ctx.target_x is None or ctx.target_y is None:
             raise ValueError("FILL action requires a valid mark_id or (x, y) coordinates")
-        text = "" if ctx.action.text is None else ctx.action.text
+        _LOGGER.debug(
+            "FILL using controlled coordinate/keyboard fallback at (%.1f, %.1f) for %s",
+            ctx.target_x,
+            ctx.target_y,
+            ctx.target_desc or "(coordinates)",
+        )
         self._page.mouse.click(ctx.target_x, ctx.target_y)
         self._page.keyboard.press("ControlOrMeta+a")
         self._page.keyboard.press("Backspace")
@@ -1055,6 +1357,32 @@ class PlaywrightDriver:
 
     def _action_type(self, ctx: _ActionContext) -> str | None:
         text = "" if ctx.action.text is None else ctx.action.text
+        loc = self._resolve_mark_locator(
+            ctx.mark, required_methods=("press_sequentially", "type", "click")
+        )
+        if loc is not None:
+            if text:
+                press_seq = getattr(loc, "press_sequentially", None)
+                if callable(press_seq):
+                    _call_locator_with_timeout(
+                        press_seq, text, delay=0, timeout_ms=self._action_timeout_ms
+                    )
+                    return None
+                type_fn = getattr(loc, "type", None)
+                if callable(type_fn):
+                    _call_locator_with_timeout(
+                        type_fn, text, delay=0, timeout_ms=self._action_timeout_ms
+                    )
+                    return None
+            else:
+                click_fn = getattr(loc, "click", None)
+                if callable(click_fn):
+                    _call_locator_with_timeout(click_fn, timeout_ms=self._action_timeout_ms)
+                    return None
+        _LOGGER.debug(
+            "TYPE using controlled coordinate/keyboard fallback for %s",
+            ctx.target_desc or "(focused element)",
+        )
         if ctx.target_x is not None and ctx.target_y is not None:
             self._page.mouse.click(ctx.target_x, ctx.target_y)
         if text:
@@ -1065,33 +1393,39 @@ class PlaywrightDriver:
         option = "" if ctx.action.text is None else ctx.action.text
         if not option:
             raise ValueError("SELECT action requires `text` specifying the option to select")
-        mark = ctx.mark
-        if mark is not None and mark.frame_path and mark.selector:
-            self._select_via_locator(mark.selector, option, frame_path=mark.frame_path)
-        elif ctx.target_x is not None and ctx.target_y is not None:
+        loc = self._resolve_mark_locator(ctx.mark, required_methods=("select_option",))
+        if loc is not None:
+            self._select_option_on_locator(loc, option)
+            return None
+        if ctx.target_x is not None and ctx.target_y is not None:
+            _LOGGER.debug(
+                "SELECT using controlled coordinate JS fallback at (%.1f, %.1f) for %s",
+                ctx.target_x,
+                ctx.target_y,
+                ctx.target_desc or "(coordinates)",
+            )
             res = self._page.evaluate(_SELECT_BY_POINT_JS, [ctx.target_x, ctx.target_y, option])
             if not isinstance(res, dict) or not res.get("ok"):
-                if mark is not None and mark.selector:
-                    self._select_via_locator(
-                        mark.selector,
-                        option,
-                        frame_path=mark.frame_path,
-                    )
-                else:
-                    err_msg = (
-                        res.get("error")
-                        if isinstance(res, dict)
-                        else "Failed to select option at coordinates"
-                    )
-                    raise ValueError(str(err_msg))
-        elif mark is not None and mark.selector:
-            self._select_via_locator(mark.selector, option, frame_path=mark.frame_path)
-        else:
-            raise ValueError("SELECT action requires a valid mark_id or (x, y) coordinates")
-        return None
+                err_msg = (
+                    res.get("error")
+                    if isinstance(res, dict)
+                    else "Failed to select option at coordinates"
+                )
+                raise ValueError(str(err_msg))
+            return None
+        raise ValueError("SELECT action requires a valid mark_id or (x, y) coordinates")
 
     def _action_press(self, ctx: _ActionContext) -> str | None:
         key = ctx.action.key or "Enter"
+        self._arm_spa_activity_tracker()
+        if ctx.mark is not None and ctx.mark.selector:
+            loc = self._resolve_mark_locator(ctx.mark, required_methods=("press", "click"))
+            if loc is not None:
+                press_fn = getattr(loc, "press", None)
+                if callable(press_fn):
+                    _call_locator_with_timeout(press_fn, key, timeout_ms=self._action_timeout_ms)
+                    self._settle_after_navigation()
+                    return None
         if ctx.target_x is not None and ctx.target_y is not None:
             self._page.mouse.click(ctx.target_x, ctx.target_y)
         self._page.keyboard.press(key)
@@ -1133,21 +1467,56 @@ class PlaywrightDriver:
         return None
 
     def _action_hover(self, ctx: _ActionContext) -> str | None:
+        loc = self._resolve_mark_locator(ctx.mark, required_methods=("hover",))
+        if loc is not None:
+            _call_locator_with_timeout(loc.hover, timeout_ms=self._action_timeout_ms)
+            return None
         if ctx.target_x is None or ctx.target_y is None:
             raise ValueError("HOVER action requires a valid mark_id or (x, y) coordinates")
+        _LOGGER.debug(
+            "HOVER using controlled coordinate fallback at (%.1f, %.1f) for %s",
+            ctx.target_x,
+            ctx.target_y,
+            ctx.target_desc or "(coordinates)",
+        )
         self._page.mouse.move(ctx.target_x, ctx.target_y)
         return None
 
     def _action_double_click(self, ctx: _ActionContext) -> str | None:
+        loc = self._resolve_mark_locator(ctx.mark, required_methods=("dblclick",))
+        if loc is not None:
+            self._arm_spa_activity_tracker()
+            _call_locator_with_timeout(loc.dblclick, timeout_ms=self._action_timeout_ms)
+            self._settle_after_navigation()
+            return None
         if ctx.target_x is None or ctx.target_y is None:
             raise ValueError("DOUBLE_CLICK action requires a valid mark_id or (x, y) coordinates")
+        _LOGGER.debug(
+            "DOUBLE_CLICK using controlled coordinate fallback at (%.1f, %.1f) for %s",
+            ctx.target_x,
+            ctx.target_y,
+            ctx.target_desc or "(coordinates)",
+        )
+        self._arm_spa_activity_tracker()
         self._page.mouse.dblclick(ctx.target_x, ctx.target_y)
         self._settle_after_navigation()
         return None
 
     def _action_right_click(self, ctx: _ActionContext) -> str | None:
+        loc = self._resolve_mark_locator(ctx.mark, required_methods=("click",))
+        if loc is not None:
+            _call_locator_with_timeout(
+                loc.click, button="right", timeout_ms=self._action_timeout_ms
+            )
+            return None
         if ctx.target_x is None or ctx.target_y is None:
             raise ValueError("RIGHT_CLICK action requires a valid mark_id or (x, y) coordinates")
+        _LOGGER.debug(
+            "RIGHT_CLICK using controlled coordinate fallback at (%.1f, %.1f) for %s",
+            ctx.target_x,
+            ctx.target_y,
+            ctx.target_desc or "(coordinates)",
+        )
         self._page.mouse.click(ctx.target_x, ctx.target_y, button="right")
         return None
 
@@ -1159,7 +1528,10 @@ class PlaywrightDriver:
         dest_x, dest_y = self._resolve_drag_destination(ctx.action, ctx.marks)
         self._page.mouse.move(ctx.target_x, ctx.target_y)
         self._page.mouse.down()
-        self._page.mouse.move(dest_x, dest_y)
+        try:
+            self._page.mouse.move(dest_x, dest_y, steps=10)
+        except TypeError:
+            self._page.mouse.move(dest_x, dest_y)
         self._page.mouse.up()
         return None
 
@@ -1418,6 +1790,24 @@ class PlaywrightDriver:
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
 
+        if (
+            mark is not None
+            and mark.disabled
+            and action.action in _DISABLED_GUARDED_ACTIONS
+        ):
+            return ActionOutcome(
+                success=False,
+                error=(
+                    f"Cannot execute {action.action.value.upper()} on disabled element "
+                    f"{target_desc or f'mark_id={mark.mark_id}'}"
+                ),
+                target_x=target_x,
+                target_y=target_y,
+                target_description=target_desc,
+                url_after=self.current_url(),
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+            )
+
         if timeout_s is not None and timeout_s <= 0.0:
             return ActionOutcome(
                 success=False,
@@ -1522,27 +1912,292 @@ class PlaywrightDriver:
             "DRAG_AND_DROP action requires `target_mark_id` or `(target_x, target_y)` destination"
         )
 
+    def _direct_child_frames(self, parent_frame: Any) -> list[Any]:
+        """Return ordered direct child `Frame` objects of `parent_frame`."""
+        direct = getattr(parent_frame, "child_frames", None)
+        if isinstance(direct, Sequence) and not isinstance(direct, (str, bytes)):
+            return [f for f in direct if f is not parent_frame]
+        all_frames = getattr(self._page, "frames", None) or []
+        children: list[Any] = []
+        for frame in all_frames:
+            if frame is parent_frame:
+                continue
+            if getattr(frame, "parent_frame", None) is parent_frame:
+                children.append(frame)
+        return children
+
+    def _match_child_frame_in_tree(self, parent_frame: Any, segment: str) -> Any | None:
+        """Resolve a single `frame_path` segment among `parent_frame`'s direct children."""
+        children = self._direct_child_frames(parent_frame)
+        if not children:
+            return None
+
+        idx_match = _FRAME_INDEX_RE.match(segment)
+        if idx_match:
+            idx = int(idx_match.group(1)) - 1
+            if 0 <= idx < len(children):
+                return children[idx]
+            return None
+
+        nth_match = _IFRAME_NTH_RE.match(segment)
+        if nth_match:
+            idx = int(nth_match.group(1))
+            if 0 <= idx < len(children):
+                return children[idx]
+            return None
+
+        nth_type_match = _IFRAME_NTH_OF_TYPE_RE.match(segment)
+        if nth_type_match:
+            idx = int(nth_type_match.group(1)) - 1
+            if 0 <= idx < len(children):
+                return children[idx]
+            return None
+
+        id_match = _IFRAME_ID_RE.match(segment)
+        if id_match:
+            target_id = id_match.group(1).strip()
+            for child in children:
+                if str(getattr(child, "id", "") or getattr(child, "frame_id", "") or "").strip() == target_id:
+                    return child
+                frame_el_fn = getattr(child, "frame_element", None)
+                if callable(frame_el_fn):
+                    with contextlib.suppress(Exception):
+                        el = frame_el_fn()
+                        get_attr = getattr(el, "get_attribute", None)
+                        if callable(get_attr) and str(get_attr("id") or "").strip() == target_id:
+                            return child
+            return None
+
+        attr_match = _IFRAME_ATTR_RE.match(segment)
+        if attr_match:
+            attr_name, attr_val = attr_match.group(1), attr_match.group(2)
+            for child in children:
+                if attr_name == "name" and str(getattr(child, "name", "") or "").strip() == attr_val:
+                    return child
+                if attr_name == "src" and str(getattr(child, "url", "") or "").strip() == attr_val:
+                    return child
+                py_attr = attr_name.replace("-", "_")
+                if str(getattr(child, py_attr, "") or "").strip() == attr_val:
+                    return child
+                frame_el_fn = getattr(child, "frame_element", None)
+                if callable(frame_el_fn):
+                    with contextlib.suppress(Exception):
+                        el = frame_el_fn()
+                        get_attr = getattr(el, "get_attribute", None)
+                        if callable(get_attr) and str(get_attr(attr_name) or "").strip() == attr_val:
+                            return child
+            return None
+
+        # Match exact frame name first, then exact frame URL (including about:blank / about:srcdoc).
+        name_matches = [
+            child for child in children if str(getattr(child, "name", "") or "").strip() == segment
+        ]
+        if len(name_matches) == 1:
+            return name_matches[0]
+        if len(name_matches) > 1:
+            return name_matches[0]
+
+        url_matches = [
+            child for child in children if str(getattr(child, "url", "") or "").strip() == segment
+        ]
+        if len(url_matches) == 1:
+            return url_matches[0]
+        if len(url_matches) > 1:
+            low = segment.lower()
+            if low in ("about:blank", "about:srcdoc"):
+                raise ValueError(
+                    f"Ambiguous frame_path segment {segment!r}: matched {len(url_matches)} child frames"
+                )
+            return url_matches[0]
+
+        return None
+
+    def _resolve_frame_scope(self, frame_path: Sequence[str] | None) -> Any:
+        """Walk `frame_path` segment-by-segment from `self._page` to a `Frame` or `FrameLocator`.
+
+        Never silently falls back to top-level `self._page` when `frame_path` is non-empty.
+        """
+        if not frame_path:
+            return self._page
+
+        segments = [str(seg or "").strip() for seg in frame_path]
+        if any(not seg for seg in segments):
+            raise ValueError(f"Invalid empty segment in frame_path={list(frame_path)!r}")
+
+        current: Any = self._page
+        current_frame: Any | None = getattr(self._page, "main_frame", None) or self._page
+
+        for seg in segments:
+            if current_frame is not None:
+                # Raw CSS/Playwright iframe selectors and 1-based frame_<N> prefer native
+                # frame_locator chaining when available so nested/unnamed/srcdoc iframes work
+                # directly inside Playwright without DOM race conditions.
+                if _is_raw_frame_selector(seg) or _FRAME_INDEX_RE.match(seg):
+                    fl_fn = getattr(current, "frame_locator", None)
+                    if callable(fl_fn):
+                        current = fl_fn(_segment_to_frame_locator_selector(seg))
+                        current_frame = None
+                        continue
+                    matched = self._match_child_frame_in_tree(current_frame, seg)
+                    if matched is None:
+                        raise ValueError(
+                            f"Could not resolve iframe segment {seg!r} in frame_path={list(frame_path)!r}"
+                        )
+                    current = matched
+                    current_frame = matched
+                    continue
+
+                matched = self._match_child_frame_in_tree(current_frame, seg)
+                if matched is not None:
+                    current = matched
+                    current_frame = matched
+                    continue
+
+                fl_fn = getattr(current, "frame_locator", None)
+                if callable(fl_fn):
+                    current = fl_fn(_segment_to_frame_locator_selector(seg))
+                    current_frame = None
+                    continue
+
+                raise ValueError(
+                    f"Could not resolve iframe segment {seg!r} in frame_path={list(frame_path)!r}"
+                )
+
+            fl_fn = getattr(current, "frame_locator", None)
+            if not callable(fl_fn):
+                raise ValueError(
+                    f"Cannot chain nested iframe segment {seg!r} on {type(current).__name__} "
+                    f"for frame_path={list(frame_path)!r}"
+                )
+            current = fl_fn(_segment_to_frame_locator_selector(seg))
+
+        return current
+
+    def _resolve_raw_locator(
+        self,
+        selector: str,
+        frame_path: Sequence[str] | None = None,
+    ) -> Any:
+        """Resolve a Playwright Locator (without `.first`) for `selector`, piercing iframes."""
+        scope = self._resolve_frame_scope(frame_path)
+        locator_fn = getattr(scope, "locator", None)
+        if not callable(locator_fn):
+            raise ValueError(f"Resolved scope {type(scope).__name__} does not expose .locator()")
+        return locator_fn(selector)
+
     def _resolve_locator(
         self,
         selector: str,
         frame_path: Sequence[str] | None = None,
     ) -> Any:
         """Resolve a Playwright Locator for `selector`, piercing iframes when `frame_path` is set."""
-        if frame_path:
-            last_seg = str(frame_path[-1] or "").strip()
-            if last_seg:
-                for frame in getattr(self._page, "frames", []) or []:
-                    frame_name = str(getattr(frame, "name", "") or "").strip()
-                    frame_url = str(getattr(frame, "url", "") or "").strip()
-                    if last_seg in (frame_name, frame_url):
-                        return frame.locator(selector).first
-        return self._page.locator(selector).first
+        return self._resolve_raw_locator(selector, frame_path).first
+
+    def _disambiguate_locator_by_bbox(self, raw_locator: Any, mark: ElementMark) -> Any | None:
+        """Pick the unique locator match closest to `mark.bbox` when `raw_locator` matches >1 elements."""
+        count_fn = getattr(raw_locator, "count", None)
+        if not callable(count_fn):
+            return raw_locator.first
+        try:
+            total = count_fn()
+        except Exception as exc:
+            _LOGGER.debug("Locator count() failed for %r: %s", mark.selector, exc)
+            return raw_locator.first
+        if type(total) is not int:
+            return raw_locator.first
+        if total <= 1:
+            # For count == 0, still return raw_locator.first so Playwright runs auto-wait
+            # and fails closed on detached/missing elements instead of faking coordinate clicks.
+            return raw_locator.first
+
+        nth_fn = getattr(raw_locator, "nth", None)
+        if not callable(nth_fn):
+            return None
+
+        target_cx = mark.bbox.center_x
+        target_cy = mark.bbox.center_y
+        max_dist = max(24.0, max(mark.bbox.width, mark.bbox.height))
+        candidates: list[tuple[float, int]] = []
+        for idx in range(min(total, 25)):
+            cand = nth_fn(idx)
+            bbox_fn = getattr(cand, "bounding_box", None)
+            if not callable(bbox_fn):
+                continue
+            try:
+                box = bbox_fn()
+            except Exception:
+                continue
+            if not isinstance(box, dict):
+                continue
+            bx = float(box.get("x", 0.0))
+            by = float(box.get("y", 0.0))
+            bw = float(box.get("width", 0.0))
+            bh = float(box.get("height", 0.0))
+            if bw <= 0.0 or bh <= 0.0:
+                continue
+            cx = bx + bw / 2.0
+            cy = by + bh / 2.0
+            dist = ((cx - target_cx) ** 2 + (cy - target_cy) ** 2) ** 0.5
+            if dist <= max_dist:
+                candidates.append((dist, idx))
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        if len(candidates) > 1 and (candidates[1][0] - candidates[0][0]) < 2.0:
+            return None
+        return nth_fn(candidates[0][1])
+
+    def _resolve_mark_locator(
+        self,
+        mark: ElementMark | None,
+        *,
+        required_methods: tuple[str, ...],
+    ) -> Any | None:
+        """Resolve an actionable Playwright Locator for `mark`, or `None` for controlled fallback.
+
+        Raises `ValueError` immediately if `mark.frame_path` is non-empty and cannot be
+        resolved (never silently falling back to top-level page locators).
+        """
+        if mark is None or not (mark.selector or "").strip():
+            return None
+        if not callable(getattr(self._page, "locator", None)):
+            return None
+
+        raw_locator = self._resolve_raw_locator(mark.selector, mark.frame_path)
+        has_required = any(callable(getattr(raw_locator, m, None)) for m in required_methods)
+        if not has_required:
+            _LOGGER.debug(
+                "Locator for %r does not expose %s; allowing controlled coordinate fallback",
+                mark.selector,
+                "/".join(required_methods),
+            )
+            return None
+
+        resolved = self._disambiguate_locator_by_bbox(raw_locator, mark)
+        if resolved is None:
+            _LOGGER.debug(
+                "Ambiguous locator %r could not be uniquely matched to mark_id=%d bbox; "
+                "allowing controlled coordinate fallback",
+                mark.selector,
+                mark.mark_id,
+            )
+            return None
+        return resolved
 
     def _resolve_upload_locator(self, mark: ElementMark | None) -> Any:
         """Resolve a Playwright Locator for file upload, piercing iframes if needed."""
         if mark is not None and mark.selector:
             return self._resolve_locator(mark.selector, mark.frame_path)
         return self._page.locator('input[type="file"]').first
+
+    def _select_option_on_locator(self, loc: Any, option: str) -> None:
+        """Select an option on a resolved `<select>` Locator by label (short probe) or value."""
+        label_timeout_ms = min(self._action_timeout_ms, 2_000)
+        try:
+            loc.select_option(label=option, timeout=label_timeout_ms)
+        except Exception:
+            loc.select_option(value=option, timeout=self._action_timeout_ms)
 
     def _select_via_locator(
         self,
@@ -1553,16 +2208,92 @@ class PlaywrightDriver:
     ) -> None:
         """Select an option on a `<select>` element by label (short probe timeout) or value."""
         loc = self._resolve_locator(selector, frame_path)
-        label_timeout_ms = min(self._action_timeout_ms, 2_000)
-        try:
-            loc.select_option(label=option, timeout=label_timeout_ms)
-        except Exception:
-            loc.select_option(value=option, timeout=self._action_timeout_ms)
+        self._select_option_on_locator(loc, option)
+
+    def _arm_spa_activity_tracker(self) -> None:
+        """Idempotently install lightweight in-flight fetch/XHR tracking on the active page."""
+        add_init = getattr(self._page, "add_init_script", None)
+        if callable(add_init) and self._mark_observed(
+            self._page,
+            self._spa_init_script_pages,
+            self._spa_init_script_pages_fallback,
+        ):
+            with contextlib.suppress(Exception):
+                add_init(_SPA_ACTIVITY_TRACKER_JS)
+        eval_fn = getattr(self._page, "evaluate", None)
+        if callable(eval_fn):
+            with contextlib.suppress(Exception):
+                eval_fn(_SPA_ACTIVITY_TRACKER_JS)
+
+    def _delay_route_ms(self, delay_ms: int, *, target_page: Any | None = None) -> None:
+        """Delay a mocked route without blocking Playwright's sync greenlet dispatcher.
+
+        Uses `page.wait_for_timeout(...)` so concurrent routes and browser events continue
+        to run while this route waits, bounded by `MAX_ROUTE_DELAY_MS`. Falls back to
+        capped `time.sleep` only on test stubs that do not expose `wait_for_timeout`.
+        """
+        if delay_ms <= 0:
+            return
+        capped_ms = min(int(delay_ms), MAX_ROUTE_DELAY_MS)
+        page = target_page if target_page is not None else self._page
+        is_closed_fn = getattr(page, "is_closed", None)
+        if callable(is_closed_fn):
+            with contextlib.suppress(Exception):
+                if is_closed_fn():
+                    return
+        wait_fn = getattr(page, "wait_for_timeout", None)
+        if callable(wait_fn):
+            try:
+                wait_fn(capped_ms)
+                return
+            except Exception as exc:
+                _LOGGER.debug("Route wait_for_timeout(%dms) interrupted: %s", capped_ms, exc)
+                return
+        time.sleep(capped_ms / 1000.0)
 
     def _settle_after_navigation(self) -> None:
-        """Briefly allow pending DOM updates or navigations to settle."""
-        with contextlib.suppress(Exception):
-            self._page.wait_for_load_state("domcontentloaded", timeout=2_000)
+        """Stabilize DOM/SPA updates after click/navigation with a bounded fast-exiting window.
+
+        Waits for `domcontentloaded` (if a document load is in progress) followed by a
+        lightweight in-page `requestAnimationFrame` + `MutationObserver` quiescence +
+        in-flight `fetch`/`XHR` check. Fast-exits in ~40-80ms on idle/static pages and is
+        strictly capped at `min(_SPA_SETTLE_MAX_WAIT_MS, action_timeout_ms)`. Fails safe
+        on fake/mock pages in unit tests.
+        """
+        budget_ms = max(50, min(_SPA_SETTLE_MAX_WAIT_MS, int(self._action_timeout_ms)))
+        deadline = time.perf_counter() + (budget_ms / 1000.0)
+
+        wait_load = getattr(self._page, "wait_for_load_state", None)
+        if callable(wait_load):
+            with contextlib.suppress(Exception):
+                wait_load("domcontentloaded", timeout=min(budget_ms, 1_000))
+
+        eval_fn = getattr(self._page, "evaluate", None)
+        if not callable(eval_fn):
+            return
+
+        for attempt in range(2):
+            remaining_ms = int((deadline - time.perf_counter()) * 1000.0)
+            if remaining_ms < 20:
+                return
+            try:
+                eval_fn(
+                    _SPA_SETTLE_JS,
+                    {
+                        "quietMs": min(_SPA_SETTLE_QUIET_MS, remaining_ms),
+                        "maxWaitMs": remaining_ms,
+                    },
+                )
+                return
+            except Exception as exc:
+                msg = str(exc).lower()
+                if attempt == 0 and ("execution context" in msg or "navigat" in msg):
+                    if callable(wait_load):
+                        with contextlib.suppress(Exception):
+                            wait_load("domcontentloaded", timeout=max(50, min(remaining_ms, 500)))
+                    continue
+                _LOGGER.debug("Ignoring SPA settle evaluation error: %s", exc)
+                return
 
     def current_url(self) -> str:
         """Return the current page URL."""
@@ -1608,6 +2339,7 @@ class PlaywrightDriver:
         """Register a deterministic Playwright route mock or abort rule."""
         pattern = _compile_route_pattern(config.url_pattern)
         desired_method = config.method.upper() if config.method else None
+        route_page = self._page
 
         def _handle_route(route: Any, request: Any = None) -> None:
             req = request if request is not None else getattr(route, "request", None)
@@ -1621,7 +2353,7 @@ class PlaywrightDriver:
                 return
 
             if config.delay_ms > 0:
-                time.sleep(config.delay_ms / 1000.0)
+                self._delay_route_ms(config.delay_ms, target_page=route_page)
 
             req_url = str(getattr(req, "url", "") or config.url_pattern)
             req_headers = _safe_headers(req)
@@ -2015,6 +2747,8 @@ class PlaywrightDriver:
         response = self._pop_pending_sse_response(request)
         if response is None or not self._ws_callbacks:
             return
+        with contextlib.suppress(Exception):
+            response._reinwright_finished = True
         try:
             resp_headers = _safe_headers(response)
             resp_url = str(getattr(response, "url", "") or getattr(request, "url", "") or "")
@@ -2025,7 +2759,8 @@ class PlaywrightDriver:
             )
             if sse_raw_text:
                 self._emit_sse_frames(resp_url, sse_raw_text)
-        except Exception:
+        except Exception as exc:
+            _LOGGER.debug("Ignoring error while finalizing deferred SSE response: %s", exc)
             return
 
     def _emit_sse_frames(self, url: str, raw_text: str) -> None:
@@ -2123,7 +2858,8 @@ class PlaywrightDriver:
                 graphql_operation=_extract_graphql_operation(req_body, resp_url),
                 source="browser",
             )
-        except Exception:
+        except Exception as exc:
+            _LOGGER.debug("Ignoring error while recording Playwright response: %s", exc)
             return
 
         for cb in list(self._network_callbacks):
@@ -2163,7 +2899,8 @@ class PlaywrightDriver:
                 graphql_operation=_extract_graphql_operation(req_body, req_url),
                 source="browser",
             )
-        except Exception:
+        except Exception as exc:
+            _LOGGER.debug("Ignoring error while recording failed Playwright request: %s", exc)
             return
 
         for cb in list(self._network_callbacks):
@@ -2182,7 +2919,8 @@ class PlaywrightDriver:
             if callable(text):
                 text = text()
             rendered = str(text)
-        except Exception:
+        except Exception as exc:
+            _LOGGER.debug("Ignoring error while recording Playwright console message: %s", exc)
             return
 
         for cb in list(self._console_callbacks):

@@ -17,6 +17,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+_LOGGER = logging.getLogger(__name__)
+
+MAX_CHAOS_DELAY_MS: int = 30_000
+
 ChaosProfile = Literal["slow_3g", "offline", "flaky_503", "jitter"]
 
 
@@ -84,7 +88,7 @@ class NetworkChaosController:
     ) -> None:
         self._page = _resolve_playwright_page(target)
         self._config = config
-        self._sleep: Callable[[float], None] = sleep_fn if sleep_fn is not None else time.sleep
+        self._sleep: Callable[[float], None] | None = sleep_fn
         self._pattern: str | re.Pattern[str] = _compile_route_pattern(config.url_pattern)
         self._rng: random.Random = random.Random(config.seed)
         self._handler: Callable[..., None] | None = None
@@ -172,6 +176,35 @@ class NetworkChaosController:
             with contextlib.suppress(Exception):
                 detach()
 
+    def _delay_route_ms(self, delay_ms: int) -> None:
+        """Apply a bounded route delay without freezing Playwright's sync event loop.
+
+        Honors an injected `sleep_fn` when provided (e.g. deterministic unit tests).
+        Otherwise uses `page.wait_for_timeout(...)` so Playwright's greenlet dispatcher
+        continues processing concurrent routes and page events while this route waits,
+        falling back to capped `time.sleep(...)` only when `wait_for_timeout` is absent.
+        """
+        if delay_ms <= 0:
+            return
+        capped_ms = min(int(delay_ms), MAX_CHAOS_DELAY_MS)
+        if self._sleep is not None:
+            self._sleep(capped_ms / 1000.0)
+            return
+        is_closed_fn = getattr(self._page, "is_closed", None)
+        if callable(is_closed_fn):
+            with contextlib.suppress(Exception):
+                if is_closed_fn():
+                    return
+        wait_fn = getattr(self._page, "wait_for_timeout", None)
+        if callable(wait_fn):
+            try:
+                wait_fn(capped_ms)
+                return
+            except Exception as exc:
+                _LOGGER.debug("Chaos route wait_for_timeout(%dms) interrupted: %s", capped_ms, exc)
+                return
+        time.sleep(capped_ms / 1000.0)
+
     def _build_route_handler(self) -> Callable[..., None]:
         """Construct the Playwright route callback for the configured chaos profile."""
         cfg = self._config
@@ -246,9 +279,11 @@ class NetworkChaosController:
 
             if cfg.profile == "jitter":
                 delay_ms = self._rng.randint(cfg.min_ms, cfg.max_ms)
-                self._sleep(delay_ms / 1000.0)
                 if delay_ms > 0:
+                    self._delay_route_ms(delay_ms)
                     self.delayed_count += 1
+                elif self._sleep is not None:
+                    self._sleep(0.0)
                 route.continue_()
                 self.decisions.append(
                     {
@@ -264,7 +299,7 @@ class NetworkChaosController:
             if not self._cdp_attached:
                 delay_ms = cfg.latency_ms
                 if delay_ms > 0:
-                    self._sleep(delay_ms / 1000.0)
+                    self._delay_route_ms(delay_ms)
                     self.delayed_count += 1
                 route.continue_()
                 self.decisions.append(
