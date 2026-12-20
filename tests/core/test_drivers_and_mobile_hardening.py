@@ -166,22 +166,34 @@ class TestPlaywrightDriverUploadHardening:
         tmp_path: Path,
     ) -> None:
         page = _FakePage()
-        driver = PlaywrightDriver(page, include_screenshots=False)  # allowed_upload_dirs=None
+        driver = PlaywrightDriver(page, include_screenshots=False)  # allowed_upload_dirs=None (fail-closed)
         marks = _file_input_mark()
 
-        # Arbitrary system paths outside cwd/tempdir MUST be blocked
+        # Fail-closed by default: even an existing regular file in tempdir is blocked when allowed_upload_dirs is unset
+        valid_file = tmp_path / "avatar.png"
+        valid_file.write_bytes(b"PNG")
+        default_blocked = driver.execute_action(
+            AgentAction(action=ActionType.UPLOAD_FILE, mark_id=1, file_paths=[str(valid_file)]),
+            marks,
+        )
+        assert default_blocked.success is False
+        assert "allowed_upload_dirs" in (default_blocked.error or "")
+        assert page.uploaded_files == []
+
+        # With explicit allowed_upload_dirs=[tmp_path], traversal/system/dirs/symlinks are blocked and valid file succeeds
+        scoped_driver = PlaywrightDriver(
+            page, include_screenshots=False, allowed_upload_dirs=[tmp_path]
+        )
         for forbidden in ("/etc/passwd", "/etc/hosts", "/var/log/syslog", "../escape.txt", "a\x00b"):
-            out = driver.execute_action(
+            out = scoped_driver.execute_action(
                 AgentAction(action=ActionType.UPLOAD_FILE, mark_id=1, file_paths=[forbidden]),
                 marks,
             )
             assert out.success is False, f"Expected {forbidden!r} to be blocked"
-        assert page.uploaded_files == []
 
-        # Existing directory inside tempdir MUST be blocked (not a regular file)
         subdir = tmp_path / "folder"
         subdir.mkdir()
-        dir_out = driver.execute_action(
+        dir_out = scoped_driver.execute_action(
             AgentAction(action=ActionType.UPLOAD_FILE, mark_id=1, file_paths=[str(subdir)]),
             marks,
         )
@@ -189,28 +201,23 @@ class TestPlaywrightDriverUploadHardening:
         assert dir_out.error is not None
         assert "regular file" in dir_out.error.lower()
 
-        # Symlink escaping to /etc/passwd MUST be blocked
         escape_link = tmp_path / "escape_link"
         escape_link.symlink_to("/etc/passwd")
-        link_out = driver.execute_action(
+        link_out = scoped_driver.execute_action(
             AgentAction(action=ActionType.UPLOAD_FILE, mark_id=1, file_paths=[str(escape_link)]),
             marks,
         )
         assert link_out.success is False
 
-        # Broken symlink MUST be blocked
         broken_link = tmp_path / "broken_link"
         broken_link.symlink_to(tmp_path / "does_not_exist.txt")
-        broken_out = driver.execute_action(
+        broken_out = scoped_driver.execute_action(
             AgentAction(action=ActionType.UPLOAD_FILE, mark_id=1, file_paths=[str(broken_link)]),
             marks,
         )
         assert broken_out.success is False
 
-        # Existing regular file inside tempdir succeeds
-        valid_file = tmp_path / "avatar.png"
-        valid_file.write_bytes(b"PNG")
-        ok_out = driver.execute_action(
+        ok_out = scoped_driver.execute_action(
             AgentAction(action=ActionType.UPLOAD_FILE, mark_id=1, file_paths=[str(valid_file)]),
             marks,
         )

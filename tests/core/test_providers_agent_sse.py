@@ -138,7 +138,7 @@ class TestOpenAIReasoningAndGPT5Payload:
             provider=ProviderName.OPENAI,
             model=model_name,
             api_key="sk-test-openai",
-            max_tokens=2048,
+            max_tokens=6144,
             temperature=0.3,
         )
         provider = OpenAIProvider(config, transport=httpx.MockTransport(handler))
@@ -146,7 +146,7 @@ class TestOpenAIReasoningAndGPT5Payload:
 
         assert action.action == ActionType.DONE
         assert captured["model"] == model_name
-        assert captured["max_completion_tokens"] == 2048
+        assert captured["max_completion_tokens"] == 6144
         assert "max_tokens" not in captured
         assert "temperature" not in captured
 
@@ -323,7 +323,9 @@ class TestBaseHTTPProviderRetries:
         )
         assert res == {"status": "recovered"}
         assert attempts == 3
-        assert sleeps == [0.25, 0.5]
+        assert len(sleeps) == 2
+        assert 0.125 <= sleeps[0] <= 0.25
+        assert 0.25 <= sleeps[1] <= 0.5
 
     @pytest.mark.parametrize(
         "exc_factory",
@@ -351,7 +353,8 @@ class TestBaseHTTPProviderRetries:
         res = provider._post_json("https://api.example.test/v1/chat", headers={}, payload={})
         assert res == {"recovered": True}
         assert attempts == 2
-        assert sleeps == [0.5]
+        assert len(sleeps) == 1
+        assert 0.25 <= sleeps[0] <= 0.5
 
     def test_exhausting_retries_on_503_raises_retryable_provider_error(self) -> None:
         attempts = 0
@@ -373,7 +376,9 @@ class TestBaseHTTPProviderRetries:
             provider._post_json("https://api.example.test/v1/chat", headers={}, payload={})
 
         assert attempts == 3
-        assert sleeps == [0.5, 1.0]
+        assert len(sleeps) == 2
+        assert 0.25 <= sleeps[0] <= 0.5
+        assert 0.5 <= sleeps[1] <= 1.0
         assert exc_info.value.status_code == 503
         assert exc_info.value.retryable is True
         assert "sk-secret-key-9999" not in str(exc_info.value)
@@ -392,7 +397,9 @@ class TestBaseHTTPProviderRetries:
             provider._post_json("https://api.example.test/v1/chat", headers={}, payload={})
 
         assert attempts == 3
-        assert sleeps == [0.5, 1.0]
+        assert len(sleeps) == 2
+        assert 0.25 <= sleeps[0] <= 0.5
+        assert 0.5 <= sleeps[1] <= 1.0
         assert exc_info.value.status_code is None
         assert exc_info.value.retryable is True
         assert "sk-secret-key-9999" not in str(exc_info.value)

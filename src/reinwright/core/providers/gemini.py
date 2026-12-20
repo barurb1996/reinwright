@@ -28,6 +28,7 @@ from reinwright.types import ActionType, AgentAction, PageSnapshot, ProviderConf
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+THINKING_MIN_MAX_OUTPUT_TOKENS = 4096
 _UNSET: Any = object()
 _GEMINI_UNSUPPORTED_SCHEMA_KEYS: frozenset[str] = frozenset(
     {
@@ -362,9 +363,17 @@ class GeminiProvider(BaseHTTPProvider):
                 }
             )
 
+        effective_max_tokens = self.config.max_tokens
+        if self._thinking_budget is not None and self._thinking_budget > 0:
+            effective_max_tokens = max(
+                effective_max_tokens,
+                THINKING_MIN_MAX_OUTPUT_TOKENS,
+                self._thinking_budget + 1024,
+            )
+
         generation_config: dict[str, Any] = {
             "temperature": self.config.temperature,
-            "maxOutputTokens": self.config.max_tokens,
+            "maxOutputTokens": effective_max_tokens,
             "responseMimeType": "application/json",
         }
         if self._thinking_budget is not None:

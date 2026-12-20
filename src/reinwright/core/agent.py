@@ -17,12 +17,12 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlparse
 
 from pydantic import TypeAdapter, ValidationError
 
+from reinwright.core.driver import validate_navigate_url, validate_upload_paths
 from reinwright.core.extraction_recipes import (
     _CURRENCY_SYMBOLS as _CURRENCY_SYMBOLS,
 )
@@ -74,8 +74,12 @@ from reinwright.core.loop_guard import (
     _step_repeat_signature as _step_repeat_signature,
 )
 from reinwright.core.loop_guard import apply_loop_guard
-from reinwright.core.providers.base import is_mobile_snapshot
-from reinwright.core.replay_cache import ReplayCacheStore, find_matching_mark
+from reinwright.core.providers.base import is_mobile_snapshot, provider_timeout_budget
+from reinwright.core.replay_cache import (
+    ReplayCacheStore,
+    find_matching_mark,
+    resolve_cached_action_secrets,
+)
 from reinwright.exceptions import (
     ActionExecutionError,
     GoalTimeoutError,
@@ -215,17 +219,17 @@ def _annotate_step_screenshot(
     outcome: ActionOutcome,
 ) -> str | None:
     """Return a base64 PNG annotated with Set-of-Mark boxes and an action target marker."""
-    base_b64 = (
-        snapshot.annotated_screenshot_b64 or snapshot.screenshot_b64 or outcome.screenshot_b64
-    )
+    snapshot_b64 = snapshot.annotated_screenshot_b64 or snapshot.screenshot_b64
+    if not snapshot_b64:
+        # Driver post-action screenshots (`outcome.screenshot_b64`) already include the
+        # driver's target marker; return as-is to avoid drawing a duplicate marker.
+        return outcome.screenshot_b64
+
     if outcome.target_x is None or outcome.target_y is None:
         return snapshot.annotated_screenshot_b64 or outcome.screenshot_b64
 
-    if not base_b64:
-        return None
-
     try:
-        raw_png = base64.b64decode(base_b64)
+        raw_png = base64.b64decode(snapshot_b64)
         label = action.action.value.upper()
         if action.mark_id is not None:
             label = f"{label} #{action.mark_id}"
@@ -239,7 +243,7 @@ def _annotate_step_screenshot(
         )
         return PageSnapshot.encode_png(marked_png)
     except Exception:
-        return base_b64
+        return snapshot_b64
 
 
 def _inspect_accepted_kwargs(
@@ -418,6 +422,8 @@ class AIDriver:
         cache_store: ReplayCacheStore | None = None,
         test_name: str = "default",
         on_oracle_event: Callable[[OracleGuardEvent], None] | None = None,
+        allowed_navigate_origins: Sequence[str] | None = None,
+        allowed_navigate_domains: Sequence[str] | None = None,
     ) -> None:
         self.driver = driver
         self.provider = provider
@@ -425,6 +431,18 @@ class AIDriver:
         self._hooks: list[HarnessHook] = list(hooks or ())
         self._test_name = test_name
         self._on_oracle_event = on_oracle_event
+        cfg_origins = getattr(self.config, "allowed_navigate_origins", None)
+        cfg_domains = getattr(self.config, "allowed_navigate_domains", None)
+        self._allowed_navigate_origins: tuple[str, ...] | None = (
+            tuple(allowed_navigate_origins)
+            if allowed_navigate_origins is not None
+            else (tuple(cfg_origins) if cfg_origins is not None else None)
+        )
+        self._allowed_navigate_domains: tuple[str, ...] | None = (
+            tuple(allowed_navigate_domains)
+            if allowed_navigate_domains is not None
+            else (tuple(cfg_domains) if cfg_domains is not None else None)
+        )
         if cache_store is None and self.config.cache_mode != CacheMode.OFF:
             self._cache_store: ReplayCacheStore | None = ReplayCacheStore(self.config.cache_dir)
         else:
@@ -433,13 +451,21 @@ class AIDriver:
         self._cached_driver_ref: Any = None
         self._driver_supports_snapshot_include_screenshot: bool = False
         self._driver_supports_snapshot_annotate_som: bool = False
+        self._driver_supports_snapshot_max_elements: bool = False
+        self._driver_supports_snapshot_max_dom_elements: bool = False
+        self._driver_supports_snapshot_pierce_shadow_dom: bool = False
+        self._driver_supports_snapshot_pierce_iframes: bool = False
+        self._driver_supports_snapshot_screenshot_mode: bool = False
         self._driver_supports_capture_screenshot: bool = False
+        self._driver_supports_execute_timeout_s: bool = False
         self._driver_supports_goto_wait_until: bool = False
         self._driver_supports_open_deep_link: bool = False
         self._refresh_driver_capabilities()
 
         self._cached_provider_ref: Any = None
         self._provider_supports_decide_actions: bool = False
+        self._provider_supports_decide_action_timeout_s: bool = False
+        self._provider_supports_decide_actions_timeout_s: bool = False
         self._refresh_provider_capabilities()
 
     def _refresh_driver_capabilities(self) -> None:
@@ -448,13 +474,29 @@ class AIDriver:
         (
             self._driver_supports_snapshot_include_screenshot,
             self._driver_supports_snapshot_annotate_som,
+            self._driver_supports_snapshot_max_elements,
+            self._driver_supports_snapshot_max_dom_elements,
+            self._driver_supports_snapshot_pierce_shadow_dom,
+            self._driver_supports_snapshot_pierce_iframes,
+            self._driver_supports_snapshot_screenshot_mode,
         ) = _inspect_accepted_kwargs(
             getattr(driver, "snapshot", None),
-            ("include_screenshot", "annotate_som"),
+            (
+                "include_screenshot",
+                "annotate_som",
+                "max_elements",
+                "max_dom_elements",
+                "pierce_shadow_dom",
+                "pierce_iframes",
+                "screenshot_mode",
+            ),
         )
-        (self._driver_supports_capture_screenshot,) = _inspect_accepted_kwargs(
+        (
+            self._driver_supports_capture_screenshot,
+            self._driver_supports_execute_timeout_s,
+        ) = _inspect_accepted_kwargs(
             getattr(driver, "execute_action", None),
-            ("capture_screenshot",),
+            ("capture_screenshot", "timeout_s"),
         )
         (self._driver_supports_goto_wait_until,) = _inspect_accepted_kwargs(
             getattr(driver, "goto", None),
@@ -471,8 +513,15 @@ class AIDriver:
     def _refresh_provider_capabilities(self) -> None:
         """Compute provider optional capability support once per provider object."""
         provider = self.provider
-        self._provider_supports_decide_actions = callable(
-            getattr(provider, "decide_actions", None)
+        decide_actions_fn = getattr(provider, "decide_actions", None)
+        self._provider_supports_decide_actions = callable(decide_actions_fn)
+        (self._provider_supports_decide_action_timeout_s,) = _inspect_accepted_kwargs(
+            getattr(provider, "decide_action", None),
+            ("timeout_s",),
+        )
+        (self._provider_supports_decide_actions_timeout_s,) = _inspect_accepted_kwargs(
+            decide_actions_fn,
+            ("timeout_s",),
         )
         self._cached_provider_ref = provider
 
@@ -546,16 +595,40 @@ class AIDriver:
         include_screenshot: bool | None = None,
         annotate_som: bool | None = None,
     ) -> PageSnapshot:
-        """Capture a PageSnapshot, forwarding screenshot/SoM overrides when supported."""
-        if include_screenshot is None and annotate_som is None:
-            return self.driver.snapshot()
-
+        """Capture a PageSnapshot, forwarding AgentConfig snapshot settings when supported."""
         self._ensure_driver_capabilities()
+        fields_set = self.config.model_fields_set
+        screenshot_disabled_by_mode = self.config.screenshot_mode in ("none", "off")
+
+        eff_include: bool | None = include_screenshot
+        if eff_include is None:
+            if screenshot_disabled_by_mode:
+                eff_include = False
+            elif "include_screenshots" in fields_set or not self.config.include_screenshots:
+                eff_include = self.config.include_screenshots
+
+        eff_som: bool | None = annotate_som
+        if eff_som is None:
+            if screenshot_disabled_by_mode:
+                eff_som = False
+            elif "annotate_som" in fields_set or not self.config.annotate_som:
+                eff_som = self.config.annotate_som
+
         kwargs: dict[str, Any] = {}
-        if include_screenshot is not None and self._driver_supports_snapshot_include_screenshot:
-            kwargs["include_screenshot"] = include_screenshot
-        if annotate_som is not None and self._driver_supports_snapshot_annotate_som:
-            kwargs["annotate_som"] = annotate_som
+        if eff_include is not None and self._driver_supports_snapshot_include_screenshot:
+            kwargs["include_screenshot"] = eff_include
+        if eff_som is not None and self._driver_supports_snapshot_annotate_som:
+            kwargs["annotate_som"] = eff_som
+        if self._driver_supports_snapshot_max_elements:
+            kwargs["max_elements"] = self.config.max_dom_elements
+        elif self._driver_supports_snapshot_max_dom_elements:
+            kwargs["max_dom_elements"] = self.config.max_dom_elements
+        if self._driver_supports_snapshot_pierce_shadow_dom:
+            kwargs["pierce_shadow_dom"] = self.config.pierce_shadow_dom
+        if self._driver_supports_snapshot_pierce_iframes:
+            kwargs["pierce_iframes"] = self.config.pierce_iframes
+        if self._driver_supports_snapshot_screenshot_mode:
+            kwargs["screenshot_mode"] = self.config.screenshot_mode
 
         if kwargs:
             return self.driver.snapshot(**kwargs)
@@ -580,45 +653,34 @@ class AIDriver:
         url_before: str,
         *,
         capture_screenshot: bool | None = None,
+        timeout_s: float | None = None,
     ) -> ActionOutcome:
         """Apply deterministic pre-execution security guardrails before driving the browser."""
         if action.action == ActionType.UPLOAD_FILE:
-            allowed_dirs = [Path(d).resolve() for d in self.config.allowed_upload_dirs]
-            if not allowed_dirs:
+            try:
+                safe_paths = validate_upload_paths(
+                    action.file_paths or (),
+                    self.config.allowed_upload_dirs,
+                )
+            except ValueError as exc:
                 return ActionOutcome(
                     success=False,
-                    error=(
-                        "UPLOAD_FILE blocked by Zero-Trust guardrail: configure "
-                        "AgentConfig(allowed_upload_dirs=[...]) to allow file uploads"
-                    ),
+                    error=str(exc),
                     url_after=self.driver.current_url() or url_before,
                     duration_ms=0.0,
                 )
-            for raw_path in action.file_paths or ():
-                if not raw_path or "\x00" in raw_path or ".." in Path(raw_path).parts:
-                    return ActionOutcome(
-                        success=False,
-                        error=f"UPLOAD_FILE blocked: invalid path {raw_path!r}",
-                        url_after=self.driver.current_url() or url_before,
-                        duration_ms=0.0,
-                    )
-                resolved = Path(raw_path).resolve()
-                if not any(resolved.is_relative_to(root) for root in allowed_dirs):
-                    return ActionOutcome(
-                        success=False,
-                        error=f"UPLOAD_FILE blocked: {raw_path!r} is outside allowed_upload_dirs",
-                        url_after=self.driver.current_url() or url_before,
-                        duration_ms=0.0,
-                    )
-        elif action.action == ActionType.NAVIGATE and action.url:
-            scheme = urlparse(action.url.strip()).scheme.lower()
-            if scheme not in ("http", "https"):
+            action = action.model_copy(update={"file_paths": safe_paths})
+        elif action.action == ActionType.NAVIGATE:
+            try:
+                validate_navigate_url(
+                    action.url,
+                    allowed_origins=self._allowed_navigate_origins,
+                    allowed_domains=self._allowed_navigate_domains,
+                )
+            except ValueError as exc:
                 return ActionOutcome(
                     success=False,
-                    error=(
-                        f"NAVIGATE blocked by Zero-Trust guardrail: scheme {scheme!r} "
-                        "is not allowed (only http/https)"
-                    ),
+                    error=f"NAVIGATE blocked by Zero-Trust guardrail: {exc}",
                     url_after=self.driver.current_url() or url_before,
                     duration_ms=0.0,
                 )
@@ -646,14 +708,26 @@ class AIDriver:
                     url_after=self.driver.current_url() or url_before,
                     duration_ms=0.0,
                 )
-        if capture_screenshot is not None:
-            self._ensure_driver_capabilities()
-            if self._driver_supports_capture_screenshot:
-                return self.driver.execute_action(
-                    action,
-                    snapshot.marks,
-                    capture_screenshot=capture_screenshot,  # type: ignore[call-arg]
-                )
+
+        eff_capture = capture_screenshot
+        if eff_capture is None and (
+            not self.config.include_screenshots
+            or self.config.screenshot_mode in ("none", "off")
+        ):
+            eff_capture = False
+
+        self._ensure_driver_capabilities()
+        exec_kwargs: dict[str, Any] = {}
+        if eff_capture is not None and self._driver_supports_capture_screenshot:
+            exec_kwargs["capture_screenshot"] = eff_capture
+        if timeout_s is not None and self._driver_supports_execute_timeout_s:
+            exec_kwargs["timeout_s"] = timeout_s
+        if exec_kwargs:
+            return self.driver.execute_action(
+                action,
+                snapshot.marks,
+                **exec_kwargs,
+            )
         return self.driver.execute_action(action, snapshot.marks)
 
     def _read_provider_token_usage(self) -> TokenUsage | None:
@@ -716,15 +790,26 @@ class AIDriver:
         snapshot: PageSnapshot,
         history: Sequence[StepRecord],
         context: str | None,
+        timeout_s: float | None = None,
     ) -> tuple[AgentAction, TokenUsage | None]:
         """Call `provider.decide_action` with `finally` token emission and parse-error retries."""
+        self._ensure_provider_capabilities()
+
+        def _invoke(attempt_context: str | None) -> AgentAction:
+            extra: dict[str, Any] = {}
+            if timeout_s is not None and self._provider_supports_decide_action_timeout_s:
+                extra["timeout_s"] = timeout_s
+            with provider_timeout_budget(timeout_s):
+                return self.provider.decide_action(
+                    goal=goal,
+                    snapshot=snapshot,
+                    history=history,
+                    context=attempt_context,
+                    **extra,
+                )
+
         return self._call_provider_with_retry(
-            lambda attempt_context: self.provider.decide_action(
-                goal=goal,
-                snapshot=snapshot,
-                history=history,
-                context=attempt_context,
-            ),
+            _invoke,
             initial_text=context,
             retry_instruction=(
                 "Return ONLY a single valid JSON object matching the required action schema."
@@ -739,19 +824,30 @@ class AIDriver:
         history: Sequence[StepRecord],
         context: str | None,
         max_actions: int,
+        timeout_s: float | None = None,
     ) -> tuple[list[AgentAction], TokenUsage | None]:
         """Call `provider.decide_actions` with `finally` token emission and parse-error retries."""
+        self._ensure_provider_capabilities()
         decide_actions_fn = self.provider.decide_actions  # type: ignore[attr-defined]
-        actions, usage = self._call_provider_with_retry(
-            lambda attempt_context: list(
-                decide_actions_fn(
-                    goal=goal,
-                    snapshot=snapshot,
-                    history=history,
-                    context=attempt_context,
-                    max_actions=max_actions,
+
+        def _invoke(attempt_context: str | None) -> list[AgentAction]:
+            extra: dict[str, Any] = {}
+            if timeout_s is not None and self._provider_supports_decide_actions_timeout_s:
+                extra["timeout_s"] = timeout_s
+            with provider_timeout_budget(timeout_s):
+                return list(
+                    decide_actions_fn(
+                        goal=goal,
+                        snapshot=snapshot,
+                        history=history,
+                        context=attempt_context,
+                        max_actions=max_actions,
+                        **extra,
+                    )
                 )
-            ),
+
+        actions, usage = self._call_provider_with_retry(
+            _invoke,
             initial_text=context,
             retry_instruction=(
                 'Return ONLY a valid JSON object {"actions": [...]} matching the schema.'
@@ -892,6 +988,59 @@ class AIDriver:
                 replace_stale=(state.cache_mode == CacheMode.HEAL),
             )
 
+    def _lookup_cached_action_with_meta(
+        self,
+        state: _AchieveState,
+        *,
+        cache_key: str,
+        url: str,
+        step_index: int,
+        marks: Sequence[Any],
+    ) -> tuple[AgentAction | None, dict[str, Any] | None, bool]:
+        """Look up a cached action + metadata by exact key or fuzzy mark match."""
+        if state.cache_store is None:
+            return None, None, False
+        get_with_meta = getattr(state.cache_store, "get_action_with_meta", None)
+        if callable(get_with_meta):
+            found = get_with_meta(self._test_name, cache_key)
+            if found is not None:
+                return found[0], found[1], False
+        else:
+            cached_action = state.cache_store.get_action(self._test_name, cache_key)
+            if cached_action is not None:
+                meta_fn = getattr(state.cache_store, "get_entry_meta", None)
+                meta = meta_fn(self._test_name, cache_key) if callable(meta_fn) else None
+                return cached_action, meta, False
+
+        fuzzy_with_meta = getattr(state.cache_store, "find_fuzzy_action_with_meta", None)
+        if callable(fuzzy_with_meta):
+            fuzzy_found = fuzzy_with_meta(
+                self._test_name,
+                goal=state.goal,
+                url=url,
+                step_index=step_index,
+                marks=marks,
+                context=state.context,
+                data=state.data,
+            )
+            if fuzzy_found is not None:
+                return fuzzy_found[0], fuzzy_found[1], True
+        else:
+            fuzzy_fn = getattr(state.cache_store, "find_fuzzy_action", None)
+            if callable(fuzzy_fn):
+                fuzzy_action = fuzzy_fn(
+                    self._test_name,
+                    goal=state.goal,
+                    url=url,
+                    step_index=step_index,
+                    marks=marks,
+                    context=state.context,
+                    data=state.data,
+                )
+                if fuzzy_action is not None:
+                    return fuzzy_action, None, True
+        return None, None, False
+
     def _lookup_cached_action_with_source(
         self,
         state: _AchieveState,
@@ -902,25 +1051,14 @@ class AIDriver:
         marks: Sequence[Any],
     ) -> tuple[AgentAction | None, bool]:
         """Look up an action by exact key or fuzzy mark match, returning ``(action, was_fuzzy)``."""
-        if state.cache_store is None:
-            return None, False
-        cached_action = state.cache_store.get_action(self._test_name, cache_key)
-        if cached_action is not None:
-            return cached_action, False
-        fuzzy_fn = getattr(state.cache_store, "find_fuzzy_action", None)
-        if callable(fuzzy_fn):
-            fuzzy_action = fuzzy_fn(
-                self._test_name,
-                goal=state.goal,
-                url=url,
-                step_index=step_index,
-                marks=marks,
-                context=state.context,
-                data=state.data,
-            )
-            if fuzzy_action is not None:
-                return fuzzy_action, True
-        return None, False
+        cached_action, _, was_fuzzy = self._lookup_cached_action_with_meta(
+            state,
+            cache_key=cache_key,
+            url=url,
+            step_index=step_index,
+            marks=marks,
+        )
+        return cached_action, was_fuzzy
 
     def _lookup_cached_action(
         self,
@@ -940,6 +1078,10 @@ class AIDriver:
             marks=marks,
         )
         return cached_action
+
+    def _remaining_timeout_s(self, state: _AchieveState) -> float:
+        """Return remaining wall-clock timeout budget in seconds for this `achieve()` run."""
+        return max(0.0, state.effective_timeout_s - (time.perf_counter() - state.goal_start))
 
     def _check_stop_conditions(
         self,
@@ -1091,7 +1233,7 @@ class AIDriver:
         if state.cache_mode == CacheMode.REPLAY:
             if state.cache_store is None or cache_key is None:
                 raise ReplayCacheError("Replay cache store is not configured")
-            cached_action = self._lookup_cached_action(
+            cached_action, cached_meta, _ = self._lookup_cached_action_with_meta(
                 state,
                 cache_key=cache_key,
                 url=url_before,
@@ -1108,9 +1250,7 @@ class AIDriver:
                 # fast SPA transitions may briefly expose stale DOM marks on a new URL.
                 # Poll briefly for DOM stabilization before treating it as a cache miss.
                 for delay_s in (0.05, 0.10, 0.15, 0.25, 0.35):
-                    remaining_s = state.effective_timeout_s - (
-                        time.perf_counter() - state.goal_start
-                    )
+                    remaining_s = self._remaining_timeout_s(state)
                     if remaining_s <= 0:
                         break
                     time.sleep(min(delay_s, remaining_s))
@@ -1134,7 +1274,7 @@ class AIDriver:
                         context=state.context,
                         data=state.data,
                     )
-                    cached_action = self._lookup_cached_action(
+                    cached_action, cached_meta, _ = self._lookup_cached_action_with_meta(
                         state,
                         cache_key=retry_key,
                         url=retry_url,
@@ -1162,12 +1302,30 @@ class AIDriver:
                     f"step={step_index}, url={url_before!r}"
                 )
 
+            resolved_action, secret_err = resolve_cached_action_secrets(
+                cached_action,
+                cached_meta,
+                data=state.data,
+            )
+            if resolved_action is None:
+                err_msg = secret_err or f"Cached secret at step {step_index} cannot be resolved"
+                self._notify_goal_end(
+                    goal=state.goal,
+                    completed=False,
+                    steps=state.steps,
+                    goal_start=state.goal_start,
+                    final_reason=err_msg,
+                    cache_hits=state.cache_hits,
+                    healed_steps=state.healed_steps,
+                )
+                raise ReplayCacheError(err_msg)
+
             state.cache_hits += 1
             step_token_usage = TokenUsage(cached=True)
             self._emit_token_usage(step_token_usage)
             return _ReplayStepResult(
                 plan=_StepPlan(
-                    action=cached_action,
+                    action=resolved_action,
                     snapshot=snapshot,
                     url_before=url_before,
                     cache_key=cache_key,
@@ -1181,7 +1339,7 @@ class AIDriver:
             and state.cache_store is not None
             and cache_key is not None
         ):
-            cached_action, was_fuzzy = self._lookup_cached_action_with_source(
+            cached_action, cached_meta, was_fuzzy = self._lookup_cached_action_with_meta(
                 state,
                 cache_key=cache_key,
                 url=url_before,
@@ -1203,35 +1361,59 @@ class AIDriver:
                         token_usage=step_token_usage,
                     )
                 )
+
+            if cached_action is not None and cached_action.action != ActionType.FAIL:
+                resolved_action, _secret_err = resolve_cached_action_secrets(
+                    cached_action,
+                    cached_meta,
+                    data=state.data,
+                )
+                if resolved_action is None:
+                    # Redacted secret cannot be resolved -> trigger LLM re-plan without typing placeholder.
+                    return _ReplayStepResult(is_heal_llm=True)
+                cached_action = resolved_action
+
             failed_attempts: list[StepRecord] = []
             if cached_action is not None and cached_action.action != ActionType.FAIL:
                 was_remapped = was_fuzzy
                 candidate_outcome = self._execute_with_guardrails(
-                    cached_action, snapshot, url_before
+                    cached_action,
+                    snapshot,
+                    url_before,
+                    timeout_s=self._remaining_timeout_s(state),
                 )
                 if not candidate_outcome.success:
-                    failed_attempts.append(
-                        StepRecord(
-                            step_index=step_index,
-                            goal=state.goal,
-                            url_before=url_before,
-                            url_after=(
-                                candidate_outcome.url_after
-                                or self.driver.current_url()
-                                or url_before
-                            ),
-                            action=cached_action,
-                            outcome=candidate_outcome,
-                            duration_ms=candidate_outcome.duration_ms,
-                            from_cache=True,
-                            healed=False,
-                        )
+                    failed_url_after = (
+                        candidate_outcome.url_after
+                        or self.driver.current_url()
+                        or url_before
                     )
+                    failed_plan = _StepPlan(
+                        action=cached_action,
+                        snapshot=snapshot,
+                        url_before=url_before,
+                        cache_key=cache_key,
+                        from_cache=True,
+                        healed=False,
+                    )
+                    failed_step = self._record_step(
+                        state,
+                        step_index=step_index,
+                        plan=failed_plan,
+                        outcome=candidate_outcome,
+                        url_after=failed_url_after,
+                        duration_ms=candidate_outcome.duration_ms,
+                        annotate_action=True,
+                        strip_turbo_screenshots=False,
+                    )
+                    failed_attempts.append(failed_step)
                     if cached_action.mark_id is not None:
-                        meta_fn = getattr(state.cache_store, "get_entry_meta", None)
-                        entry_meta = (
-                            meta_fn(self._test_name, cache_key) if callable(meta_fn) else None
-                        )
+                        entry_meta: Mapping[str, Any] | None = cached_meta
+                        if entry_meta is None:
+                            meta_fn = getattr(state.cache_store, "get_entry_meta", None)
+                            entry_meta = (
+                                meta_fn(self._test_name, cache_key) if callable(meta_fn) else None
+                            )
                         target_fp = (
                             entry_meta.get("target_fingerprint")
                             if isinstance(entry_meta, Mapping)
@@ -1247,30 +1429,40 @@ class AIDriver:
                                     update={"mark_id": matched_mark.mark_id}
                                 )
                                 remapped_outcome = self._execute_with_guardrails(
-                                    remapped, snapshot, url_before
+                                    remapped,
+                                    snapshot,
+                                    url_before,
+                                    timeout_s=self._remaining_timeout_s(state),
                                 )
                                 if remapped_outcome.success:
                                     cached_action = remapped
                                     candidate_outcome = remapped_outcome
                                     was_remapped = True
                                 else:
-                                    failed_attempts.append(
-                                        StepRecord(
-                                            step_index=step_index,
-                                            goal=state.goal,
-                                            url_before=url_before,
-                                            url_after=(
-                                                remapped_outcome.url_after
-                                                or self.driver.current_url()
-                                                or url_before
-                                            ),
-                                            action=remapped,
-                                            outcome=remapped_outcome,
-                                            duration_ms=remapped_outcome.duration_ms,
-                                            from_cache=True,
-                                            healed=False,
-                                        )
+                                    remapped_url_after = (
+                                        remapped_outcome.url_after
+                                        or self.driver.current_url()
+                                        or url_before
                                     )
+                                    remapped_plan = _StepPlan(
+                                        action=remapped,
+                                        snapshot=snapshot,
+                                        url_before=url_before,
+                                        cache_key=cache_key,
+                                        from_cache=True,
+                                        healed=False,
+                                    )
+                                    remapped_step = self._record_step(
+                                        state,
+                                        step_index=step_index,
+                                        plan=remapped_plan,
+                                        outcome=remapped_outcome,
+                                        url_after=remapped_url_after,
+                                        duration_ms=remapped_outcome.duration_ms,
+                                        annotate_action=True,
+                                        strip_turbo_screenshots=False,
+                                    )
+                                    failed_attempts.append(remapped_step)
                 if candidate_outcome.success:
                     state.cache_hits += 1
                     step_token_usage = TokenUsage(cached=True)
@@ -1322,56 +1514,66 @@ class AIDriver:
             and self._provider_supports_decide_actions
         )
 
+        self._check_stop_conditions(state, check_timeout=True)
+        remaining_s = self._remaining_timeout_s(state)
+
         chosen_action: AgentAction | None = None
         step_token_usage: TokenUsage | None = None
-        if can_batch:
-            batched, batch_usage = self._decide_actions_with_retry(
-                goal=state.goal,
-                snapshot=snapshot,
-                history=tuple(step_history),
-                context=step_context,
-                max_actions=self.config.max_batch_size,
-            )
-            if batched:
-                chosen_action = batched[0]
-                step_token_usage = batch_usage
-                mobile_screen = is_mobile_snapshot(snapshot)
-                if (
-                    len(batched) > 1
-                    and chosen_action.action in _BATCHABLE_ACTIONS
-                    and chosen_action.action
-                    not in (ActionType.DONE, ActionType.FAIL, ActionType.SELECT)
-                    and not (
-                        mobile_screen
-                        and chosen_action.action in (ActionType.CLICK, ActionType.TAP)
-                    )
-                ):
-                    safe_tail: list[AgentAction] = []
-                    for next_act in batched[1:]:
-                        if next_act.action not in _BATCHABLE_ACTIONS:
-                            break
-                        safe_tail.append(next_act)
-                        if next_act.action == ActionType.DONE:
-                            break
-                        if mobile_screen and next_act.action in (
-                            ActionType.CLICK,
-                            ActionType.TAP,
-                        ):
-                            break
-                    if safe_tail:
-                        state.pending_batch = deque(safe_tail)
-                        state.batch_snapshot = snapshot
-                        state.batch_url_before = url_before
-                        state.batch_healed = is_heal_llm
+        try:
+            if can_batch:
+                batched, batch_usage = self._decide_actions_with_retry(
+                    goal=state.goal,
+                    snapshot=snapshot,
+                    history=tuple(step_history),
+                    context=step_context,
+                    max_actions=self.config.max_batch_size,
+                    timeout_s=remaining_s,
+                )
+                if batched:
+                    chosen_action = batched[0]
+                    step_token_usage = batch_usage
+                    mobile_screen = is_mobile_snapshot(snapshot)
+                    if (
+                        len(batched) > 1
+                        and chosen_action.action in _BATCHABLE_ACTIONS
+                        and chosen_action.action
+                        not in (ActionType.DONE, ActionType.FAIL, ActionType.SELECT)
+                        and not (
+                            mobile_screen
+                            and chosen_action.action in (ActionType.CLICK, ActionType.TAP)
+                        )
+                    ):
+                        safe_tail: list[AgentAction] = []
+                        for next_act in batched[1:]:
+                            if next_act.action not in _BATCHABLE_ACTIONS:
+                                break
+                            safe_tail.append(next_act)
+                            if next_act.action == ActionType.DONE:
+                                break
+                            if mobile_screen and next_act.action in (
+                                ActionType.CLICK,
+                                ActionType.TAP,
+                            ):
+                                break
+                        if safe_tail:
+                            state.pending_batch = deque(safe_tail)
+                            state.batch_snapshot = snapshot
+                            state.batch_url_before = url_before
+                            state.batch_healed = is_heal_llm
 
-        if chosen_action is None:
-            chosen_action, single_usage = self._decide_action_with_retry(
-                goal=state.goal,
-                snapshot=snapshot,
-                history=tuple(step_history),
-                context=step_context,
-            )
-            step_token_usage = single_usage
+            if chosen_action is None:
+                self._check_stop_conditions(state, check_timeout=True)
+                chosen_action, single_usage = self._decide_action_with_retry(
+                    goal=state.goal,
+                    snapshot=snapshot,
+                    history=tuple(step_history),
+                    context=step_context,
+                    timeout_s=self._remaining_timeout_s(state),
+                )
+                step_token_usage = single_usage
+        except ProviderError:
+            self._check_stop_conditions(state, check_timeout=True)
+            raise
 
         if is_heal_llm:
             healed = True
@@ -1411,10 +1613,19 @@ class AIDriver:
     ) -> StepRecord:
         """Prepare screenshots, append `StepRecord`, and notify `on_step_complete` hooks."""
         action_for_overlay = plan.action if annotate_action else None
-        if strip_turbo_screenshots and state.turbo_replay_active and plan.from_cache:
+        strip_by_mode = self.config.screenshot_mode in ("none", "off")
+        if strip_by_mode:
+            raw_b64: str | None = None
+            annotated_b64: str | None = None
+            clean_outcome = (
+                outcome.model_copy(update={"screenshot_b64": None})
+                if outcome.screenshot_b64 is not None
+                else outcome
+            )
+        elif strip_turbo_screenshots and state.turbo_replay_active and plan.from_cache:
             if outcome.success:
-                raw_b64: str | None = None
-                annotated_b64: str | None = None
+                raw_b64 = None
+                annotated_b64 = None
                 clean_outcome = (
                     outcome.model_copy(update={"screenshot_b64": None})
                     if outcome.screenshot_b64 is not None
@@ -1631,7 +1842,6 @@ class AIDriver:
                         url_before=llm_url_before,
                         cache_key=llm_cache_key,
                         is_heal_llm=replay.is_heal_llm,
-                        extra_history=replay.failed_attempts,
                     )
 
             if plan.action.action in (ActionType.DONE, ActionType.FAIL):
@@ -1656,6 +1866,7 @@ class AIDriver:
                     plan.snapshot,
                     plan.url_before,
                     capture_screenshot=capture_action_shot,
+                    timeout_s=self._remaining_timeout_s(state),
                 )
             )
             if outcome.success:

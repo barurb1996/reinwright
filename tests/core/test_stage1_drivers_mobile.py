@@ -701,7 +701,6 @@ class TestDriverAndChaosP0Hardening:
         tmp_path: Path,
     ) -> None:
         page = _FakePage()
-        driver = PlaywrightDriver(page, include_screenshots=False)
         marks = [
             ElementMark(
                 mark_id=1,
@@ -713,25 +712,25 @@ class TestDriverAndChaosP0Hardening:
             )
         ]
 
-        # Default roots never include filesystem root or user home directory
+        # Default roots helper still never includes filesystem root or user home directory
         roots = _default_upload_roots()
         assert all(r != r.parent for r in roots)
         assert Path.home().resolve() not in roots
 
-        # On POSIX (including macOS where tempfile.gettempdir() is /var/folders/...), /tmp is allowed
-        if os.name == "posix" and Path("/tmp").is_dir():
-            assert Path("/tmp").resolve() in roots
-            out_tmp = driver.execute_action(
-                AgentAction(
-                    action=ActionType.UPLOAD_FILE,
-                    mark_id=1,
-                    file_paths=["/tmp/nonexistent_stage1_avatar.png"],
-                ),
+        # Unified fail-closed default: allowed_upload_dirs=None blocks uploads
+        default_driver = PlaywrightDriver(page, include_screenshots=False)
+        safe_file = tmp_path / "ok.png"
+        safe_file.write_bytes(b"PNG")
+        assert (
+            default_driver.execute_action(
+                AgentAction(action=ActionType.UPLOAD_FILE, mark_id=1, file_paths=[str(safe_file)]),
                 marks,
-            )
-            assert out_tmp.success is True
+            ).success
+            is False
+        )
 
-        # Sensitive files, tilde home expansion, traversal, and escaping symlinks are all blocked
+        # With explicit allowed_upload_dirs=[tmp_path], nonexistent, sensitive, traversal, and outside paths are blocked
+        driver = PlaywrightDriver(page, include_screenshots=False, allowed_upload_dirs=[tmp_path])
         env_file = tmp_path / ".env"
         env_file.write_text("SECRET=1", encoding="utf-8")
         ssh_dir = tmp_path / ".ssh"
@@ -744,6 +743,7 @@ class TestDriverAndChaosP0Hardening:
             "~/.ssh/id_rsa",
             "/tmp/../etc/passwd",
             "..\\etc\\passwd",
+            str(tmp_path / "nonexistent_stage1_avatar.png"),
             str(env_file),
             str(ssh_key),
         ):
@@ -753,10 +753,15 @@ class TestDriverAndChaosP0Hardening:
             )
             assert out.success is False, f"Expected {forbidden!r} to be blocked"
 
+        # Valid regular file inside allowed_upload_dirs succeeds
+        out_ok = driver.execute_action(
+            AgentAction(action=ActionType.UPLOAD_FILE, mark_id=1, file_paths=[str(safe_file)]),
+            marks,
+        )
+        assert out_ok.success is True
+
         # Explicit allowed_upload_dirs=[] disables uploads completely
         disabled = PlaywrightDriver(page, include_screenshots=False, allowed_upload_dirs=[])
-        safe_file = tmp_path / "ok.png"
-        safe_file.write_bytes(b"PNG")
         out_dis = disabled.execute_action(
             AgentAction(action=ActionType.UPLOAD_FILE, mark_id=1, file_paths=[str(safe_file)]),
             marks,

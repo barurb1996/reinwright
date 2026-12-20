@@ -28,6 +28,7 @@ from reinwright.types import ActionType, AgentAction, PageSnapshot, ProviderConf
 
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+REASONING_MIN_MAX_COMPLETION_TOKENS = 4096
 
 _OPENAI_STRICT_UNSUPPORTED_KEYS = (
     "$schema",
@@ -329,7 +330,10 @@ class OpenAIProvider(BaseHTTPProvider):
             ],
         }
         if _is_reasoning_or_gpt5_model(self._model):
-            payload["max_completion_tokens"] = self.config.max_tokens
+            payload["max_completion_tokens"] = max(
+                self.config.max_tokens,
+                REASONING_MIN_MAX_COMPLETION_TOKENS,
+            )
         else:
             payload["temperature"] = self.config.temperature
             payload["max_tokens"] = self.config.max_tokens

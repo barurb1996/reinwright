@@ -852,8 +852,8 @@ class TestStage1Providers:
         assert usage.cache_read_tokens == 600
         assert usage.completion_tokens == 350  # 100 candidates + 250 thoughts
         assert usage.total_tokens == 1350
-        # gemini-2.5-flash: $0.15/1M in, 10% cached ($0.015/1M), $0.60/1M out (incl. thoughts)
-        expected_cost = (400 * 0.15 + 600 * 0.15 * 0.10 + 350 * 0.60) / 1_000_000.0
+        # gemini-2.5-flash GA pricing: $0.30/1M in, 10% cached ($0.03/1M), $2.50/1M out (incl. thoughts)
+        expected_cost = (400 * 0.30 + 600 * 0.30 * 0.10 + 350 * 2.50) / 1_000_000.0
         assert usage.cost_usd == pytest.approx(expected_cost)
 
     def test_gemini_narrow_http_400_fallback_only_for_schema_errors(

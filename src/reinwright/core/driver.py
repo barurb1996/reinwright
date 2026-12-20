@@ -232,6 +232,9 @@ MAX_RESPONSE_BODY_BYTES: int = 1024 * 1024  # 1 MiB hard cap for NetworkRecord b
 
 _SENSITIVE_UPLOAD_PARTS: frozenset[str] = frozenset({".ssh", ".aws", ".gnupg", ".kube"})
 _SENSITIVE_UPLOAD_FILENAMES: frozenset[str] = frozenset({"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"})
+_DEFAULT_BLOCKED_UPLOAD_EXTENSIONS: frozenset[str] = frozenset(
+    {".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks"}
+)
 
 
 def _safe_parse_json(raw: str | None) -> Any:
@@ -533,57 +536,184 @@ def _is_sensitive_default_upload_path(resolved: Path) -> bool:
     return name_lower == ".env" or name_lower.startswith(".env.")
 
 
-def _validate_upload_paths(
+def _normalize_extension(ext: str) -> str:
+    cleaned = ext.strip().lower()
+    if not cleaned:
+        return ""
+    return cleaned if cleaned.startswith(".") else f".{cleaned}"
+
+
+def validate_upload_paths(
     file_paths: Sequence[str],
-    allowed_upload_dirs: Sequence[Path] | None,
+    allowed_upload_dirs: Sequence[str | Path] | None,
+    *,
+    allowed_extensions: Sequence[str] | None = None,
+    blocked_extensions: Sequence[str] | None = None,
 ) -> list[str]:
-    """Validate file paths for `UPLOAD_FILE` against traversal, root containment, and file type."""
-    validated: list[str] = []
-    explicit_allowlist = allowed_upload_dirs is not None
-    if explicit_allowlist and not allowed_upload_dirs:
+    """Unified, fail-closed file upload validator shared by `AIDriver` and `PlaywrightDriver`.
+
+    Enforces:
+    - Explicit non-empty `allowed_upload_dirs` (fail-closed by default when `None` or empty).
+    - Non-empty string paths without NUL bytes or `..` traversal segments.
+    - Canonical symlink resolution (`Path.resolve()`) strictly inside `allowed_upload_dirs`.
+    - Rejection of sensitive credential files/directories (`.env`, `.ssh`, `.aws`, private keys).
+    - Regular-file existence check (`resolved.is_file()` — blocks missing files, dirs, broken symlinks).
+    - Extension checks (optional allowlist + default blocked private-key extensions).
+    """
+    if not allowed_upload_dirs:
         raise ValueError(
-            "UPLOAD_FILE is disabled unless `allowed_upload_dirs` is explicitly configured"
+            "UPLOAD_FILE blocked by Zero-Trust guardrail: configure "
+            "allowed_upload_dirs to permit file uploads (disabled by default)"
         )
-    resolved_roots = (
-        [root.resolve() for root in allowed_upload_dirs]
-        if explicit_allowlist and allowed_upload_dirs is not None
-        else list(_default_upload_roots())
+    if not file_paths:
+        raise ValueError("UPLOAD_FILE blocked: file_paths must be non-empty")
+
+    resolved_roots: list[Path] = []
+    for root in allowed_upload_dirs:
+        if root is None or (isinstance(root, str) and not root.strip()):
+            continue
+        resolved_roots.append(Path(root).expanduser().resolve())
+    if not resolved_roots:
+        raise ValueError(
+            "UPLOAD_FILE blocked by Zero-Trust guardrail: configure "
+            "allowed_upload_dirs to permit file uploads (disabled by default)"
+        )
+
+    normalized_allowed_exts: set[str] | None = None
+    if allowed_extensions is not None:
+        normalized_allowed_exts = {
+            e for e in (_normalize_extension(x) for x in allowed_extensions) if e
+        }
+    normalized_blocked_exts: set[str] = (
+        {e for e in (_normalize_extension(x) for x in blocked_extensions) if e}
+        if blocked_extensions is not None
+        else set(_DEFAULT_BLOCKED_UPLOAD_EXTENSIONS)
     )
 
+    validated: list[str] = []
     for raw in file_paths:
         if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
-            raise ValueError(f"Invalid upload file path: {raw!r}")
+            raise ValueError(f"UPLOAD_FILE blocked: invalid path {raw!r}")
         if ".." in raw.replace("\\", "/").split("/"):
-            raise ValueError(f"Path traversal ('..') is forbidden in UPLOAD_FILE: {raw!r}")
+            raise ValueError(f"UPLOAD_FILE blocked: path traversal ('..') is forbidden in {raw!r}")
         p = Path(raw).expanduser()
         if ".." in p.parts:
-            raise ValueError(f"Path traversal ('..') is forbidden in UPLOAD_FILE: {raw!r}")
+            raise ValueError(f"UPLOAD_FILE blocked: path traversal ('..') is forbidden in {raw!r}")
         resolved = p.resolve()
         if not any(resolved.is_relative_to(root) for root in resolved_roots):
-            if explicit_allowlist:
-                raise ValueError(
-                    f"UPLOAD_FILE path {raw!r} is outside configured allowed_upload_dirs"
-                )
             raise ValueError(
-                f"UPLOAD_FILE path {raw!r} is outside default allowed upload directories "
-                "(configure `allowed_upload_dirs` explicitly to permit custom locations)"
+                f"UPLOAD_FILE blocked: {raw!r} is outside configured allowed_upload_dirs"
             )
-        if not explicit_allowlist and _is_sensitive_default_upload_path(resolved):
+        if _is_sensitive_default_upload_path(resolved):
             raise ValueError(
-                f"UPLOAD_FILE path {raw!r} points to a sensitive file or directory "
-                "(configure `allowed_upload_dirs` explicitly to permit custom locations)"
+                f"UPLOAD_FILE blocked: {raw!r} points to a sensitive credential file or directory"
             )
-        if explicit_allowlist:
-            if not resolved.is_file():
+        if not resolved.exists() or not resolved.is_file():
+            raise ValueError(
+                f"UPLOAD_FILE blocked: {raw!r} does not exist or is not a regular file"
+            )
+        suffix = resolved.suffix.lower()
+        if normalized_allowed_exts is not None:
+            if suffix not in normalized_allowed_exts:
                 raise ValueError(
-                    f"UPLOAD_FILE path {raw!r} does not exist or is not a regular file"
+                    f"UPLOAD_FILE blocked: extension {suffix or '(none)'!r} is not in "
+                    f"allowed extensions for {raw!r}"
                 )
-            validated.append(str(resolved))
-        else:
-            if (resolved.exists() or p.is_symlink()) and not resolved.is_file():
-                raise ValueError(f"UPLOAD_FILE path {raw!r} is not a regular file")
-            validated.append(str(resolved) if resolved.exists() else raw)
+        elif suffix in normalized_blocked_exts:
+            raise ValueError(
+                f"UPLOAD_FILE blocked: extension {suffix!r} is forbidden for {raw!r}"
+            )
+        validated.append(str(resolved))
     return validated
+
+
+def _validate_upload_paths(
+    file_paths: Sequence[str],
+    allowed_upload_dirs: Sequence[str | Path] | None,
+) -> list[str]:
+    """Backward-compatible alias delegating to unified :func:`validate_upload_paths`."""
+    return validate_upload_paths(file_paths, allowed_upload_dirs)
+
+
+def _normalize_origin_tuple(raw: str) -> tuple[str, str, int] | None:
+    """Normalize an origin string (e.g. ``https://app.example.com:8443``) to ``(scheme, host, port)``."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, parsed.hostname.lower().rstrip("."), effective_port)
+
+
+def _domain_matches(host: str, raw_pattern: str) -> bool:
+    """Return True if *host* matches a domain allowlist entry (exact, subdomain, or ``*.domain``)."""
+    pat = raw_pattern.strip().lower()
+    if not pat:
+        return False
+    if "://" in pat:
+        parsed = urlparse(pat)
+        pat = (parsed.hostname or "").lower()
+    elif "/" in pat:
+        pat = pat.split("/", 1)[0]
+    if ":" in pat and not pat.startswith("["):
+        pat = pat.split(":", 1)[0]
+    pat = pat.rstrip(".")
+    if not pat:
+        return False
+    if pat.startswith("*."):
+        base = pat[2:].lstrip(".")
+        return bool(base) and host.endswith(f".{base}")
+    base = pat.lstrip(".")
+    return bool(base) and (host == base or host.endswith(f".{base}"))
+
+
+def validate_navigate_url(
+    url: str | None,
+    *,
+    allowed_origins: Sequence[str] | None = None,
+    allowed_domains: Sequence[str] | None = None,
+) -> str:
+    """Validate a `NAVIGATE` URL against http/https scheme and optional origin/domain allowlists."""
+    raw = (url or "").strip()
+    if not raw or any(ch in raw for ch in ("\x00", "\r", "\n")):
+        raise ValueError(f"invalid URL {url!r}")
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"scheme {scheme!r} is not allowed (only http/https)")
+    if not parsed.hostname:
+        raise ValueError(f"URL {raw!r} is missing a valid hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"URL {raw!r} has an invalid port") from exc
+
+    host = parsed.hostname.lower().rstrip(".")
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    target_origin = (scheme, host, effective_port)
+
+    if allowed_origins is not None:
+        normalized_origins = {
+            norm for item in allowed_origins if (norm := _normalize_origin_tuple(item)) is not None
+        }
+        if target_origin not in normalized_origins:
+            raise ValueError(
+                f"origin '{scheme}://{host}:{effective_port}' is not in allowed_navigate_origins"
+            )
+
+    if allowed_domains is not None and not any(
+        _domain_matches(host, dom) for dom in allowed_domains
+    ):
+        raise ValueError(f"domain {host!r} is not in allowed_navigate_domains")
+
+    return raw
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -661,6 +791,8 @@ class PlaywrightDriver:
         pierce_shadow_dom: bool = True,
         pierce_iframes: bool = True,
         allowed_upload_dirs: Sequence[str | Path] | None = None,
+        allowed_navigate_origins: Sequence[str] | None = None,
+        allowed_navigate_domains: Sequence[str] | None = None,
         device_profile: DeviceProfile | None = None,
         max_response_body_bytes: int = MAX_RESPONSE_BODY_BYTES,
         _owned_context: Any | None = None,
@@ -679,6 +811,12 @@ class PlaywrightDriver:
         self._max_response_body_bytes = max(1, int(max_response_body_bytes))
         self._allowed_upload_dirs: tuple[Path, ...] | None = (
             tuple(Path(d) for d in allowed_upload_dirs) if allowed_upload_dirs is not None else None
+        )
+        self._allowed_navigate_origins: tuple[str, ...] | None = (
+            tuple(allowed_navigate_origins) if allowed_navigate_origins is not None else None
+        )
+        self._allowed_navigate_domains: tuple[str, ...] | None = (
+            tuple(allowed_navigate_domains) if allowed_navigate_domains is not None else None
         )
         self._owned_context = _owned_context
         self._owned_browser = _owned_browser
@@ -732,6 +870,8 @@ class PlaywrightDriver:
         pierce_shadow_dom: bool = True,
         pierce_iframes: bool = True,
         allowed_upload_dirs: Sequence[str | Path] | None = None,
+        allowed_navigate_origins: Sequence[str] | None = None,
+        allowed_navigate_domains: Sequence[str] | None = None,
     ) -> PlaywrightDriver:
         """Launch a managed synchronous Playwright browser session."""
         profile = resolve_device_profile(device) if device is not None else None
@@ -769,6 +909,8 @@ class PlaywrightDriver:
             pierce_shadow_dom=pierce_shadow_dom,
             pierce_iframes=pierce_iframes,
             allowed_upload_dirs=allowed_upload_dirs,
+            allowed_navigate_origins=allowed_navigate_origins,
+            allowed_navigate_domains=allowed_navigate_domains,
             device_profile=profile,
             _owned_context=context,
             _owned_browser=browser,
@@ -790,28 +932,45 @@ class PlaywrightDriver:
         url: str,
         *,
         wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] = "load",
+        timeout_ms: int | None = None,
     ) -> None:
         """Navigate the active page to `url`."""
-        self._page.goto(url, wait_until=wait_until, timeout=self._action_timeout_ms)
+        effective_timeout = self._action_timeout_ms if timeout_ms is None else max(1, int(timeout_ms))
+        self._page.goto(url, wait_until=wait_until, timeout=effective_timeout)
 
     def snapshot(
         self,
         *,
         include_screenshot: bool | None = None,
         annotate_som: bool | None = None,
+        max_elements: int | None = None,
+        pierce_shadow_dom: bool | None = None,
+        pierce_iframes: bool | None = None,
+        screenshot_mode: Literal["all", "on-failure", "none", "external", "off"] | None = None,
     ) -> PageSnapshot:
         """Capture current URL, title, Set-of-Mark elements, text, and screenshots."""
         resolved_screenshot = (
             self._include_screenshots if include_screenshot is None else include_screenshot
         )
+        if screenshot_mode in ("none", "off") and include_screenshot is None:
+            resolved_screenshot = False
         resolved_som = self._annotate_som if annotate_som is None else annotate_som
+        if not resolved_screenshot and annotate_som is None:
+            resolved_som = False
+        resolved_max_elements = self._max_elements if max_elements is None else max(1, int(max_elements))
+        resolved_shadow = (
+            self._pierce_shadow_dom if pierce_shadow_dom is None else bool(pierce_shadow_dom)
+        )
+        resolved_iframes = (
+            self._pierce_iframes if pierce_iframes is None else bool(pierce_iframes)
+        )
         return extract_page_snapshot(
             self._page,
             annotate_som=resolved_som,
-            max_elements=self._max_elements,
+            max_elements=resolved_max_elements,
             include_screenshot=resolved_screenshot,
-            pierce_shadow_dom=self._pierce_shadow_dom,
-            pierce_iframes=self._pierce_iframes,
+            pierce_shadow_dom=resolved_shadow,
+            pierce_iframes=resolved_iframes,
         )
 
     def _resolve_target(
@@ -959,16 +1118,17 @@ class PlaywrightDriver:
     def _action_navigate(self, ctx: _ActionContext) -> str | None:
         if not ctx.action.url:
             raise ValueError("NAVIGATE action requires `url`")
-        parsed_nav = urlparse(ctx.action.url.strip())
-        if parsed_nav.scheme.lower() not in ("http", "https"):
-            raise ValueError(
-                f"NAVIGATE action only permits http/https URLs, got scheme {parsed_nav.scheme!r}"
-            )
-        self.goto(ctx.action.url)
+        safe_url = validate_navigate_url(
+            ctx.action.url,
+            allowed_origins=self._allowed_navigate_origins,
+            allowed_domains=self._allowed_navigate_domains,
+        )
+        self.goto(safe_url)
         return None
 
     def _action_wait(self, ctx: _ActionContext) -> str | None:
         ms = max(0, int(ctx.action.duration_ms if ctx.action.duration_ms is not None else 500))
+        ms = min(ms, self._action_timeout_ms)
         self._page.wait_for_timeout(ms)
         return None
 
@@ -1006,7 +1166,7 @@ class PlaywrightDriver:
     def _action_upload_file(self, ctx: _ActionContext) -> str | None:
         if not ctx.action.file_paths:
             raise ValueError("UPLOAD_FILE action requires non-empty `file_paths`")
-        safe_paths = _validate_upload_paths(ctx.action.file_paths, self._allowed_upload_dirs)
+        safe_paths = validate_upload_paths(ctx.action.file_paths, self._allowed_upload_dirs)
         locator = self._resolve_upload_locator(ctx.mark)
         locator.set_input_files(safe_paths)
         return None
@@ -1226,6 +1386,7 @@ class PlaywrightDriver:
         marks: Sequence[ElementMark],
         *,
         capture_screenshot: bool | None = None,
+        timeout_s: float | None = None,
     ) -> ActionOutcome:
         """Execute a single proposed `AgentAction` on the Playwright page."""
         start = time.perf_counter()
@@ -1256,6 +1417,29 @@ class PlaywrightDriver:
                 url_after=self.current_url(),
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
+
+        if timeout_s is not None and timeout_s <= 0.0:
+            return ActionOutcome(
+                success=False,
+                error="Action timed out: remaining goal timeout budget exhausted",
+                target_x=target_x,
+                target_y=target_y,
+                target_description=target_desc,
+                url_after=self.current_url(),
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+            )
+
+        prev_timeout_ms = self._action_timeout_ms
+        timeout_overridden = False
+        set_default_timeout_fn = getattr(self._page, "set_default_timeout", None)
+        if timeout_s is not None:
+            budget_ms = max(1, int(timeout_s * 1000.0))
+            if budget_ms < self._action_timeout_ms:
+                self._action_timeout_ms = budget_ms
+                timeout_overridden = True
+                if callable(set_default_timeout_fn):
+                    with contextlib.suppress(Exception):
+                        set_default_timeout_fn(budget_ms)
 
         prior_dialog_listener = self._pending_dialog_listener
         try:
@@ -1290,6 +1474,11 @@ class PlaywrightDriver:
                 screenshot_b64=shot,
             )
         finally:
+            if timeout_overridden:
+                self._action_timeout_ms = prev_timeout_ms
+                if callable(set_default_timeout_fn):
+                    with contextlib.suppress(Exception):
+                        set_default_timeout_fn(prev_timeout_ms)
             if (
                 action.action != ActionType.HANDLE_DIALOG
                 and prior_dialog_listener is not None
@@ -2117,8 +2306,3 @@ class PlaywrightDriver:
             if self._owned_playwright is not None:
                 with contextlib.suppress(Exception):
                     self._owned_playwright.stop()
-        else:
-            with contextlib.suppress(Exception):
-                is_closed = getattr(self._page, "is_closed", None)
-                if not (callable(is_closed) and is_closed()):
-                    self._page.close()

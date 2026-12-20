@@ -24,10 +24,25 @@ from urllib.parse import parse_qsl, urlencode, urlparse
 from pydantic import ValidationError
 
 from reinwright.exceptions import ReplayCacheError
+from reinwright.redaction import (
+    REDACTED,
+    is_sensitive_field,
+    is_sensitive_key,
+    redact_inline_secrets,
+    redact_secret,
+)
 from reinwright.types import ActionType, AgentAction, ElementMark
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _DIGITS_RE = re.compile(r"\d+")
+ENV_SECRET_REF_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
+DATA_SECRET_REF_RE = re.compile(r"^\$\{DATA:([A-Za-z0-9_.-]+)\}$")
+_EXTRA_SENSITIVE_FIELD_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?:otp|totp|mfa|2fa|passphrase|security[\s_-]?code|verification[\s_-]?code|"
+    r"recovery[\s_-]?code|auth[\s_-]?code|one[\s_-]?time)"
+    r"(?![A-Za-z0-9])"
+)
 _VOLATILE_QUERY_PARAMS: frozenset[str] = frozenset(
     {
         "token",
@@ -390,7 +405,242 @@ def sanitize_test_name(test_name: str, *, include_hash: bool = False) -> str:
 
 
 def _normalize_goal(goal: str) -> str:
-    return " ".join(goal.strip().lower().split())
+    return " ".join(redact_inline_secrets(goal).strip().lower().split())
+
+
+def _text_indicates_sensitive_field(value: str) -> bool:
+    """Return True if *value* describes a sensitive credential/OTP/token input."""
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    return bool(
+        is_sensitive_key(cleaned)
+        or is_sensitive_field(cleaned)
+        or _EXTRA_SENSITIVE_FIELD_RE.search(cleaned)
+    )
+
+
+def is_sensitive_fill_target(
+    target_fp: Mapping[str, Any] | None = None,
+    *,
+    target_mark: ElementMark | None = None,
+) -> bool:
+    """Return True if target element metadata indicates a password/secret/OTP/token field."""
+    fp: dict[str, Any] = {}
+    if target_fp is not None:
+        fp.update(target_fp)
+    if target_mark is not None:
+        for k, v in element_fingerprint(target_mark).items():
+            if not fp.get(k) and v:
+                fp[k] = v
+
+    if str(fp.get("input_type") or "").strip().lower() == "password":
+        return True
+
+    for field in (
+        "name",
+        "aria_label",
+        "label",
+        "placeholder",
+        "selector",
+        "text",
+        "context",
+        "accessibility_id",
+        "resource_id",
+    ):
+        raw_val = fp.get(field)
+        if isinstance(raw_val, str) and raw_val.strip() and _text_indicates_sensitive_field(raw_val):
+            return True
+    return False
+
+
+def is_sensitive_action_text(
+    text: str | None,
+    *,
+    target_fp: Mapping[str, Any] | None = None,
+    target_mark: ElementMark | None = None,
+) -> bool:
+    """Return True if a FILL/TYPE text value is sensitive by target metadata or inline secret pattern."""
+    if not text:
+        return False
+    if is_sensitive_fill_target(target_fp, target_mark=target_mark):
+        return True
+    return redact_inline_secrets(text) != text
+
+
+def _iter_data_string_items(
+    data: Mapping[str, Any],
+    *,
+    prefix: str = "",
+) -> list[tuple[str, str]]:
+    """Flatten string leaves of *data* into ``(dot_key_path, value)`` pairs."""
+    items: list[tuple[str, str]] = []
+    for raw_k, raw_v in data.items():
+        if not isinstance(raw_k, str) or not raw_k:
+            continue
+        key_path = f"{prefix}.{raw_k}" if prefix else raw_k
+        if isinstance(raw_v, str) and raw_v:
+            items.append((key_path, raw_v))
+        elif isinstance(raw_v, Mapping):
+            items.extend(_iter_data_string_items(raw_v, prefix=key_path))
+    return items
+
+
+def _find_data_secret_key(raw_secret: str, data: Mapping[str, Any] | None) -> str | None:
+    """Find a key path in *data* whose string value equals *raw_secret*."""
+    if not raw_secret or not isinstance(data, Mapping):
+        return None
+    matches = [key_path for key_path, val in _iter_data_string_items(data) if val == raw_secret]
+    if not matches:
+        return None
+    for key_path in matches:
+        if _text_indicates_sensitive_field(key_path):
+            return key_path
+    return matches[0]
+
+
+def _lookup_data_secret_key(key_path: str, data: Mapping[str, Any] | None) -> str | None:
+    """Resolve a dot-separated *key_path* from runtime *data*, returning a non-empty string."""
+    if not key_path or not isinstance(data, Mapping):
+        return None
+    direct = data.get(key_path)
+    if isinstance(direct, str) and direct:
+        return direct
+    cur: Any = data
+    for segment in key_path.split("."):
+        if not isinstance(cur, Mapping) or segment not in cur:
+            return None
+        cur = cur[segment]
+    return cur if isinstance(cur, str) and cur else None
+
+
+def _find_prefixed_env_secret_var(raw_secret: str) -> str | None:
+    """Return a ``REINWRIGHT_SECRET_*`` environment variable name whose value equals *raw_secret*."""
+    if not raw_secret or len(raw_secret) < 4:
+        return None
+    for env_key, env_val in os.environ.items():
+        if env_key.startswith("REINWRIGHT_SECRET_") and env_val == raw_secret:
+            return env_key
+    return None
+
+
+def sanitize_action_for_cache(
+    action: AgentAction,
+    *,
+    target_fp: Mapping[str, Any] | None = None,
+    target_mark: ElementMark | None = None,
+    data: Mapping[str, Any] | None = None,
+    secret_env_var: str | None = None,
+) -> tuple[AgentAction, dict[str, Any]]:
+    """Return a cache-safe copy of *action* with plaintext secrets replaced and metadata recorded."""
+    updates: dict[str, Any] = {}
+    secret_meta: dict[str, Any] = {}
+    raw_secret: str | None = None
+
+    if action.action in (ActionType.FILL, ActionType.TYPE) and action.text:
+        env_match = ENV_SECRET_REF_RE.match(action.text)
+        data_match = DATA_SECRET_REF_RE.match(action.text)
+        if env_match is not None:
+            secret_meta["secret_redacted"] = True
+            secret_meta["secret_env_var"] = env_match.group(1)
+        elif data_match is not None:
+            secret_meta["secret_redacted"] = True
+            secret_meta["secret_data_key"] = data_match.group(1)
+        elif action.text == REDACTED:
+            secret_meta["secret_redacted"] = True
+        elif is_sensitive_action_text(action.text, target_fp=target_fp, target_mark=target_mark):
+            raw_secret = action.text
+            secret_meta["secret_redacted"] = True
+            if secret_env_var and secret_env_var.strip():
+                env_name = secret_env_var.strip()
+                updates["text"] = f"${{ENV:{env_name}}}"
+                secret_meta["secret_env_var"] = env_name
+            else:
+                prefixed_env = _find_prefixed_env_secret_var(action.text)
+                if prefixed_env is not None:
+                    updates["text"] = f"${{ENV:{prefixed_env}}}"
+                    secret_meta["secret_env_var"] = prefixed_env
+                else:
+                    data_key = _find_data_secret_key(action.text, data)
+                    if data_key is not None:
+                        updates["text"] = f"${{DATA:{data_key}}}"
+                        secret_meta["secret_data_key"] = data_key
+                    else:
+                        updates["text"] = REDACTED
+
+    if action.reason:
+        safe_reason = redact_inline_secrets(action.reason)
+        if raw_secret:
+            safe_reason = redact_secret(safe_reason, raw_secret)
+        if safe_reason != action.reason:
+            updates["reason"] = safe_reason
+
+    sanitized = action.model_copy(update=updates) if updates else action
+    return sanitized, secret_meta
+
+
+def resolve_cached_action_secrets(
+    action: AgentAction,
+    entry_meta: Mapping[str, Any] | None = None,
+    *,
+    data: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[AgentAction | None, str | None]:
+    """Resolve redacted/env/data secret references on a cached action.
+
+    Returns ``(resolved_action, None)`` when safe to execute, or ``(None, reason)``
+    when the cached secret cannot be resolved (fail-closed: never type placeholders).
+    """
+    if action.action not in (ActionType.FILL, ActionType.TYPE):
+        return action, None
+
+    meta_redacted = bool(entry_meta.get("secret_redacted")) if isinstance(entry_meta, Mapping) else False
+    env_var = (
+        str(entry_meta.get("secret_env_var") or "").strip()
+        if isinstance(entry_meta, Mapping)
+        else ""
+    )
+    data_key = (
+        str(entry_meta.get("secret_data_key") or "").strip()
+        if isinstance(entry_meta, Mapping)
+        else ""
+    )
+    text_val = action.text or ""
+    if not env_var:
+        env_match = ENV_SECRET_REF_RE.match(text_val)
+        if env_match is not None:
+            env_var = env_match.group(1)
+    if not data_key:
+        data_match = DATA_SECRET_REF_RE.match(text_val)
+        if data_match is not None:
+            data_key = data_match.group(1)
+
+    if env_var:
+        source_env = env if env is not None else os.environ
+        resolved_env = source_env.get(env_var)
+        if resolved_env:
+            return action.model_copy(update={"text": resolved_env}), None
+        return None, f"Cached secret action requires environment variable {env_var!r}"
+
+    if data_key:
+        resolved_data = _lookup_data_secret_key(data_key, data)
+        if resolved_data:
+            return action.model_copy(update={"text": resolved_data}), None
+        return None, f"Cached secret action requires runtime data key {data_key!r}"
+
+    target_fp = (
+        entry_meta.get("target_fingerprint")
+        if isinstance(entry_meta, Mapping) and isinstance(entry_meta.get("target_fingerprint"), Mapping)
+        else None
+    )
+    if meta_redacted or (text_val == REDACTED and is_sensitive_fill_target(target_fp)):
+        return (
+            None,
+            "Cached secret action was redacted on disk and cannot be replayed without an "
+            "environment (${ENV:VAR}) or runtime data (${DATA:key}) reference",
+        )
+
+    return action, None
 
 
 def compute_extraction_key(
@@ -818,8 +1068,10 @@ class ReplayCacheStore:
                 return legacy, doc
         return None
 
-    def get_action(self, test_name: str, key: str) -> AgentAction | None:
-        """Look up a cached `AgentAction` by `test_name` and `key`, or `None` on miss."""
+    def get_action_with_meta(
+        self, test_name: str, key: str
+    ) -> tuple[AgentAction, dict[str, Any] | None] | None:
+        """Look up a cached `(AgentAction, entry_meta)` pair by `test_name` and `key`."""
         loaded = self._read_document_for_test(test_name)
         if loaded is None:
             return None
@@ -829,11 +1081,20 @@ class ReplayCacheStore:
         if raw_action is None:
             return None
         try:
-            return AgentAction.model_validate(raw_action)
+            action = AgentAction.model_validate(raw_action)
         except ValidationError as exc:
             raise ReplayCacheError(
                 f"Corrupt cached AgentAction for key={key!r} in {path}: {exc}"
             ) from exc
+        entry_meta = doc.get("entry_meta") or {}
+        raw_meta = entry_meta.get(key)
+        meta = dict(raw_meta) if isinstance(raw_meta, dict) else None
+        return action, meta
+
+    def get_action(self, test_name: str, key: str) -> AgentAction | None:
+        """Look up a cached `AgentAction` by `test_name` and `key`, or `None` on miss."""
+        found = self.get_action_with_meta(test_name, key)
+        return found[0] if found is not None else None
 
     def get_entry_meta(self, test_name: str, key: str) -> dict[str, Any] | None:
         """Look up stored metadata (including `target_fingerprint`) for a cached entry."""
@@ -876,6 +1137,7 @@ class ReplayCacheStore:
         context: str | None = None,
         data: Mapping[str, Any] | None = None,
         replace_stale: bool = False,
+        secret_env_var: str | None = None,
     ) -> Path:
         """Atomically persist `(key -> action)` and optional target fingerprint metadata."""
         resolved_target_fp: dict[str, Any] | None = None
@@ -887,6 +1149,14 @@ class ReplayCacheStore:
             found_mark = next((m for m in marks if m.mark_id == action.mark_id), None)
             if found_mark is not None:
                 resolved_target_fp = element_fingerprint(found_mark)
+
+        sanitized_action, secret_meta = sanitize_action_for_cache(
+            action,
+            target_fp=resolved_target_fp,
+            target_mark=target_mark,
+            data=data,
+            secret_env_var=secret_env_var,
+        )
 
         resolved_dest_fp: dict[str, Any] | None = None
         if destination_fingerprint is not None:
@@ -918,6 +1188,8 @@ class ReplayCacheStore:
                 meta["native_ids"] = native_ids
             if action.mark_id is None:
                 meta["page_fingerprints"] = [element_fingerprint(m) for m in marks[:60]]
+        if secret_meta:
+            meta.update(secret_meta)
         if meta:
             meta["recorded_at"] = time.time()
 
@@ -946,7 +1218,7 @@ class ReplayCacheStore:
                     entries.pop(stale_key, None)
                     entry_meta.pop(stale_key, None)
 
-            entries[key] = action.model_dump(mode="json")
+            entries[key] = sanitized_action.model_dump(mode="json")
             if meta:
                 entry_meta[key] = meta
 
@@ -961,7 +1233,7 @@ class ReplayCacheStore:
                 doc.pop("extractions", None)
             return self._write_document(path, doc)
 
-    def find_fuzzy_action(
+    def find_fuzzy_action_with_meta(
         self,
         test_name: str,
         *,
@@ -972,13 +1244,8 @@ class ReplayCacheStore:
         context: str | None = None,
         data: Mapping[str, Any] | None = None,
         min_score: float = 0.5,
-    ) -> AgentAction | None:
-        """Resolve a cached action via `target_fingerprint` + `find_matching_mark` on minor drift.
-
-        Handles minor `mark_id` shifts and unrelated page counter changes (e.g.
-        `"Inbox (3)" -> "Inbox (4)"`) while rejecting redesigned native screens or
-        dissimilar pages.
-        """
+    ) -> tuple[AgentAction, dict[str, Any]] | None:
+        """Resolve a cached `(AgentAction, meta)` via `target_fingerprint` + `find_matching_mark`."""
         loaded = self._read_document_for_test(test_name)
         if loaded is None:
             return None
@@ -1047,7 +1314,7 @@ class ReplayCacheStore:
                     if matched_dest is None:
                         continue
                     updates["target_mark_id"] = matched_dest.mark_id
-                return cached_action.model_copy(update=updates)
+                return cached_action.model_copy(update=updates), dict(meta)
 
             # Actions without a mark_id (e.g. DONE, SCROLL, SWIPE, HIDE_KEYBOARD)
             rec_fps = meta.get("page_fingerprints")
@@ -1061,9 +1328,39 @@ class ReplayCacheStore:
                 )
                 if (matched_count / len(rec_fps)) < 0.5:
                     continue
-            return cached_action
+            return cached_action, dict(meta)
 
         return None
+
+    def find_fuzzy_action(
+        self,
+        test_name: str,
+        *,
+        goal: str,
+        url: str,
+        step_index: int,
+        marks: Sequence[ElementMark],
+        context: str | None = None,
+        data: Mapping[str, Any] | None = None,
+        min_score: float = 0.5,
+    ) -> AgentAction | None:
+        """Resolve a cached action via `target_fingerprint` + `find_matching_mark` on minor drift.
+
+        Handles minor `mark_id` shifts and unrelated page counter changes (e.g.
+        `"Inbox (3)" -> "Inbox (4)"`) while rejecting redesigned native screens or
+        dissimilar pages.
+        """
+        found = self.find_fuzzy_action_with_meta(
+            test_name,
+            goal=goal,
+            url=url,
+            step_index=step_index,
+            marks=marks,
+            context=context,
+            data=data,
+            min_score=min_score,
+        )
+        return found[0] if found is not None else None
 
     def get_extraction(self, test_name: str, key: str) -> dict[str, Any] | None:
         """Look up a cached live-DOM extraction recipe by `test_name` and `key`."""
@@ -1118,6 +1415,8 @@ class ReplayCacheStore:
 
 
 __all__ = [
+    "DATA_SECRET_REF_RE",
+    "ENV_SECRET_REF_RE",
     "FileLock",
     "ReplayCacheStore",
     "atomic_write_json",
@@ -1125,5 +1424,9 @@ __all__ = [
     "compute_mark_similarity",
     "element_fingerprint",
     "find_matching_mark",
+    "is_sensitive_action_text",
+    "is_sensitive_fill_target",
+    "resolve_cached_action_secrets",
+    "sanitize_action_for_cache",
     "sanitize_test_name",
 ]
