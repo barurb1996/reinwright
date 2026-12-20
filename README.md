@@ -3,7 +3,7 @@
 **Zero-Trust AI Testing Platform for Python — *"AI Drives & Probes, Human Judges."***
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![Version 2.0.0](https://img.shields.io/badge/version-2.0.0-0A9EDC)](https://github.com/barurb1996/reinwright)
+[![Version 2.1.0](https://img.shields.io/badge/version-2.1.0-0A9EDC)](https://github.com/barurb1996/reinwright)
 [![Docs & Benchmarks](https://img.shields.io/badge/docs%20%26%20benchmarks-GitHub%20Pages-10B981)](https://barurb1996.github.io/reinwright/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml)
@@ -21,7 +21,7 @@ Automated testing is trapped between two bad options:
 1. **Traditional selector-driven tests (CSS / XPath / brittle locators)** break whenever a class name changes or a component wrapper shifts, forcing teams to maintain test plumbing instead of shipping features.
 2. **"AI-everything" tools (`aiAssert`, `aiVerify`, LLM-as-a-judge)** invite **silent false positives**: an LLM happily reports *"Checkout looks successful!"* while a `500 Internal Server Error` fired in the background, an uncaught `TypeError` crashed analytics, an API response broke its schema, or a secret key leaked into `localStorage`.
 
-**Reinwright v2.0.0 enforces a strict Zero-Trust separation of powers across 6 modular pillars — lightweight 2-dep core (`pydantic`, `httpx`) + optional extras, native async + `--reinwright-zero-trust`, `reinwright eject`, `axe-core` WCAG, Draft 2020-12 `jsonschema` OpenAPI, official MCP SDK Verification Gate, unified redaction, and PEP 561 typing ([v1 → v2 Migration Guide](MIGRATION.md)):**
+**Reinwright v2.1.0 enforces a strict Zero-Trust separation of powers across 6 modular pillars — lightweight 2-dep core (`pydantic`, `httpx`) + optional extras, zero-plaintext replay cache & unified redaction, native async + `--reinwright-zero-trust`, `reinwright eject`, `axe-core` WCAG, Draft 2020-12 `jsonschema` OpenAPI, official MCP SDK Verification Gate, and PEP 561 typing ([v1 → v2 Migration Guide](MIGRATION.md)):**
 
 - **Untrusted AI Actuators & Probes (`ai`, `ai_api`)**:
   - `ai.achieve(goal)` drives the browser via Set-of-Mark visual + DOM grounding (Shadow DOM, iframes, Replay Cache, Self-Healing).
@@ -156,7 +156,7 @@ def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
 
 ---
 
-## The 6 Pillars of Reinwright v2.0.0
+## The 6 Pillars of Reinwright v2.1.0
 
 | Pillar | Package | Key Capabilities |
 | :--- | :--- | :--- |
