@@ -6,7 +6,7 @@ Covers:
 - Graceful fallback to built-in stdlib JSON-RPC 2.0 transport when `mcp` is unavailable.
 - MCP protocol version negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`, fallback).
 - 4 Coding-Agent Verification Gate tools:
-  1. `verify_url` (PASS/FAIL, 4xx/5xx, console/page errors, axe-core & minimal A11y,
+  1. `verify_url` (PASS/FAIL, 4xx/5xx, console/page errors, axe-core A11y,
      security headers, Web Vitals budgets, SSRF protection, strict redaction).
   2. `verify_flow` (mocked & real pytest targets, `.reinwright-cache/*.json` replay
      verification, Playwright Trace `.zip` discovery, argument injection blocking).
@@ -772,7 +772,7 @@ class TestVerifyUrlTool:
         assert relaxed_res["gate_status"] == "PASS"
         assert relaxed_res["http_errors"] == []
 
-    def test_verify_url_falls_back_to_minimal_a11y_when_axe_missing_and_validates_inputs(
+    def test_verify_url_fails_closed_when_axe_missing_and_validates_inputs(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         real_import = builtins.__import__
@@ -793,9 +793,21 @@ class TestVerifyUrlTool:
         )
 
         res = verify_url("https://app.example.com/home")
-        assert res["gate_status"] == "PASS"
-        assert res["a11y"]["engine"] == "minimal"
-        assert res["a11y"]["passed"] is True
+        assert res["gate_status"] == "FAIL"
+        assert res["passed"] is False
+        assert res["a11y"]["engine"] == "axe"
+        assert res["a11y"]["passed"] is False
+        assert 'reinwright[a11y]' in res["a11y"]["error"]
+        assert "minimal" not in res["a11y"]["error"].lower()
+        assert any(
+            issue["category"] == "audit_error" and "reinwright[a11y]" in issue["suggested_fix"]
+            for issue in res["actionable_issues"]
+        )
+
+        # Skipping a11y succeeds cleanly when axe-playwright-python is absent
+        no_a11y_res = verify_url("https://app.example.com/home", check_a11y=False)
+        assert no_a11y_res["gate_status"] == "PASS"
+        assert no_a11y_res["a11y"] is None
 
         with pytest.raises(ValueError, match="timeout_s"):
             verify_url("https://app.example.com/home", timeout_s=0)

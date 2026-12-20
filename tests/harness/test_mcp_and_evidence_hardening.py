@@ -249,10 +249,6 @@ class TestMCPWorkspaceConfinement:
         sandbox = tmp_path / "sandbox"
         (sandbox / "tests").mkdir(parents=True)
         (sandbox / "tests" / "test_a.py").write_text("def test_ok(): pass\n", encoding="utf-8")
-        save_evidence(
-            TestEvidence(test_name="sandbox_only_test", status=TestStatus.PASSED),
-            sandbox / ".rw-out" / "evidence.json",
-        )
 
         monkeypatch.chdir(other_cwd)
         monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(sandbox))
@@ -262,6 +258,10 @@ class TestMCPWorkspaceConfinement:
         def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
             captured["cmd"] = cmd
             captured["kwargs"] = kwargs
+            save_evidence(
+                TestEvidence(test_name="sandbox_only_test", status=TestStatus.PASSED),
+                sandbox / ".rw-out" / "evidence.json",
+            )
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="1 passed\n", stderr="")
 
         monkeypatch.setattr(mcp_server.subprocess, "run", _fake_run)

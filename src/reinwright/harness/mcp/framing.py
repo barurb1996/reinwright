@@ -120,7 +120,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "and security hygiene findings (headers, cookies, redacted secret leaks).",
         {
             "url": _prop("string", "Target HTTP or HTTPS URL to probe."),
-            "check_a11y": _prop("boolean", "Run WCAG 2.1 Level A/AA accessibility audit.", default=True),
+            "check_a11y": _prop("boolean", "Run WCAG 2.1 Level A/AA accessibility audit (axe-core; requires reinwright[a11y]).", default=True),
             "check_security": _prop("boolean", "Run deterministic security headers, cookies, and secret leak audit.", default=True),
             "check_web_vitals": _prop("boolean", "Collect Core Web Vitals and page resource telemetry.", default=True),
             "timeout_ms": _prop("integer", "Navigation and browser timeout in milliseconds.", default=15000, minimum=1),
@@ -168,7 +168,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "url": _prop("string", "Target HTTP or HTTPS URL to verify (SSRF-validated)."),
             "timeout_s": _prop("number", "Navigation and browser timeout in seconds.", default=15.0, minimum=0.001),
             "wait_until": _prop("string", "Playwright navigation wait condition.", default="load", enum=["load", "domcontentloaded", "networkidle", "commit"]),
-            "check_a11y": _prop("boolean", "Run WCAG 2.1 Level A/AA accessibility audit (axe-core).", default=True),
+            "check_a11y": _prop("boolean", "Run WCAG 2.1 Level A/AA accessibility audit (axe-core; requires reinwright[a11y]).", default=True),
             "check_security": _prop("boolean", "Run deterministic security headers, cookies, and secret leak audit.", default=True),
             "check_vitals": _prop("boolean", "Collect Core Web Vitals (LCP, CLS, TTFB, FCP, DOM nodes).", default=True),
             "check_4xx": _prop("boolean", "Fail the verification gate on HTTP 4xx responses.", default=True),

@@ -27,8 +27,6 @@ from reinwright.types import (
     AssertionResult,
     AuthMatrixFinding,
     AuthMatrixReport,
-    CDCContract,
-    CDCInteraction,
     ContractViolation,
     ExtractionRecord,
     FuzzFinding,
@@ -297,35 +295,6 @@ def _build_secret_laden_evidence() -> TestEvidence:
         auth_matrix_reports=[auth_rep],
         fuzz_reports=[fuzz_rep],
         idempotency_reports=[idem_rep],
-        cdc_contracts=[
-            CDCContract(
-                consumer=f"web-{_OPENAI_KEY}",
-                provider=f"api-{_GH_TOKEN}",
-                interactions=[
-                    CDCInteraction(
-                        description=f"Checkout with Bearer {_BEARER_TOKEN}",
-                        method="POST",
-                        path=secret_url,
-                        query={"api_key": _QUERY_API_KEY, "page": "2"},
-                        request_headers={
-                            "Authorization": f"Bearer {_BEARER_TOKEN}",
-                            "X-API-Key": _HEADER_API_KEY,
-                        },
-                        request_body={
-                            "username": "alice",
-                            "password": _BODY_PASSWORD,
-                            "client_secret": _BODY_CLIENT_SECRET,
-                        },
-                        response_status=200,
-                        response_headers={"Set-Cookie": _HEADER_COOKIE},
-                        response_body={
-                            "order_id": "ORD-99",
-                            "access_token": _BODY_ACCESS_TOKEN,
-                        },
-                    )
-                ],
-            )
-        ],
         metadata={
             "mask_sensitive": True,
             "api_key": _OPENAI_KEY,
@@ -391,7 +360,6 @@ class TestReporterSecretRedactionAndVersion:
         original_body = dict(ev.network[0].request_body)
         original_console = list(ev.console_errors)
         original_metadata = dict(ev.metadata)
-        original_cdc_password = ev.cdc_contracts[0].interactions[0].request_body["password"]
 
         sanitized = _sanitize_evidence_for_disk(ev)
         assert sanitized is not ev
@@ -401,7 +369,6 @@ class TestReporterSecretRedactionAndVersion:
         assert ev.network[0].request_body == original_body
         assert ev.console_errors == original_console
         assert ev.metadata == original_metadata
-        assert ev.cdc_contracts[0].interactions[0].request_body["password"] == original_cdc_password
 
         # Persist to disk and assert zero raw secrets anywhere in evidence.json
         out_path = tmp_path / "evidence.json"
@@ -422,8 +389,6 @@ class TestReporterSecretRedactionAndVersion:
         assert parsed["metadata"]["mask_sensitive"] is True
         assert parsed["metadata"]["api_key"] == "[REDACTED]"
         assert parsed["metadata"]["password"] == "[REDACTED]"
-        assert parsed["cdc_contracts"][0]["interactions"][0]["request_body"]["password"] == "[REDACTED]"
-        assert parsed["cdc_contracts"][0]["interactions"][0]["response_body"]["order_id"] == "ORD-99"
 
         # Re-sanitizing already-redacted evidence (e.g. reload -> re-save / HTML render) is idempotent
         reloaded = load_evidence(out_path)

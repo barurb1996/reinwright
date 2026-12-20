@@ -41,6 +41,11 @@ from reinwright.harness.mcp.tools_diagnose import (
 _MAX_STDOUT_TAIL_LINES = 40
 _MAX_STDERR_TAIL_LINES = 20
 _PYTEST_TIMEOUT_SECONDS = 300
+_A11Y_MISSING_EXTRA_MSG = (
+    "Accessibility audit requires axe-core ('axe-playwright-python'). "
+    'Install it with: pip install "reinwright[a11y]" '
+    "(or pass check_a11y=False to skip accessibility auditing)."
+)
 
 
 @dataclass(slots=True)
@@ -83,7 +88,7 @@ def _execute_browser_probe(
     no_4xx: bool,
     max_lcp_ms: float | None,
     max_cls: float | None,
-    use_axe_with_fallback: bool,
+    use_verify_a11y_format: bool,
     strict_redact: bool,
     allow_private_network: bool,
 ) -> _BrowserProbeOutcome:
@@ -155,35 +160,43 @@ def _execute_browser_probe(
 
         a11y_payload: dict[str, Any] | None = None
         if check_a11y:
-            a11y_engine, a11y_report, last_exc = "axe", None, None
-            if use_axe_with_fallback:
+            a11y_report: Any = None
+            last_exc: Exception | None = None
+            a11y_missing_extra = False
+            if use_verify_a11y_format:
                 from reinwright.audits.a11y import run_a11y_audit
 
                 try:
-                    a11y_report = run_a11y_audit(driver, engine="axe")
+                    a11y_report = run_a11y_audit(driver)
+                except ImportError as exc:
+                    a11y_missing_extra = True
+                    last_exc = exc
                 except Exception as exc:
-                    last_exc, a11y_engine = exc, "minimal"
-                    try:
-                        a11y_report, last_exc = run_a11y_audit(driver, engine="minimal"), None
-                    except Exception as fb_exc:
-                        last_exc = fb_exc
+                    last_exc = exc
             else:
                 try:
                     a11y_report = harness.audit_a11y()
+                except ImportError as exc:
+                    a11y_missing_extra = True
+                    last_exc = exc
                 except Exception as exc:
                     last_exc = exc
 
             if a11y_report is None:
-                err_msg = redact_fn(f"Accessibility audit failed: {last_exc or 'unknown error'}")
+                err_msg = (
+                    _A11Y_MISSING_EXTRA_MSG
+                    if a11y_missing_extra
+                    else redact_fn(f"Accessibility audit failed: {last_exc or 'unknown error'}")
+                )
                 _stderr_log(f"a11y audit failed for {final_url}: {last_exc}")
                 audit_errors.append(("a11y", err_msg))
                 a11y_payload = (
-                    {"passed": False, "engine": a11y_engine, "violation_count": 0, "items": [], "error": err_msg}
-                    if use_axe_with_fallback
+                    {"passed": False, "engine": "axe", "violation_count": 0, "items": [], "error": err_msg}
+                    if use_verify_a11y_format
                     else {"passed": False, "violation_count": 0, "violations": [], "error": err_msg}
                 )
             else:
-                if use_axe_with_fallback:
+                if use_verify_a11y_format:
                     with harness._lock:
                         harness._a11y_reports.append(a11y_report)
                 items = [
@@ -196,10 +209,10 @@ def _execute_browser_probe(
                 ]
                 a11y_payload = (
                     {
-                        "passed": a11y_report.passed, "engine": a11y_engine,
+                        "passed": a11y_report.passed, "engine": "axe",
                         "min_impact": a11y_report.min_impact.value, "violation_count": len(items), "items": items,
                     }
-                    if use_axe_with_fallback
+                    if use_verify_a11y_format
                     else {
                         "passed": a11y_report.passed, "min_impact": a11y_report.min_impact.value,
                         "violation_count": len(items), "checked_rules": list(a11y_report.checked_rules),
@@ -273,7 +286,7 @@ def probe_url_zero_trust(
         no_4xx=False,
         max_lcp_ms=None,
         max_cls=None,
-        use_axe_with_fallback=False,
+        use_verify_a11y_format=False,
         strict_redact=False,
         allow_private_network=_resolve_allow_private_network(
             allow_private_hosts=allow_private_hosts, allow_private_network=allow_private_network
@@ -352,7 +365,7 @@ def verify_url(
         no_4xx=bool(check_4xx),
         max_lcp_ms=lcp_limit,
         max_cls=cls_limit,
-        use_axe_with_fallback=True,
+        use_verify_a11y_format=True,
         strict_redact=True,
         allow_private_network=effective_allow_private,
     )
@@ -392,7 +405,13 @@ def verify_url(
     for vb in out.vitals_budget_violations:
         issues.append({"category": "perf_budget", "severity": "medium", "target": out.final_url, "problem": vb["message"], "suggested_fix": f"Optimize render-blocking assets or layout stability to bring `{vb['metric']}` within {vb['threshold']}."})
     for audit_name, err_msg in out.audit_errors:
-        issues.append({"category": "audit_error", "severity": "high", "target": f"{audit_name} ({out.final_url})", "problem": err_msg, "suggested_fix": f"Inspect the `{audit_name}` audit failure (gate fails closed on audit errors)."})
+        suggested_fix = (
+            'Install the optional accessibility extra with `pip install "reinwright[a11y]"` '
+            "or pass `check_a11y=False`."
+            if audit_name == "a11y" and "reinwright[a11y]" in err_msg
+            else f"Inspect the `{audit_name}` audit failure (gate fails closed on audit errors)."
+        )
+        issues.append({"category": "audit_error", "severity": "high", "target": f"{audit_name} ({out.final_url})", "problem": err_msg, "suggested_fix": suggested_fix})
 
     a11y_ok = (not check_a11y) or (out.a11y is not None and bool(out.a11y.get("passed")))
     sec_ok = (not check_security) or (out.security is not None and bool(out.security.get("passed")))
@@ -462,11 +481,13 @@ def run_zero_trust_tests(
     safe_report_dir = _validate_report_dir(report_dir)
     safe_extra_args = _validate_extra_args(extra_args, allow_private_network=allow_private_network)
 
+    raw_report_path = Path(safe_report_dir)
+    report_path = raw_report_path if raw_report_path.is_absolute() else workspace_root / raw_report_path
+    _purge_stale_evidence_artifacts(report_path.resolve(), workspace_root)
+
     cmd = [sys.executable, "-m", "pytest", safe_target, f"--reinwright-cache={cache_mode}", f"--reinwright-report-dir={safe_report_dir}", *safe_extra_args]
     proc = _run_pytest_subprocess(cmd, cwd=workspace_root, timeout_s=_PYTEST_TIMEOUT_SECONDS, label="pytest execution", target=safe_target)
 
-    raw_report_path = Path(safe_report_dir)
-    report_path = raw_report_path if raw_report_path.is_absolute() else workspace_root / raw_report_path
     evidence_path = report_path / "evidence.json"
 
     summary_payload: dict[str, Any] | None = None
@@ -552,11 +573,29 @@ def _extract_pytest_failure_lines(stdout: str, stderr: str) -> list[dict[str, An
     return failures
 
 
+def _purge_stale_evidence_artifacts(resolved_report_dir: Path, workspace_root: Path) -> None:
+    """Remove stale ``evidence.json``, ``evidence.*.json``, and legacy ``workers/*.json`` shards."""
+    if not resolved_report_dir.is_dir():
+        return
+    candidates: list[Path] = [
+        resolved_report_dir / "evidence.json",
+        *resolved_report_dir.glob("evidence.*.json"),
+    ]
+    workers_dir = resolved_report_dir / "workers"
+    if workers_dir.is_dir():
+        candidates.extend(workers_dir.glob("*.json"))
+    for candidate in candidates:
+        with contextlib.suppress(OSError):
+            if candidate.is_file() and candidate.resolve().is_relative_to(workspace_root):
+                candidate.unlink()
+
+
 def _purge_stale_flow_artifacts(resolved_ev_dir: Path, workspace_root: Path) -> None:
-    """Remove stale ``evidence.json`` and ``*.zip`` traces before starting pytest."""
+    """Remove stale evidence files/shards and ``*.zip`` traces before starting pytest."""
     if not resolved_ev_dir.is_dir():
         return
-    for candidate in [resolved_ev_dir / "evidence.json", *resolved_ev_dir.rglob("*.zip")]:
+    _purge_stale_evidence_artifacts(resolved_ev_dir, workspace_root)
+    for candidate in resolved_ev_dir.rglob("*.zip"):
         with contextlib.suppress(OSError):
             if candidate.is_file() and candidate.resolve().is_relative_to(workspace_root):
                 candidate.unlink()
