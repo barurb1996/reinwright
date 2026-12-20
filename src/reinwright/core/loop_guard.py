@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import Any
+from urllib.parse import urlparse, urlunparse
 
+from reinwright.core.replay_cache import (
+    _normalize_fragment,
+    _normalize_query_string,
+    normalize_selector_for_fingerprint,
+    normalize_text_for_fingerprint,
+)
 from reinwright.types import ActionType, StepRecord
 
 _NON_TEXT_ACTIONS: frozenset[ActionType] = frozenset(
@@ -29,14 +36,50 @@ _SCROLL_WARN_THRESHOLD = 6
 _SCROLL_CRITICAL_THRESHOLD = 8
 
 
+def _normalize_url_for_loop(url: str) -> str:
+    """Normalize *url* by stripping volatile cache-bust/tracking query params for loop detection."""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    norm_query = _normalize_query_string(parsed.query)
+    norm_frag = _normalize_fragment(parsed.fragment)
+    if parsed.scheme and parsed.netloc:
+        return urlunparse(
+            (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+                parsed.path or "/",
+                "",
+                norm_query,
+                norm_frag,
+            )
+        )
+    base = parsed.path or "/"
+    if norm_query:
+        base = f"{base}?{norm_query}"
+    if norm_frag:
+        base = f"{base}#{norm_frag}"
+    return base
+
+
+def normalize_target_description(desc: str) -> str:
+    """Normalize dynamic counters/timestamps/ephemeral IDs in an ``ActionOutcome.target_description``."""
+    cleaned = str(desc or "").strip()
+    if not cleaned:
+        return ""
+    return normalize_text_for_fingerprint(normalize_selector_for_fingerprint(cleaned))
+
+
 def step_repeat_signature(step: StepRecord) -> tuple[Any, ...]:
     """Return a canonical signature used by the consecutive-repeat loop detector."""
     sig_text = None if step.action.action in _NON_TEXT_ACTIONS else step.action.text
     file_paths_sig = (
         tuple(step.action.file_paths) if step.action.file_paths is not None else None
     )
+    action_url_sig = _normalize_url_for_loop(step.action.url) if step.action.url else step.action.url
     return (
-        step.url_before,
+        _normalize_url_for_loop(step.url_before),
         step.action.action,
         step.action.mark_id,
         sig_text,
@@ -45,7 +88,7 @@ def step_repeat_signature(step: StepRecord) -> tuple[Any, ...]:
         step.action.key,
         step.action.direction,
         step.action.amount,
-        step.action.url,
+        action_url_sig,
         step.action.target_mark_id,
         step.action.target_x,
         step.action.target_y,
@@ -60,12 +103,15 @@ def count_consecutive_repeats(steps: Sequence[StepRecord], url_before: str) -> i
     """Count trailing consecutive identical actions on `url_before` with no URL change."""
     if len(steps) < 2:
         return 0
+    norm_url_before = _normalize_url_for_loop(url_before)
     last_sig = step_repeat_signature(steps[-1])
     repeat_count = 0
     for prev_step in reversed(steps):
+        prev_before = _normalize_url_for_loop(prev_step.url_before)
+        prev_after = _normalize_url_for_loop(prev_step.url_after) if prev_step.url_after else ""
         if (
-            prev_step.url_before == url_before
-            and (not prev_step.url_after or prev_step.url_after == prev_step.url_before)
+            prev_before == norm_url_before
+            and (not prev_after or prev_after == prev_before)
             and step_repeat_signature(prev_step) == last_sig
         ):
             repeat_count += 1
@@ -131,10 +177,12 @@ def count_oscillation_cycles(steps: Sequence[StepRecord], url_before: str) -> in
     if len(steps) < 4:
         return 0
 
+    norm_url_before = _normalize_url_for_loop(url_before)
+
     def _stays_on_url(step: StepRecord) -> bool:
-        return step.url_before == url_before and (
-            not step.url_after or step.url_after == step.url_before
-        )
+        step_before = _normalize_url_for_loop(step.url_before)
+        step_after = _normalize_url_for_loop(step.url_after) if step.url_after else ""
+        return step_before == norm_url_before and (not step_after or step_after == step_before)
 
     last = steps[-1]
     prev = steps[-2]
@@ -254,5 +302,6 @@ __all__ = [
     "build_oscillation_warning",
     "count_consecutive_repeats",
     "count_oscillation_cycles",
+    "normalize_target_description",
     "step_repeat_signature",
 ]

@@ -78,14 +78,40 @@ _CONTEXT_PRICE_SUFFIX_RE = re.compile(
     r"\s+-\s+(?:[$€£¥₹₩₽₺₴₫₿¢]\s*)?\d[\d.,\s]*(?:\s*[$€£¥₹₩₽₺₴₫₿¢])?$"
 )
 _CONTAINER_TAG_RE = re.compile(r"(?:^|[\s>+~])(article|tr|li)(?:$|[#.\[:\s>+~])", re.IGNORECASE)
+_REPEATABLE_CONTAINER_NTH_RE = re.compile(
+    r"(?:^|[\s>+~])"
+    r"((?:article|tr|li)"
+    r"|(?:[a-z][a-z0-9_-]*)?\[role=(?:\"|\')?(?:row|listitem|article|treeitem|option)(?:\"|\')?\]"
+    r"|(?:[a-z][a-z0-9_-]*)?\.[A-Za-z0-9_-]*(?:card|row|item|entry|tile|record)[A-Za-z0-9_-]*)"
+    r":nth-(?:of-type|child)\((\d+)\)",
+    re.IGNORECASE,
+)
+_SEMANTIC_CONTAINER_SELECTOR_RE = re.compile(
+    r"(?:^|[\s>+~])"
+    r"((?:[a-z][a-z0-9_-]*)?\[role=(?:\"|\')?(?:row|listitem|article|treeitem|option)(?:\"|\')?\]"
+    r"|(?:[a-z][a-z0-9_-]*)?\[data-test(?:-id|id)?=(?:\"[^\"]+\"|\'[^\']+\')\]"
+    r"|(?:[a-z][a-z0-9_-]*)?\.[A-Za-z0-9_-]*(?:card|row|item|entry|tile|record)[A-Za-z0-9_-]*)",
+    re.IGNORECASE,
+)
 _DESCENDANT_COMBINATOR_RE = re.compile(r"[\s>+~]")
 _TARGET_DESC_RE = re.compile(r"^(?:\[\d+\]\s*)?<([A-Za-z][A-Za-z0-9_-]*)>\s*(.*)$")
 _COORD_DESC_RE = re.compile(r"^\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$")
 _NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
 _NON_ENV_RE = re.compile(r"[^A-Za-z0-9]+")
 _WHITESPACE_RE = re.compile(r"\s+")
-_RAW_FRAME_CSS_RE = re.compile(r"^(?:[#.\[:*]|(?:i?frame)(?:$|[#.\[:\s>+~]))", re.IGNORECASE)
-_SYNTHETIC_FRAME_RE = re.compile(r"^frame[_-](\d+)$", re.IGNORECASE)
+_RAW_FRAME_CSS_RE = re.compile(
+    r"^(?:[#.\[:*]|(?:i?frame)(?:$|[#.\[:\s>+~]))|(?:^|[\s>+~])iframe(?:$|[#.\[:\s>+~])",
+    re.IGNORECASE,
+)
+_SYNTHETIC_FRAME_RE = re.compile(r"^(?:i?frame|unnamed|anonymous)[_-](\d+)$", re.IGNORECASE)
+_UNNAMED_FRAME_RE = re.compile(r"^(?:unnamed|anonymous)$", re.IGNORECASE)
+_NTH_FRAME_RE = re.compile(r"^nth\s*=\s*(\d+)$", re.IGNORECASE)
+_ABOUT_OR_SYNTH_URL_FRAME_RE = re.compile(
+    r"^(?:about:(?:srcdoc|blank)|(?:data|blob|javascript):[^\s#\[\]]*)"
+    r"(?:\s*>>\s*nth\s*=\s*(\d+)|\[(\d+)\]|(?::nth\((\d+)\))|#(?:nth\s*=\s*)?(\d+)|#(?:i?frame|unnamed)[_-](\d+))?$",
+    re.IGNORECASE,
+)
+_FRAME_CHAIN_SPLIT_RE = re.compile(r"\s*>>(?!\s*nth\s*=)\s*", re.IGNORECASE)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
 
 
@@ -404,32 +430,72 @@ def _apply_context_scope(
     *,
     own_label: str,
 ) -> str:
-    """Scope a potentially repeated locator to its enclosing card/row container via `context`."""
-    raw_context = str(meta.get("context") or "").strip()
-    if not raw_context:
-        return f"{receiver}.{target_call}"
-    scope_text = _clean_context_scope_text(raw_context)
-    if not scope_text or (own_label and scope_text.lower() in own_label.lower()):
-        return f"{receiver}.{target_call}"
-
+    """Scope a potentially repeated locator to its enclosing card/row/list container."""
+    raw_context = str(
+        meta.get("context") or meta.get("row_text") or meta.get("container_text") or ""
+    ).strip()
+    container_sel = str(meta.get("container_selector") or "").strip()
     selector = str(meta.get("selector") or "").strip()
-    ancestor_part = selector.rsplit(">", 1)[0] if ">" in selector else ""
-    tag_matches = _CONTAINER_TAG_RE.findall(ancestor_part) if ancestor_part else []
-    if tag_matches:
-        container_tag = tag_matches[-1].lower()
+    ancestor_part = selector.rsplit(">", 1)[0].strip() if ">" in selector else ""
+
+    if raw_context:
+        scope_text = _clean_context_scope_text(raw_context)
+        if not scope_text or (own_label and scope_text.lower() in own_label.lower()):
+            if container_sel:
+                return f"{receiver}.locator({_py_str(container_sel)}).{target_call}"
+            return f"{receiver}.{target_call}"
+
+        if container_sel:
+            return (
+                f"{receiver}.locator({_py_str(container_sel)})"
+                f".filter(has_text={_py_str(scope_text)})"
+                f".{target_call}"
+            )
+
+        tag_matches = _CONTAINER_TAG_RE.findall(ancestor_part) if ancestor_part else []
+        if tag_matches:
+            container_tag = tag_matches[-1].lower()
+            return (
+                f"{receiver}.locator({_py_str(container_tag)})"
+                f".filter(has_text={_py_str(scope_text)})"
+                f".{target_call}"
+            )
+
+        sem_matches = _SEMANTIC_CONTAINER_SELECTOR_RE.findall(ancestor_part) if ancestor_part else []
+        if sem_matches:
+            sem_container = sem_matches[-1].strip()
+            return (
+                f"{receiver}.locator({_py_str(sem_container)})"
+                f".filter(has_text={_py_str(scope_text)})"
+                f".{target_call}"
+            )
+
+        generic_container = 'article, li, tr, [role="listitem"], [role="row"], [role="article"], section, div'
         return (
-            f"{receiver}.locator({_py_str(container_tag)})"
+            f"{receiver}.locator({_py_str(generic_container)})"
             f".filter(has_text={_py_str(scope_text)})"
-            f".{target_call}"
+            f".filter(has={receiver}.{target_call})"
+            f".last.{target_call}"
         )
 
-    generic_container = 'article, li, tr, [role="listitem"], [role="row"], [role="article"], section, div'
-    return (
-        f"{receiver}.locator({_py_str(generic_container)})"
-        f".filter(has_text={_py_str(scope_text)})"
-        f".filter(has={receiver}.{target_call})"
-        f".last.{target_call}"
-    )
+    if container_sel:
+        return f"{receiver}.locator({_py_str(container_sel)}).{target_call}"
+
+    # No text context available: if the element is inside a repeatable table row, list item,
+    # article, ARIA row/listitem, or card/row container at nth >= 2, scope via container .nth(k).
+    if ancestor_part:
+        nth_matches = _REPEATABLE_CONTAINER_NTH_RE.findall(ancestor_part)
+        if nth_matches:
+            container_expr, raw_idx = nth_matches[-1]
+            idx_1based = int(raw_idx)
+            if idx_1based >= 2:
+                return (
+                    f"{receiver}.locator({_py_str(container_expr.strip())})"
+                    f".nth({idx_1based - 1})"
+                    f".{target_call}"
+                )
+
+    return f"{receiver}.{target_call}"
 
 
 def _infer_semantic_role(tag: str, role: str, input_type: str) -> str:
@@ -550,17 +616,40 @@ def _parse_target_description(desc: str) -> tuple[dict[str, Any], tuple[float, f
 
 
 def _format_frame_selector(raw_frame: str) -> str | None:
-    """Convert a `grounding.py` frame_path segment into a valid Playwright `frame_locator` selector."""
+    """Convert a `grounding.py` frame_path segment into a valid Playwright `frame_locator` selector.
+
+    Handles synthetic frame names (``frame_1``, ``iframe_2``, ``unnamed_1``),
+    unnamed/anonymous frames, ``about:srcdoc`` / ``about:blank`` (with optional
+    sibling indices such as ``about:srcdoc#1``, ``about:srcdoc[1]``,
+    ``about:srcdoc >> nth=1``, ``about:srcdoc#frame_2``), ``data:`` / ``blob:``
+    URLs, CSS/Playwright iframe selectors (``iframe >> nth=1``,
+    ``iframe:nth-of-type(2)``, ``iframe[data-testid="..."]``, ``iframe#id``,
+    ``div.modal > iframe``), HTTP(S)/path URLs, and named frames.
+    """
     sel = str(raw_frame or "").strip()
     if not sel:
         return None
+    if _UNNAMED_FRAME_RE.match(sel):
+        return "iframe >> nth=0"
+    nth_match = _NTH_FRAME_RE.match(sel)
+    if nth_match:
+        return f"iframe >> nth={int(nth_match.group(1))}"
     synth_match = _SYNTHETIC_FRAME_RE.match(sel)
     if synth_match:
         nth_idx = max(0, int(synth_match.group(1)) - 1)
         return f"iframe >> nth={nth_idx}"
-    if _RAW_FRAME_CSS_RE.match(sel):
+    about_match = _ABOUT_OR_SYNTH_URL_FRAME_RE.match(sel)
+    if about_match:
+        zero_based = about_match.group(1) or about_match.group(2) or about_match.group(3) or about_match.group(4)
+        one_based = about_match.group(5)
+        if zero_based is not None:
+            return f"iframe >> nth={int(zero_based)}"
+        if one_based is not None:
+            return f"iframe >> nth={max(0, int(one_based) - 1)}"
+        return "iframe >> nth=0"
+    if _RAW_FRAME_CSS_RE.search(sel):
         return sel
-    if sel.lower().startswith("about:"):
+    if sel.lower().startswith(("about:", "data:", "blob:", "javascript:")):
         return "iframe >> nth=0"
     if "://" in sel or sel.startswith(("/", "//")):
         parsed = urlsplit(sel)
@@ -573,15 +662,36 @@ def _format_frame_selector(raw_frame: str) -> str | None:
     return f'iframe[name="{escaped_name}"]'
 
 
+def _expand_frame_segments(frame_path: Any) -> list[str]:
+    """Flatten string or sequence `frame_path` values into ordered frame selector segments."""
+    raw_items: list[str]
+    if isinstance(frame_path, str):
+        raw_items = [frame_path] if frame_path.strip() else []
+    elif isinstance(frame_path, Sequence) and not isinstance(frame_path, (bytes, bytearray)):
+        raw_items = [str(item or "").strip() for item in frame_path if str(item or "").strip()]
+    else:
+        return []
+
+    segments: list[str] = []
+    for item in raw_items:
+        # Split nested frame chains like "#outer >> #inner" while preserving "iframe >> nth=1".
+        if ">>" in item and _FRAME_CHAIN_SPLIT_RE.search(item):
+            for part in _FRAME_CHAIN_SPLIT_RE.split(item):
+                cleaned = part.strip()
+                if cleaned:
+                    segments.append(cleaned)
+        else:
+            segments.append(item)
+    return segments
+
+
 def _build_receiver(page_var: str, meta: Mapping[str, Any]) -> str:
     """Apply optional `frame_locator(...)` chaining when valid iframe selectors exist."""
     receiver = page_var
-    frame_path = meta.get("frame_path")
-    if isinstance(frame_path, Sequence) and not isinstance(frame_path, (str, bytes)):
-        for frame_sel in frame_path:
-            formatted = _format_frame_selector(str(frame_sel or ""))
-            if formatted:
-                receiver = f"{receiver}.frame_locator({_py_str(formatted)})"
+    for frame_sel in _expand_frame_segments(meta.get("frame_path")):
+        formatted = _format_frame_selector(frame_sel)
+        if formatted:
+            receiver = f"{receiver}.frame_locator({_py_str(formatted)})"
     return receiver
 
 
@@ -764,6 +874,27 @@ def _rewrite_url(url: str, base_url: str | None) -> str:
 def _is_full_http_url(url: str) -> bool:
     parsed = urlsplit(url)
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _urls_represent_same_location(url_a: str, url_b: str) -> bool:
+    """Return True when two URLs (possibly one relative path and one full URL) point to the same route."""
+    a = str(url_a or "").strip()
+    b = str(url_b or "").strip()
+    if a == b:
+        return True
+    if not a or not b:
+        return False
+    pa = urlsplit(a)
+    pb = urlsplit(b)
+    loc_a = (pa.path or "/", pa.query, pa.fragment)
+    loc_b = (pb.path or "/", pb.query, pb.fragment)
+    if bool(pa.netloc) != bool(pb.netloc):
+        return loc_a == loc_b
+    return (pa.scheme.lower(), pa.netloc.lower(), *loc_a) == (
+        pb.scheme.lower(),
+        pb.netloc.lower(),
+        *loc_b,
+    )
 
 
 def _derive_secret_env_name(meta: Mapping[str, Any], target_description: str) -> str:
@@ -995,11 +1126,15 @@ def _step_from_cache_entry(
             "name",
             "html_name",
             "context",
+            "row_text",
+            "container_text",
+            "container_selector",
             "placeholder",
             "aria_label",
             "tag",
             "input_type",
             "bbox",
+            "frame_path",
             "session_id",
             "run_id",
         ):
@@ -1029,6 +1164,9 @@ def _step_from_cache_entry(
             "input_type",
             "selector",
             "context",
+            "row_text",
+            "container_text",
+            "container_selector",
             "test_id",
             "data_testid",
             "data_test_id",
@@ -1397,9 +1535,15 @@ def _compile_single_test(
             and action_name not in (ActionType.NAVIGATE.value, ActionType.DONE.value)
         ):
             observed_before = _rewrite_url(step.url_before, options.base_url)
-            if observed_before and current_url and observed_before != current_url:
+            if (
+                observed_before
+                and current_url
+                and not _urls_represent_same_location(observed_before, current_url)
+            ):
                 current_url = observed_before
-                if options.emit_expect_assertions and observed_before != last_asserted_url:
+                if options.emit_expect_assertions and not _urls_represent_same_location(
+                    observed_before, last_asserted_url
+                ):
                     used_imports.add("expect")
                     body_lines.append(
                         _build_url_expect_stmt(
@@ -1440,7 +1584,11 @@ def _compile_single_test(
             done_url = _rewrite_url(step.url_after or step.url_before or current_url, options.base_url)
             if done_url:
                 current_url = done_url
-            if options.emit_expect_assertions and current_url and current_url != last_asserted_url:
+            if (
+                options.emit_expect_assertions
+                and current_url
+                and not _urls_represent_same_location(current_url, last_asserted_url)
+            ):
                 used_imports.add("expect")
                 body_lines.append(
                     _build_url_expect_stmt(current_url, await_prefix=await_prefix, used_imports=used_imports)
@@ -1518,9 +1666,47 @@ def _compile_single_test(
             continue
 
         if action_name == ActionType.SWITCH_TAB.value:
-            tab_idx = action.tab_index if action is not None and action.tab_index is not None else 0
-            body_lines.append(f"# Recorded switch_tab (index={int(tab_idx)}) — review multi-tab handling")
-            warnings.append(f"{func_name} step {idx}: switch_tab requires manual multi-page wiring")
+            raw_tab_idx = action.tab_index if action is not None else None
+            tab_idx = int(raw_tab_idx) if raw_tab_idx is not None else 0
+            if raw_tab_idx is None:
+                warnings.append(
+                    f"{func_name} step {idx}: switch_tab missing tab_index, defaulted to 0"
+                )
+            if tab_idx >= 0:
+                min_pages = tab_idx + 1
+                cond = f"len(page.context.pages) > {tab_idx}"
+                assert_cond = f"len(_pages) > {tab_idx}"
+            else:
+                min_pages = abs(tab_idx)
+                cond = f"len(page.context.pages) >= {min_pages}"
+                assert_cond = f"len(_pages) >= {min_pages}"
+            body_lines.append("for _ in range(30):")
+            body_lines.append(f"    if {cond}:")
+            body_lines.append("        break")
+            body_lines.append(f"    {await_prefix}page.wait_for_timeout(50)")
+            body_lines.append("_pages = page.context.pages")
+            body_lines.append(
+                f'assert {assert_cond}, '
+                f'f"Expected at least {min_pages} open tabs, got {{len(_pages)}}"'
+            )
+            body_lines.append(f"page = _pages[{tab_idx}]")
+            body_lines.append(f"{await_prefix}page.bring_to_front()")
+            step_url_before = (
+                _rewrite_url(step.url_before, options.base_url) if step.url_before else current_url
+            )
+            step_url_after = _rewrite_url(step.url_after, options.base_url) if step.url_after else ""
+            if step_url_after and not _urls_represent_same_location(step_url_after, step_url_before):
+                current_url = step_url_after
+                if options.emit_expect_assertions and not _urls_represent_same_location(
+                    step_url_after, last_asserted_url
+                ):
+                    used_imports.add("expect")
+                    body_lines.append(
+                        _build_url_expect_stmt(
+                            step_url_after, await_prefix=await_prefix, used_imports=used_imports
+                        )
+                    )
+                    last_asserted_url = step_url_after
             continue
 
         # Target-based actions: resolve Playwright locator
@@ -1677,9 +1863,11 @@ def _compile_single_test(
         # Emit URL transition assertion when an action navigates to a new URL
         step_url_before = _rewrite_url(step.url_before, options.base_url) if step.url_before else current_url
         step_url_after = _rewrite_url(step.url_after, options.base_url) if step.url_after else ""
-        if step_url_after and step_url_after != step_url_before:
+        if step_url_after and not _urls_represent_same_location(step_url_after, step_url_before):
             current_url = step_url_after
-            if options.emit_expect_assertions and step_url_after != last_asserted_url:
+            if options.emit_expect_assertions and not _urls_represent_same_location(
+                step_url_after, last_asserted_url
+            ):
                 used_imports.add("expect")
                 body_lines.append(
                     _build_url_expect_stmt(step_url_after, await_prefix=await_prefix, used_imports=used_imports)
@@ -1693,8 +1881,8 @@ def _compile_single_test(
     if (
         options.emit_expect_assertions
         and final_url
-        and final_url != last_asserted_url
-        and final_url != initial_url
+        and not _urls_represent_same_location(final_url, last_asserted_url)
+        and not _urls_represent_same_location(final_url, initial_url)
     ):
         used_imports.add("expect")
         body_lines.append(

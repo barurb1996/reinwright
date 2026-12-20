@@ -10,8 +10,10 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
+import socket
 import tempfile
 import threading
 import time
@@ -19,7 +21,7 @@ import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from pydantic import ValidationError
 
@@ -33,8 +35,94 @@ from reinwright.redaction import (
 )
 from reinwright.types import ActionType, AgentAction, ElementMark
 
+logger = logging.getLogger(__name__)
+
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _DIGITS_RE = re.compile(r"\d+")
+_CSS_SINGLE_PASS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f]))")
+_SELECTOR_ID_RE = re.compile(
+    r"#((?:\\[0-9a-fA-F]{1,6}[ \t]?|\\.|:[rR][0-9a-zA-Z_-]+:|«[rR][0-9a-zA-Z_-]+»|[A-Za-z0-9_-])+)"
+)
+_SELECTOR_ID_ATTR_RE = re.compile(
+    r"""\[\s*id\s*=\s*(?:"((?:\\.|[^"\\])+)"|'((?:\\.|[^'\\])+)'|([^\]\s]+))\s*\]"""
+)
+_CSS_IN_JS_CLASS_RE = re.compile(
+    r"\.(?:css|sc|emotion|styled)-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{5,}\b"
+)
+_UUID_RE = re.compile(
+    r"(?i)(?:^|[-_])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:$|[-_])"
+)
+_INLINE_UUID_RE = re.compile(
+    r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
+)
+_INLINE_HEX_HASH_RE = re.compile(r"(?i)\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{8,}\b")
+_ISO_DATETIME_RE = re.compile(
+    r"(?i)\b\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?\b"
+)
+_SLASH_DATE_RE = re.compile(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b")
+_MONTH_NAME = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+_NAMED_DATE_MDY_RE = re.compile(
+    rf"(?i)\b{_MONTH_NAME}\.?\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?\b"
+)
+_NAMED_DATE_DMY_RE = re.compile(
+    rf"(?i)\b\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH_NAME}\.?(?:,?\s+\d{{4}})?\b"
+)
+_CLOCK_TIME_RE = re.compile(r"(?i)\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?\b")
+_REL_TIME_RE = re.compile(
+    r"(?i)\b(?:"
+    r"just\s+now|a\s+moment\s+ago|moments\s+ago|a\s+few\s+seconds\s+ago|"
+    r"less\s+than\s+a\s+minute\s+ago|"
+    r"(?:about\s+|~\s*)?(?:\d+|a|an)\s+"
+    r"(?:sec(?:ond)?s?|min(?:ute)?s?|hrs?|hours?|days?|wks?|weeks?|mos?|months?|yrs?|years?)\s+ago|"
+    r"\d+\s*[smhdw]\s+ago|"
+    r"in\s+(?:\d+|a|an)\s+"
+    r"(?:sec(?:ond)?s?|min(?:ute)?s?|hrs?|hours?|days?|wks?|weeks?|mos?|months?|yrs?|years?)"
+    r")\b"
+)
+_CURRENCY_NUM_RE = re.compile(r"[$€£¥₹₩₽₺₴₫₿¢]\s*\d[\d,]*(?:\.\d+)?")
+_BADGE_COUNTER_RE = re.compile(r"[\(\[]\s*\d[\d,]*\+?\s*[\)\]]")
+_STANDALONE_NUM_RE = re.compile(r"\b\d[\d,]*(?:\.\d+)?\+?")
+
+_EPHEMERAL_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # React useId() (:r1:, :R1a:, «r1», _r_1_) standalone or embedded
+    re.compile(r"(?i)^(?::[r][0-9a-z_-]+:?|«[r][0-9a-z_-]+»|_r_[0-9a-z_-]+_)$"),
+    re.compile(r"(?i):[r][0-9a-z]+:"),
+    re.compile(r"(?i)«[r][0-9a-z]+»"),
+    # MUI generated IDs (e.g. mui-98431, mui-p-12345-T-1; preserves semantic mui-theme-toggle)
+    re.compile(r"(?i)^mui-(?:p-)?\d+(?:-[a-z0-9_-]+)?$"),
+    # Radix UI generated IDs (e.g. radix-:r1:, radix-123, radix-wrapper-9)
+    re.compile(r"(?i)^radix-(?:[:«]|[a-z0-9_-]*\d+[a-z0-9_-]*)$"),
+    # Chakra UI / Ark / Zag / Headless UI / Downshift / React-Aria / React-Select / Mantine / Ember / Material
+    re.compile(r"(?i)^chakra-[a-z0-9_-]*\d+[a-z0-9_-]*$"),
+    re.compile(r"(?i)^headlessui-[a-z0-9_-]+-\d+$"),
+    re.compile(
+        r"(?i)^(?:field|menu-button|menu-list|accordion-button|popover-trigger|"
+        r"popover-content|tabs|tooltip|dialog|modal|drawer)-\d{2,}(?:[-_][a-z0-9_-]+)?$"
+    ),
+    re.compile(r"(?i)^react-aria-?\d+(?:-[a-z0-9_-]+)?$"),
+    re.compile(r"(?i)^react-select-\d+-[a-z0-9_-]+$"),
+    re.compile(r"(?i)^downshift-\d+-[a-z0-9_-]+$"),
+    re.compile(r"(?i)^mantine-(?=[a-z0-9]*\d)[a-z0-9]{6,}$"),
+    re.compile(
+        r"(?i)^(?:ember\d+|ng-c\d+|mat-input-\d+|mat-mdc-[a-z0-9-]+-\d+|"
+        r"cdk-overlay-\d+|rc_select_\d+|rc-tabs-\d+-[a-z0-9-]+|el-id-\d+-\d+)$"
+    ),
+    # Pure numeric IDs or long numeric suffixes (>= 4 digits, e.g. comp-98431, item_1712345678)
+    re.compile(r"^\d+$"),
+    re.compile(r"[-_]\d{4,}$"),
+    # Pure hex hash (>= 6 chars with both digit and hex letter, or >= 16 hex chars)
+    re.compile(r"(?i)^(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,}$"),
+    re.compile(r"(?i)^[0-9a-f]{16,}$"),
+    # Suffixed hex hash (e.g. btn-9f8e7d6c, item_a1b2c3)
+    re.compile(r"(?i)[-_](?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,}$"),
+)
+
+_LOCK_KV_RE = re.compile(r"\b(pid|tid|ns|host)=([^\s;]+)")
+_LOCK_LEGACY_PID_RE = re.compile(r"^(\d+):\d+:\d+$")
+
 ENV_SECRET_REF_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
 DATA_SECRET_REF_RE = re.compile(r"^\$\{DATA:([A-Za-z0-9_.-]+)\}$")
 _EXTRA_SENSITIVE_FIELD_RE = re.compile(
@@ -75,6 +163,93 @@ _PATH_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakVal
 _HELD_LOCK_DEPTHS: dict[tuple[str, int], int] = {}
 _HELD_LOCK_TOKENS: dict[tuple[str, int], str] = {}
 _HELD_LOCK_IDENTITIES: dict[tuple[str, int], tuple[int, int] | None] = {}
+_LOCAL_HOST_ID: str = re.sub(r"[^A-Za-z0-9_.-]+", "_", socket.gethostname() or "localhost")[:64]
+
+
+def _reset_process_lock_state() -> None:
+    """Clear per-process lock tracking structures cleanly after ``os.fork()``."""
+    global _PATH_LOCKS_GUARD
+    _PATH_LOCKS_GUARD = threading.Lock()
+    _PATH_LOCKS.clear()
+    _HELD_LOCK_DEPTHS.clear()
+    _HELD_LOCK_TOKENS.clear()
+    _HELD_LOCK_IDENTITIES.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_process_lock_state)
+
+
+def _cleanup_dead_thread_lock_entries() -> None:
+    """Prune lock-tracking entries owned by threads that are no longer alive.
+
+    Must be called while holding ``_PATH_LOCKS_GUARD``.
+    """
+    if not (_HELD_LOCK_DEPTHS or _HELD_LOCK_TOKENS or _HELD_LOCK_IDENTITIES):
+        return
+    live_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+    dead_keys = [
+        owner_key
+        for owner_key in set(_HELD_LOCK_DEPTHS) | set(_HELD_LOCK_TOKENS) | set(_HELD_LOCK_IDENTITIES)
+        if owner_key[1] not in live_tids
+    ]
+    for owner_key in dead_keys:
+        _HELD_LOCK_DEPTHS.pop(owner_key, None)
+        _HELD_LOCK_TOKENS.pop(owner_key, None)
+        _HELD_LOCK_IDENTITIES.pop(owner_key, None)
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if process *pid* exists on the local host.
+
+    Uses ``os.kill(pid, 0)``:
+    - ``ProcessLookupError`` -> process is definitely dead (returns ``False``).
+    - ``PermissionError`` -> process exists under another user (returns ``True``).
+    - Other ``OSError`` -> fail-safe ``True`` so an active lock is never stolen.
+    """
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _parse_lock_metadata(raw: str) -> tuple[int | None, str | None]:
+    """Parse ``(pid, host)`` from a lockfile payload (v2 KV, JSON, or v1 ``pid:tid:ns``)."""
+    text = raw.strip()
+    if not text:
+        return None, None
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, Mapping):
+                raw_pid = parsed.get("pid")
+                pid = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+                raw_host = parsed.get("host")
+                host = str(raw_host).strip() if isinstance(raw_host, str) and raw_host.strip() else None
+                return pid, host
+        except ValueError:
+            return None, None
+
+    kv_matches = dict(_LOCK_KV_RE.findall(text))
+    if "pid" in kv_matches:
+        try:
+            pid = int(kv_matches["pid"])
+        except ValueError:
+            pid = None
+        host = kv_matches.get("host") or None
+        return pid, host
+
+    legacy = _LOCK_LEGACY_PID_RE.match(text)
+    if legacy is not None:
+        return int(legacy.group(1)), None
+    return None, None
 
 
 def _canonical_lock_key(path: Path) -> str:
@@ -125,6 +300,7 @@ class FileLock:
         self._canonical_key = _canonical_lock_key(self.lock_path)
         self._thread_lock: threading.RLock = _lock_for_path(self.lock_path)
         self._acquired = False
+        self._owner_tid: int | None = None
 
     def acquire(self) -> FileLock:
         """Acquire both the in-process lock and cross-process atomic lockfile."""
@@ -133,15 +309,17 @@ class FileLock:
         owner_key = (self._canonical_key, tid)
 
         with _PATH_LOCKS_GUARD:
+            _cleanup_dead_thread_lock_entries()
             depth = _HELD_LOCK_DEPTHS.get(owner_key, 0)
             if depth > 0:
                 _HELD_LOCK_DEPTHS[owner_key] = depth + 1
                 self._acquired = True
+                self._owner_tid = tid
                 return self
 
         deadline = time.monotonic() + self.timeout_s
         sleep_s = self.poll_interval_s
-        token = f"{os.getpid()}:{tid}:{time.monotonic_ns()}"
+        token = f"pid={os.getpid()};tid={tid};ns={time.monotonic_ns()};host={_LOCAL_HOST_ID}"
 
         try:
             self.lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -205,10 +383,25 @@ class FileLock:
                         _HELD_LOCK_TOKENS.pop(owner_key, None)
                     _HELD_LOCK_IDENTITIES[owner_key] = lock_identity
                 self._acquired = True
+                self._owner_tid = tid
                 return self
         except BaseException:
             self._thread_lock.release()
             raise
+
+    def _read_lock_metadata_safe(self) -> tuple[int | None, str | None]:
+        """Best-effort lockfile metadata read without raising if lock vanished."""
+        try:
+            fd = os.open(str(self.lock_path), os.O_RDONLY)
+        except OSError:
+            return None, None
+        try:
+            raw = os.read(fd, 512).decode("ascii", errors="replace")
+        except OSError:
+            return None, None
+        finally:
+            os.close(fd)
+        return _parse_lock_metadata(raw)
 
     def _try_clear_stale_lock(self) -> bool:
         try:
@@ -218,9 +411,20 @@ class FileLock:
         except OSError:
             return False
 
+        owner_pid, owner_host = self._read_lock_metadata_safe()
+        same_host = owner_host is not None and owner_host == _LOCAL_HOST_ID
+        pid_alive: bool | None = None
+        if owner_pid is not None and (same_host or owner_host is None):
+            pid_alive = _is_pid_alive(owner_pid)
+
         age_s = time.time() - stat1.st_mtime
-        if age_s < self.stale_after_s:
-            return False
+        dead_same_host_owner = same_host and pid_alive is False
+        if not dead_same_host_owner:
+            if age_s < self.stale_after_s:
+                return False
+            # Never steal a lock owned by a process that is confirmed still alive on this host.
+            if pid_alive is True:
+                return False
 
         reaper_path = Path(f"{self.lock_path}.reaping")
         try:
@@ -255,7 +459,9 @@ class FileLock:
                 return False
             if stat2.st_mtime_ns != stat1.st_mtime_ns:
                 return False
-            if (time.time() - stat2.st_mtime) < self.stale_after_s:
+            if not dead_same_host_owner and (time.time() - stat2.st_mtime) < self.stale_after_s:
+                return False
+            if pid_alive is True:
                 return False
 
             with contextlib.suppress(OSError):
@@ -271,7 +477,8 @@ class FileLock:
         if not self._acquired:
             return
         self._acquired = False
-        tid = threading.get_ident()
+        tid = self._owner_tid if self._owner_tid is not None else threading.get_ident()
+        self._owner_tid = None
         owner_key = (self._canonical_key, tid)
         should_unlink = False
         expected_token: str | None = None
@@ -287,6 +494,7 @@ class FileLock:
                     should_unlink = True
                 else:
                     _HELD_LOCK_DEPTHS[owner_key] = depth - 1
+                _cleanup_dead_thread_lock_entries()
 
             if should_unlink:
                 self._unlink_if_owned(expected_token, expected_identity)
@@ -745,8 +953,107 @@ def _extract_native_ids(marks: Sequence[ElementMark]) -> list[str]:
     return sorted(found)
 
 
+def _sanitize_url_for_meta(url: str) -> str:
+    """Return a cache-safe URL string with volatile query params and inline secrets stripped."""
+    cleaned = redact_inline_secrets(str(url or "").strip())
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    norm_query = _normalize_query_string(parsed.query)
+    norm_frag = _normalize_fragment(parsed.fragment)
+    if parsed.scheme and parsed.netloc:
+        return urlunparse(
+            (
+                parsed.scheme,
+                parsed.netloc,
+                parsed.path or "/",
+                "",
+                norm_query,
+                norm_frag,
+            )
+        )
+    return _normalize_url_path(cleaned)
+
+
+def _unescape_css_ident(value: str) -> str:
+    """Reverse CSS escape sequences (e.g. ``\\:r1\\:`` -> ``:r1:``) in a single pass."""
+    if "\\" not in value:
+        return value
+
+    def _replace_escape(match: re.Match[str]) -> str:
+        hex_digits = match.group(1)
+        if hex_digits is not None:
+            code = int(hex_digits, 16)
+            if code == 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                return "\ufffd"
+            return chr(code)
+        return match.group(2)
+
+    return _CSS_SINGLE_PASS_ESCAPE_RE.sub(_replace_escape, value)
+
+
+def is_ephemeral_id(raw_id: str) -> bool:
+    """Return True if *raw_id* looks like a framework-generated or ephemeral DOM ``id``.
+
+    Detects React ``useId()`` (``:r1:``, ``:R1a:``), MUI (``mui-98431``), Radix
+    (``radix-:r1:``, ``radix-123``), Chakra/Headless UI/Mantine/Downshift/React-Aria
+    IDs, UUIDs, hex hashes, and long monotonic numeric suffixes while preserving
+    developer-authored semantic IDs like ``#login-btn``, ``#mui-theme-toggle``,
+    or ``#row-1``.
+    """
+    cleaned = _unescape_css_ident(str(raw_id or "").strip())
+    if not cleaned:
+        return False
+    if _UUID_RE.search(cleaned):
+        return True
+    return any(pattern.search(cleaned) is not None for pattern in _EPHEMERAL_ID_PATTERNS)
+
+
+def normalize_selector_for_fingerprint(selector: str) -> str:
+    """Normalize ephemeral ``#id`` attributes and CSS-in-JS hashes in *selector*."""
+    cleaned = str(selector or "").strip()
+    if not cleaned:
+        return ""
+
+    def _replace_hash_id(match: re.Match[str]) -> str:
+        raw_ident = match.group(1)
+        if is_ephemeral_id(raw_ident):
+            return "#<ephemeral>"
+        return match.group(0)
+
+    def _replace_attr_id(match: re.Match[str]) -> str:
+        raw_val = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if raw_val and is_ephemeral_id(raw_val):
+            return '[id="<ephemeral>"]'
+        return match.group(0)
+
+    normalized = _SELECTOR_ID_RE.sub(_replace_hash_id, cleaned)
+    normalized = _SELECTOR_ID_ATTR_RE.sub(_replace_attr_id, normalized)
+    normalized = _CSS_IN_JS_CLASS_RE.sub(".css-<hash>", normalized)
+    return normalized
+
+
+def normalize_text_for_fingerprint(value: str) -> str:
+    """Normalize dynamic badges, counters, timestamps, relative times, UUIDs, and hashes."""
+    cleaned = " ".join(str(value or "").strip().lower().split())
+    if not cleaned:
+        return ""
+    cleaned = _ISO_DATETIME_RE.sub("<ts>", cleaned)
+    cleaned = _SLASH_DATE_RE.sub("<date>", cleaned)
+    cleaned = _NAMED_DATE_MDY_RE.sub("<date>", cleaned)
+    cleaned = _NAMED_DATE_DMY_RE.sub("<date>", cleaned)
+    cleaned = _CLOCK_TIME_RE.sub("<time>", cleaned)
+    cleaned = _REL_TIME_RE.sub("<reltime>", cleaned)
+    cleaned = _INLINE_UUID_RE.sub("<uuid>", cleaned)
+    cleaned = _INLINE_HEX_HASH_RE.sub("<hex>", cleaned)
+    cleaned = _CURRENCY_NUM_RE.sub("<num>", cleaned)
+    cleaned = _BADGE_COUNTER_RE.sub("(<num>)", cleaned)
+    cleaned = _STANDALONE_NUM_RE.sub("<num>", cleaned)
+    return " ".join(cleaned.split())
+
+
 def _norm_counter_text(value: str) -> str:
-    return _DIGITS_RE.sub("#", " ".join(value.strip().lower().split()))
+    return normalize_text_for_fingerprint(value)
 
 
 def _fingerprint_matches_page_structure(
@@ -754,7 +1061,7 @@ def _fingerprint_matches_page_structure(
     candidates: Sequence[ElementMark],
 ) -> bool:
     """Return True if a recorded page mark still resembles an element in `candidates`."""
-    if find_matching_mark(recorded_fp, candidates, min_score=0.5) is not None:
+    if any(compute_mark_similarity(recorded_fp, cand) >= 0.5 for cand in candidates):
         return True
     ref = _as_fingerprint_dict(recorded_fp)
     ref_tag = ref["tag"]
@@ -789,6 +1096,7 @@ def element_fingerprint(mark: ElementMark) -> dict[str, Any]:
         "input_type": mark.input_type,
         "selector": mark.selector,
         "context": mark.context,
+        "frame_path": list(mark.frame_path),
         "accessibility_id": mark.accessibility_id or "",
         "resource_id": mark.resource_id or "",
         "element_class": mark.element_class or "",
@@ -796,8 +1104,27 @@ def element_fingerprint(mark: ElementMark) -> dict[str, Any]:
     }
 
 
+def _normalize_frame_path_segment(segment: str) -> str:
+    """Normalize volatile query tokens inside URL frame_path segments."""
+    cleaned = str(segment or "").strip()
+    if not cleaned:
+        return ""
+    if "://" in cleaned:
+        return _normalize_url_path(cleaned)
+    return normalize_selector_for_fingerprint(cleaned)
+
+
 def _as_fingerprint_dict(item: ElementMark | Mapping[str, Any]) -> dict[str, str]:
     raw = element_fingerprint(item) if isinstance(item, ElementMark) else dict(item)
+    raw_frame_path = raw.get("frame_path")
+    if isinstance(raw_frame_path, Sequence) and not isinstance(raw_frame_path, (str, bytes)):
+        frame_path_str = "|".join(
+            _normalize_frame_path_segment(str(seg)) for seg in raw_frame_path if str(seg).strip()
+        )
+    elif isinstance(raw_frame_path, str):
+        frame_path_str = _normalize_frame_path_segment(raw_frame_path)
+    else:
+        frame_path_str = ""
     return {
         "tag": str(raw.get("tag") or "").strip().lower(),
         "role": str(raw.get("role") or "").strip().lower(),
@@ -808,11 +1135,17 @@ def _as_fingerprint_dict(item: ElementMark | Mapping[str, Any]) -> dict[str, str
         "input_type": str(raw.get("input_type") or "").strip().lower(),
         "selector": str(raw.get("selector") or "").strip(),
         "context": str(raw.get("context") or "").strip().lower(),
+        "frame_path": frame_path_str,
         "accessibility_id": str(raw.get("accessibility_id") or "").strip(),
         "resource_id": str(raw.get("resource_id") or "").strip(),
         "element_class": str(raw.get("element_class") or "").strip(),
         "platform_xpath": str(raw.get("platform_xpath") or "").strip(),
     }
+
+
+_DYNAMIC_TEXT_FIELDS: frozenset[str] = frozenset(
+    {"name", "text", "aria_label", "placeholder", "context"}
+)
 
 
 def compute_mark_similarity(
@@ -822,8 +1155,9 @@ def compute_mark_similarity(
     """Compute a deterministic `[0.0, 1.0]` similarity score between two marks.
 
     Strong weight is given to exact mobile `accessibility_id` and `resource_id`
-    matches as well as `element_class`, while still supporting web selectors,
-    container `context`, and accessible names/text.
+    matches as well as `element_class`, while still supporting web selectors
+    (normalized for ephemeral IDs), container `context`, `frame_path`, and
+    accessible names/text (normalized for dynamic counters/timestamps).
     """
     a = _as_fingerprint_dict(reference)
     b = _as_fingerprint_dict(candidate)
@@ -833,6 +1167,7 @@ def compute_mark_similarity(
         ("resource_id", 0.40),
         ("selector", 0.25),
         ("context", 0.20),
+        ("frame_path", 0.15),
         ("element_class", 0.15),
         ("name", 0.15),
         ("text", 0.15),
@@ -851,8 +1186,20 @@ def compute_mark_similarity(
         if not va and not vb:
             continue
         total_weight += weight
-        if va and vb and va == vb:
+        if not va or not vb:
+            continue
+        if va == vb:
             matched_weight += weight
+        elif field == "selector":
+            na = normalize_selector_for_fingerprint(va)
+            nb = normalize_selector_for_fingerprint(vb)
+            if na and na == nb:
+                matched_weight += weight * 0.85
+        elif field in _DYNAMIC_TEXT_FIELDS:
+            na = normalize_text_for_fingerprint(va)
+            nb = normalize_text_for_fingerprint(vb)
+            if na and na == nb:
+                matched_weight += weight * 0.50
 
     if total_weight <= 0.0:
         return 0.0
@@ -864,8 +1211,15 @@ def find_matching_mark(
     candidates: Sequence[ElementMark],
     *,
     min_score: float = 0.5,
+    ambiguity_margin: float = 0.05,
 ) -> ElementMark | None:
-    """Return the best matching candidate mark above `min_score`, or `None`."""
+    """Return the unambiguous best matching candidate mark above ``min_score``, or ``None``.
+
+    Fails closed when two or more candidates score within ``ambiguity_margin`` of
+    the top match (e.g. repeated identical ``"Add to Cart"`` or ``"Delete"``
+    buttons lacking distinguishing context/selector/frame metadata) so replay
+    never silently clicks the wrong row.
+    """
     if not candidates:
         return None
     ref = _as_fingerprint_dict(reference)
@@ -887,20 +1241,40 @@ def find_matching_mark(
         if len(res_matches) > 1:
             candidates = res_matches
 
-    best_mark: ElementMark | None = None
-    best_score = -1.0
-    for candidate in candidates:
-        score = compute_mark_similarity(ref, candidate)
-        if score > best_score:
-            best_score = score
-            best_mark = candidate
+    scored: list[tuple[float, ElementMark]] = [
+        (compute_mark_similarity(ref, candidate), candidate) for candidate in candidates
+    ]
+    scored.sort(key=lambda item: item[0], reverse=True)
 
-    if best_mark is not None and best_score >= min_score:
-        return best_mark
-    return None
+    best_score, best_mark = scored[0]
+    if best_score < min_score:
+        return None
+
+    if len(scored) >= 2 and ambiguity_margin > 0.0:
+        second_score = scored[1][0]
+        if (best_score - second_score) < ambiguity_margin:
+            close_marks = [
+                m.mark_id for score, m in scored if (best_score - score) < ambiguity_margin
+            ]
+            logger.warning(
+                "Ambiguous replay mark match (failing closed): %d candidates scored within %.3f "
+                "of best=%.3f (second=%.3f, mark_ids=%s, tag=%r, name=%r, text=%r)",
+                len(close_marks),
+                ambiguity_margin,
+                best_score,
+                second_score,
+                close_marks[:10],
+                ref["tag"],
+                ref["name"],
+                ref["text"],
+            )
+            return None
+
+    return best_mark
 
 
-def _mark_signature(mark: ElementMark) -> tuple[Any, ...]:
+def _legacy_mark_signature(mark: ElementMark) -> tuple[Any, ...]:
+    """Legacy v1 raw mark signature kept for backward-compatible key calculation."""
     base: tuple[Any, ...] = (
         mark.mark_id,
         mark.tag,
@@ -913,6 +1287,35 @@ def _mark_signature(mark: ElementMark) -> tuple[Any, ...]:
         mark.selector,
         mark.in_shadow_dom,
         tuple(mark.frame_path),
+    )
+    if (
+        mark.accessibility_id is not None
+        or mark.resource_id is not None
+        or mark.element_class is not None
+    ):
+        return (
+            *base,
+            mark.accessibility_id or "",
+            mark.resource_id or "",
+            mark.element_class or "",
+        )
+    return base
+
+
+def _mark_signature(mark: ElementMark) -> tuple[Any, ...]:
+    """Stable v2 structural mark signature tolerant of dynamic badges, timestamps, and ephemeral IDs."""
+    base: tuple[Any, ...] = (
+        mark.mark_id,
+        mark.tag.strip().lower(),
+        mark.role.strip().lower(),
+        normalize_text_for_fingerprint(mark.name),
+        normalize_text_for_fingerprint(mark.text),
+        normalize_text_for_fingerprint(mark.placeholder),
+        normalize_text_for_fingerprint(mark.aria_label),
+        mark.input_type.strip().lower(),
+        normalize_selector_for_fingerprint(mark.selector),
+        mark.in_shadow_dom,
+        tuple(_normalize_frame_path_segment(seg) for seg in mark.frame_path),
     )
     if (
         mark.accessibility_id is not None
@@ -941,6 +1344,18 @@ class ReplayCacheStore:
         self.cache_dir = Path(cache_dir)
         self.lock_timeout_s = float(lock_timeout_s)
         self.stale_lock_s = float(stale_lock_s)
+        self._mem_cache_lock = threading.RLock()
+        self._doc_cache: dict[str, tuple[tuple[int, int, int, int], dict[str, Any]]] = {}
+
+    def _invalidate_mem_cache(self, path: Path) -> None:
+        key = _canonical_lock_key(path)
+        with self._mem_cache_lock:
+            self._doc_cache.pop(key, None)
+
+    def clear_memory_cache(self) -> None:
+        """Clear all in-memory cached JSON documents for this store instance."""
+        with self._mem_cache_lock:
+            self._doc_cache.clear()
 
     def _file_lock(self, path: Path) -> FileLock:
         return FileLock(
@@ -981,6 +1396,30 @@ class ReplayCacheStore:
         payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+    def compute_legacy_key(
+        self,
+        *,
+        goal: str,
+        url: str,
+        step_index: int,
+        marks: Sequence[ElementMark],
+        context: str | None = None,
+        data: Mapping[str, Any] | None = None,
+    ) -> str:
+        """Compute a legacy v1 SHA-256 key (unnormalized mark strings) for backward compatibility."""
+        signatures = sorted(_legacy_mark_signature(m) for m in marks)
+        canonical: dict[str, Any] = {
+            "goal": _normalize_goal(goal),
+            "path": _normalize_url_path(url),
+            "step_index": int(step_index),
+            "marks": signatures,
+        }
+        ctx_hash = _compute_context_hash(context=context, data=data)
+        if ctx_hash is not None:
+            canonical["context_hash"] = ctx_hash
+        payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
     def compute_extraction_key(
         self,
         *,
@@ -991,14 +1430,29 @@ class ReplayCacheStore:
         """Compute a deterministic SHA-256 extraction cache key."""
         return compute_extraction_key(prompt=prompt, url=url, schema_json=schema_json)
 
-    def _read_document(self, path: Path) -> dict[str, Any]:
-        if not path.exists():
-            return {"version": 1, "entries": {}, "extractions": {}, "entry_meta": {}}
+    def _read_document(self, path: Path, *, use_cache: bool = True) -> dict[str, Any]:
+        cache_key = _canonical_lock_key(path)
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            self._invalidate_mem_cache(path)
+            return {"version": 2, "entries": {}, "extractions": {}, "entry_meta": {}}
+        except OSError as exc:
+            raise ReplayCacheError(f"Corrupt replay cache file {path}: {exc}") from exc
+
+        stat_sig = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev)
+        if use_cache:
+            with self._mem_cache_lock:
+                cached = self._doc_cache.get(cache_key)
+                if cached is not None and cached[0] == stat_sig:
+                    return cached[1]
+
         try:
             raw = path.read_text(encoding="utf-8")
             decoded = json.loads(raw)
         except FileNotFoundError:
-            return {"version": 1, "entries": {}, "extractions": {}, "entry_meta": {}}
+            self._invalidate_mem_cache(path)
+            return {"version": 2, "entries": {}, "extractions": {}, "entry_meta": {}}
         except (OSError, ValueError) as exc:
             raise ReplayCacheError(f"Corrupt replay cache file {path}: {exc}") from exc
 
@@ -1012,7 +1466,16 @@ class ReplayCacheStore:
             and "extractions" not in decoded
             and "entry_meta" not in decoded
         ):
-            return {"version": 1, "entries": dict(decoded), "extractions": {}, "entry_meta": {}}
+            doc: dict[str, Any] = {
+                "version": 1,
+                "entries": dict(decoded),
+                "extractions": {},
+                "entry_meta": {},
+            }
+            if use_cache:
+                with self._mem_cache_lock:
+                    self._doc_cache[cache_key] = (stat_sig, doc)
+            return doc
 
         doc = dict(decoded)
         entries = doc.get("entries")
@@ -1045,13 +1508,18 @@ class ReplayCacheStore:
         else:
             doc["entry_meta"] = dict(entry_meta)
 
+        if use_cache:
+            with self._mem_cache_lock:
+                self._doc_cache[cache_key] = (stat_sig, doc)
         return doc
 
     def _read_entries(self, path: Path) -> dict[str, Any]:
         return dict(self._read_document(path)["entries"])
 
     def _write_document(self, path: Path, document: dict[str, Any]) -> Path:
-        return atomic_write_json(path, document, indent=2, sort_keys=True)
+        written = atomic_write_json(path, document, indent=2, sort_keys=True)
+        self._invalidate_mem_cache(path)
+        return written
 
     def _read_document_for_test(self, test_name: str) -> tuple[Path, dict[str, Any]] | None:
         """Lock-free atomic read of a test's cache document with legacy filename fallback."""
@@ -1109,16 +1577,16 @@ class ReplayCacheStore:
         return dict(raw_meta) if isinstance(raw_meta, dict) else None
 
     def _read_document_for_write(self, test_name: str, primary: Path) -> dict[str, Any]:
-        """Read the primary cache file, migrating legacy unhashed entries on first write."""
+        """Read the primary cache file fresh from disk, migrating legacy entries on first write."""
         if primary.exists():
-            return self._read_document(primary)
+            return self._read_document(primary, use_cache=False)
         legacy = self._legacy_path_for(test_name)
         if legacy != primary and legacy.exists():
-            legacy_doc = self._read_document(legacy)
+            legacy_doc = self._read_document(legacy, use_cache=False)
             stored_name = legacy_doc.get("test_name")
             if stored_name is None or stored_name == test_name:
                 return legacy_doc
-        return self._read_document(primary)
+        return self._read_document(primary, use_cache=False)
 
     def put_action(
         self,
@@ -1133,6 +1601,7 @@ class ReplayCacheStore:
         destination_fingerprint: Mapping[str, Any] | None = None,
         goal: str | None = None,
         url: str | None = None,
+        url_after: str | None = None,
         step_index: int | None = None,
         context: str | None = None,
         data: Mapping[str, Any] | None = None,
@@ -1177,6 +1646,10 @@ class ReplayCacheStore:
             meta["goal"] = _normalize_goal(goal)
         if url is not None:
             meta["path"] = _normalize_url_path(url)
+        if url_after is not None and str(url_after).strip():
+            sanitized_url_after = _sanitize_url_for_meta(url_after)
+            if sanitized_url_after:
+                meta["url_after"] = sanitized_url_after
         if step_index is not None:
             meta["step_index"] = int(step_index)
         ctx_hash = _compute_context_hash(context=context, data=data)
@@ -1397,16 +1870,18 @@ class ReplayCacheStore:
     def invalidate(self, test_name: str) -> None:
         """Delete the replay cache file for `test_name` if it exists."""
         path = self.path_for(test_name)
+        legacy = self._legacy_path_for(test_name)
+        self._invalidate_mem_cache(path)
+        self._invalidate_mem_cache(legacy)
         if not path.parent.exists():
             return
         with self._file_lock(path):
             path.unlink(missing_ok=True)
-        legacy = self._legacy_path_for(test_name)
         if legacy != path and legacy.exists():
             with self._file_lock(legacy):
                 if legacy.exists():
                     try:
-                        doc = self._read_document(legacy)
+                        doc = self._read_document(legacy, use_cache=False)
                     except ReplayCacheError:
                         doc = {}
                     stored_name = doc.get("test_name")
@@ -1424,8 +1899,11 @@ __all__ = [
     "compute_mark_similarity",
     "element_fingerprint",
     "find_matching_mark",
+    "is_ephemeral_id",
     "is_sensitive_action_text",
     "is_sensitive_fill_target",
+    "normalize_selector_for_fingerprint",
+    "normalize_text_for_fingerprint",
     "resolve_cached_action_secrets",
     "sanitize_action_for_cache",
     "sanitize_test_name",
