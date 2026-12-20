@@ -266,7 +266,7 @@ def _render_test_card(
     )
     llm_cost_html = _render_llm_cost_section(ev)
 
-    contracts_count = len(_collect_contracts(ev)) + len(ev.cdc_contracts)
+    contracts_count = len(_collect_contracts(ev))
     perf_count = len(ev.web_vitals) + len(_collect_load_results(ev))
     a11y_sec_count = (
         sum(len(r.violations) for r in _collect_a11y_reports(ev))

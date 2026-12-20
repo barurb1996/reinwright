@@ -1,4 +1,4 @@
-"""OpenAPI/schema contract violations, CDC contracts, and visual regression diff renderers."""
+"""OpenAPI/schema contract violations and visual regression diff renderers."""
 
 from __future__ import annotations
 
@@ -58,68 +58,43 @@ def _collect_visual_diffs(ev: TestEvidence) -> list[VisualDiffResult]:
 
 def _render_contracts_section(ev: TestEvidence) -> str:
     violations = _collect_contracts(ev)
-    cdc_contracts = ev.cdc_contracts
-    if not violations and not cdc_contracts:
+    if not violations:
         return (
             '<section class="evidence-section">'
             '<div class="section-header"><h3>API &amp; Realtime Contracts</h3></div>'
-            '<p class="empty-state">No contract violations or CDC contracts recorded.</p>'
+            '<p class="empty-state">No contract violations recorded.</p>'
             "</section>"
         )
 
-    parts: list[str] = []
-    if violations:
-        rows: list[str] = []
-        for cv in violations:
-            sev = (cv.severity or "error").lower()
-            sev_cls = "badge-fail" if sev == "error" else "badge-warn"
-            rows.append(
-                '<tr class="row-fail">'
-                f'<td><span class="badge {sev_cls}">{esc(sev.upper())}</span></td>'
-                f'<td><span class="cat-pill mono">{esc(_redact_inline_secrets(cv.kind))}</span></td>'
-                f'<td class="mono">{esc(cv.method.upper() if cv.method else "—")} {esc(_redact_url(cv.endpoint) if cv.endpoint else "—")}</td>'
-                f'<td class="mono small">{esc(_redact_inline_secrets(cv.path) if cv.path else "—")}</td>'
-                f'<td class="mono cell-wrap">{esc(_format_compact_value(_redact_body(cv.expected)))}</td>'
-                f'<td class="mono cell-wrap">{esc(_format_compact_value(_redact_body(cv.actual)))}</td>'
-                f'<td class="cell-wrap">{esc(_redact_inline_secrets(cv.message))}</td>'
-                "</tr>"
-            )
-        parts.append(
-            '<div class="table-wrap"><table class="data-table">'
-            "<thead><tr><th>Severity</th><th>Kind</th><th>Endpoint</th>"
-            "<th>Path</th><th>Expected</th><th>Actual</th><th>Message</th></tr></thead>"
-            f"<tbody>{''.join(rows)}</tbody></table></div>"
-        )
-    else:
-        parts.append('<p class="empty-state">0 contract violations detected.</p>')
-
-    if cdc_contracts:
-        cdc_rows = "".join(
-            "<tr>"
-            f'<td class="mono">{esc(_redact_inline_secrets(c.consumer))}</td>'
-            f'<td class="mono">{esc(_redact_inline_secrets(c.provider))}</td>'
-            f'<td class="mono">{esc(_redact_inline_secrets(c.version))}</td>'
-            f'<td class="mono">{len(c.interactions)}</td>'
+    rows: list[str] = []
+    for cv in violations:
+        sev = (cv.severity or "error").lower()
+        sev_cls = "badge-fail" if sev == "error" else "badge-warn"
+        rows.append(
+            '<tr class="row-fail">'
+            f'<td><span class="badge {sev_cls}">{esc(sev.upper())}</span></td>'
+            f'<td><span class="cat-pill mono">{esc(_redact_inline_secrets(cv.kind))}</span></td>'
+            f'<td class="mono">{esc(cv.method.upper() if cv.method else "—")} {esc(_redact_url(cv.endpoint) if cv.endpoint else "—")}</td>'
+            f'<td class="mono small">{esc(_redact_inline_secrets(cv.path) if cv.path else "—")}</td>'
+            f'<td class="mono cell-wrap">{esc(_format_compact_value(_redact_body(cv.expected)))}</td>'
+            f'<td class="mono cell-wrap">{esc(_format_compact_value(_redact_body(cv.actual)))}</td>'
+            f'<td class="cell-wrap">{esc(_redact_inline_secrets(cv.message))}</td>'
             "</tr>"
-            for c in cdc_contracts
         )
-        parts.append(
-            '<div class="section-header" style="margin-top:16px;">'
-            "<h3>Consumer-Driven Contracts (CDC)</h3>"
-            f'<span class="section-meta">{len(cdc_contracts)} contract(s)</span>'
-            "</div>"
-            '<div class="table-wrap"><table class="data-table">'
-            "<thead><tr><th>Consumer</th><th>Provider</th><th>Version</th><th>Interactions</th></tr></thead>"
-            f"<tbody>{cdc_rows}</tbody></table></div>"
-        )
+    table_html = (
+        '<div class="table-wrap"><table class="data-table">'
+        "<thead><tr><th>Severity</th><th>Kind</th><th>Endpoint</th>"
+        "<th>Path</th><th>Expected</th><th>Actual</th><th>Message</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table></div>"
+    )
 
     return (
         '<section class="evidence-section">'
         '<div class="section-header">'
         "<h3>API &amp; Realtime Contracts</h3>"
-        f'<span class="section-meta">{len(violations)} violation(s) · {len(cdc_contracts)} CDC</span>'
+        f'<span class="section-meta">{len(violations)} violation(s)</span>'
         "</div>"
-        f"{''.join(parts)}"
+        f"{table_html}"
         "</section>"
     )
 

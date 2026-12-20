@@ -8,10 +8,11 @@ and `httpx.MockTransport`.
 from __future__ import annotations
 
 import io
+import os
 import struct
 import zlib
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
@@ -297,3 +298,41 @@ def sample_snapshot(sample_png: bytes) -> PageSnapshot:
 def fake_driver() -> FakeBrowserDriver:
     """Provide a fresh FakeBrowserDriver for offline tests."""
     return FakeBrowserDriver()
+
+
+def is_browser_required() -> bool:
+    """Return True when CI enforces that ``@pytest.mark.browser`` tests must not skip."""
+    return os.environ.get("REINWRIGHT_REQUIRE_BROWSER", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def skip_or_fail_if_browser_required(reason: str) -> NoReturn:
+    """Fail instead of skipping when ``REINWRIGHT_REQUIRE_BROWSER=1`` is active."""
+    if is_browser_required():
+        pytest.fail(f"REINWRIGHT_REQUIRE_BROWSER=1: {reason}")
+    pytest.skip(reason)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> Any:
+    """Fail-fast in CI if any ``@pytest.mark.browser`` test silently skips."""
+    outcome = yield
+    rep = outcome.get_result()
+    if (
+        is_browser_required()
+        and rep.skipped
+        and item.get_closest_marker("browser") is not None
+        and rep.when in ("setup", "call")
+    ):
+        if isinstance(rep.longrepr, tuple) and len(rep.longrepr) >= 3:
+            reason = str(rep.longrepr[2])
+        else:
+            reason = str(rep.longrepr or "skipped")
+        rep.outcome = "failed"
+        rep.longrepr = (
+            f"REINWRIGHT_REQUIRE_BROWSER=1 forbids skipping @pytest.mark.browser test "
+            f"{item.nodeid!r} during {rep.when}: {reason}"
+        )

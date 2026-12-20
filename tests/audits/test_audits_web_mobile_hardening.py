@@ -7,7 +7,6 @@ from typing import Any
 import pytest
 
 from reinwright.audits import (
-    A11Y_AUDIT_JS,
     RULE_DUPLICATE_ID,
     RULE_MISSING_LABEL,
     RULE_TOUCH_TARGET_SIZE,
@@ -273,18 +272,7 @@ class TestWebA11yHardening:
             ("image-alt", "img.visible-bad")
         ]
 
-        # Minimal fallback JS collector checks `visible` before emitting img-alt
-        assert "if (visible && tag === 'img'" in A11Y_AUDIT_JS
-        assert "else if (visible && tag === 'input'" in A11Y_AUDIT_JS
-
-    def test_accessible_name_precedence_and_aria_hidden_exclusion_in_js_and_axe(self) -> None:
-        # In A11Y_AUDIT_JS: getAccessibleText precedes title fallback and skips aria-hidden="true"
-        acc_start = A11Y_AUDIT_JS.index("const getAccessibleName =")
-        acc_block = A11Y_AUDIT_JS[acc_start : acc_start + 700]
-        assert acc_block.index("getAccessibleText") < acc_block.index("getAttribute('title')")
-        assert "aria-hidden" in A11Y_AUDIT_JS
-        assert "collectAccessibleText" in A11Y_AUDIT_JS
-
+    def test_accessible_name_precedence_and_aria_hidden_exclusion_in_axe(self) -> None:
         axe_payload: dict[str, Any] = {
             "url": "https://app.example.com",
             "violations": [
@@ -308,20 +296,6 @@ class TestWebA11yHardening:
         assert [(v.rule_id, v.selector) for v in report.violations] == [
             ("button-name", "#btn-empty")
         ]
-
-    def test_label_wrapping_select_option_and_opacity_gradient_contrast_in_js(self) -> None:
-        # <label><select><option> fix: getLabelOwnText skips form control tags
-        assert "const formControlTags = new Set(['select', 'option', 'optgroup', 'textarea', 'input'])" in A11Y_AUDIT_JS
-        assert "const getLabelOwnText =" in A11Y_AUDIT_JS
-        assert "getLabelOwnText(parentLabel, el, win)" in A11Y_AUDIT_JS
-        assert "getLabelOwnText(lbl, el, win)" in A11Y_AUDIT_JS
-
-        # Opacity & non-solid gradient/image background handling
-        assert "const parseOpacity =" in A11Y_AUDIT_JS
-        assert "const hasNonSolidBackgroundImage =" in A11Y_AUDIT_JS
-        assert "const resolveEffectiveColors =" in A11Y_AUDIT_JS
-        assert "bgImg !== 'none'" in A11Y_AUDIT_JS
-        assert "layer.opacity" in A11Y_AUDIT_JS
 
 
 # ===========================================================================

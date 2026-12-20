@@ -1,6 +1,6 @@
 # Contributing to Reinwright
 
-Thank you for your interest in contributing to **Reinwright** (`v1.8.1`)! Every contribution—bug reports, documentation improvements, new invariants, pillar enhancements, or tests—helps make Zero-Trust AI testing stronger.
+Thank you for your interest in contributing to **Reinwright**! Every contribution—bug reports, documentation improvements, new invariants, pillar enhancements, or tests—helps make Zero-Trust AI testing stronger.
 
 ## Core Design Principles
 
@@ -11,7 +11,7 @@ Before opening a PR, please keep Reinwright's non-negotiable architectural rules
    - **Foundation** (`types.py`, `protocols.py`, `exceptions.py`, `oracle_guard.py`, `redaction.py`, `xml_safe.py`) — depends ONLY on Python stdlib, `pydantic`, and foundation modules. Ships PEP 561 `py.typed` and must pass `mypy src/reinwright` with zero errors.
    - **Independent Pillars** (`core/`, `api/`, `contracts/`, `perf/`, `audits/`, `reporter/`) — MUST NEVER import each other or `harness/` (not even inside functions or `if TYPE_CHECKING:`). Cross-pillar data flows strictly through foundation modules.
    - **Wiring Layer** (`harness/`) — the ONLY subsystem allowed to wire the 6 pillars together.
-3. **Minimal Direct Dependencies:** Core `[project].dependencies` in `pyproject.toml` MUST remain strictly 4 direct Python runtime packages: `playwright`, `pydantic`, `httpx`, and `pillow` (14 transitive runtime Python distributions; 19 with `pytest`). Any optional library (like `pyyaml`) belongs in `[project.optional-dependencies]`.
+3. **Minimal Direct Dependencies:** Core `[project].dependencies` in `pyproject.toml` MUST remain strictly **2 direct Python runtime packages**: `pydantic` and `httpx` (zero browser/Node.js binaries). All optional runtime libraries (`playwright`, `pillow`, `axe-playwright-python`, `jsonschema`, `pyyaml`, `mcp`) belong in `[project.optional-dependencies]` (`[web]`, `[a11y]`, `[openapi]`/`[contracts]`, `[mcp]`, `[all]`) and MUST be imported lazily.
 4. **Synchronous-First Pytest Ergonomics:** Public APIs stay synchronous to integrate cleanly with `pytest` and `playwright.sync_api`.
 5. **Security & Privacy:** Never log, raise, or serialize raw API keys or detected secrets into exceptions, `NetworkRecord`, `evidence.json`, HTML reports, JUnit XML, or SARIF. Always route redaction through `reinwright.redaction`, HTML-escape untrusted DOM/network content via `html.escape(..., quote=True)`, parse untrusted XML through `reinwright.xml_safe.safe_parse_xml`, and use zero external CDNs in HTML reports.
 
@@ -26,11 +26,11 @@ Reinwright requires **Python 3.11+** (`3.11`, `3.12`, and `3.13` are tested in C
 git clone https://github.com/barurb1996/reinwright.git
 cd reinwright
 
-# Create virtual environment and install package + dev & contracts extras
+# Create virtual environment and install package + dev & all optional extras
 uv venv
-uv pip install -e ".[dev,contracts]"
+uv pip install -e ".[dev,all]"
 
-# Optional: install Chromium if you plan to run real browser E2E tests (tests/browser_e2e) or examples
+# Optional: install Chromium if you plan to run real browser E2E tests (`pytest -m browser`) or examples
 uv run playwright install chromium
 ```
 
@@ -39,7 +39,7 @@ Using standard `pip`:
 ```bash
 python -m venv .venv
 # Activate .venv (Linux/macOS: source .venv/bin/activate | Windows: .venv\Scripts\Activate.ps1)
-pip install -e ".[dev,contracts]"
+pip install -e ".[dev,all]"
 ```
 
 ---
@@ -59,7 +59,7 @@ uv run mypy src/reinwright
 uv run pytest -m "not browser"
 
 # 4. Run real Chromium browser E2E tests (requires `uv run playwright install chromium`)
-uv run pytest tests/browser_e2e -m browser -v
+uv run pytest -m browser -v
 
 # Or run everything (offline + real Chromium browser E2E) together
 uv run pytest
@@ -84,9 +84,9 @@ uv run --extra dev --offline pytest
 - **`src/reinwright/types.py`, `protocols.py`, `exceptions.py`, `oracle_guard.py`, `redaction.py`, `xml_safe.py`**: Shared Pydantic v2 contracts, `@runtime_checkable` Protocols, typed `ZeroTrustViolationError` hierarchy, active AI Oracle Guard, unified secret redaction, hardened XML parsing, and PEP 561 `py.typed`.
 - **`src/reinwright/core/`**: `PlaywrightDriver` (Shadow DOM / iframe piercing, web & mobile touch actions, mobile web device profiles, route mocking, WS/SSE observer), `core/mobile/` (`AppiumW3CDriver`, `MobileGrounding`, `FakeMobileDriver`), Set-of-Mark grounding, `NetworkChaosController`, `AIDriver`, `ReplayCacheStore` + Live-DOM extraction recipes, `visual.py`, and native `httpx` LLM adapters (OpenAI, Anthropic, Gemini, Ollama, Mock) with token/cost telemetry.
 - **`src/reinwright/api/`**: `ReinwrightAPIClient` (REST/GraphQL, in-process `from_asgi()` / `from_wsgi()`, header/URL/body redaction), fluent `APIResponse` assertions, OWASP BOLA/IDOR auth matrix & concurrent idempotency race probes, and bounded `AIAPIExplorer`.
-- **`src/reinwright/contracts/`**: OpenAPI 3.0/3.1 validator, deterministic `$0.00` OpenAPI fuzzer, traffic schema snapshots & breaking-change drift detector, Consumer-Driven Contracts (`ContractRecorder` + `ContractVerifier`), and WebSocket/SSE stream matcher.
-- **`src/reinwright/perf/`**: Core Web Vitals collector, concurrent `LoadRunner`, `SLAGate`, `compare_perf_baselines`, and AI-to-Load Journey Bridge.
-- **`src/reinwright/audits/`**: Deterministic WCAG 2.1 Level A/AA web accessibility auditor, mobile Android/iOS XML accessibility auditor, and Security Hygiene / CORS / Secret-Leak scanner.
+- **`src/reinwright/contracts/`**: OpenAPI 3.0/3.1 validator (`jsonschema` Draft 2020-12), deterministic `$0.00` OpenAPI fuzzer, traffic schema snapshots & breaking-change drift detector, and WebSocket/SSE stream matcher.
+- **`src/reinwright/perf/`**: Core Web Vitals collector, concurrent `LoadRunner`, `SLAGate`, `compare_perf_baselines`, and AI-to-Load Journey Bridge (`records_to_load_targets`, `records_to_k6_script`).
+- **`src/reinwright/audits/`**: Deterministic `axe-core` WCAG 2.0/2.1/2.2 web accessibility auditor (`reinwright[a11y]` / `reinwright[web]`), mobile Android/iOS XML accessibility auditor, and Security Hygiene / CORS / Secret-Leak scanner.
 - **`src/reinwright/reporter/`**: Modular HTML5 v2 report (inline SVG charts, Playwright Trace links, Mobile & Oracle Guard panels), `JUnitXMLSink`, `SARIFSink` (SARIF 2.1.0), `trends.py`, `pytest-xdist` evidence merge, and terminal summary.
 - **`src/reinwright/harness/`**: `AssertionHarness`, `ZeroTrustEvaluator`, polling `SQLOracle` & `WebhookCaptureServer`, `UpstreamMockServer`, `PlaywrightZeroTrustBridge`, `.env` auto-loader, stdio JSON-RPC 2.0 MCP server (`reinwright mcp`), native `pytest11` plugin (lazy Playwright & polymorphic mobile launch, browserless `api` fixture, xdist support), and CLI v2.
 

@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
-
 from reinwright.audits.a11y import (
     CHECKED_A11Y_RULES,
     evaluate_a11y_findings,
     evaluate_axe_results,
     run_a11y_audit,
 )
-
-if TYPE_CHECKING:
-    from reinwright.audits.a11y import A11Y_AUDIT_JS as A11Y_AUDIT_JS
 from reinwright.audits.mobile_a11y import (
     ANDROID_MIN_TOUCH_TARGET_DP,
     CHECKED_MOBILE_A11Y_RULES,
@@ -37,7 +32,6 @@ from reinwright.audits.security import (
 )
 
 __all__ = [
-    "A11Y_AUDIT_JS",
     "ANDROID_MIN_TOUCH_TARGET_DP",
     "CHECKED_A11Y_RULES",
     "CHECKED_MOBILE_A11Y_RULES",
@@ -61,11 +55,3 @@ __all__ = [
     "run_security_audit",
     "scan_secrets",
 ]
-
-
-def __getattr__(name: str) -> Any:
-    if name == "A11Y_AUDIT_JS":
-        from reinwright.audits.a11y import _load_a11y_audit_js
-
-        return _load_a11y_audit_js()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

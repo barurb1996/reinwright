@@ -819,14 +819,39 @@ class TestReporterInvariantsAndScriptsStage1Hardening:
         assert ">After</button>" in html_doc
         assert ">Raw</button>" in html_doc
 
-        # If Playwright Chromium is installed, verify live DOM toggle & zoom modal behavior
+    @pytest.mark.browser
+    def test_scripts_hides_action_overlay_for_after_and_raw_views_live_chromium(self) -> None:
         from playwright.sync_api import sync_playwright
+
+        from tests.conftest import skip_or_fail_if_browser_required
+
+        step = StepRecord(
+            step_index=1,
+            goal="Click submit",
+            url_before="https://app.example.com/form",
+            url_after="https://app.example.com/done",
+            action=AgentAction(action=ActionType.CLICK, mark_id=1, reason="Submit"),
+            outcome=ActionOutcome(
+                success=True,
+                target_x=100.0,
+                target_y=50.0,
+                screenshot_b64=base64.b64encode(b"after-bytes-12345").decode("ascii"),
+            ),
+            screenshot_b64=base64.b64encode(b"raw-bytes-67890").decode("ascii"),
+            annotated_screenshot_b64=_TINY_PNG_B64,
+        )
+        ev = TestEvidence(
+            test_name="tests/test_ui.py::test_overlay_toggle",
+            status=TestStatus.PASSED,
+            steps=[step],
+        )
+        html_doc = render_html_report([ev])
 
         with sync_playwright() as p:
             try:
                 browser = p.chromium.launch(headless=True)
-            except Exception:
-                return
+            except Exception as exc:
+                skip_or_fail_if_browser_required(f"Playwright Chromium unavailable: {exc}")
             try:
                 page = browser.new_page()
                 page.set_content(html_doc)

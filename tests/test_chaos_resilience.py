@@ -16,6 +16,7 @@ from reinwright.core.chaos import (
     NetworkChaosController,
     simulate_network,
 )
+from tests.conftest import skip_or_fail_if_browser_required
 from tests.fakes import (
     FakeCDPSession,
     FakeContext,
@@ -345,15 +346,35 @@ def test_validation_rejects_invalid_config_and_invalid_targets() -> None:
 
 
 # ---------------------------------------------------------------------------
+# CI fail-fast guard for @pytest.mark.browser tests
+# ---------------------------------------------------------------------------
+
+
+def test_require_browser_env_fails_instead_of_skipping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from _pytest.outcomes import Failed, Skipped
+
+    monkeypatch.delenv("REINWRIGHT_REQUIRE_BROWSER", raising=False)
+    with pytest.raises(Skipped, match="Chromium missing"):
+        skip_or_fail_if_browser_required("Chromium missing")
+
+    monkeypatch.setenv("REINWRIGHT_REQUIRE_BROWSER", "1")
+    with pytest.raises(Failed, match="REINWRIGHT_REQUIRE_BROWSER=1: Chromium missing"):
+        skip_or_fail_if_browser_required("Chromium missing")
+
+
+# ---------------------------------------------------------------------------
 # Optional live Chromium integration test
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.browser
 def test_live_chromium_flaky_503_restores_200_after_exit() -> None:
     try:
         from playwright.sync_api import sync_playwright
     except Exception as exc:  # pragma: no cover
-        pytest.skip(f"Playwright unavailable: {exc}")
+        skip_or_fail_if_browser_required(f"Playwright unavailable: {exc}")
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -388,7 +409,7 @@ def test_live_chromium_flaky_503_restores_200_after_exit() -> None:
         try:
             browser = pw.chromium.launch(headless=True)
         except Exception as exc:
-            pytest.skip(f"Chromium unavailable: {exc}")
+            skip_or_fail_if_browser_required(f"Chromium unavailable: {exc}")
 
         context = browser.new_context()
         page = context.new_page()

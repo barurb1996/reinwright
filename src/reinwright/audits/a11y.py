@@ -1,35 +1,27 @@
 """Deterministic WCAG 2.0/2.1/2.2 accessibility audits powered by axe-core.
 
-By default, :func:`run_a11y_audit` executes the real ``axe-core`` engine via
+:func:`run_a11y_audit` executes the real ``axe-core`` engine via
 ``axe-playwright-python`` (lazily imported from the optional ``reinwright[a11y]``
-extra), providing 90+ deterministic WCAG 2.0/2.1/2.2 & best-practice rules,
-modern CSS color space support (``oklch()``, ``lab()``, ``color()``), proper
-``:disabled`` exclusion, open Shadow DOM traversal, and same-origin ``<iframe>``
-evaluation.
+or ``reinwright[web]`` extra), providing 90+ deterministic WCAG 2.0/2.1/2.2 &
+best-practice rules, modern CSS color space support (``oklch()``, ``lab()``,
+``color()``), proper ``:disabled`` exclusion, open Shadow DOM traversal, and
+same-origin ``<iframe>`` evaluation.
 
-An explicit opt-in ``engine="minimal"`` mode is also available to execute the
-bundled lightweight JavaScript subset (:data:`A11Y_AUDIT_JS`) without installing
-``axe-playwright-python``. Neither engine ever returns a silent false-pass when
-live DOM evaluation (``page.evaluate``) is unavailable.
+It never returns a silent false-pass when live DOM evaluation
+(``page.evaluate``) is unavailable.
 """
 
 from __future__ import annotations
 
 import contextlib
-import functools
-import importlib.resources
 import logging
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
+from typing import Any, Literal
 
 from reinwright.exceptions import ReinwrightError
 from reinwright.types import A11yImpact, A11yReport, A11yViolation
 
-if TYPE_CHECKING:
-    A11Y_AUDIT_JS: str
-
-A11yEngine = Literal["axe", "minimal"]
+A11yEngine = Literal["axe"]
 
 CHECKED_A11Y_RULES: tuple[str, ...] = (
     "img-alt",
@@ -103,28 +95,10 @@ _AXE_TAG_TO_WCAG: tuple[tuple[str, str], ...] = (
 
 _AXE_INSTALL_HINT = (
     "axe-core accessibility audits require the optional 'axe-playwright-python' package. "
-    'Install it with: pip install "reinwright[a11y]" '
-    '(or pass engine="minimal" to run the built-in lightweight JS subset).'
+    'Install it with: pip install "reinwright[a11y]" (or pip install "reinwright[web]").'
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-
-@functools.lru_cache(maxsize=1)
-def _load_a11y_audit_js() -> str:
-    """Load the minimal WCAG 2.1 accessibility audit script from package assets."""
-    return (
-        importlib.resources.files("reinwright.audits")
-        .joinpath("assets/a11y_audit.js")
-        .read_text(encoding="utf-8")
-        .strip()
-    )
-
-
-def __getattr__(name: str) -> Any:
-    if name == "A11Y_AUDIT_JS":
-        return _load_a11y_audit_js()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _load_axe_class() -> type[Any]:
@@ -546,90 +520,6 @@ def _inject_axe_into_child_frames(target: Any, axe_script: str) -> None:
             _LOGGER.debug("Skipping child frame #%d during axe-core injection: %s", idx, exc)
 
 
-def _extract_origin(url: str) -> tuple[str, str, int] | None:
-    """Return normalized ``(scheme, host, port)`` for HTTP(S) URLs, or ``None``."""
-    raw = (url or "").strip()
-    if not raw:
-        return None
-    parsed = urlsplit(raw)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    if port is None:
-        port = 443 if scheme == "https" else 80
-    return (scheme, parsed.hostname.lower(), port)
-
-
-def _is_same_origin_child_frame(frame: Any, main_url: str) -> bool:
-    """Return True if *frame* is same-origin with its parent and thus already traversed in JS."""
-    frame_url = _extract_url(frame, frame).strip()
-    if frame_url.lower() in ("about:blank", "about:srcdoc"):
-        return True
-    parent_frame = getattr(frame, "parent_frame", None)
-    parent_url = _extract_url(parent_frame, parent_frame) if parent_frame is not None else main_url
-    frame_origin = _extract_origin(frame_url)
-    parent_origin = _extract_origin(parent_url)
-    return frame_origin is not None and parent_origin is not None and frame_origin == parent_origin
-
-
-def _collect_playwright_child_frames(
-    target: Any,
-    *,
-    main_url: str = "",
-) -> list[dict[str, Any]]:
-    """Safely evaluate the minimal a11y script on cross-origin Playwright child frames.
-
-    Same-origin child frames (including ``about:blank`` and ``about:srcdoc``) are
-    already traversed by ``a11y_audit.js`` via ``iframe.contentDocument`` and are
-    skipped here to avoid duplicate findings under differing selector prefixes.
-    """
-    frames_attr = getattr(target, "frames", None)
-    if not isinstance(frames_attr, Sequence) or isinstance(frames_attr, (str, bytes, bytearray)):
-        return []
-
-    main_frame = getattr(target, "main_frame", None)
-    audit_js = _load_a11y_audit_js()
-    child_findings: list[dict[str, Any]] = []
-
-    for idx, frame in enumerate(frames_attr):
-        if frame is None or frame is target or frame is main_frame:
-            continue
-        if not callable(getattr(frame, "evaluate", None)):
-            continue
-        if _is_same_origin_child_frame(frame, main_url):
-            continue
-        try:
-            raw_frame_result = frame.evaluate(audit_js)
-        except Exception as exc:
-            _LOGGER.debug("Skipping child frame #%d during minimal a11y audit: %s", idx, exc)
-            continue
-
-        frame_name = ""
-        name_attr = getattr(frame, "name", None)
-        if callable(name_attr):
-            try:
-                frame_name = str(name_attr() or "").strip()
-            except Exception:
-                frame_name = ""
-        elif isinstance(name_attr, str):
-            frame_name = name_attr.strip()
-
-        frame_url = _extract_url(frame, frame)
-        label = frame_name or frame_url or f"frame-{idx}"
-        prefix = f"iframe[{label}] >>>"
-        _, items = _extract_findings_from_payload(
-            raw_frame_result,
-            frame_prefix=prefix,
-        )
-        child_findings.extend(items)
-
-    return child_findings
-
-
 def _run_axe_audit(
     page_or_driver: Any,
     *,
@@ -661,46 +551,6 @@ def _run_axe_audit(
     return report
 
 
-def _run_minimal_audit(
-    page_or_driver: Any,
-    *,
-    min_impact: A11yImpact,
-    frame_results: Sequence[Mapping[str, Any] | Sequence[dict[str, Any]]] | None,
-    include_frames: bool,
-) -> A11yReport:
-    target = _resolve_eval_target(page_or_driver)
-    raw_result = target.evaluate(_load_a11y_audit_js())
-    url, combined_findings = _extract_findings_from_payload(raw_result)
-    effective_url = url or _extract_url(page_or_driver, target)
-
-    if include_frames:
-        combined_findings.extend(
-            _collect_playwright_child_frames(target, main_url=effective_url)
-        )
-
-    if frame_results is not None:
-        for extra_payload in frame_results:
-            extra_prefix = ""
-            if isinstance(extra_payload, Mapping):
-                extra_prefix = str(extra_payload.get("frame_prefix") or "").strip()
-                if not extra_prefix and extra_payload.get("frame_name"):
-                    extra_prefix = f"iframe[{extra_payload['frame_name']}] >>>"
-            _, extra_items = _extract_findings_from_payload(
-                extra_payload,
-                frame_prefix=extra_prefix,
-            )
-            combined_findings.extend(extra_items)
-
-    if not url:
-        url = _extract_url(page_or_driver, target)
-
-    return evaluate_a11y_findings(
-        _dedupe_raw_findings(combined_findings),
-        url=url,
-        min_impact=min_impact,
-    )
-
-
 def run_a11y_audit(
     page_or_driver: Any = None,
     *,
@@ -712,50 +562,40 @@ def run_a11y_audit(
     frame_results: Sequence[Mapping[str, Any] | Sequence[dict[str, Any]]] | None = None,
     include_frames: bool = True,
 ) -> A11yReport:
-    """Run a deterministic accessibility audit on a Playwright Page or BrowserDriver.
+    """Run a deterministic ``axe-core`` accessibility audit on a Playwright Page or BrowserDriver.
 
     Args:
         page_or_driver: A Playwright ``Page`` (exposing ``.evaluate``) or a
             Reinwright ``BrowserDriver`` exposing ``.page``.
         min_impact: Minimum violation impact severity required to fail the audit.
-        engine: ``"axe"`` (default) executes real ``axe-core`` via
-            ``axe-playwright-python``; ``"minimal"`` executes the bundled
-            13-rule JS subset (:data:`A11Y_AUDIT_JS`) without external extras.
+        engine: Must be ``"axe"`` (executes real ``axe-core`` via ``axe-playwright-python``).
         tags: Optional axe-core standard tags (e.g. ``["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]``)
             forwarded to ``axe.run`` via ``options["runOnly"]``.
         context: Optional axe-core context selector/object (include/exclude).
         options: Optional raw axe-core ``options`` mapping.
         frame_results: Optional pre-collected raw finding payloads (used when
-            ``page_or_driver is None`` or merged under ``engine="minimal"``).
+            ``page_or_driver is None``).
         include_frames: When ``True`` (default), injects/evaluates accessible
             child frames as well.
 
     Raises:
-        ImportError: When ``engine="axe"`` and ``axe-playwright-python`` is not installed.
+        ImportError: When ``axe-playwright-python`` is not installed.
         ReinwrightError: When ``page_or_driver`` does not expose a live Playwright
             page with ``.evaluate()``.
-        ValueError: When ``engine`` is not ``"axe"`` or ``"minimal"``.
+        ValueError: When ``engine`` is not ``"axe"``.
     """
-    if engine not in ("axe", "minimal"):
-        raise ValueError(f"Unsupported a11y engine {engine!r}; expected 'axe' or 'minimal'.")
+    if engine != "axe":
+        raise ValueError(f"Unsupported a11y engine {engine!r}; only 'axe' is supported.")
 
     if page_or_driver is None and frame_results is not None:
         return merge_frame_a11y_results(frame_results, min_impact=min_impact)
 
-    if engine == "axe":
-        return _run_axe_audit(
-            page_or_driver,
-            min_impact=min_impact,
-            tags=tags,
-            context=context,
-            options=options,
-            include_frames=include_frames,
-        )
-
-    return _run_minimal_audit(
+    return _run_axe_audit(
         page_or_driver,
         min_impact=min_impact,
-        frame_results=frame_results,
+        tags=tags,
+        context=context,
+        options=options,
         include_frames=include_frames,
     )
 
@@ -785,7 +625,6 @@ def audit_accessibility(
 
 
 __all__ = [
-    "A11Y_AUDIT_JS",
     "CHECKED_A11Y_RULES",
     "A11yEngine",
     "audit_accessibility",

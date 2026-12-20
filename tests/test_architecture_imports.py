@@ -61,7 +61,7 @@ OPTIONAL_RUNTIME_PACKAGES = frozenset(
     {"playwright", "pillow", "axe-playwright-python", "jsonschema", "pyyaml", "mcp"}
 )
 EXPECTED_OPTIONAL_GROUPS: dict[str, frozenset[str]] = {
-    "web": frozenset({"playwright", "pillow"}),
+    "web": frozenset({"playwright", "pillow", "axe-playwright-python"}),
     "a11y": frozenset({"axe-playwright-python"}),
     "openapi": frozenset({"jsonschema", "pyyaml"}),
     "contracts": frozenset({"jsonschema", "pyyaml"}),
@@ -541,7 +541,6 @@ def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
         "ReinwrightAPIClient",
         "APIResponse",
         "OpenAPIValidator",
-        "ContractVerifier",
         "LoadRunner",
         "SLAGate",
         "AssertionHarness",

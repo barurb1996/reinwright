@@ -1,4 +1,4 @@
-"""OpenAPI conformance, CDC, WebSocket/SSE contracts, schema snapshots, and fuzzing subsystem."""
+"""OpenAPI conformance, WebSocket/SSE contracts, schema snapshots, and fuzzing subsystem."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from reinwright.types import (
-    CDCContract,
     ContractViolation,
     FuzzReport,
     NetworkRecord,
@@ -21,15 +20,10 @@ if TYPE_CHECKING:
 
 
 class ContractsSubsystem:
-    """Lazily-instantiated OpenAPI, CDC, realtime, snapshot, and fuzzing contracts subsystem."""
+    """Lazily-instantiated OpenAPI, realtime, snapshot, and fuzzing contracts subsystem."""
 
     def __init__(self, harness: AssertionHarness) -> None:
         self._harness = harness
-
-    @property
-    def cdc_contracts(self) -> list[CDCContract]:
-        """Return all recorded Consumer-Driven Contracts."""
-        return self._harness.cdc_contracts
 
     @property
     def fuzz_reports(self) -> list[FuzzReport]:
@@ -54,38 +48,6 @@ class ContractsSubsystem:
         with self._harness._lock:
             self._harness._openapi_validators.append(validator)
         return self._harness
-
-    def record_contract(
-        self,
-        *,
-        consumer: str,
-        provider: str,
-        output_path: str | Path | None = None,
-        version: str = "1.0.0",
-        anonymize: bool = True,
-        url_filter: str | None = None,
-        include_statuses: Sequence[int] | None = None,
-    ) -> CDCContract:
-        """Record an anonymized Consumer-Driven Contract from captured traffic."""
-        from reinwright.contracts.cdc import ContractRecorder
-
-        recorder = ContractRecorder()
-        with self._harness._lock:
-            records_snapshot = list(self._harness._network_records)
-        contract = recorder.record_from_network(
-            records_snapshot,
-            consumer=consumer,
-            provider=provider,
-            version=version,
-            anonymize=anonymize,
-            url_filter=url_filter,
-            include_statuses=include_statuses,
-        )
-        with self._harness._lock:
-            self._harness._cdc_contracts.append(contract)
-        if output_path is not None:
-            recorder.save_contract(contract, output_path)
-        return contract
 
     def expect_ws_message(
         self,

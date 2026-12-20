@@ -2,7 +2,7 @@
 
 Installation (Core + Optional Extras):
 - Lightweight Core (`pydantic`, `httpx`): `pip install reinwright`
-- Browser & Visual Diff (`playwright`, `pillow`): `pip install "reinwright[web]"`
+- Browser, Visual Diff & A11y (`playwright`, `pillow`, `axe-playwright-python`): `pip install "reinwright[web]"`
 - Accessibility Audits (`axe-playwright-python`): `pip install "reinwright[a11y]"`
 - OpenAPI / Contracts (`jsonschema`, `pyyaml`): `pip install "reinwright[openapi]"`
   (alias: `pip install "reinwright[contracts]"`)
@@ -18,7 +18,7 @@ Curated Public API (`__all__`):
 - AI Actuator, Sensor & Eject: `AIDriver`, `PlaywrightDriver`, `create_provider`,
   `compile_cache_to_playwright`
 - API & Contracts: `ReinwrightAPIClient`, `AsyncReinwrightAPIClient`, `APIResponse`,
-  `OpenAPIValidator`, `ContractVerifier`
+  `OpenAPIValidator`
 - Performance & SLA: `LoadRunner`, `SLAGate`
 - Zero-Trust Assertion Harness: `AssertionHarness`, `AsyncAssertionHarness`,
   `ZeroTrustEvaluator`
@@ -80,7 +80,6 @@ if TYPE_CHECKING:
     from reinwright.api.transports import (
         build_wsgi_transport as build_wsgi_transport,
     )
-    from reinwright.contracts.cdc import ContractVerifier as ContractVerifier
     from reinwright.contracts.drift import detect_schema_drift as detect_schema_drift
     from reinwright.contracts.fuzzer import (
         FuzzCase as FuzzCase,
@@ -374,12 +373,6 @@ if TYPE_CHECKING:
         CacheMode as CacheMode,
     )
     from reinwright.types import (
-        CDCContract as CDCContract,
-    )
-    from reinwright.types import (
-        CDCInteraction as CDCInteraction,
-    )
-    from reinwright.types import (
         ContractViolation as ContractViolation,
     )
     from reinwright.types import (
@@ -494,7 +487,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AsyncReinwrightAPIClient": ("reinwright.api.async_client", "AsyncReinwrightAPIClient"),
     "APIResponse": ("reinwright.api.assertions", "APIResponse"),
     "OpenAPIValidator": ("reinwright.contracts.openapi", "OpenAPIValidator"),
-    "ContractVerifier": ("reinwright.contracts.cdc", "ContractVerifier"),
     "LoadRunner": ("reinwright.perf.load_runner", "LoadRunner"),
     "SLAGate": ("reinwright.perf.sla", "SLAGate"),
     "AssertionHarness": ("reinwright.harness.assertions", "AssertionHarness"),
@@ -549,8 +541,6 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AuthMatrixReport": ("reinwright.types", "AuthMatrixReport"),
     "BoundingBox": ("reinwright.types", "BoundingBox"),
     "CacheMode": ("reinwright.types", "CacheMode"),
-    "CDCContract": ("reinwright.types", "CDCContract"),
-    "CDCInteraction": ("reinwright.types", "CDCInteraction"),
     "ContractViolation": ("reinwright.types", "ContractViolation"),
     "DeviceProfile": ("reinwright.types", "DeviceProfile"),
     "ElementMark": ("reinwright.types", "ElementMark"),
@@ -701,7 +691,6 @@ __all__ = [
     "AsyncReinwrightAPIClient",
     "APIResponse",
     "OpenAPIValidator",
-    "ContractVerifier",
     "LoadRunner",
     "SLAGate",
     "AssertionHarness",

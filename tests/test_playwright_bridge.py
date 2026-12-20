@@ -14,7 +14,6 @@ from typing import Any
 
 import pytest
 
-from reinwright.audits.a11y import A11Y_AUDIT_JS
 from reinwright.exceptions import InvariantViolationError
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.harness.playwright_bridge import (
@@ -26,7 +25,7 @@ from reinwright.reporter.html_report import HTMLReportSink
 from reinwright.reporter.junit import JUnitXMLSink
 from reinwright.reporter.sarif import SARIFSink
 from reinwright.types import A11yImpact, InvariantConfig
-from tests.conftest import FakeBrowserDriver
+from tests.conftest import FakeBrowserDriver, skip_or_fail_if_browser_required
 from tests.fakes import FakeContext, FakePage
 
 pytest_plugins = ["pytester"]
@@ -104,8 +103,6 @@ class _BridgeFakePage(FakePage):
                 "violations": violations,
                 "passes": [{"id": "document-title", "nodes": []}],
             }
-        if script == A11Y_AUDIT_JS or "html-has-lang" in script:
-            return {"url": self.url, "findings": list(self._a11y_findings)}
         if "window.localStorage" in script:
             return dict(self._local_storage)
         if "document.body.innerText" in script:
@@ -590,6 +587,7 @@ def local_test_server() -> Any:
         server.server_close()
 
 
+@pytest.mark.browser
 def test_live_playwright_page_bridge_clean_and_broken_zero_cost(
     local_test_server: str,
 ) -> None:
@@ -602,7 +600,9 @@ def test_live_playwright_page_bridge_clean_and_broken_zero_cost(
         try:
             browser = pw.chromium.launch(headless=True)
         except Exception as exc:
-            pytest.skip(f"Playwright Chromium unavailable in this environment: {exc}")
+            skip_or_fail_if_browser_required(
+                f"Playwright Chromium unavailable in this environment: {exc}"
+            )
 
         context = browser.new_context()
         page = context.new_page()

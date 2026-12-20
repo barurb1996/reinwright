@@ -35,8 +35,6 @@ from reinwright.types import (
     ActionOutcome,
     ActionType,
     AgentAction,
-    CDCContract,
-    CDCInteraction,
     ContractViolation,
     LoadProfile,
     LoadTestResult,
@@ -263,15 +261,6 @@ def _build_rich_v2_evidences() -> list[TestEvidence]:
         contract_violations=[contract_viol],
         a11y_reports=[a11y_rep],
         security_reports=[sec_rep],
-        cdc_contracts=[
-            CDCContract(
-                consumer="web-ui",
-                provider="orders-api",
-                interactions=[
-                    CDCInteraction(method="GET", path="/api/orders/1", response_status=200)
-                ],
-            )
-        ],
         token_usage=TokenUsage(
             prompt_tokens=600,
             completion_tokens=120,

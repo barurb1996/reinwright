@@ -50,7 +50,7 @@ from reinwright.types import (
     TokenUsage,
     VerificationReport,
 )
-from tests.conftest import FakeBrowserDriver
+from tests.conftest import FakeBrowserDriver, skip_or_fail_if_browser_required
 
 _RAW_OPENAI_SECRET = "sk-proj-supersecretkey1234567890abcdef"
 _RAW_AUTH_HEADER = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue12345"
@@ -838,6 +838,7 @@ class TestProbeUrlZeroTrustTool:
         assert resp["result"]["isError"] is True
         assert "Unable to launch Playwright Chromium" in resp["result"]["content"][0]["text"]
 
+    @pytest.mark.browser
     def test_live_chromium_probe_local_http_server(self) -> None:
         html_body = (
             b"<!doctype html><html lang='en'><head><title>Reinwright MCP Probe</title></head>"
@@ -874,7 +875,9 @@ class TestProbeUrlZeroTrustTool:
                     allow_private_network=True,
                 )
             except RuntimeError as exc:
-                pytest.skip(f"Playwright Chromium unavailable in test environment: {exc}")
+                skip_or_fail_if_browser_required(
+                    f"Playwright Chromium unavailable in test environment: {exc}"
+                )
 
             assert result["cost_usd"] == 0.0
             assert result["llm_calls"] == 0

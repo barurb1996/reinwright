@@ -146,7 +146,7 @@ class AuditsSubsystem:
         self,
         *,
         min_impact: A11yImpact | None = None,
-        engine: Literal["axe", "minimal"] = "axe",
+        engine: Literal["axe"] = "axe",
         tags: Sequence[str] | None = None,
         context: str | list[Any] | dict[str, Any] | None = None,
         options: Mapping[str, Any] | None = None,
