@@ -575,7 +575,7 @@ class APIExploreReport(BaseModel):
 
 
 class ContractViolation(BaseModel):
-    """Deterministic OpenAPI, CDC, or realtime message contract violation."""
+    """Deterministic OpenAPI or realtime message contract violation."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -587,34 +587,6 @@ class ContractViolation(BaseModel):
     expected: Any = None
     actual: Any = None
     severity: str = "error"
-
-
-class CDCInteraction(BaseModel):
-    """Single consumer-driven contract interaction recorded from HTTP traffic."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    description: str = ""
-    method: str
-    path: str
-    query: dict[str, Any] = Field(default_factory=dict)
-    request_headers: dict[str, str] = Field(default_factory=dict)
-    request_body: Any = None
-    response_status: int = 200
-    response_headers: dict[str, str] = Field(default_factory=dict)
-    response_body: Any = None
-
-
-class CDCContract(BaseModel):
-    """Consumer-Driven Contract bundle exchanged between consumer and provider."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    consumer: str
-    provider: str
-    version: str = "1.0.0"
-    created_at: datetime = Field(default_factory=utc_now)
-    interactions: list[CDCInteraction] = Field(default_factory=list)
 
 
 class SchemaDriftItem(BaseModel):
@@ -1188,6 +1160,15 @@ class TestEvidence(BaseModel):
     auth_matrix_reports: list[AuthMatrixReport] = Field(default_factory=list)
     fuzz_reports: list[FuzzReport] = Field(default_factory=list)
     idempotency_reports: list[IdempotencyReport] = Field(default_factory=list)
-    cdc_contracts: list[CDCContract] = Field(default_factory=list)
     app_logs: list[AppLogRecord] = Field(default_factory=list)
     oracle_violations: list[OracleGuardEvent] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_cdc_contracts(cls, value: Any) -> Any:
+        """Silently drop legacy ``cdc_contracts`` from pre-v2.1 ``evidence.json`` files."""
+        if isinstance(value, dict) and "cdc_contracts" in value:
+            cleaned = dict(value)
+            cleaned.pop("cdc_contracts", None)
+            return cleaned
+        return value

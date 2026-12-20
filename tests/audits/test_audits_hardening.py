@@ -7,9 +7,6 @@ from typing import Any
 import pytest
 
 from reinwright.audits.a11y import (
-    A11Y_AUDIT_JS,
-    CHECKED_A11Y_RULES,
-    audit_accessibility,
     evaluate_a11y_findings,
     merge_frame_a11y_results,
     run_a11y_audit,
@@ -315,134 +312,11 @@ class TestRunSecurityAuditAuthAndSurfaces:
 
 
 # ===========================================================================
-# P0 #13: WCAG A11y Auditor — Shadow DOM, Same-Origin iframes & 5 New Rules
+# P0 #13: WCAG A11y Auditor — Multi-Frame Result Merging & Compatibility
 # ===========================================================================
 
 
-class _FakeFrame:
-    def __init__(
-        self,
-        *,
-        name: str = "",
-        url: str = "",
-        result: Any = None,
-        raises: Exception | None = None,
-    ) -> None:
-        self.name = name
-        self.url = url
-        self._result = result
-        self._raises = raises
-        self.evaluated = 0
-
-    def evaluate(self, script: str) -> Any:
-        self.evaluated += 1
-        if self._raises is not None:
-            raise self._raises
-        return self._result
-
-
-class _FakeMultiFramePage:
-    def __init__(
-        self,
-        url: str,
-        main_result: Any,
-        child_frames: list[_FakeFrame] | None = None,
-    ) -> None:
-        self.url = url
-        self._main_result = main_result
-        self.main_frame = _FakeFrame(name="main", url=url, result=main_result)
-        self.frames = [self.main_frame, *(child_frames or [])]
-        self.evaluated_scripts: list[str] = []
-
-    def evaluate(self, script: str) -> Any:
-        self.evaluated_scripts.append(script)
-        return self._main_result
-
-
-class TestA11yCollectorSourceAndRulesList:
-    def test_checked_rules_and_js_source_include_all_13_rules_and_shadow_iframe_traversal(
-        self,
-    ) -> None:
-        expected_13 = {
-            "img-alt",
-            "form-label",
-            "button-name",
-            "link-name",
-            "html-has-lang",
-            "duplicate-id",
-            "heading-order",
-            "color-contrast",
-            "document-title",
-            "frame-title",
-            "meta-viewport",
-            "aria-hidden-focus",
-            "aria-valid-attr-value",
-        }
-        assert set(CHECKED_A11Y_RULES) == expected_13
-        assert A11Y_AUDIT_JS.strip().startswith("() =>")
-        for rule in expected_13:
-            assert rule in A11Y_AUDIT_JS
-
-        # Shadow DOM traversal & same-origin iframe traversal with try/catch guard
-        assert "shadowRoot" in A11Y_AUDIT_JS
-        assert "contentDocument" in A11Y_AUDIT_JS
-        assert "try {" in A11Y_AUDIT_JS
-        assert "catch (e)" in A11Y_AUDIT_JS
-
-
 class TestA11yShadowDomAndMultiFrameSupport:
-    def test_run_a11y_audit_and_audit_accessibility_support_multiframe_and_cross_origin_errors(
-        self,
-    ) -> None:
-        main_findings = {
-            "url": "https://app.example.com/portal",
-            "findings": [
-                {
-                    "rule_id": "meta-viewport",
-                    "wcag": "2.1-AA",
-                    "impact": "critical",
-                    "selector": 'meta[name="viewport"]',
-                    "message": "Viewport meta tag disables zooming.",
-                }
-            ],
-        }
-        good_child = _FakeFrame(
-            name="billing",
-            url="https://billing.example.com/widget",
-            result={
-                "url": "https://billing.example.com/widget",
-                "findings": [
-                    {
-                        "rule_id": "button-name",
-                        "wcag": "2.1-A",
-                        "impact": "critical",
-                        "selector": "button#pay",
-                        "message": "Button element must have discernible text or an accessible label.",
-                    }
-                ],
-            },
-        )
-        broken_child = _FakeFrame(
-            name="cross-origin-ad",
-            url="https://ads.thirdparty.example/frame",
-            raises=RuntimeError("Execution context was destroyed / cross-origin blocked"),
-        )
-        page = _FakeMultiFramePage(
-            url="https://app.example.com/portal",
-            main_result=main_findings,
-            child_frames=[good_child, broken_child],
-        )
-
-        report = audit_accessibility(page, min_impact=A11yImpact.SERIOUS, engine="minimal")
-        assert report.passed is False
-        assert report.url == "https://app.example.com/portal"
-        assert good_child.evaluated == 1
-        assert broken_child.evaluated == 1
-        rules = {v.rule_id for v in report.violations}
-        assert rules == {"meta-viewport", "button-name"}
-        btn_violation = next(v for v in report.violations if v.rule_id == "button-name")
-        assert btn_violation.selector == "iframe[billing] >>> button#pay"
-
     def test_merge_frame_a11y_results_and_explicit_frame_results_deduplicate(self) -> None:
         dup_finding = {
             "rule_id": "img-alt",

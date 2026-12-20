@@ -1,4 +1,4 @@
-"""100% offline Stage 4 hardening tests for Security, API Probes, Perf/k6, and CDC."""
+"""100% offline Stage 4 hardening tests for Security, API Probes, and Perf/k6."""
 
 from __future__ import annotations
 
@@ -19,14 +19,11 @@ from reinwright.audits.security import (
     run_security_audit,
     scan_secrets,
 )
-from reinwright.contracts.cdc import ContractVerifier
 from reinwright.perf import journey_bridge
 from reinwright.perf.journey_bridge import records_to_k6_script
 from reinwright.perf.load_runner import LoadRunner
 from reinwright.types import (
     AuthMatrixCase,
-    CDCContract,
-    CDCInteraction,
     LoadProfile,
     LoadTarget,
     LoadTestConfig,
@@ -861,177 +858,3 @@ class TestPerfLoadRunnerAndK6Hardening:
             records_to_k6_script([], vus=0)
         with pytest.raises(ValueError, match="sleep_s"):
             records_to_k6_script([], sleep_s=-1.0)
-
-
-# ===========================================================================
-# 4. CDC ContractVerifier False-PASS Hardening (`src/reinwright/contracts/cdc.py`)
-# ===========================================================================
-
-
-class TestCDCFalsePassHardening:
-    @staticmethod
-    def _verify_body(
-        expected_body: Any,
-        actual_body: Any,
-        *,
-        allow_empty_lists: bool = False,
-        nullable_paths: set[str] | None = None,
-    ) -> list[Any]:
-        contract = CDCContract(
-            consumer="web",
-            provider="api",
-            interactions=[
-                CDCInteraction(
-                    method="GET",
-                    path="/resource",
-                    response_status=200,
-                    response_body=expected_body,
-                )
-            ],
-        )
-        verifier = ContractVerifier(
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, json=actual_body))
-        )
-        return verifier.verify(
-            contract,
-            base_url="https://api.example.test",
-            allow_empty_lists=allow_empty_lists,
-            nullable_paths=nullable_paths,
-        )
-
-    def test_null_values_do_not_falsely_pass_in_either_direction(self) -> None:
-        # 1. Expected typed fields vs actual None -> MUST FAIL
-        violations = self._verify_body(
-            {
-                "name": "Alice",
-                "age": 30,
-                "active": True,
-                "score": 9.5,
-                "meta": {"tier": "pro"},
-                "tags": ["a"],
-            },
-            {
-                "name": None,
-                "age": None,
-                "active": None,
-                "score": None,
-                "meta": None,
-                "tags": None,
-            },
-        )
-        assert len(violations) == 6
-        assert all(v.kind == "cdc_type_mismatch" for v in violations)
-
-        # 2. Expected None (null) vs actual non-null -> MUST FAIL (no silent pass!)
-        non_null_drift = self._verify_body(
-            {"deleted_at": None},
-            {"deleted_at": {"unexpected": "object"}},
-        )
-        assert len(non_null_drift) == 1
-        assert non_null_drift[0].kind == "cdc_type_mismatch"
-        assert non_null_drift[0].expected == "null"
-
-        # 3. Expected None vs actual None -> PASS
-        assert self._verify_body({"deleted_at": None}, {"deleted_at": None}) == []
-
-        # 4. Explicit nullable_paths allows None and non-null transitions
-        assert (
-            self._verify_body(
-                {"name": "Alice", "deleted_at": None},
-                {"name": None, "deleted_at": "2026-01-01T00:00:00Z"},
-                nullable_paths={"name", "deleted_at"},
-            )
-            == []
-        )
-
-    def test_empty_list_does_not_falsely_pass_when_contract_specifies_element_shape(self) -> None:
-        # Contract defines element shape [{"id": 1, "sku": "BOOK"}], provider returns [] -> FAIL!
-        violations = self._verify_body(
-            {"items": [{"id": 1, "sku": "BOOK"}]},
-            {"items": []},
-        )
-        assert len(violations) == 1
-        assert violations[0].kind == "cdc_empty_array"
-        assert violations[0].path == "responseBody.items"
-
-        # Opt-in allow_empty_lists=True permits empty list
-        assert (
-            self._verify_body(
-                {"items": [{"id": 1, "sku": "BOOK"}]},
-                {"items": []},
-                allow_empty_lists=True,
-            )
-            == []
-        )
-
-        # Contract with empty expected list [] allows [] or populated list
-        assert self._verify_body({"items": []}, {"items": []}) == []
-        assert self._verify_body({"items": []}, {"items": [{"id": 1}]}) == []
-
-    @pytest.mark.parametrize("placeholder", ["[REDACTED]", "<REDACTED>"])
-    @pytest.mark.parametrize("bad_actual", [None, "", "   ", 123, 4.5, True, {"k": "v"}, ["a"]])
-    def test_redacted_expected_rejects_null_empty_and_non_string_actuals(
-        self, placeholder: str, bad_actual: Any
-    ) -> None:
-        violations = self._verify_body(
-            {"secret": placeholder},
-            {"secret": bad_actual},
-        )
-        assert len(violations) == 1
-        assert violations[0].kind == "cdc_type_mismatch"
-        assert violations[0].path == "responseBody.secret"
-
-    def test_redacted_email_validates_email_shape_and_accepts_real_email(self) -> None:
-        assert (
-            self._verify_body(
-                {"email": "[REDACTED_EMAIL]"},
-                {"email": "real.user@example.org"},
-            )
-            == []
-        )
-
-        bad_email = self._verify_body(
-            {"email": "[REDACTED_EMAIL]"},
-            {"email": "not-an-email-address"},
-        )
-        assert len(bad_email) == 1
-        assert bad_email[0].kind == "cdc_type_mismatch"
-
-    @pytest.mark.parametrize("redacted_val", ["[REDACTED]", "<REDACTED>"])
-    def test_redacted_actual_does_not_pass_for_typed_or_non_redacted_fields(
-        self, redacted_val: str
-    ) -> None:
-        violations = self._verify_body(
-            {
-                "count": 42,
-                "active": True,
-                "meta": {"a": 1},
-                "items": ["x"],
-                "status": "active",
-            },
-            {
-                "count": redacted_val,
-                "active": redacted_val,
-                "meta": redacted_val,
-                "items": redacted_val,
-                "status": redacted_val,
-            },
-        )
-        by_path = {v.path: v.kind for v in violations}
-        assert by_path == {
-            "responseBody.count": "cdc_type_mismatch",
-            "responseBody.active": "cdc_type_mismatch",
-            "responseBody.meta": "cdc_type_mismatch",
-            "responseBody.items": "cdc_type_mismatch",
-            "responseBody.status": "cdc_redacted_value",
-        }
-
-    @pytest.mark.parametrize("asterisk_str", ["***", "****", "*****"])
-    def test_ordinary_asterisk_strings_do_not_trigger_cdc_redacted_value(
-        self, asterisk_str: str
-    ) -> None:
-        violations = self._verify_body(
-            {"rating": "five stars", "card_mask": "1234", "divider": "---"},
-            {"rating": asterisk_str, "card_mask": asterisk_str, "divider": asterisk_str},
-        )
-        assert violations == []

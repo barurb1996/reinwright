@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from reinwright.audits import (
-    A11Y_AUDIT_JS,
     CHECKED_A11Y_RULES,
     REQUIRED_SECURITY_HEADERS,
     audit_cookies,
@@ -24,23 +23,6 @@ from tests.fakes import FakeDriverWrapper, FakePage
 # ---------------------------------------------------------------------------
 # Accessibility (WCAG 2.1 A/AA) tests
 # ---------------------------------------------------------------------------
-
-
-def test_a11y_audit_js_contains_all_eight_wcag_rules() -> None:
-    expected_rules = {
-        "img-alt",
-        "form-label",
-        "button-name",
-        "link-name",
-        "html-has-lang",
-        "duplicate-id",
-        "heading-order",
-        "color-contrast",
-    }
-    assert expected_rules <= set(CHECKED_A11Y_RULES)
-    for rule in CHECKED_A11Y_RULES:
-        assert rule in A11Y_AUDIT_JS
-    assert A11Y_AUDIT_JS.strip().startswith("() =>")
 
 
 def test_evaluate_a11y_findings_covers_all_rules_and_impact_filtering() -> None:
@@ -193,40 +175,12 @@ def test_run_a11y_audit_supports_page_driver_list_and_fake_driver() -> None:
     assert report_axe.passed is False
     assert [v.rule_id for v in report_axe.violations] == ["image-alt"]
 
-    minimal_payload = {
-        "url": "https://app.example.com/checkout",
-        "findings": [
-            {
-                "rule_id": "img-alt",
-                "wcag": "2.1-A",
-                "impact": "critical",
-                "selector": "img",
-                "message": "Missing alt",
-            },
-            {
-                "rule_id": "duplicate-id",
-                "wcag": "2.1-A",
-                "impact": "moderate",
-                "selector": "#item",
-                "message": "Duplicate id",
-            },
-        ],
-    }
-    page = FakePage(url="https://app.example.com/checkout", eval_result=minimal_payload)
-    report_from_page = run_a11y_audit(page, min_impact=A11yImpact.SERIOUS, engine="minimal")
-    assert report_from_page.url == "https://app.example.com/checkout"
-    assert report_from_page.passed is False
-    assert [v.rule_id for v in report_from_page.violations] == ["img-alt"]
-    assert page.evaluated_scripts == [A11Y_AUDIT_JS]
-
     driver_wrapper = FakeDriverWrapper(
-        FakePage(url="https://app.example.com/cart", eval_result=[minimal_payload["findings"][0]])
+        FakePage(url="https://app.example.com/cart", eval_result=axe_payload)
     )
-    report_from_driver = run_a11y_audit(
-        driver_wrapper, min_impact=A11yImpact.SERIOUS, engine="minimal"
-    )
-    assert report_from_driver.url == "https://app.example.com/cart"
-    assert len(report_from_driver.violations) == 1
+    report_from_driver = run_a11y_audit(driver_wrapper, min_impact=A11yImpact.SERIOUS)
+    assert report_from_driver.url == "https://app.example.com/checkout"
+    assert [v.rule_id for v in report_from_driver.violations] == ["image-alt"]
 
     # Missing page.evaluate MUST NOT silently return passed=True
     fake_driver = FakeBrowserDriver(url="https://app.example.com/offline")

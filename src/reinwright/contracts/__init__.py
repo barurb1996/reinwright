@@ -1,8 +1,7 @@
-"""Deterministic Contract Testing pillar for Reinwright (OpenAPI, Drift, CDC, Realtime)."""
+"""Deterministic Contract Testing pillar for Reinwright (OpenAPI, Drift, Realtime)."""
 
 from __future__ import annotations
 
-from reinwright.contracts.cdc import ContractRecorder, ContractVerifier, anonymize_value
 from reinwright.contracts.drift import (
     detect_schema_drift,
     infer_json_schema,
@@ -33,9 +32,6 @@ __all__ = [
     "load_traffic_schema_snapshot",
     "diff_traffic_snapshots",
     "compare_traffic_against_snapshot",
-    "anonymize_value",
-    "ContractRecorder",
-    "ContractVerifier",
     "RealtimeContractRule",
     "RealtimeContractMatcher",
 ]

@@ -1,11 +1,11 @@
-"""Real headless Chromium E2E tests for A11Y_AUDIT_JS and WEB_VITALS_JS."""
+"""Real headless Chromium E2E tests for axe-core a11y audits and WEB_VITALS_JS."""
 
 from __future__ import annotations
 
 import pytest
 from playwright.sync_api import Page
 
-from reinwright.audits.a11y import A11Y_AUDIT_JS, run_a11y_audit
+from reinwright.audits.a11y import run_a11y_audit
 from reinwright.perf.web_vitals import WEB_VITALS_JS, collect_web_vitals
 from reinwright.types import A11yImpact
 
@@ -13,11 +13,11 @@ pytestmark = pytest.mark.browser
 
 
 @pytest.mark.browser
-def test_real_a11y_audit_js_and_wrapper_detect_all_defects(
+def test_real_a11y_audit_detects_light_shadow_and_iframe_defects(
     browser_page: Page,
     local_test_server: str,
 ) -> None:
-    """Verify A11Y_AUDIT_JS and run_a11y_audit detect light DOM, Shadow DOM, and iframe defects."""
+    """Verify run_a11y_audit (axe-core) detects light DOM, Shadow DOM, and iframe defects."""
     url = f"{local_test_server}/a11y-defects"
     browser_page.goto(url, wait_until="load")
     # Ensure child iframe has finished loading its DOM before auditing.
@@ -33,46 +33,6 @@ def test_real_a11y_audit_js_and_wrapper_detect_all_defects(
         }"""
     )
 
-    # 1. Execute A11Y_AUDIT_JS directly in real Chromium
-    raw_eval = browser_page.evaluate(A11Y_AUDIT_JS)
-    assert isinstance(raw_eval, dict)
-    assert raw_eval["url"] == url
-    raw_findings = raw_eval["findings"]
-    assert isinstance(raw_findings, list) and len(raw_findings) > 0
-
-    raw_by_rule: dict[str, list[dict[str, str]]] = {}
-    for finding in raw_findings:
-        raw_by_rule.setdefault(finding["rule_id"], []).append(finding)
-
-    # Light DOM: missing img-alt
-    assert "img-alt" in raw_by_rule
-    assert any(
-        "#missing-alt-img" in f["selector"] and "shadow-root" not in f["selector"]
-        for f in raw_by_rule["img-alt"]
-    )
-
-    # Light DOM: low color-contrast
-    assert "color-contrast" in raw_by_rule
-    assert any(
-        "#low-contrast-text" in f["selector"] and "shadow-root" not in f["selector"]
-        for f in raw_by_rule["color-contrast"]
-    )
-
-    # Light DOM: aria-hidden="true" containing focusable element
-    assert "aria-hidden-focus" in raw_by_rule
-    assert any("#hidden-focus-btn" in f["selector"] for f in raw_by_rule["aria-hidden-focus"])
-
-    # Open Shadow DOM violations
-    shadow_findings = [f for f in raw_findings if ">> shadow-root" in f["selector"]]
-    shadow_rules = {f["rule_id"] for f in shadow_findings}
-    assert {"img-alt", "button-name", "color-contrast"}.issubset(shadow_rules)
-
-    # Same-origin iframe violations traversed directly by A11Y_AUDIT_JS
-    iframe_findings = [f for f in raw_findings if ">>>" in f["selector"]]
-    iframe_rules = {f["rule_id"] for f in iframe_findings}
-    assert {"img-alt", "button-name", "color-contrast"}.issubset(iframe_rules)
-
-    # 2. Execute Python wrapper run_a11y_audit(page) with default axe-core engine
     report = run_a11y_audit(browser_page, min_impact=A11yImpact.SERIOUS)
     assert report.passed is False
     assert report.url == url
@@ -81,19 +41,10 @@ def test_real_a11y_audit_js_and_wrapper_detect_all_defects(
     assert {"image-alt", "color-contrast", "aria-hidden-focus", "button-name"}.issubset(
         report_rules
     )
+    assert any("#missing-alt-img" in v.selector for v in report.violations)
+    assert any("#low-contrast-text" in v.selector for v in report.violations)
+    assert any("#hidden-wrapper" in v.selector for v in report.violations)
     assert any(">>>" in v.selector for v in report.violations)
-
-    # 3. Also verify opt-in minimal engine wrapper parity
-    minimal_report = run_a11y_audit(
-        browser_page, min_impact=A11yImpact.SERIOUS, engine="minimal"
-    )
-    assert minimal_report.passed is False
-    minimal_rules = {v.rule_id for v in minimal_report.violations}
-    assert {"img-alt", "color-contrast", "aria-hidden-focus", "button-name"}.issubset(
-        minimal_rules
-    )
-    assert any(">> shadow-root" in v.selector for v in minimal_report.violations)
-    assert any(">>>" in v.selector for v in minimal_report.violations)
 
 
 @pytest.mark.browser

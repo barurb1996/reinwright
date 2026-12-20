@@ -19,6 +19,7 @@ from reinwright.core.providers.base import (
     select_extract_screenshot_b64,
 )
 from reinwright.types import PageSnapshot
+from tests.conftest import skip_or_fail_if_browser_required
 
 
 def _make_solid_png_b64(
@@ -224,7 +225,9 @@ class TestOffscreenPromptFormatting:
         ]
 
 
+@pytest.mark.browser
 class TestOffscreenLiveChromium:
+    @pytest.mark.browser
     def test_offscreen_below_viewport_cta_detected_and_visible_after_scroll(self) -> None:
         playwright_sync = pytest.importorskip("playwright.sync_api")
 
@@ -253,7 +256,9 @@ class TestOffscreenLiveChromium:
             try:
                 browser = p.chromium.launch(headless=True)
             except Exception as exc:
-                pytest.skip(f"Chromium unavailable in test environment: {exc}")
+                skip_or_fail_if_browser_required(
+                    f"Chromium unavailable in test environment: {exc}"
+                )
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 720})
                 page.set_content(html)

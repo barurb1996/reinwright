@@ -15,7 +15,6 @@ from reinwright.audits.security import (
     audit_security_headers,
     run_security_audit,
 )
-from reinwright.contracts.cdc import ContractVerifier
 from reinwright.contracts.openapi import OpenAPIValidator
 from reinwright.core.agent import AIDriver
 from reinwright.core.driver import PlaywrightDriver
@@ -23,7 +22,6 @@ from reinwright.core.providers.mock import MockProvider
 from reinwright.core.providers.ollama import OllamaProvider
 from reinwright.exceptions import (
     AccessibilityViolationError,
-    ContractSchemaError,
     SecurityViolationError,
 )
 from reinwright.harness.assertions import AssertionHarness
@@ -39,8 +37,6 @@ from reinwright.types import (
     ActionType,
     AgentAction,
     AgentConfig,
-    CDCContract,
-    CDCInteraction,
     LoadProfile,
     LoadTarget,
     LoadTestConfig,
@@ -188,24 +184,6 @@ def test_reinwright_api_client_redacts_custom_auth_headers() -> None:
         resp = client.get("/items", headers={"X-Session-Token": "tok-12345"})
         assert resp.record.request_headers["x-custom-tenant-key"] == "[REDACTED]"
         assert resp.record.request_headers["x-session-token"] == "[REDACTED]"
-
-
-def test_cdc_verifier_rejects_ssrf_absolute_path() -> None:
-    bad_contract = CDCContract(
-        consumer="web",
-        provider="api",
-        interactions=[
-            CDCInteraction(
-                method="GET",
-                path="https://attacker.example/exfil",
-                response_status=200,
-            )
-        ],
-    )
-    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
-    verifier = ContractVerifier(transport=transport)
-    with pytest.raises(ContractSchemaError, match="relative path"):
-        verifier.verify(bad_contract, base_url="https://api.example.test")
 
 
 def test_openapi_hyphenated_param_and_invalid_pattern_do_not_crash() -> None:

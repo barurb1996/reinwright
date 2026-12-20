@@ -1,4 +1,4 @@
-"""100% offline tests for `reinwright.contracts` (OpenAPI, Drift, CDC, Realtime)."""
+"""100% offline tests for `reinwright.contracts` (OpenAPI, Drift, Realtime)."""
 
 from __future__ import annotations
 
@@ -9,25 +9,21 @@ import types
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 import reinwright
 from reinwright.contracts import (
-    ContractRecorder,
-    ContractVerifier,
     OpenAPIValidator,
     RealtimeContractMatcher,
     RealtimeContractRule,
-    anonymize_value,
     detect_schema_drift,
     infer_json_schema,
     load_openapi_spec,
     snapshot_traffic_schemas,
 )
 from reinwright.exceptions import ContractSchemaError
-from reinwright.types import CDCContract, NetworkRecord, WebSocketMessageRecord
+from reinwright.types import NetworkRecord, TestEvidence, WebSocketMessageRecord
 
 
 class OrderEvent(BaseModel):
@@ -189,8 +185,10 @@ def _sample_openapi_31_spec() -> dict[str, Any]:
 
 def test_top_level_and_package_exports() -> None:
     assert reinwright.OpenAPIValidator is OpenAPIValidator
-    assert reinwright.ContractVerifier is ContractVerifier
     assert reinwright.detect_schema_drift is detect_schema_drift
+    assert not hasattr(reinwright, "ContractVerifier")
+    assert not hasattr(reinwright, "CDCContract")
+    assert not hasattr(reinwright, "CDCInteraction")
 
 
 def test_load_openapi_spec_json_dict_and_missing(tmp_path: Path) -> None:
@@ -530,110 +528,73 @@ def test_schema_inference_snapshot_and_drift_detection() -> None:
     assert by_type[("field_added", "$.currency")].breaking is False
 
 
-def test_anonymize_value_masks_secrets_and_pii_recursively() -> None:
-    raw = {
-        "headers": {
-            "Authorization": "Bearer super-secret-jwt-token",
-            "X-API-Key": "sk-1234567890abcdef123456",
-            "Content-Type": "application/json",
-        },
-        "user": {
-            "email": "alice@example.com",
-            "password": "hunter2",
-            "name": "Alice",
-        },
-        "notes": ["Contact bob@company.org", "AWS AKIAIOSFODNN7EXAMPLE12"],
+def test_legacy_evidence_json_with_cdc_contracts_loads_cleanly() -> None:
+    """Old evidence.json files containing legacy `cdc_contracts` must deserialize cleanly."""
+    legacy_payload = {
+        "test_name": "tests/test_legacy.py::test_checkout",
+        "status": "passed",
+        "duration_ms": 125.0,
+        "cdc_contracts": [
+            {
+                "consumer": "web-ui",
+                "provider": "orders-api",
+                "version": "1.0.0",
+                "interactions": [
+                    {
+                        "method": "GET",
+                        "path": "/api/orders/1",
+                        "response_status": 200,
+                        "response_body": {"id": 1},
+                    }
+                ],
+            }
+        ],
     }
-    masked = anonymize_value(raw)
-    serialized = json.dumps(masked)
 
-    assert "super-secret-jwt-token" not in serialized
-    assert "sk-1234567890abcdef123456" not in serialized
-    assert "alice@example.com" not in serialized
-    assert "bob@company.org" not in serialized
-    assert "hunter2" not in serialized
-    assert "AKIAIOSFODNN7EXAMPLE12" not in serialized
-    assert masked["headers"]["Content-Type"] == "application/json"
-    assert masked["user"]["name"] == "Alice"
+    # Direct dict and JSON validation silently drop legacy cdc_contracts without mutating caller dict
+    original_copy = dict(legacy_payload)
+    ev_from_dict = TestEvidence.model_validate(legacy_payload)
+    assert ev_from_dict.test_name == "tests/test_legacy.py::test_checkout"
+    assert "cdc_contracts" in legacy_payload
+    assert legacy_payload == original_copy
+
+    ev_from_json = TestEvidence.model_validate_json(json.dumps(legacy_payload))
+    assert ev_from_json.test_name == "tests/test_legacy.py::test_checkout"
+    assert "cdc_contracts" not in ev_from_json.model_dump()
+
+    # Unknown extra fields remain strictly forbidden
+    with pytest.raises(ValidationError):
+        TestEvidence.model_validate({"test_name": "bad", "unexpected_legacy_key": 123})
 
 
-def test_cdc_record_save_load_and_verify_offline(tmp_path: Path) -> None:
-    recorder = ContractRecorder()
-    records = [
-        NetworkRecord(
-            method="GET",
-            url="https://api.example.test/users/1?include=profile",
-            status=200,
-            request_headers={"Authorization": "Bearer secret-abc", "Accept": "application/json"},
-            response_body={
-                "id": 1,
-                "email": "alice@example.com",
-                "role": "admin",
-                "tags": ["staff"],
-            },
-        ),
-        NetworkRecord(
-            method="POST",
-            url="https://api.example.test/orders",
-            status=201,
-            request_body={"sku": "WIDGET", "qty": 2},
-            response_body={"order_id": 99, "status": "created"},
-        ),
-    ]
-    contract = recorder.record_from_network(records, consumer="web-ui", provider="orders-api")
-    assert isinstance(contract, CDCContract)
-    assert len(contract.interactions) == 2
-    assert contract.interactions[0].request_headers["Authorization"] == "[REDACTED]"
-    assert contract.interactions[0].response_body["email"] == "[REDACTED_EMAIL]"
+def test_legacy_evidence_json_with_cdc_contracts_loads_in_trends(tmp_path: Path) -> None:
+    """`load_evidence` and `compute_trends` load legacy `evidence.json` containing `cdc_contracts`."""
+    from reinwright.reporter.summary import load_evidence
+    from reinwright.reporter.trends import compute_trends
 
-    contract_path = tmp_path / "contracts" / "web-orders.json"
-    saved = recorder.save_contract(contract, contract_path)
-    loaded = recorder.load_contract(saved)
-    assert loaded.consumer == "web-ui"
+    legacy_payload = {
+        "test_name": "tests/test_legacy.py::test_checkout",
+        "status": "passed",
+        "duration_ms": 125.0,
+        "cdc_contracts": [
+            {
+                "consumer": "web-ui",
+                "provider": "orders-api",
+                "version": "1.0.0",
+                "interactions": [],
+            }
+        ],
+    }
+    run_file = tmp_path / "run_01_evidence.json"
+    run_file.write_text(json.dumps([legacy_payload]), encoding="utf-8")
+    loaded = load_evidence(run_file)
+    assert len(loaded) == 1
+    assert loaded[0].test_name == "tests/test_legacy.py::test_checkout"
 
-    # Passing provider via MockTransport (concrete values differ, structure/types match)
-    def _ok_handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == "/users/1":
-            assert request.url.params.get("include") == "profile"
-            return httpx.Response(
-                200,
-                json={
-                    "id": 777,
-                    "email": "provider-real@example.org",
-                    "role": "member",
-                    "tags": ["vip", "beta"],
-                },
-            )
-        if request.method == "POST" and request.url.path == "/orders":
-            return httpx.Response(201, json={"order_id": 1001, "status": "created"})
-        return httpx.Response(404)
-
-    verifier = ContractVerifier(transport=httpx.MockTransport(_ok_handler))
-    assert verifier.verify(contract_path, base_url="https://api.example.test") == []
-
-    # Failing provider: wrong status + missing field + type mismatch
-    def _bad_handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == "/users/1":
-            return httpx.Response(
-                200,
-                json={
-                    "id": "not-an-int",
-                    "email": "a@b.com",
-                    # missing "role"
-                    "tags": [123],
-                },
-            )
-        return httpx.Response(500, json={"error": "down"})
-
-    bad_verifier = ContractVerifier(transport=httpx.MockTransport(_bad_handler))
-    violations = bad_verifier.verify(loaded, base_url="https://api.example.test")
-    kinds = {v.kind for v in violations}
-    assert "cdc_type_mismatch" in kinds
-    assert "cdc_missing_field" in kinds
-    assert "cdc_status_mismatch" in kinds
-
-    with pytest.raises(ContractSchemaError):
-        recorder.load_contract(tmp_path / "missing-contract.json")
+    trend = compute_trends([run_file])
+    assert trend.total_runs == 1
+    assert len(trend.tests) == 1
+    assert trend.tests[0].test_name == "tests/test_legacy.py::test_checkout"
 
 
 def test_realtime_contract_matcher() -> None:

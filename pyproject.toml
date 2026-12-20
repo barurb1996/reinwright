@@ -45,6 +45,7 @@ dependencies = [
 web = [
     "playwright>=1.45.0",
     "pillow>=10.3.0",
+    "axe-playwright-python>=0.1.5",
 ]
 a11y = [
     "axe-playwright-python>=0.1.5",

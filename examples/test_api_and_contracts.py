@@ -1,4 +1,4 @@
-"""Example: Zero-Trust API, GraphQL, OpenAPI 3.0 & CDC Contract Testing.
+"""Example: Zero-Trust API, GraphQL, OpenAPI 3.0, Schema Snapshots & k6 Export.
 
 Demonstrates:
 - Browserless `(api, harness)` testing — Playwright NEVER launches for API-only tests.
@@ -7,8 +7,9 @@ Demonstrates:
   `expect_json_path`, `expect_latency_under`, `expect_no_graphql_errors`).
 - Bounded AI API probing (`ai_api.explore(...)`) with deterministic allowlists
   (`allowed_methods`, `allowed_paths`, `max_requests`) and NO `ai.assert_that()`.
-- OpenAPI 3.0 conformance (`harness.expect_openapi_conformance`) and anonymized
-  Consumer-Driven Contract recording + verification (`record_contract` + `ContractVerifier`).
+- OpenAPI 3.0 conformance (`harness.expect_openapi_conformance`), traffic schema
+  snapshot gating (`harness.expect_schema_snapshot`), and secret-redacted Grafana k6
+  load script generation (`records_to_k6_script()`).
 
 Run against your API server:
     pytest examples/test_api_and_contracts.py \\
@@ -26,10 +27,10 @@ from pydantic import BaseModel, Field
 from reinwright import (
     AIAPIExplorer,
     AssertionHarness,
-    ContractVerifier,
     ReinwrightAPIClient,
 )
 from reinwright.api import bearer_auth
+from reinwright.perf.journey_bridge import records_to_k6_script
 
 ORDERS_OPENAPI_SPEC: dict[str, Any] = {
     "openapi": "3.0.3",
@@ -108,12 +109,12 @@ class OrderCreated(BaseModel):
     total_cents: int = Field(gt=0)
 
 
-def test_rest_api_openapi_and_cdc_contract(
+def test_rest_api_openapi_snapshot_and_k6_export(
     api: ReinwrightAPIClient,
     harness: AssertionHarness,
     tmp_path: Path,
 ) -> None:
-    """Validate REST responses against Pydantic v2, OpenAPI 3.0, and record a CDC contract."""
+    """Validate REST responses against Pydantic v2, OpenAPI 3.0, schema snapshot, and export k6."""
     harness.invariants(
         no_5xx=True,
         no_secret_leaks=True,
@@ -141,21 +142,15 @@ def test_rest_api_openapi_and_cdc_contract(
     )
     created.expect_status(201).expect_schema(OrderCreated).expect_json_path("status", "confirmed")
 
-    # 3. Record anonymized Consumer-Driven Contract (Pact-lite) and verify deterministically
-    cdc_file = tmp_path / "web-to-orders.cdc.json"
-    contract = harness.record_contract(
-        consumer="checkout-web",
-        provider="orders-api",
-        output_path=cdc_file,
-    )
-    assert len(contract.interactions) >= 2
+    # 3. Record/verify a traffic schema snapshot baseline and export a redacted k6 script
+    snapshot_file = tmp_path / "orders_schema_snapshot.json"
+    drift = harness.expect_schema_snapshot(snapshot_file, update_baseline=True)
+    assert drift == []
+    assert snapshot_file.exists()
 
-    violations = ContractVerifier().verify(
-        cdc_file,
-        base_url=api.base_url,
-        headers=bearer_auth("demo-token"),
-    )
-    assert violations == []
+    k6_script = records_to_k6_script(harness.network_records, vus=10, duration="30s")
+    assert "demo-session-token" not in k6_script
+    assert "import http from 'k6/http';" in k6_script
 
     harness.verify()
 

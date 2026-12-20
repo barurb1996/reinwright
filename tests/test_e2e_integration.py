@@ -7,8 +7,7 @@ cohesive offline flow using `httpx.MockTransport`, `FakeBrowserDriver`, and
 1. API Seed (`ReinwrightAPIClient` + Bearer auth redaction + Pydantic schema)
 2. UI Driving (`AIDriver` + `ReplayCacheStore` RECORD -> REPLAY 0 LLM calls +
    `mock_network` + `expect_visual_match`)
-3. Contract Validation (OpenAPI 3.0.3 + CDC `record_contract` + `ContractVerifier`
-   + WebSocket `expect_ws_message`)
+3. Contract Validation (OpenAPI 3.0.3 + WebSocket `expect_ws_message`)
 4. Performance & SLA (`collect_web_vitals` + `records_to_load_targets` +
    `run_load_test` + `SLAGate` + `compare_perf_baselines`)
 5. Audits (`audit_a11y` + `audit_security` including secret redaction guardrails)
@@ -38,7 +37,6 @@ from reinwright import (
     AIDriver,
     AssertionHarness,
     CacheMode,
-    ContractVerifier,
     HTMLReportSink,
     JUnitXMLSink,
     LoadProfile,
@@ -396,7 +394,7 @@ def test_full_cross_pillar_e2e_offline(tmp_path: Path) -> None:
     assert diff_check.passed is True
 
     # ------------------------------------------------------------------
-    # 3. Contracts: OpenAPI 3.0.3 + CDC Record & Verify + WebSocket
+    # 3. Contracts: OpenAPI 3.0.3 + WebSocket
     # ------------------------------------------------------------------
     harness.expect_openapi_conformance(_OPENAPI_SPEC)
     harness.expect_ws_message(
@@ -412,22 +410,6 @@ def test_full_cross_pillar_e2e_offline(tmp_path: Path) -> None:
             payload={"order_id": "ord_101", "status": "confirmed", "total_cents": 4999},
         )
     )
-
-    cdc_path = tmp_path / "cdc" / "web-orders.json"
-    cdc = harness.record_contract(
-        consumer="web-ui",
-        provider="orders-api",
-        output_path=cdc_path,
-        url_filter=r"/api/orders",
-    )
-    assert len(cdc.interactions) == 2
-    assert bearer_secret not in cdc_path.read_text(encoding="utf-8")
-
-    cdc_violations = ContractVerifier(transport=_build_api_transport()).verify(
-        cdc_path,
-        base_url=base_url,
-    )
-    assert cdc_violations == []
 
     # ------------------------------------------------------------------
     # 4. Performance: Web Vitals + Journey Bridge + LoadRunner + SLA Gate

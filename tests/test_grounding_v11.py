@@ -576,9 +576,11 @@ class TestAnthropicPromptCaching:
         assert usage.cost_usd == pytest.approx(expected_cost)
 
 
+@pytest.mark.browser
 def test_rw11_extract_price_skips_pricebar_wrapper_enclosing_cta_button() -> None:
     """RW-11: `.v2_pricebar` enclosing `<button>` must not leak CTA text into link context."""
     from reinwright.core.driver import PlaywrightDriver
+    from tests.conftest import skip_or_fail_if_browser_required
 
     html = """<!doctype html>
 <html><body>
@@ -595,7 +597,7 @@ def test_rw11_extract_price_skips_pricebar_wrapper_enclosing_cta_button() -> Non
         driver = PlaywrightDriver.launch(headless=True, include_screenshots=False)
     except Exception as exc:
         if "Executable doesn't exist" in str(exc) or "playwright install" in str(exc):
-            pytest.skip(f"Playwright Chromium unavailable: {exc}")
+            skip_or_fail_if_browser_required(f"Playwright Chromium unavailable: {exc}")
         raise
     try:
         driver.page.set_content(html)

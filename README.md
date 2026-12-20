@@ -31,7 +31,7 @@ Automated testing is trapped between two bad options:
   - **There is deliberately NO `ai.assert_that()`, `ai.verify()`, `ai.ai_assert()`, or `judge()` anywhere in `core/` or `api/`.**
 - **Deterministic Human Oracle (`harness`)**:
   - Observes browser and API runtime directly (HTTP traffic, GraphQL errors, WebSocket frames, `console.error`, uncaught `pageerror`, URL, cookies, `localStorage`, DOM text).
-  - Enforces `jsonschema` (Draft 2020-12) OpenAPI 3.0/3.1 conformance, Consumer-Driven Contracts (CDC), pixel-level Visual Regression Diffs, Core Web Vitals, concurrent HTTP Load SLA budgets, `axe-core` WCAG 2.0/2.1/2.2 accessibility audits (`reinwright[a11y]` + `engine="minimal"` fallback), and Security/Secret-Leak hygiene.
+  - Enforces `jsonschema` (Draft 2020-12) OpenAPI 3.0/3.1 conformance, traffic schema snapshots & drift detection, pixel-level Visual Regression Diffs, Core Web Vitals, concurrent HTTP Load SLA budgets & k6 export (`records_to_k6_script()`), `axe-core` WCAG 2.0/2.1/2.2 accessibility audits (`reinwright[a11y]` / `reinwright[web]`), and Security/Secret-Leak hygiene.
   - Automatically runs Zero-Trust verification at `pytest` teardown so forgetting `harness.verify()` can never create a silent pass.
 - **Audit-Grade Offline Reporting v2**:
   - Self-contained single-file **HTML5 v2 Evidence Report** with 7 dynamic tabs, inline SVG Network Waterfall & Latency Percentile charts, zero external CDNs, full XSS escaping, and redacted secret evidence.
@@ -94,7 +94,7 @@ Measured live on identical Linux/WSL2 hardware against the exact same Orders & P
 
 > **Speed & Footprint Summary:**
 > - **Execution speed:** Reinwright executes all 5 built-in Zero-Trust API gates (4-role BOLA matrix, seeded OpenAPI fuzzer, 5-way concurrency barrier, schema snapshot diff, SQLite polling, and SARIF 2.1.0 export) **`4.8x` faster wall-clock than REST Assured** (`874 ms` vs `4,180 ms`) and **`6.1x` faster than Karate DSL** (`5,332 ms`) with **`0` JVM and `0` Node driver startup**. Plain `pytest + httpx` (`471 ms` wall, `~2–3 MB` disk) remains the fastest and lightest minimal HTTP baseline.
-> - **Honest Footprint Disclosure:** The `v1.5.0` S10 benchmark rows above were measured when `playwright` and `pillow` were core dependencies (`4` direct / `14` transitive runtime dists; `19` with `pytest`). In current `v2.0.0`, `pyproject.toml` declares strictly **2 core direct Python dependencies** (`pydantic`, `httpx`; **11** transitive runtime dists on Python 3.11+ POSIX, **16** with `pytest`, **0 Node.js driver / 0 Chromium binaries** for browserless API runs). Heavy runtime packages live in lazy optional extras: `[web]` (`playwright`, `pillow`), `[a11y]` (`axe-playwright-python`), `[openapi]`/`[contracts]` (`jsonschema`, `pyyaml`), `[mcp]` (`mcp`), and `[all]`. Browser E2E with `[web]` adds Playwright's bundled Node.js driver (`~52–155 MB`) and Chromium (`~210–630 MB`).
+> - **Honest Footprint Disclosure:** The `v1.5.0` S10 benchmark rows above were measured when `playwright` and `pillow` were core dependencies (`4` direct / `14` transitive runtime dists; `19` with `pytest`). In `v2.x`, `pyproject.toml` declares strictly **2 core direct Python dependencies** (`pydantic`, `httpx`; **11** transitive runtime dists on Python 3.11+ POSIX, **16** with `pytest`, **0 Node.js driver / 0 Chromium binaries** for browserless API runs). Heavy runtime packages live in lazy optional extras: `[web]` (`playwright`, `pillow`, `axe-playwright-python`), `[a11y]` (`axe-playwright-python`), `[openapi]`/`[contracts]` (`jsonschema`, `pyyaml`), `[mcp]` (`mcp`), and `[all]`. Browser E2E with `[web]` adds Playwright's bundled Node.js driver (`~52–155 MB`) and Chromium (`~210–630 MB`).
 > - **Honest Tool Guidance:** Pick **REST Assured** for pure Java/Spring `MockMvc` + XML/SOAP shops; **Karate DSL** for Gherkin `.feature` QA teams; **Schemathesis** for deep Hypothesis property-based OpenAPI/GraphQL/gRPC fuzzing; **Playwright API** for light data seeding inside Playwright UI suites; **`pytest + httpx`** for ultra-minimal pure-Python API suites with custom checks; and **Reinwright** when you want built-in Zero-Trust API gates, SARIF 2.1.0 reporting, and optional UI/Mobile E2E in one pytest platform.
 
 ```python
@@ -162,9 +162,9 @@ def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
 | :--- | :--- | :--- |
 | **1. UI Pro, Grounding, Local LLM, Eject & Chaos** | `reinwright.core` | Set-of-Mark + Shadow DOM & `<iframe>` piercing, off-screen CTA grounding (`offscreen_summary`), `<select>` option grounding, **Form Action Batching** across OpenAI/Anthropic/Gemini/**Ollama**, **Auto-JPEG Vision**, **Ollama Pro**, **Turbo Replay** (`0` LLM / `$0.00` including Live-DOM `ai.read()`), **Self-Healing** (`off\|record\|replay\|heal`), **Eject-to-Playwright Compiler** (`reinwright eject`), **Network Chaos**, **Pillow Visual Diff** (`[web]`), and LLM token/cost telemetry. |
 | **2. Zero-Trust API (Sync & Async), ASGI/WSGI & OWASP Probes** | `reinwright.api` | Browserless `(api, harness)` and `(async_api_client, async_harness)` fixtures (Playwright never installed/started in core), native **`AsyncReinwrightAPIClient`** (with SSE streaming), in-process **`from_asgi()` / `from_wsgi()`**, **`run_auth_matrix()` (OWASP API #1 BOLA/IDOR)**, **`run_idempotency_probe()` (concurrent race detector)**, auth redaction, fluent `APIResponse`, and bounded `AIAPIExplorer`. |
-| **3. Contract Testing, Fuzzing & Snapshot Gate** | `reinwright.contracts` | **`jsonschema` (Draft 2020-12) OpenAPI 3.0 / 3.1** validator (`[openapi]` / `[contracts]`), **Deterministic OpenAPI Fuzzer (`$0.00`, 0 LLM)** catching 5xx/stack traces/secret leaks, **Traffic Schema Snapshot Gate** (`--reinwright-update-contracts`, **`reinwright api-diff --fail-on-breaking`**), **Schema Drift**, **Consumer-Driven Contracts** (`reinwright verify-contract`), and **WebSocket / SSE** validation. |
-| **4. Performance & SLA** | `reinwright.perf` | **Core Web Vitals** (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`, DOM nodes, JS heap, transfer KB), native `ThreadPoolExecutor` + `httpx` **LoadRunner** (`constant_vus`, `ramp_up`, `spike`, `fixed_iterations`, `p50/p90/p95/p99`, RPS, error rate), **`SLAGate`** (`SLABudgetError`), baseline comparison (`compare_perf_baselines` + `reinwright perf-compare`), and **AI-to-Load Journey Bridge** (`records_to_load_targets`). |
-| **5. Accessibility & Security** | `reinwright.audits` | Deterministic **`axe-core` WCAG 2.0/2.1/2.2** auditor via `axe-playwright-python` (`[a11y]`, 90+ rules) with built-in 13-rule `engine="minimal"` JS fallback, **Mobile A11y** (Android/iOS), Security Headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, CORS), Cookie flags (`Secure`, `HttpOnly`, `SameSite`), Mixed Content (`https_only`), and **Secret / Stack-Trace Leak Scanner** (`no_secret_leaks`, always masked in `redacted_evidence`). |
+| **3. Contract Testing, Fuzzing & Snapshot Gate** | `reinwright.contracts` | **`jsonschema` (Draft 2020-12) OpenAPI 3.0 / 3.1** validator (`[openapi]` / `[contracts]`, `reinwright verify-contract`), **Deterministic OpenAPI Fuzzer (`$0.00`, 0 LLM)** catching 5xx/stack traces/secret leaks, **Traffic Schema Snapshot Gate** (`--reinwright-update-contracts`, **`reinwright api-diff --fail-on-breaking`**), **Schema Drift**, and **WebSocket / SSE** validation. |
+| **4. Performance & SLA** | `reinwright.perf` | **Core Web Vitals** (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`, DOM nodes, JS heap, transfer KB), native `ThreadPoolExecutor` + `httpx` **LoadRunner** (`constant_vus`, `ramp_up`, `spike`, `fixed_iterations`, `p50/p90/p95/p99`, RPS, error rate), **`SLAGate`** (`SLABudgetError`), baseline comparison (`compare_perf_baselines` + `reinwright perf-compare`), and **AI-to-Load Journey Bridge** (`records_to_load_targets` + secret-redacted **Grafana k6** export via **`records_to_k6_script()`**). |
+| **5. Accessibility & Security** | `reinwright.audits` | Deterministic **`axe-core` WCAG 2.0/2.1/2.2** auditor via `axe-playwright-python` (`[a11y]` / `[web]`, 90+ rules), **Mobile A11y** (Android/iOS), Security Headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, CORS), Cookie flags (`Secure`, `HttpOnly`, `SameSite`), Mixed Content (`https_only`), and **Secret / Stack-Trace Leak Scanner** (`no_secret_leaks`, always masked in `redacted_evidence`). |
 | **6. Reporting v2, Async & Drop-In Harness, Oracles, Trends & MCP** | `reinwright.reporter`, `reinwright.harness` | Modular **HTML5 v2 Report** (`-91.3%` size) with inline SVG charts & **Playwright Trace on Failure** links, **JUnit XML**, **SARIF 2.1.0**, **`AsyncAssertionHarness`**, **Zero-Config `--reinwright-zero-trust`** drop-in mode (sync & async `page`), **Eventual-Consistency Polling Oracles** (`SQLOracle`, `WebhookCaptureServer`), **Stdlib `UpstreamMockServer`**, **Historical Trends** (`reinwright trends`), **MCP Server** (`[mcp]` official SDK + stdlib fallback, 8 tools), and **`pytest-xdist` shard merging**. |
 
 ---
@@ -198,8 +198,8 @@ playwright install chromium
 | Extra | Packages | Enables |
 | :--- | :--- | :--- |
 | *(core)* | `pydantic`, `httpx` | Browserless API (sync & async), ASGI/WSGI, Load/SLA, Oracles, Upstream Chaos, Trends, HTML5/JUnit/SARIF, stdlib MCP |
-| `reinwright[web]` | `playwright`, `pillow` | Browser E2E, Drop-In Playwright (`--reinwright-zero-trust`), Visual Diff, `playwright install chromium` |
-| `reinwright[a11y]` | `axe-playwright-python` | Full `axe-core` WCAG 2.0/2.1/2.2 `audit_a11y()` (90+ rules; `engine="minimal"` works without it) |
+| `reinwright[web]` | `playwright`, `pillow`, `axe-playwright-python` | Browser E2E, Drop-In Playwright (`--reinwright-zero-trust`), Visual Diff, `axe-core` A11y, `playwright install chromium` |
+| `reinwright[a11y]` | `axe-playwright-python` | Standalone `axe-core` WCAG 2.0/2.1/2.2 `audit_a11y()` (90+ rules; also included in `[web]`) |
 | `reinwright[openapi]` / `reinwright[contracts]` | `jsonschema`, `pyyaml` | JSON Schema Draft 2020-12 OpenAPI 3.0/3.1 contract validation & YAML spec loading |
 | `reinwright[mcp]` | `mcp` | Official Python MCP SDK transport (stdlib JSON-RPC 2.0 fallback works without it) |
 | `reinwright[all]` | All 6 optional packages above | Complete 6-pillar platform |
@@ -264,7 +264,7 @@ def test_existing_playwright_flow_with_zero_trust(zero_trust_page, harness):
     zero_trust_page.get_by_role("button", name="Continue").click()
 
     harness.collect_web_vitals()
-    assert harness.audit_a11y().passed      # axe-core via reinwright[a11y] (or engine="minimal")
+    assert harness.audit_a11y().passed      # axe-core via reinwright[a11y] / reinwright[web]
     assert harness.audit_security().passed
 ```
 
@@ -443,8 +443,8 @@ reinwright eject <CACHE_OR_EVIDENCE> [-o test_ejected.py] [--async] [--no-harnes
 # Start the stdio MCP server (official mcp SDK via reinwright[mcp] or stdlib JSON-RPC 2.0 fallback)
 reinwright mcp
 
-# Verify a CDC contract or OpenAPI 3.0/3.1 spec deterministically (0 LLM calls)
-reinwright verify-contract <CONTRACT_OR_SPEC> --base-url https://api.example.com [--header "X-Env: ci"]
+# Verify an OpenAPI 3.0/3.1 spec deterministically against a live API (0 LLM calls)
+reinwright verify-contract <OPENAPI_SPEC> --base-url https://api.example.com [--header "X-Env: ci"]
 
 # Diff API traffic schema snapshots (or evidence.json) and gate CI on breaking changes
 reinwright api-diff <BASELINE_SNAPSHOT> <CURRENT_SNAPSHOT_OR_EVIDENCE> [--fail-on-breaking] [--format text|json]
@@ -503,9 +503,9 @@ Foundation Layer (stdlib + pydantic ONLY):
        │
        ├──► core/       (AIDriver, PlaywrightDriver, core/mobile/ AppiumW3CDriver, Compiler/eject, Grounding, Chaos, ReplayCache, Visual, Providers)
        ├──► api/        (ReinwrightAPIClient, AsyncReinwrightAPIClient, APIResponse, AIAPIExplorer, ASGI/WSGI Transports, OWASP Security Probes)
-       ├──► contracts/  (OpenAPIValidator [jsonschema Draft 2020-12], Fuzzer, Traffic Snapshots, Schema Drift, CDC Pact-lite, Realtime WS/SSE)
-       ├──► perf/       (Web Vitals, LoadRunner, SLAGate, Journey Bridge)
-       ├──► audits/     (axe-core WCAG 2.0/2.1/2.2 Auditor + minimal fallback, Mobile A11y Auditor, Security Headers/CORS/Cookies/Secrets)
+       ├──► contracts/  (OpenAPIValidator [jsonschema Draft 2020-12], Fuzzer, Traffic Snapshots, Schema Drift, Realtime WS/SSE)
+       ├──► perf/       (Web Vitals, LoadRunner, SLAGate, Journey Bridge + k6 Export)
+       ├──► audits/     (axe-core WCAG 2.0/2.1/2.2 Auditor, Mobile A11y Auditor, Security Headers/CORS/Cookies/Secrets)
        ├──► reporter/   (HTML5 v2 + Inline SVG, Trends, JUnit XML, SARIF 2.1.0, xdist merge)
        │
        └──► harness/    (Wiring Layer: AssertionHarness, AsyncAssertionHarness, Evaluator, Oracles, UpstreamMock, Dotenv, Sync/Async Bridge, xdist, MCP Server, pytest11, CLI)

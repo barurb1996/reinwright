@@ -2,7 +2,7 @@
 
 Observes the real browser runtime via :class:`BrowserDriver`, records every AI step,
 typed extraction, and token usage through :class:`HarnessHook`, exposes
-deterministic browser-state assertions, API/WebSocket/OpenAPI/CDC contracts, visual
+deterministic browser-state assertions, API/WebSocket/OpenAPI contracts, visual
 regression diffs, Core Web Vitals, load SLA tests, accessibility & security audits,
 and enforces Zero-Trust verification via lazily-instantiated subsystems.
 """
@@ -40,7 +40,6 @@ from reinwright.types import (
     AssertionResult,
     AuthMatrixCase,
     AuthMatrixReport,
-    CDCContract,
     ContractViolation,
     ExtractionRecord,
     FuzzReport,
@@ -205,7 +204,6 @@ class AssertionHarness:
         self._realtime_rules: list[RealtimeContractRule] = []
         self._openapi_validators: list[OpenAPIValidator] = []
         self._contract_violations: list[ContractViolation] = []
-        self._cdc_contracts: list[CDCContract] = []
         self._visual_diffs: list[VisualDiffResult] = []
         self._web_vitals: list[WebVitalsReport] = []
         self._load_results: list[LoadTestResult] = []
@@ -850,12 +848,6 @@ class AssertionHarness:
             return list(self._idempotency_reports)
 
     @property
-    def cdc_contracts(self) -> list[CDCContract]:
-        """Return all recorded Consumer-Driven Contracts."""
-        with self._lock:
-            return list(self._cdc_contracts)
-
-    @property
     def token_usage(self) -> TokenUsage | None:
         """Return aggregated LLM token and cost telemetry recorded so far."""
         return self._aggregated_token_usage()
@@ -1148,7 +1140,7 @@ class AssertionHarness:
         self,
         *,
         min_impact: A11yImpact | None = None,
-        engine: Literal["axe", "minimal"] = "axe",
+        engine: Literal["axe"] = "axe",
         tags: Sequence[str] | None = None,
         context: str | list[Any] | dict[str, Any] | None = None,
         options: Mapping[str, Any] | None = None,
@@ -1272,28 +1264,6 @@ class AssertionHarness:
     ) -> AssertionHarness:
         """Register an OpenAPI 3.0/3.1 spec validated against recorded traffic."""
         return self.contracts.expect_openapi_conformance(spec, strict_paths=strict_paths)
-
-    def record_contract(
-        self,
-        *,
-        consumer: str,
-        provider: str,
-        output_path: str | Path | None = None,
-        version: str = "1.0.0",
-        anonymize: bool = True,
-        url_filter: str | None = None,
-        include_statuses: Sequence[int] | None = None,
-    ) -> CDCContract:
-        """Record an anonymized Consumer-Driven Contract from captured traffic."""
-        return self.contracts.record_contract(
-            consumer=consumer,
-            provider=provider,
-            output_path=output_path,
-            version=version,
-            anonymize=anonymize,
-            url_filter=url_filter,
-            include_statuses=include_statuses,
-        )
 
     def expect_ws_message(
         self,
@@ -2014,7 +1984,6 @@ class AssertionHarness:
                 auth_matrix_reports=list(report.auth_matrix_reports),
                 fuzz_reports=list(report.fuzz_reports),
                 idempotency_reports=list(report.idempotency_reports),
-                cdc_contracts=list(self._cdc_contracts),
                 app_logs=list(self._app_logs),
                 oracle_violations=list(self._oracle_violations),
             )

@@ -32,8 +32,6 @@ from reinwright.types import (
     ActionOutcome,
     ActionType,
     AgentAction,
-    CDCContract,
-    CDCInteraction,
     InvariantConfig,
     LoadProfile,
     LoadTestConfig,
@@ -282,15 +280,8 @@ def test_openapi_conformance_cdc_and_websocket_contracts(tmp_path: Path) -> None
     assert "openapi_type_mismatch" in kinds
     assert "realtime_min_messages" in kinds
 
-    cdc_path = tmp_path / "cdc.json"
-    cdc = harness.record_contract(consumer="web", provider="orders", output_path=cdc_path)
-    assert isinstance(cdc, CDCContract)
-    assert cdc_path.exists()
-    assert "secret-tok-123" not in cdc_path.read_text(encoding="utf-8")
-
     ev = harness.build_evidence()
     assert len(ev.contract_violations) >= 2
-    assert len(ev.cdc_contracts) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -889,36 +880,66 @@ def test_cli_verify_contract_against_local_http_server(tmp_path: Path) -> None:
     thread.start()
     try:
         base_url = f"http://127.0.0.1:{port}"
-        good_contract = CDCContract(
-            consumer="web",
-            provider="orders",
-            interactions=[
-                CDCInteraction(
-                    method="GET",
-                    path="/orders/42",
-                    response_status=200,
-                    response_body={"id": 42, "status": "ok"},
-                )
-            ],
-        )
-        good_path = tmp_path / "good_cdc.json"
-        good_path.write_text(good_contract.model_dump_json(), encoding="utf-8")
+        good_spec = {
+            "openapi": "3.0.3",
+            "info": {"title": "Orders API", "version": "1.0.0"},
+            "paths": {
+                "/orders/42": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "required": ["id", "status"],
+                                            "properties": {
+                                                "id": {"type": "integer"},
+                                                "status": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        good_path = tmp_path / "good_openapi.json"
+        good_path.write_text(json.dumps(good_spec), encoding="utf-8")
         assert cli_main(["verify-contract", str(good_path), "--base-url", base_url]) == 0
 
-        bad_contract = CDCContract(
-            consumer="web",
-            provider="orders",
-            interactions=[
-                CDCInteraction(
-                    method="GET",
-                    path="/orders/42",
-                    response_status=201,
-                    response_body={"id": 42, "missing_field": "abc"},
-                )
-            ],
-        )
-        bad_path = tmp_path / "bad_cdc.json"
-        bad_path.write_text(bad_contract.model_dump_json(), encoding="utf-8")
+        bad_spec = {
+            "openapi": "3.0.3",
+            "info": {"title": "Orders API", "version": "1.0.0"},
+            "paths": {
+                "/orders/42": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "required": ["id", "missing_field"],
+                                            "properties": {
+                                                "id": {"type": "integer"},
+                                                "missing_field": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        bad_path = tmp_path / "bad_openapi.json"
+        bad_path.write_text(json.dumps(bad_spec), encoding="utf-8")
         assert cli_main(["verify-contract", str(bad_path), "--base-url", base_url]) == 1
     finally:
         server.shutdown()

@@ -1,23 +1,18 @@
-"""100% offline unit tests for OpenAPIValidator, Fuzzer, and CDC ContractVerifier hardening."""
+"""100% offline unit tests for OpenAPIValidator and Fuzzer hardening."""
 
 from __future__ import annotations
 
-import json
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 from reinwright.contracts import (
-    ContractRecorder,
-    ContractVerifier,
     OpenAPIValidator,
     generate_fuzz_cases,
     run_openapi_fuzz,
 )
 from reinwright.types import (
-    CDCContract,
-    CDCInteraction,
     NetworkRecord,
     SecuritySeverity,
 )
@@ -369,167 +364,3 @@ def test_fuzzer_fuzzes_query_and_header_params_and_respects_servers_prefix() -> 
     bad_enum_h = [c for c in cases_a if c.mutation == "header_param_invalid_enum"]
     assert bad_enum_h
     assert bad_enum_h[0].headers["X-Tenant"] == "__invalid_enum__"
-
-
-# ---------------------------------------------------------------------------
-# 6. CDC ContractVerifier Hardening (src/reinwright/contracts/cdc.py)
-# ---------------------------------------------------------------------------
-
-
-def test_cdc_verifier_checks_response_headers_and_skips_volatile_headers() -> None:
-    contract = CDCContract(
-        consumer="web",
-        provider="orders",
-        interactions=[
-            CDCInteraction(
-                method="GET",
-                path="/orders/1",
-                response_status=200,
-                response_headers={
-                    "Content-Type": "application/json",
-                    "X-API-Version": "2",
-                    "Set-Cookie": "[REDACTED]",
-                    "Date": "Mon, 01 Jan 2024 00:00:00 GMT",
-                    "X-Request-Id": "old-req-id-123",
-                },
-                response_body={"id": 1},
-            )
-        ],
-    )
-
-    # Matching provider (different volatile Date / X-Request-Id + charset param on Content-Type)
-    def ok_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={"id": 1},
-            headers={
-                "content-type": "application/json; charset=utf-8",
-                "x-api-version": "2",
-                "set-cookie": "sid=fresh-cookie-value",
-                "date": "Thu, 17 Dec 2026 12:00:00 GMT",
-                "x-request-id": "new-req-id-999",
-            },
-        )
-
-    assert (
-        ContractVerifier(transport=httpx.MockTransport(ok_handler)).verify(
-            contract, base_url="https://api.example.test"
-        )
-        == []
-    )
-
-    # Drifted provider: wrong X-API-Version, missing Set-Cookie, wrong Content-Type
-    def bad_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={"id": 1},
-            headers={
-                "Content-Type": "text/plain",
-                "X-API-Version": "1",
-            },
-        )
-
-    violations = ContractVerifier(transport=httpx.MockTransport(bad_handler)).verify(
-        contract, base_url="https://api.example.test"
-    )
-    by_path = {(v.kind, v.path) for v in violations}
-    assert ("cdc_header_mismatch", "responseHeaders.Content-Type") in by_path
-    assert ("cdc_header_mismatch", "responseHeaders.X-API-Version") in by_path
-    assert ("cdc_missing_response_header", "responseHeaders.Set-Cookie") in by_path
-
-
-def test_cdc_verifier_case_insensitive_header_override_and_no_literal_redacted_replay() -> None:
-    recorder = ContractRecorder()
-    recorded = [
-        NetworkRecord(
-            method="POST",
-            url="https://api.example.test/login?api_key=orig-key-123&tenant=acme&email=alice@example.com",
-            status=200,
-            request_headers={
-                "accept": "text/plain",
-                "x-tenant": "old-tenant",
-                "Authorization": "Bearer orig-secret-token",
-            },
-            request_body={
-                "user": {
-                    "email": "alice@example.com",
-                    "password": "orig-password-999",
-                    "name": "Alice",
-                },
-                "api_key": "body-orig-secret",
-                "unused_secret": "drop-me-when-unreplaced",
-            },
-            response_headers={"Content-Type": "application/json"},
-            response_body={"ok": True},
-        )
-    ]
-    contract = recorder.record_from_network(recorded, consumer="web", provider="auth")
-    interaction = contract.interactions[0]
-    assert interaction.query["api_key"] == "[REDACTED]"
-    assert interaction.query["email"] == "[REDACTED_EMAIL]"
-    assert interaction.request_body["user"]["password"] == "[REDACTED]"
-    assert interaction.request_body["user"]["email"] == "[REDACTED_EMAIL]"
-
-    captured_requests: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured_requests.append(request)
-        return httpx.Response(200, json={"ok": True})
-
-    # 1. With replacements + differently-cased header overrides
-    verifier = ContractVerifier(transport=httpx.MockTransport(handler))
-    violations = verifier.verify(
-        contract,
-        base_url="https://api.example.test",
-        headers={
-            "Accept": "application/json",
-            "X-Tenant": "new-tenant",
-            "Authorization": "Bearer replay-test-token",
-        },
-        replacements={
-            "query.api_key": "replay-query-key",
-            "user.password": "replay-password",
-            "[REDACTED_EMAIL]": "replay@example.test",
-            "body.api_key": "replay-body-key",
-        },
-    )
-    assert violations == []
-    assert len(captured_requests) == 1
-    req = captured_requests[0]
-
-    # Case-insensitive header override produced NO duplicate Accept or X-Tenant headers
-    assert req.headers.get_list("accept") == ["application/json"]
-    assert req.headers.get_list("x-tenant") == ["new-tenant"]
-    assert req.headers.get_list("authorization") == ["Bearer replay-test-token"]
-
-    # Query params used replacements and never sent literal "[REDACTED]"
-    assert req.url.params["api_key"] == "replay-query-key"
-    assert req.url.params["email"] == "replay@example.test"
-    assert req.url.params["tenant"] == "acme"
-    assert "[REDACTED" not in str(req.url)
-
-    # Request body used replacements and omitted unreplaced `unused_secret`
-    sent_body = json.loads(req.content.decode("utf-8"))
-    assert sent_body == {
-        "user": {
-            "email": "replay@example.test",
-            "password": "replay-password",
-            "name": "Alice",
-        },
-        "api_key": "replay-body-key",
-    }
-    assert "[REDACTED" not in req.content.decode("utf-8")
-
-    # 2. Without replacements: redacted query params & body fields are cleanly omitted (never literal "[REDACTED]")
-    captured_requests.clear()
-    violations2 = verifier.verify(
-        contract,
-        base_url="https://api.example.test",
-    )
-    assert violations2 == []
-    req2 = captured_requests[0]
-    assert "[REDACTED" not in str(req2.url)
-    assert dict(req2.url.params) == {"tenant": "acme"}
-    sent_body2 = json.loads(req2.content.decode("utf-8"))
-    assert sent_body2 == {"user": {"name": "Alice"}}
-    assert "[REDACTED" not in req2.content.decode("utf-8")

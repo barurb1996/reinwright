@@ -14,6 +14,7 @@ from reinwright.core.driver import PlaywrightDriver
 from reinwright.harness.plugin import _resolve_trace_mode, _sanitize_trace_filename
 from reinwright.reporter.html_report import generate_html_report, render_html_report
 from reinwright.types import TestEvidence, TestStatus
+from tests.conftest import skip_or_fail_if_browser_required
 from tests.fakes import FakeContext as _FakeContext
 from tests.fakes import FakePage as _FakePage
 from tests.fakes import FakeTracing as _FakeTracing
@@ -608,12 +609,15 @@ class TestPytestTraceIntegration:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.browser
 def test_live_chromium_trace_saved_on_failure(tmp_path: Path) -> None:
     """Verify a genuine Playwright trace .zip is produced if Chromium is installed."""
     try:
         driver = PlaywrightDriver.launch(browser_type="chromium", headless=True)
     except Exception as exc:  # pragma: no cover - skipped when Chromium unavailable
-        pytest.skip(f"Playwright Chromium unavailable in test environment: {exc}")
+        skip_or_fail_if_browser_required(
+            f"Playwright Chromium unavailable in test environment: {exc}"
+        )
 
     trace_file = tmp_path / "traces" / "live_chromium.zip"
     try:

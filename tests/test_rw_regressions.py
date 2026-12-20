@@ -72,7 +72,11 @@ from reinwright.types import (
     TestStatus,
     TokenUsage,
 )
-from tests.conftest import FakeBrowserDriver, make_png_bytes
+from tests.conftest import (
+    FakeBrowserDriver,
+    make_png_bytes,
+    skip_or_fail_if_browser_required,
+)
 
 pytest_plugins = ["pytester"]
 
@@ -112,7 +116,9 @@ def _launch_playwright_or_skip(**kwargs: Any) -> PlaywrightDriver:
     except Exception as exc:
         msg = str(exc)
         if "Executable doesn't exist" in msg or "playwright install" in msg:
-            pytest.skip(f"Playwright Chromium binary is not installed in this environment: {exc}")
+            skip_or_fail_if_browser_required(
+                f"Playwright Chromium binary is not installed in this environment: {exc}"
+            )
         raise
 
 
@@ -484,6 +490,7 @@ class TestRW02PlaywrightGotoLoadWait:
             ("https://example.com/b", {"wait_until": "domcontentloaded", "timeout": 7500}),
         ]
 
+    @pytest.mark.browser
     def test_real_playwright_catches_body_onload_error_without_workaround(self) -> None:
         html = """<!doctype html>
 <html>
@@ -1114,6 +1121,7 @@ class TestRW06SelectOptionsPromptAndLoopDetector:
         assert "LOOP WARNING" not in (provider.action_calls[1]["context"] or "")
         assert "LOOP WARNING" in (provider.action_calls[2]["context"] or "")
 
+    @pytest.mark.browser
     def test_live_playwright_dom_extract_js_captures_select_options(self) -> None:
         html = """<!doctype html>
 <html><body>

@@ -386,10 +386,6 @@ class TestLazySubsystemsAndParity:
         returned = harness.contracts.expect_ws_message("wss://api.test/ws", min_messages=1)
         assert returned is harness
 
-        cdc = harness.contracts.record_contract(consumer="web", provider="users-api")
-        assert len(harness.cdc_contracts) == 1
-        assert harness.contracts.cdc_contracts == [cdc]
-
         baseline = tmp_path / "schema.json"
         drift = harness.contracts.expect_schema_snapshot(baseline, update_baseline=True)
         assert drift == []
@@ -942,12 +938,12 @@ class TestSwarm55HarnessHardening:
         }
 
     def test_stage4_parameters_wired_through_harness_and_subsystems(self) -> None:
-        # 1. audit_a11y(engine="minimal", tags, context, options, include_frames)
+        # 1. audit_a11y(tags, context, options, include_frames) via axe-core
         class _A11yPage:
             url = "https://app.test"
 
-            def evaluate(self, script: str) -> dict[str, Any]:
-                return {"url": self.url, "findings": []}
+            def evaluate(self, script: str, _arg: Any = None) -> dict[str, Any]:
+                return {"url": self.url, "violations": [], "passes": [{"id": "document-title", "nodes": []}]}
 
         class _A11yDriver(FakeBrowserDriver):
             def __init__(self) -> None:
@@ -956,7 +952,6 @@ class TestSwarm55HarnessHardening:
 
         h = AssertionHarness(_A11yDriver(), test_name="stage4_wiring")
         a11y_rep = h.audit_a11y(
-            engine="minimal",
             tags=["wcag21aa"],
             context="#main",
             options={"resultTypes": ["violations"]},

@@ -13,7 +13,6 @@ from typing import Any
 import pytest
 
 from reinwright.audits.a11y import (
-    A11Y_AUDIT_JS,
     audit_accessibility,
     evaluate_axe_results,
     run_a11y_audit,
@@ -21,6 +20,7 @@ from reinwright.audits.a11y import (
 from reinwright.exceptions import ReinwrightError
 from reinwright.reporter.sarif import SARIFSink
 from reinwright.types import A11yImpact, TestEvidence
+from tests.conftest import skip_or_fail_if_browser_required
 
 # ---------------------------------------------------------------------------
 # 1. Lazy import & optional dependency error handling
@@ -59,35 +59,15 @@ class TestLazyAxeImport:
         msg = str(exc_info.value)
         assert 'pip install "reinwright[a11y]"' in msg
 
-    def test_minimal_engine_works_without_axe_installed(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        monkeypatch.setitem(sys.modules, "axe_playwright_python", None)
-        monkeypatch.setitem(sys.modules, "axe_playwright_python.sync_playwright", None)
+    def test_minimal_engine_removed_raises_value_error_and_no_a11y_audit_js(self) -> None:
+        import reinwright.audits as audits_pkg
+        import reinwright.audits.a11y as a11y_mod
 
-        evaluated: list[str] = []
-
-        def _fake_eval(script: str) -> dict[str, Any]:
-            evaluated.append(script)
-            return {
-                "url": "https://app.example.com/minimal",
-                "findings": [
-                    {
-                        "rule_id": "img-alt",
-                        "wcag": "2.1-A",
-                        "impact": "critical",
-                        "selector": "img.hero",
-                        "message": "Missing alt",
-                    }
-                ],
-            }
-
-        page = SimpleNamespace(evaluate=_fake_eval, url="https://app.example.com/minimal")
-        report = run_a11y_audit(page, engine="minimal", min_impact=A11yImpact.SERIOUS)
-        assert evaluated == [A11Y_AUDIT_JS]
-        assert report.passed is False
-        assert [v.rule_id for v in report.violations] == ["img-alt"]
+        assert not hasattr(a11y_mod, "A11Y_AUDIT_JS")
+        assert not hasattr(audits_pkg, "A11Y_AUDIT_JS")
+        page = SimpleNamespace(evaluate=lambda _script: {}, url="https://app.example.com")
+        with pytest.raises(ValueError, match="Unsupported a11y engine"):
+            run_a11y_audit(page, engine="minimal")  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -109,14 +89,12 @@ class TestNoSilentFalsePass:
             ),
         ],
     )
-    @pytest.mark.parametrize("engine", ["axe", "minimal"])
     def test_missing_page_or_evaluate_raises_reinwright_error(
         self,
         bad_target: Any,
-        engine: str,
     ) -> None:
         with pytest.raises(ReinwrightError, match="evaluate"):
-            run_a11y_audit(bad_target, engine=engine)  # type: ignore[arg-type]
+            run_a11y_audit(bad_target)
 
     def test_invalid_engine_raises_value_error(self) -> None:
         page = SimpleNamespace(evaluate=lambda _script: {})
@@ -434,111 +412,6 @@ class TestAxeResultMappingAndSarif:
         assert captured["options"]["iframes"] is False
         assert child_calls == []
 
-    def test_a11y_audit_js_loaded_lazily_and_minimal_skips_same_origin_iframe_duplicates(
-        self,
-    ) -> None:
-        import ast
-
-        a11y_path = Path(__file__).resolve().parents[2] / "src" / "reinwright" / "audits" / "a11y.py"
-        tree = ast.parse(a11y_path.read_text(encoding="utf-8"))
-        # Module top-level must NOT assign A11Y_AUDIT_JS eagerly via _load_a11y_audit_js()
-        top_assign_names = [
-            t.id
-            for stmt in tree.body
-            if isinstance(stmt, ast.Assign)
-            for t in stmt.targets
-            if isinstance(t, ast.Name)
-        ] + [
-            stmt.target.id
-            for stmt in tree.body
-            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
-        ]
-        assert "A11Y_AUDIT_JS" not in top_assign_names
-        assert isinstance(A11Y_AUDIT_JS, str) and "img-alt" in A11Y_AUDIT_JS
-
-        # Package reinwright.audits must also forward A11Y_AUDIT_JS lazily (PEP 562)
-        import reinwright.audits as audits_pkg
-
-        assert "A11Y_AUDIT_JS" not in audits_pkg.__dict__
-        assert audits_pkg.A11Y_AUDIT_JS == A11Y_AUDIT_JS
-
-        # Minimal engine must not duplicate findings from same-origin child frames already walked by JS
-        same_origin_evals = 0
-        cross_origin_evals = 0
-
-        def _same_origin_eval(_s: str) -> dict[str, Any]:
-            nonlocal same_origin_evals
-            same_origin_evals += 1
-            return {
-                "url": "https://app.example.test/child",
-                "findings": [
-                    {
-                        "rule_id": "img-alt",
-                        "wcag": "2.1-A",
-                        "impact": "critical",
-                        "selector": "#iframe-bad-img",
-                        "message": "<img> element is missing an alt attribute.",
-                    }
-                ],
-            }
-
-        def _cross_origin_eval(_s: str) -> dict[str, Any]:
-            nonlocal cross_origin_evals
-            cross_origin_evals += 1
-            return {
-                "url": "https://widget.other.test/embed",
-                "findings": [
-                    {
-                        "rule_id": "button-name",
-                        "wcag": "2.1-A",
-                        "impact": "critical",
-                        "selector": "button#pay",
-                        "message": "Button missing label.",
-                    }
-                ],
-            }
-
-        main_frame = SimpleNamespace(url="https://app.example.test/", evaluate=lambda _s: {})
-        same_origin_frame = SimpleNamespace(
-            url="https://app.example.test/child",
-            name="child",
-            parent_frame=main_frame,
-            evaluate=_same_origin_eval,
-        )
-        cross_origin_frame = SimpleNamespace(
-            url="https://widget.other.test/embed",
-            name="billing",
-            parent_frame=main_frame,
-            evaluate=_cross_origin_eval,
-        )
-        page = SimpleNamespace(
-            url="https://app.example.test/",
-            main_frame=main_frame,
-            frames=[main_frame, same_origin_frame, cross_origin_frame],
-            evaluate=lambda _s: {
-                "url": "https://app.example.test/",
-                "findings": [
-                    {
-                        "rule_id": "img-alt",
-                        "wcag": "2.1-A",
-                        "impact": "critical",
-                        "selector": "#embed-frame >>> #iframe-bad-img",
-                        "message": "<img> element is missing an alt attribute.",
-                    }
-                ],
-            },
-        )
-        report = run_a11y_audit(page, engine="minimal", min_impact=A11yImpact.SERIOUS)
-        assert same_origin_evals == 0
-        assert cross_origin_evals == 1
-        img_violations = [v for v in report.violations if v.rule_id == "img-alt"]
-        assert len(img_violations) == 1
-        assert img_violations[0].selector == "#embed-frame >>> #iframe-bad-img"
-        assert any(
-            v.rule_id == "button-name" and v.selector == "iframe[billing] >>> button#pay"
-            for v in report.violations
-        )
-
 
 # ---------------------------------------------------------------------------
 # 4. Real headless Chromium integration tests with real axe-core
@@ -555,7 +428,7 @@ def _axe_browser() -> Generator[Any, None, None]:
         try:
             browser = pw.chromium.launch(headless=True)
         except Exception as exc:
-            pytest.skip(f"Playwright Chromium unavailable: {exc}")
+            skip_or_fail_if_browser_required(f"Playwright Chromium unavailable: {exc}")
         yield browser
     finally:
         if browser is not None:
