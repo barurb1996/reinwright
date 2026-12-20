@@ -1001,14 +1001,36 @@ class TestSwarm55HarnessHardening:
             base_url="https://api.test",
             transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"wrong": 1})),
         ) as client:
-            fuzz_rep = h.fuzz_openapi(
-                client,
-                spec,
-                validate_responses=True,
-                fail_on_schema_violation=False,
-                spec_base_dir=None,
-            )
-            assert fuzz_rep.passed is True
+            import importlib.util
+
+            if importlib.util.find_spec("jsonschema") is not None:
+                fuzz_rep = h.fuzz_openapi(
+                    client,
+                    spec,
+                    validate_responses=True,
+                    fail_on_schema_violation=False,
+                    spec_base_dir=None,
+                )
+                assert fuzz_rep.passed is True
+            else:
+                from reinwright.contracts.openapi_loader import MissingOptionalDependencyError
+
+                with pytest.raises(MissingOptionalDependencyError, match="jsonschema"):
+                    h.fuzz_openapi(
+                        client,
+                        spec,
+                        validate_responses=True,
+                        fail_on_schema_violation=False,
+                        spec_base_dir=None,
+                    )
+                fuzz_rep = h.fuzz_openapi(
+                    client,
+                    spec,
+                    validate_responses=False,
+                    fail_on_schema_violation=False,
+                    spec_base_dir=None,
+                )
+                assert fuzz_rep.passed is True
 
         # 4. run_load_test(transport_factory, expected_statuses, lock_shared_transport)
         factory_calls = {"n": 0}
