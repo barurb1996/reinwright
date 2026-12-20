@@ -204,10 +204,10 @@ class TestEvidencePersistenceAndSummary:
         assert loaded[0].test_name == "test_saucedemo_checkout"
         assert loaded[1].status == TestStatus.FAILED
 
-        # Single object directory loading
+        # Sharded directory loading (evidence.*.json shards)
         dir_path = tmp_path / "bundle"
-        save_evidence(evidences[0], dir_path / "01.json")
-        save_evidence(evidences[1], dir_path / "02.json")
+        save_evidence(evidences[0], dir_path / "evidence.gw0.json")
+        save_evidence(evidences[1], dir_path / "evidence.gw1.json")
         loaded_dir = load_evidence(dir_path)
         assert len(loaded_dir) == 2
 

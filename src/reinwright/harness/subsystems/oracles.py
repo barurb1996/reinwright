@@ -227,7 +227,7 @@ class OraclesSubsystem:
         name: str | None = None,
         timeout_s: float = 0.0,
         poll_interval_ms: int = 50,
-        rollback_on_retry: bool = False,
+        rollback_on_retry: bool | None = None,
     ) -> AssertionResult:
         """Execute a deterministic parameterized SQL backend oracle and record its verdict."""
         from reinwright.harness.oracles import SQLOracle

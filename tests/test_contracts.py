@@ -592,7 +592,7 @@ def test_legacy_evidence_json_with_cdc_contracts_loads_in_trends(tmp_path: Path)
     assert loaded[0].test_name == "tests/test_legacy.py::test_checkout"
 
     trend = compute_trends([run_file])
-    assert trend.total_runs == 1
+    assert trend.run_count == 1
     assert len(trend.tests) == 1
     assert trend.tests[0].test_name == "tests/test_legacy.py::test_checkout"
 

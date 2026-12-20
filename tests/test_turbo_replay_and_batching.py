@@ -919,7 +919,7 @@ class TestSafeFormActionBatching:
             ),
             test_name="batch_login_flow",
         )
-        rec_res = rec_ai.achieve("Log into shop")
+        rec_res = rec_ai.achieve("Log into shop", data={"password": "pw"})
 
         assert rec_res.completed is True
         assert rec_res.steps_taken == 4
@@ -942,7 +942,7 @@ class TestSafeFormActionBatching:
             ),
             test_name="batch_login_flow",
         )
-        rep_res = rep_ai.achieve("Log into shop")
+        rep_res = rep_ai.achieve("Log into shop", data={"password": "pw"})
 
         assert rep_res.completed is True
         assert rep_res.steps_taken == 4

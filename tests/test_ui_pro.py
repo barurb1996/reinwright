@@ -10,6 +10,7 @@ Covers:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -169,14 +170,20 @@ class TestPlaywrightDriverUIPro:
         driver.snapshot()
         assert page.evaluate_calls[-1] == {"maxElements": 120, "pierceShadowDom": False}
 
-    def test_seven_new_action_types(self) -> None:
+    def test_seven_new_action_types(self, tmp_path: Path) -> None:
         page_1 = _FakePlaywrightPage(url="https://app.example.com/1")
         page_2 = _FakePlaywrightPage(url="https://app.example.com/2")
         ctx = _FakeContext(pages=[page_1, page_2])
         page_1.context = ctx
         page_2.context = ctx
 
-        driver = PlaywrightDriver(page_1, include_screenshots=False)
+        avatar_file = tmp_path / "avatar.png"
+        avatar_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+        driver = PlaywrightDriver(
+            page_1,
+            include_screenshots=False,
+            allowed_upload_dirs=[str(tmp_path)],
+        )
         marks = [
             ElementMark(
                 mark_id=1,
@@ -229,12 +236,12 @@ class TestPlaywrightDriverUIPro:
             AgentAction(
                 action=ActionType.UPLOAD_FILE,
                 mark_id=3,
-                file_paths=["/tmp/avatar.png"],
+                file_paths=[str(avatar_file)],
             ),
             marks,
         )
         assert upload_outcome.success
-        assert page_1.uploaded_files == [("#avatar-input", ["/tmp/avatar.png"])]
+        assert page_1.uploaded_files == [("#avatar-input", [str(avatar_file.resolve())])]
 
         dialog_outcome = driver.execute_action(
             AgentAction(

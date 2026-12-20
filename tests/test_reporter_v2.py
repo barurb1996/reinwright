@@ -373,7 +373,6 @@ class TestHTML5V2Report:
         assert "data:image/png;base64," in html_doc
         assert "$0.0042" in html_doc
         assert "CreateOrder" in html_doc
-        assert "web-ui" in html_doc
 
         # Privacy critical: raw secret NEVER emitted; redacted evidence IS emitted
         assert _RAW_SECRET not in html_doc

@@ -951,13 +951,24 @@ class TestSwarm55HarnessHardening:
                 self.page = _A11yPage()
 
         h = AssertionHarness(_A11yDriver(), test_name="stage4_wiring")
-        a11y_rep = h.audit_a11y(
-            tags=["wcag21aa"],
-            context="#main",
-            options={"resultTypes": ["violations"]},
-            include_frames=False,
-        )
-        assert a11y_rep.passed is True
+        import importlib.util
+
+        if importlib.util.find_spec("axe_playwright_python") is not None:
+            a11y_rep = h.audit_a11y(
+                tags=["wcag21aa"],
+                context="#main",
+                options={"resultTypes": ["violations"]},
+                include_frames=False,
+            )
+            assert a11y_rep.passed is True
+        else:
+            with pytest.raises(ImportError, match=r"reinwright\[a11y\]"):
+                h.audit_a11y(
+                    tags=["wcag21aa"],
+                    context="#main",
+                    options={"resultTypes": ["violations"]},
+                    include_frames=False,
+                )
 
         # 2. audit_security(trusted_origins, httponly_exempt_cookies, auth_token_response_paths)
         sec_rep = h.audit_security(

@@ -735,6 +735,13 @@ class TestCLIEjectSubcommand:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         cache_file = _populate_login_cache(tmp_path / ".reinwright-cache")
+        # Simulate a legacy cache file that still has a plaintext password on disk;
+        # ReplayCacheStore.put_action() itself never writes plaintext secrets.
+        raw_payload = json.loads(cache_file.read_text(encoding="utf-8"))
+        for entry in raw_payload.get("entries", {}).values():
+            if entry.get("action") == "fill" and entry.get("mark_id") == 2:
+                entry["text"] = "super-secret-password"
+        cache_file.write_text(json.dumps(raw_payload, indent=2), encoding="utf-8")
 
         rc = cli_main(
             [

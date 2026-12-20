@@ -172,6 +172,8 @@ class AgentConfig(BaseModel):
     pierce_shadow_dom: bool = True
     pierce_iframes: bool = True
     allowed_upload_dirs: list[str] = Field(default_factory=list)
+    allowed_navigate_origins: list[str] | None = None
+    allowed_navigate_domains: list[str] | None = None
     max_parse_retries: int = Field(default=1, ge=0)
     cache_extractions: bool = True
     screenshot_format: Literal["jpeg", "webp", "png"] = "jpeg"

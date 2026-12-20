@@ -530,12 +530,12 @@ class TestRunZeroTrustTestsTool:
     ) -> None:
         monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
         report_dir = tmp_path / "mcp-report"
-        save_evidence(_build_sample_evidences(), report_dir / "evidence.json")
         captured: dict[str, Any] = {}
 
         def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
             captured["cmd"] = cmd
             captured["kwargs"] = kwargs
+            save_evidence(_build_sample_evidences(), report_dir / "evidence.json")
             return subprocess.CompletedProcess(
                 args=cmd,
                 returncode=1,

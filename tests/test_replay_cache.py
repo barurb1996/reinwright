@@ -215,15 +215,18 @@ class TestAIDriverReplayCacheIntegration:
         heal_result = ai_heal.achieve("Sign in")
 
         assert heal_result.completed is True
-        assert heal_result.steps_taken == 3
+        # Includes the failed cached attempt (steps[1]) recorded for TestEvidence visibility
+        assert heal_result.steps_taken == 4
         assert heal_result.cache_hits == 2
         assert heal_result.healed_steps == 1
         assert len(heal_provider.action_calls) == 1
         assert heal_result.steps[0].from_cache is True
         assert heal_result.steps[0].healed is False
-        assert heal_result.steps[1].from_cache is False
-        assert heal_result.steps[1].healed is True
-        assert heal_result.steps[2].from_cache is True
+        assert heal_result.steps[1].from_cache is True
+        assert heal_result.steps[1].outcome.success is False
+        assert heal_result.steps[2].from_cache is False
+        assert heal_result.steps[2].healed is True
+        assert heal_result.steps[3].from_cache is True
 
         # Subsequent strict REPLAY succeeds with 0 LLM calls using healed cache entry
         driver_replay = FakeBrowserDriver()
