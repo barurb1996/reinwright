@@ -10,10 +10,15 @@ from __future__ import annotations
 import functools
 import importlib.resources
 import json
+import logging
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 from reinwright.types import PageSnapshot
+
+_LOGGER = logging.getLogger(__name__)
 
 _CURRENCY_SYMBOLS = "$€£¥₹₩₽₺₴₫₿¢"
 _FLOAT_VALUE_PATTERN = (
@@ -389,6 +394,161 @@ def _load_extraction_recipes_js() -> str:
 _EXTRACTION_RECIPES_JS: str = _load_extraction_recipes_js()
 
 
+@dataclass(frozen=True)
+class RecipeSynthesisResult:
+    """Structured outcome of extraction recipe synthesis with fail-closed diagnostics."""
+
+    recipe: dict[str, Any] | None
+    rejected_reason: str | None = None
+    field_reasons: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def accepted(self) -> bool:
+        """Return True when a deterministic extraction recipe was synthesized."""
+        return self.recipe is not None
+
+
+def _resolve_json_schema_ref(
+    schema: Mapping[str, Any],
+    defs: Mapping[str, Any],
+    seen_refs: set[str],
+) -> Mapping[str, Any] | None:
+    """Resolve a local JSON Schema `$ref` (`#/$defs/...` or `#/definitions/...`)."""
+    ref = schema.get("$ref")
+    if not isinstance(ref, str) or not ref:
+        return schema
+    if ref in seen_refs:
+        return None
+    seen_refs.add(ref)
+    for prefix in ("#/$defs/", "#/definitions/"):
+        if ref.startswith(prefix):
+            name = ref[len(prefix) :]
+            target = defs.get(name)
+            if isinstance(target, Mapping):
+                return _resolve_json_schema_ref(target, defs, seen_refs)
+    return None
+
+
+def check_schema_field_complexity(
+    field_schema: Any,
+    defs: Mapping[str, Any] | None = None,
+    *,
+    _seen_refs: set[str] | None = None,
+) -> str | None:
+    """Return a diagnostic rejection reason if *field_schema* is a complex/non-scalar type.
+
+    Rejects arrays/lists, nested objects/Pydantic models, dicts, and unions containing
+    any complex type so extraction recipes fail closed instead of saving brittle heuristics.
+    """
+    if not isinstance(field_schema, Mapping):
+        return None
+    defs_map: Mapping[str, Any] = defs if isinstance(defs, Mapping) else {}
+    seen = set(_seen_refs) if _seen_refs is not None else set()
+
+    resolved = _resolve_json_schema_ref(field_schema, defs_map, seen)
+    if resolved is None:
+        return "complex_type:unresolved_ref"
+
+    raw_type = resolved.get("type")
+    if raw_type == "array":
+        return "complex_type:array"
+    if raw_type == "object":
+        return "complex_type:object"
+    if isinstance(raw_type, list):
+        non_null = [t for t in raw_type if t != "null"]
+        if any(t in ("array", "object") for t in non_null):
+            return "complex_type:union_of_complex"
+
+    if any(k in resolved for k in ("items", "prefixItems")):
+        return "complex_type:array"
+    if any(k in resolved for k in ("properties", "additionalProperties", "patternProperties")):
+        return "complex_type:object"
+
+    for combinator in ("anyOf", "oneOf", "allOf"):
+        branches = resolved.get(combinator)
+        if not isinstance(branches, list):
+            continue
+        non_null_branches = [
+            b
+            for b in branches
+            if isinstance(b, Mapping) and b.get("type") != "null"
+        ]
+        for branch in non_null_branches:
+            branch_reason = check_schema_field_complexity(
+                branch,
+                defs_map,
+                _seen_refs=seen,
+            )
+            if branch_reason is not None:
+                if combinator in ("anyOf", "oneOf") and len(non_null_branches) > 1:
+                    return f"complex_type:union({branch_reason})"
+                return branch_reason
+
+    return None
+
+
+def _diagnose_non_scalar_value(value: Any) -> str:
+    """Return a concise diagnostic reason when a runtime value is not a recipe-eligible scalar."""
+    if value is None:
+        return "null_value"
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return "complex_value:list"
+    if isinstance(value, Mapping):
+        return "complex_value:object"
+    if isinstance(value, str) and not " ".join(value.split()):
+        return "empty_string_value"
+    return f"unsupported_type:{type(value).__name__}"
+
+
+def _probe_dom_locator_via_page(
+    page: Any,
+    needles: list[str],
+    *,
+    kind: str | None = None,
+    anchor: str | None = None,
+    container: str | None = None,
+    field_name: str | None = None,
+    pierce_shadow_dom: bool = True,
+    require_structural_anchor: bool = True,
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    """Probe the live page DOM for a structurally anchored locator.
+
+    Returns ``(dom_supported, hit_dict, rejected_reason)``.
+    """
+    eval_fn = getattr(page, "evaluate", None)
+    if not callable(eval_fn):
+        return False, None, None
+    params: dict[str, Any] = {
+        "action": "find",
+        "needles": needles,
+        "pierceShadowDom": pierce_shadow_dom,
+        "requireStructuralAnchor": require_structural_anchor,
+    }
+    if kind is not None:
+        params["kind"] = kind
+    if anchor is not None:
+        params["anchor"] = anchor
+    if container is not None:
+        params["container"] = container
+    if field_name is not None:
+        params["fieldName"] = field_name
+    params_json = json.dumps(params)
+    script = f"({_EXTRACTION_RECIPES_JS})({params_json})"
+    try:
+        res = eval_fn(script)
+    except Exception:
+        return False, None, None
+    if res is None:
+        return True, None, "not_found"
+    if not isinstance(res, dict):
+        return False, None, None
+    if isinstance(res.get("selector"), str) and res.get("selector"):
+        return True, res, None
+    if isinstance(res.get("rejectedReason"), str) and res.get("rejectedReason"):
+        return True, None, str(res["rejectedReason"])
+    return True, None, "no_structural_anchor"
+
+
 def find_dom_locator_via_page(
     page: Any,
     needles: list[str],
@@ -396,38 +556,45 @@ def find_dom_locator_via_page(
     kind: str | None = None,
     anchor: str | None = None,
     container: str | None = None,
+    field_name: str | None = None,
+    pierce_shadow_dom: bool = True,
+    require_structural_anchor: bool = True,
 ) -> dict[str, Any] | None:
-    """Locate the deepest visible DOM element containing a needle via 1-arg `page.evaluate`."""
-    eval_fn = getattr(page, "evaluate", None)
-    if not callable(eval_fn):
-        return None
-    params: dict[str, Any] = {"action": "find", "needles": needles}
-    if kind is not None:
-        params["kind"] = kind
-    if anchor is not None:
-        params["anchor"] = anchor
-    if container is not None:
-        params["container"] = container
-    params_json = json.dumps(params)
-    script = f"({_EXTRACTION_RECIPES_JS})({params_json})"
-    try:
-        res = eval_fn(script)
-    except Exception:
-        return None
-    if isinstance(res, dict) and isinstance(res.get("selector"), str) and res.get("selector"):
-        return res
-    return None
+    """Locate a structurally anchored visible DOM element containing a needle via `page.evaluate`."""
+    _supported, hit, _reason = _probe_dom_locator_via_page(
+        page,
+        needles,
+        kind=kind,
+        anchor=anchor,
+        container=container,
+        field_name=field_name,
+        pierce_shadow_dom=pierce_shadow_dom,
+        require_structural_anchor=require_structural_anchor,
+    )
+    return hit
 
 
-def query_dom_selector_via_page(page: Any, selector: str) -> tuple[bool, bool, str]:
-    """Query `selector` on `page` via 1-arg `evaluate`.
+def query_dom_selector_via_page(
+    page: Any,
+    selector: str,
+    *,
+    anchor: dict[str, Any] | None = None,
+    pierce_shadow_dom: bool = True,
+) -> tuple[bool, bool, str]:
+    """Query `selector` (and optional structural `anchor`) on `page` via 1-arg `evaluate`.
 
+    Supports both standard CSS selectors and open Shadow DOM piercing selectors (`>>>`).
     Returns `(dom_supported, found, text)`.
     """
     eval_fn = getattr(page, "evaluate", None)
     if not callable(eval_fn):
         return False, False, ""
-    params_json = json.dumps({"action": "query", "selector": selector})
+    payload: dict[str, Any] = {"action": "query", "selector": selector}
+    if anchor is not None:
+        payload["anchor"] = anchor
+    if not pierce_shadow_dom:
+        payload["pierceShadowDom"] = False
+    params_json = json.dumps(payload)
     script = f"({_EXTRACTION_RECIPES_JS})({params_json})"
     try:
         res = eval_fn(script)
@@ -438,46 +605,125 @@ def query_dom_selector_via_page(page: Any, selector: str) -> tuple[bool, bool, s
     return True, bool(res["found"]), str(res.get("text") or "")
 
 
-def synthesize_extraction_recipe(
+def synthesize_extraction_recipe_with_diagnostics(
     *,
     validated_serializable: Any,
     wrapped: bool,
     page: Any,
     snapshot: PageSnapshot,
-) -> dict[str, Any] | None:
-    """Synthesize a deterministic Live-DOM Extraction Recipe for `ai.read()`."""
+    json_schema: dict[str, Any] | None = None,
+) -> RecipeSynthesisResult:
+    """Synthesize a deterministic Live-DOM Extraction Recipe with fail-closed diagnostics."""
+    schema_defs: Mapping[str, Any] = {}
+    schema_props: Mapping[str, Any] = {}
+    if isinstance(json_schema, Mapping):
+        raw_defs = json_schema.get("$defs") or json_schema.get("definitions")
+        if isinstance(raw_defs, Mapping):
+            schema_defs = raw_defs
+        raw_props = json_schema.get("properties")
+        if isinstance(raw_props, Mapping):
+            schema_props = raw_props
+
     if wrapped:
         target_fields: dict[str, Any] = {"value": validated_serializable}
     elif isinstance(validated_serializable, dict):
         target_fields = validated_serializable
     else:
-        return None
+        reason = _diagnose_non_scalar_value(validated_serializable)
+        return RecipeSynthesisResult(
+            recipe=None,
+            rejected_reason=f"top-level schema value rejected: {reason}",
+        )
 
     if not target_fields:
-        return None
+        return RecipeSynthesisResult(
+            recipe=None,
+            rejected_reason="empty target fields",
+        )
+
+    # Fail-closed schema-level check across ALL declared fields before touching the DOM.
+    # This guarantees complex types (lists, nested Pydantic models, dicts, unions of complex)
+    # are rejected even if a field happened to serialize to a scalar on the recorded run.
+    rejected_fields: dict[str, str] = {}
+    for prop_name, prop_schema in schema_props.items():
+        complex_reason = check_schema_field_complexity(prop_schema, schema_defs)
+        if complex_reason is not None:
+            rejected_fields[str(prop_name)] = complex_reason
+    if rejected_fields:
+        first_field, first_reason = next(iter(rejected_fields.items()))
+        return RecipeSynthesisResult(
+            recipe=None,
+            rejected_reason=f"field {first_field!r}: {first_reason}",
+            field_reasons=rejected_fields,
+        )
 
     fields_recipe: dict[str, dict[str, Any]] = {}
+    uses_structural_dom = False
+
     for field_name, field_val in target_fields.items():
         scalar_info = scalar_kind_and_needles(field_val)
         if scalar_info is None:
-            return None
+            val_reason = _diagnose_non_scalar_value(field_val)
+            return RecipeSynthesisResult(
+                recipe=None,
+                rejected_reason=f"field {field_name!r}: {val_reason}",
+                field_reasons={field_name: val_reason},
+            )
         kind, needles = scalar_info
 
         dom_spec: dict[str, Any] | None = None
-        dom_hit = find_dom_locator_via_page(page, needles, kind=kind) if page is not None else None
-        if dom_hit is not None:
-            dom_anchor = anchor_in_text(str(dom_hit.get("txt") or ""), needles, kind)
-            if dom_anchor is not None:
+        dom_hit: dict[str, Any] | None = None
+        dom_supported = False
+        if page is not None:
+            dom_supported, dom_hit, dom_rejected = _probe_dom_locator_via_page(
+                page,
+                needles,
+                kind=kind,
+                field_name=None if wrapped else field_name,
+            )
+            if dom_supported:
+                if dom_hit is None:
+                    reason = dom_rejected or "no_structural_anchor"
+                    return RecipeSynthesisResult(
+                        recipe=None,
+                        rejected_reason=f"field {field_name!r}: {reason}",
+                        field_reasons={field_name: reason},
+                    )
+                dom_anchor = anchor_in_text(str(dom_hit.get("txt") or ""), needles, kind)
+                if dom_anchor is None:
+                    reason = "dom_value_unparseable"
+                    return RecipeSynthesisResult(
+                        recipe=None,
+                        rejected_reason=f"field {field_name!r}: {reason}",
+                        field_reasons={field_name: reason},
+                    )
                 dom_spec = {
                     "selector": dom_hit["selector"],
                     "prefix": dom_anchor["prefix"],
                     "suffix": dom_anchor["suffix"],
                     "pattern": dom_anchor["pattern"],
                 }
+                if isinstance(dom_hit.get("anchor"), dict) and dom_hit["anchor"]:
+                    dom_spec["anchor"] = dom_hit["anchor"]
+                    uses_structural_dom = True
+                if dom_hit.get("in_shadow_dom"):
+                    dom_spec["in_shadow_dom"] = True
 
-        text_anchor = anchor_in_text(snapshot.text_excerpt, needles, kind)
-        if dom_spec is None and text_anchor is None:
-            return None
+        text_anchor: dict[str, str] | None = None
+        if dom_spec is None:
+            text_anchor = anchor_in_text(snapshot.text_excerpt, needles, kind)
+            if text_anchor is None:
+                return RecipeSynthesisResult(
+                    recipe=None,
+                    rejected_reason=f"field {field_name!r}: no_text_anchor",
+                    field_reasons={field_name: "no_text_anchor"},
+                )
+            if not any(ch.isalpha() for ch in text_anchor["prefix"] + text_anchor["suffix"]):
+                return RecipeSynthesisResult(
+                    recipe=None,
+                    rejected_reason=f"field {field_name!r}: no_structural_anchor",
+                    field_reasons={field_name: "no_structural_anchor"},
+                )
 
         field_entry: dict[str, Any] = {"kind": kind}
         if kind == "float" and isinstance(field_val, float):
@@ -500,11 +746,40 @@ def synthesize_extraction_recipe(
             field_entry["text"] = text_anchor
         fields_recipe[field_name] = field_entry
 
-    return {
-        "version": 1,
-        "wrapped": wrapped,
-        "fields": fields_recipe,
-    }
+    return RecipeSynthesisResult(
+        recipe={
+            "version": 2 if uses_structural_dom else 1,
+            "wrapped": wrapped,
+            "fields": fields_recipe,
+        },
+        rejected_reason=None,
+    )
+
+
+def synthesize_extraction_recipe(
+    *,
+    validated_serializable: Any,
+    wrapped: bool,
+    page: Any,
+    snapshot: PageSnapshot,
+    json_schema: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Synthesize a deterministic Live-DOM Extraction Recipe for `ai.read()`.
+
+    Returns ``None`` (fail-closed) when any field is complex or lacks an unambiguous
+    structural anchor. Use `synthesize_extraction_recipe_with_diagnostics()` to inspect
+    the diagnostic rejection reason directly.
+    """
+    result = synthesize_extraction_recipe_with_diagnostics(
+        validated_serializable=validated_serializable,
+        wrapped=wrapped,
+        page=page,
+        snapshot=snapshot,
+        json_schema=json_schema,
+    )
+    if result.recipe is None and result.rejected_reason:
+        _LOGGER.debug("Extraction recipe rejected: %s", result.rejected_reason)
+    return result.recipe
 
 
 def execute_extraction_recipe(
@@ -532,8 +807,12 @@ def execute_extraction_recipe(
         has_value = False
         dom_error: str | None = None
         if isinstance(dom_spec, dict) and dom_spec.get("selector") and page is not None:
+            raw_anchor = dom_spec.get("anchor")
+            anchor_arg = raw_anchor if isinstance(raw_anchor, dict) else None
             dom_supported, found, dom_text = query_dom_selector_via_page(
-                page, str(dom_spec["selector"])
+                page,
+                str(dom_spec["selector"]),
+                anchor=anchor_arg,
             )
             if dom_supported:
                 if not found:
@@ -599,6 +878,7 @@ _synthesize_extraction_recipe = synthesize_extraction_recipe
 _execute_extraction_recipe = execute_extraction_recipe
 
 __all__ = [
+    "RecipeSynthesisResult",
     "_CURRENCY_SYMBOLS",
     "_EU_THOUSANDS_INT_RE",
     "_FLOAT_VALUE_PATTERN",
@@ -616,6 +896,7 @@ __all__ = [
     "_synthesize_extraction_recipe",
     "_value_regex_for_kind",
     "anchor_in_text",
+    "check_schema_field_complexity",
     "coerce_extracted_scalar",
     "coerce_float_string",
     "execute_extraction_recipe",
@@ -625,5 +906,6 @@ __all__ = [
     "query_dom_selector_via_page",
     "scalar_kind_and_needles",
     "synthesize_extraction_recipe",
+    "synthesize_extraction_recipe_with_diagnostics",
     "value_regex_for_kind",
 ]
