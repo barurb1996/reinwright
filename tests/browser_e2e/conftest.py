@@ -14,6 +14,11 @@ from urllib.parse import urlsplit
 import pytest
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
+from tests.browser_e2e.spa_torture_app import (
+    start_spa_torture_server,
+    stop_spa_torture_server,
+)
+
 # 1x1 opaque dark-blue PNG so <img> elements load cleanly with zero 404 errors.
 _TINY_PNG_BYTES: bytes = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
@@ -582,6 +587,16 @@ def local_test_server() -> Generator[str, None, None]:
         server.shutdown()
         server.server_close()
         thread.join(timeout=3.0)
+
+
+@pytest.fixture(scope="package")
+def spa_torture_server() -> Generator[str, None, None]:
+    """Start the local deterministic SPA Torture Test HTTP server on an ephemeral port."""
+    server, thread, base_url = start_spa_torture_server()
+    try:
+        yield base_url
+    finally:
+        stop_spa_torture_server(server, thread)
 
 
 @pytest.fixture(scope="package")
