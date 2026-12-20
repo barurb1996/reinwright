@@ -12,6 +12,7 @@ import base64
 import contextlib
 import inspect
 import json
+import logging
 import re
 import time
 from collections import deque
@@ -49,7 +50,7 @@ from reinwright.core.extraction_recipes import (
 )
 from reinwright.core.extraction_recipes import (
     _execute_extraction_recipe,
-    _synthesize_extraction_recipe,
+    synthesize_extraction_recipe_with_diagnostics,
 )
 from reinwright.core.extraction_recipes import (
     _find_dom_locator_via_page as _find_dom_locator_via_page,
@@ -65,6 +66,9 @@ from reinwright.core.extraction_recipes import (
 )
 from reinwright.core.extraction_recipes import (
     _scalar_kind_and_needles as _scalar_kind_and_needles,
+)
+from reinwright.core.extraction_recipes import (
+    _synthesize_extraction_recipe as _synthesize_extraction_recipe,
 )
 from reinwright.core.extraction_recipes import (
     _value_regex_for_kind as _value_regex_for_kind,
@@ -217,22 +221,65 @@ def _annotate_step_screenshot(
     snapshot: PageSnapshot,
     action: AgentAction,
     outcome: ActionOutcome,
+    *,
+    config: AgentConfig | None = None,
 ) -> str | None:
-    """Return a base64 PNG annotated with Set-of-Mark boxes and an action target marker."""
+    """Return a base64 screenshot annotated with Set-of-Mark boxes and an action target marker.
+
+    When *config* is provided and requests JPEG/WebP compression or resizing, draws the
+    action marker and encodes directly into the target format in a single Pillow pass.
+    """
+    annotated_b64, _already_compressed = _annotate_step_screenshot_with_state(
+        snapshot,
+        action,
+        outcome,
+        config=config,
+    )
+    return annotated_b64
+
+
+def _annotate_step_screenshot_with_state(
+    snapshot: PageSnapshot,
+    action: AgentAction,
+    outcome: ActionOutcome,
+    *,
+    config: AgentConfig | None = None,
+) -> tuple[str | None, bool]:
+    """Annotate step screenshot in a single pass, returning `(b64_data, already_compressed)`."""
     snapshot_b64 = snapshot.annotated_screenshot_b64 or snapshot.screenshot_b64
     if not snapshot_b64:
         # Driver post-action screenshots (`outcome.screenshot_b64`) already include the
         # driver's target marker; return as-is to avoid drawing a duplicate marker.
-        return outcome.screenshot_b64
+        return outcome.screenshot_b64, False
 
     if outcome.target_x is None or outcome.target_y is None:
-        return snapshot.annotated_screenshot_b64 or outcome.screenshot_b64
+        return snapshot.annotated_screenshot_b64 or outcome.screenshot_b64, False
 
     try:
         raw_png = base64.b64decode(snapshot_b64)
         label = action.action.value.upper()
         if action.mark_id is not None:
             label = f"{label} #{action.mark_id}"
+        single_pass_compress = config is not None and (
+            config.screenshot_format != "png" or config.screenshot_max_width is not None
+        )
+        if single_pass_compress and config is not None:
+            try:
+                marked_bytes = draw_action_marker(
+                    raw_png,
+                    outcome.target_x,
+                    outcome.target_y,
+                    label=label,
+                    viewport_width=snapshot.viewport_width,
+                    viewport_height=snapshot.viewport_height,
+                    output_format=config.screenshot_format,
+                    quality=config.screenshot_quality,
+                    max_width=config.screenshot_max_width,
+                )
+                return base64.b64encode(marked_bytes).decode("ascii"), True
+            except TypeError:
+                # Backward-compatible fallback if draw_action_marker is monkeypatched in tests.
+                pass
         marked_png = draw_action_marker(
             raw_png,
             outcome.target_x,
@@ -241,9 +288,9 @@ def _annotate_step_screenshot(
             viewport_width=snapshot.viewport_width,
             viewport_height=snapshot.viewport_height,
         )
-        return PageSnapshot.encode_png(marked_png)
+        return PageSnapshot.encode_png(marked_png), False
     except Exception:
-        return snapshot_b64
+        return snapshot_b64, False
 
 
 def _inspect_accepted_kwargs(
@@ -333,8 +380,10 @@ def _prepare_step_screenshots(
             )
         return raw_b64, ann_b64, clean_outcome
 
-    ann_raw = _annotate_step_screenshot(snapshot, action, outcome)
-    ann_b64 = _compress_b64_screenshot(ann_raw, config)
+    ann_raw, already_compressed = _annotate_step_screenshot_with_state(
+        snapshot, action, outcome, config=config
+    )
+    ann_b64 = ann_raw if already_compressed else _compress_b64_screenshot(ann_raw, config)
     if ann_b64 is not None and not config.store_raw_step_screenshot:
         raw_b64 = None
         clean_outcome = (
@@ -2020,13 +2069,21 @@ class AIDriver:
             if not cache_enabled or cache_store is None or ext_key is None:
                 return
             try:
-                recipe = _synthesize_extraction_recipe(
+                synthesis = synthesize_extraction_recipe_with_diagnostics(
                     validated_serializable=validated_serializable,
                     wrapped=wrapped,
                     page=driver_page,
                     snapshot=snapshot,
+                    json_schema=wire_schema,
                 )
+                recipe = synthesis.recipe
                 if recipe is None:
+                    if synthesis.rejected_reason:
+                        logging.getLogger(__name__).debug(
+                            "Extraction recipe rejected for %s: %s",
+                            schema_name,
+                            synthesis.rejected_reason,
+                        )
                     return
                 re_candidate = _execute_extraction_recipe(
                     recipe,

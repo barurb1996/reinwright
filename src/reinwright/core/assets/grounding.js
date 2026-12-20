@@ -7,6 +7,9 @@
   const pierceShadowDom = (arg && typeof arg === 'object' && 'pierceShadowDom' in arg)
     ? Boolean(arg.pierceShadowDom)
     : true;
+  const includeIframeText = (arg && typeof arg === 'object' && 'includeIframeText' in arg)
+    ? Boolean(arg.includeIframeText)
+    : true;
   const containerHints = (arg && typeof arg === 'object' && Array.isArray(arg.containerHints))
     ? arg.containerHints
       .filter((h) => typeof h === 'string' && h.trim().length > 0)
@@ -33,6 +36,23 @@
     '[contenteditable="true"]',
     'summary'
   ].join(', ');
+
+  const NON_CLICKABLE_TAGS = new Set([
+    'HTML', 'BODY', 'HEAD', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE',
+    'META', 'LINK', 'BR', 'HR', 'SVG', 'PATH', 'G', 'CIRCLE', 'RECT',
+    'LINE', 'POLYGON', 'POLYLINE', 'DEFS', 'USE', 'SYMBOL', 'CLIPPATH',
+    'IFRAME', 'FRAME', 'FRAMESET', 'OPTION', 'OPTGROUP', 'FORM',
+    'FIELDSET', 'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'COLGROUP', 'COL',
+    'UL', 'OL', 'DL', 'DIALOG'
+  ]);
+
+  const LANDMARK_TAGS = new Set(['MAIN', 'NAV', 'HEADER', 'FOOTER', 'ASIDE']);
+  const LANDMARK_ROLES = new Set([
+    'region', 'main', 'navigation', 'dialog', 'alertdialog', 'document',
+    'application', 'tabpanel', 'tooltip', 'alert', 'status', 'banner',
+    'contentinfo', 'complementary', 'form', 'search', 'list', 'grid', 'table'
+  ]);
+  const OVERFLOW_CLIP_VALUES = new Set(['hidden', 'clip', 'auto', 'scroll']);
 
   const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
   const vh = window.innerHeight || document.documentElement.clientHeight || 720;
@@ -112,7 +132,7 @@
       return titleText.slice(0, 80);
     };
 
-    let cur = el.parentElement;
+    let cur = getComposedParent(el);
     let depth = 0;
     while (cur && cur !== document.body && cur !== document.documentElement && depth < 8) {
       let matchesHint = false;
@@ -174,13 +194,15 @@
           }
         }
       }
-      cur = cur.parentElement;
+      cur = getComposedParent(cur);
       depth += 1;
     }
     return '';
   };
 
   const DIALOG_SELECTOR = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+  const PORTAL_ATTR_SELECTOR = '[data-portal], [data-radix-portal], [data-modal], [data-overlay]';
+  const PORTAL_CLASS_RE = /(?:^|[-_\s])(modal|dialog|portal|drawer|sheet|popover|lightbox)(?:$|[-_\s])/i;
 
   const isVisibleDialog = (dlg) => {
     if (!dlg || dlg.nodeType !== 1) return false;
@@ -204,14 +226,9 @@
     if (typeof ancestor.contains === 'function' && ancestor.contains(node)) return true;
     let cur = node;
     let guard = 0;
-    while (cur && guard < 32) {
+    while (cur && guard < 48) {
       if (cur === ancestor) return true;
-      if (cur.parentElement) {
-        cur = cur.parentElement;
-      } else {
-        const root = cur.getRootNode ? cur.getRootNode() : null;
-        cur = (root && root.host) ? root.host : null;
-      }
+      cur = getComposedParent(cur);
       guard += 1;
     }
     return false;
@@ -228,22 +245,36 @@
     return typeof lbl.contains === 'function' && lbl.contains(control);
   };
 
-  const isInsideOpenDialog = (el) => {
+  const getOverlayPriorityTier = (el) => {
     let cur = el;
     let guard = 0;
-    while (cur && guard < 32) {
-      if (cur.nodeType === 1 && typeof cur.matches === 'function' && cur.matches(DIALOG_SELECTOR)) {
-        if (isVisibleDialog(cur)) return true;
+    let foundPortal = false;
+    while (cur && cur !== document.body && cur !== document.documentElement && guard < 40) {
+      if (cur.nodeType === 1) {
+        if (typeof cur.matches === 'function' && cur.matches(DIALOG_SELECTOR)) {
+          if (isVisibleDialog(cur)) return 0;
+        }
+        if (!foundPortal && !LANDMARK_TAGS.has(cur.tagName)) {
+          const st = window.getComputedStyle(cur);
+          if (st && st.position === 'fixed') {
+            const zIdx = parseInt(st.zIndex || '0', 10);
+            const cls = typeof cur.className === 'string' ? cur.className : '';
+            const idStr = typeof cur.id === 'string' ? cur.id : '';
+            const isPortalHint = (
+              (typeof cur.matches === 'function' && cur.matches(PORTAL_ATTR_SELECTOR)) ||
+              PORTAL_CLASS_RE.test(cls) ||
+              PORTAL_CLASS_RE.test(idStr)
+            );
+            if ((isPortalHint || (!Number.isNaN(zIdx) && zIdx >= 50)) && isVisibleDialog(cur)) {
+              foundPortal = true;
+            }
+          }
+        }
       }
-      if (cur.parentElement) {
-        cur = cur.parentElement;
-      } else {
-        const root = cur.getRootNode ? cur.getRootNode() : null;
-        cur = (root && root.host) ? root.host : null;
-      }
+      cur = getComposedParent(cur);
       guard += 1;
     }
-    return false;
+    return foundPortal ? 1 : 2;
   };
 
   let activeTopLayerModal = null;
@@ -256,81 +287,476 @@
     }
   } catch (e) {}
 
-  const isOccluded = (el, visLeft, visTop, visW, visH, inShadow) => {
+  // Compute the visible rect after clipping against the viewport AND all composed
+  // ancestor overflow containers (overflow: hidden / clip / auto / scroll), crossing
+  // Shadow DOM slots and shadow hosts via getComposedParent.
+  const computeClippedVisibleRect = (el, elStyle, rect) => {
+    let visLeft = Math.max(0, rect.left);
+    let visTop = Math.max(0, rect.top);
+    let visRight = Math.min(vw, rect.right);
+    let visBottom = Math.min(vh, rect.bottom);
+    if (visRight - visLeft < 2 || visBottom - visTop < 2) {
+      return null;
+    }
+
+    let pendingPos = elStyle.position || 'static';
+    let anc = getComposedParent(el);
+    let guard = 0;
+    while (anc && anc !== document.body && anc !== document.documentElement && guard < 64) {
+      if (anc.nodeType === 1) {
+        if (anc.hidden) return null;
+        const aStyle = window.getComputedStyle(anc);
+        if (!aStyle) {
+          anc = getComposedParent(anc);
+          guard += 1;
+          continue;
+        }
+        if (
+          aStyle.display === 'none' ||
+          parseFloat(aStyle.opacity || '1') === 0
+        ) {
+          return null;
+        }
+
+        const isFixedCB = (
+          aStyle.transform !== 'none' ||
+          aStyle.filter !== 'none' ||
+          aStyle.perspective !== 'none' ||
+          (aStyle.backdropFilter && aStyle.backdropFilter !== 'none') ||
+          /\b(paint|layout|strict|content)\b/.test(aStyle.contain || '')
+        );
+
+        let shouldClip = true;
+        if (pendingPos === 'fixed') {
+          if (!isFixedCB) {
+            shouldClip = false;
+          } else {
+            pendingPos = aStyle.position || 'static';
+          }
+        } else if (pendingPos === 'absolute') {
+          if (aStyle.position === 'static' && !isFixedCB) {
+            shouldClip = false;
+          } else {
+            pendingPos = aStyle.position || 'static';
+          }
+        } else {
+          pendingPos = aStyle.position || 'static';
+        }
+
+        if (shouldClip && aStyle.display !== 'inline' && aStyle.display !== 'contents') {
+          const ox = aStyle.overflowX || aStyle.overflow || 'visible';
+          const oy = aStyle.overflowY || aStyle.overflow || 'visible';
+          const clipX = OVERFLOW_CLIP_VALUES.has(ox);
+          const clipY = OVERFLOW_CLIP_VALUES.has(oy);
+          if (clipX || clipY) {
+            const aRect = anc.getBoundingClientRect();
+            const bLeft = parseFloat(aStyle.borderLeftWidth) || 0;
+            const bTop = parseFloat(aStyle.borderTopWidth) || 0;
+            const bRight = parseFloat(aStyle.borderRightWidth) || 0;
+            const bBottom = parseFloat(aStyle.borderBottomWidth) || 0;
+            const innerLeft = aRect.left + bLeft;
+            const innerTop = aRect.top + bTop;
+            const rawRight = aRect.right - bRight;
+            const rawBottom = aRect.bottom - bBottom;
+
+            if (clipX) {
+              const innerRight = Math.min(rawRight, innerLeft + anc.clientWidth);
+              visLeft = Math.max(visLeft, innerLeft);
+              visRight = Math.min(visRight, innerRight);
+            }
+            if (clipY) {
+              const innerBottom = Math.min(rawBottom, innerTop + anc.clientHeight);
+              visTop = Math.max(visTop, innerTop);
+              visBottom = Math.min(visBottom, innerBottom);
+            }
+            if (visRight - visLeft < 2 || visBottom - visTop < 2) {
+              return null;
+            }
+          }
+        }
+      }
+      anc = getComposedParent(anc);
+      guard += 1;
+    }
+
+    const visW = visRight - visLeft;
+    const visH = visBottom - visTop;
+    if (visW < 2 || visH < 2) return null;
+    return { left: visLeft, top: visTop, right: visRight, bottom: visBottom, width: visW, height: visH };
+  };
+
+  // Shadow-piercing hit test at viewport coordinate (x, y).
+  const deepTopElementFromPoint = (x, y) => {
+    if (typeof document.elementsFromPoint !== 'function') return null;
+    let root = document;
+    let top = null;
+    let guard = 0;
+    while (root && typeof root.elementsFromPoint === 'function' && guard < 16) {
+      let stack;
+      try {
+        stack = root.elementsFromPoint(x, y);
+      } catch (e) {
+        break;
+      }
+      if (!Array.isArray(stack) || stack.length === 0) break;
+      const hit = stack[0];
+      if (!hit || hit === top) break;
+      top = hit;
+      if (hit.shadowRoot && typeof hit.shadowRoot.elementsFromPoint === 'function') {
+        root = hit.shadowRoot;
+        guard += 1;
+        continue;
+      }
+      break;
+    }
+    return top;
+  };
+
+  const isHitMatchingElement = (el, x, y) => {
+    const topHit = deepTopElementFromPoint(x, y);
+    if (!topHit) return true;
+    return isSameOrDescendant(el, topHit) || isLabelForControl(topHit, el);
+  };
+
+  const isOccluded = (el, visLeft, visTop, visW, visH) => {
     if (activeTopLayerModal && !isSameOrDescendant(activeTopLayerModal, el)) {
       return true;
     }
     if (typeof document.elementsFromPoint !== 'function') return false;
-    const cx = Math.min(vw - 1, Math.max(0, visLeft + visW / 2));
-    const cy = Math.min(vh - 1, Math.max(0, visTop + visH / 2));
-    let stack;
-    try {
-      stack = document.elementsFromPoint(cx, cy);
-    } catch (e) {
-      return false;
-    }
-    if (!Array.isArray(stack) || stack.length === 0) return false;
 
-    const topHit = stack[0];
-    if (!topHit) return false;
+    const clampX = (px) => Math.min(vw - 1, Math.max(0, px));
+    const clampY = (py) => Math.min(vh - 1, Math.max(0, py));
 
-    if (isSameOrDescendant(el, topHit) || isLabelForControl(topHit, el)) {
+    // Fast path: center point of visible clipped rect.
+    const cx = clampX(visLeft + visW / 2);
+    const cy = clampY(visTop + visH / 2);
+    if (isHitMatchingElement(el, cx, cy)) {
       return false;
     }
 
-    if (inShadow && isSameOrDescendant(topHit, el)) {
-      const root = el.getRootNode ? el.getRootNode() : null;
-      if (root && typeof root.elementsFromPoint === 'function') {
-        try {
-          const shadowStack = root.elementsFromPoint(cx, cy);
-          if (Array.isArray(shadowStack) && shadowStack.length > 0) {
-            const sTop = shadowStack[0];
-            if (isSameOrDescendant(el, sTop) || isLabelForControl(sTop, el)) {
-              return false;
-            }
-            return true;
-          }
-        } catch (e) {}
+    // Multi-point fallback inside visible clipped rect for partially decorated elements.
+    if (visW >= 8 && visH >= 8) {
+      const dx = Math.max(2, Math.min(visW * 0.2, 8));
+      const dy = Math.max(2, Math.min(visH * 0.2, 8));
+      const samplePoints = [
+        [clampX(visLeft + dx), clampY(visTop + dy)],
+        [clampX(visLeft + visW - dx), clampY(visTop + dy)],
+        [clampX(visLeft + dx), clampY(visTop + visH - dy)],
+        [clampX(visLeft + visW - dx), clampY(visTop + visH - dy)],
+      ];
+      for (const [sx, sy] of samplePoints) {
+        if (isHitMatchingElement(el, sx, sy)) {
+          return false;
+        }
       }
-      return false;
     }
 
     return true;
   };
 
+  const hasExplicitClickSignal = (el) => {
+    if (typeof el.onclick === 'function') return true;
+    if (
+      el.hasAttribute('ng-click') ||
+      el.hasAttribute('v-on:click') ||
+      el.hasAttribute('@click')
+    ) {
+      return true;
+    }
+    try {
+      const keys = Object.keys(el);
+      for (const k of keys) {
+        if (k.startsWith('__reactProps$')) {
+          const props = el[k];
+          if (props && typeof props.onClick === 'function') return true;
+        }
+      }
+    } catch (e) {}
+    return false;
+  };
+
+  const hasFocusableTabIndex = (el) => {
+    if (!el.hasAttribute('tabindex')) return false;
+    const raw = el.getAttribute('tabindex');
+    if (raw === null || raw.trim() === '') return false;
+    const val = parseInt(raw, 10);
+    if (Number.isNaN(val) || val < 0) return false;
+    if (LANDMARK_TAGS.has(el.tagName)) return false;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (LANDMARK_ROLES.has(role)) return false;
+    return true;
+  };
+
   const seen = new Set();
+  const primarySet = new Set();
   const candidates = [];
+  const allVisitedNodes = [];
+
   const collectFromRoot = (root, inShadow) => {
     if (!root || typeof root.querySelectorAll !== 'function') return;
     for (const el of root.querySelectorAll(INTERACTIVE_SELECTOR)) {
       if (!seen.has(el)) {
         seen.add(el);
-        candidates.push({ el, inShadow });
+        primarySet.add(el);
+        candidates.push({ el, inShadow, isHeuristic: false });
       }
     }
-    if (pierceShadowDom) {
-      for (const node of root.querySelectorAll('*')) {
-        if (node.shadowRoot) {
-          collectFromRoot(node.shadowRoot, true);
-        }
+    for (const node of root.querySelectorAll('*')) {
+      allVisitedNodes.push({ el: node, inShadow });
+      if (pierceShadowDom && node.shadowRoot) {
+        collectFromRoot(node.shadowRoot, true);
       }
     }
   };
   collectFromRoot(document, false);
 
-  // Prioritize interactive elements inside open modals/dialogs before enforcing maxElements.
-  const modalCandidates = [];
-  const pageCandidates = [];
-  for (const entry of candidates) {
-    if (isInsideOpenDialog(entry.el)) {
-      modalCandidates.push(entry);
-    } else {
-      pageCandidates.push(entry);
+  // Track visible primary interactive elements and all of their composed ancestors
+  // so heuristic pointer detection never spams containers wrapping real controls.
+  const visiblePrimarySet = new Set();
+  const ancestorsOfPrimary = new Set();
+  for (const el of primarySet) {
+    const st = window.getComputedStyle(el);
+    if (
+      !st ||
+      st.display === 'none' ||
+      st.visibility === 'hidden' ||
+      parseFloat(st.opacity || '1') === 0 ||
+      st.pointerEvents === 'none'
+    ) {
+      continue;
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    visiblePrimarySet.add(el);
+    let anc = getComposedParent(el);
+    let guard = 0;
+    while (anc && guard < 48) {
+      ancestorsOfPrimary.add(anc);
+      anc = getComposedParent(anc);
+      guard += 1;
     }
   }
-  const orderedCandidates = modalCandidates.length > 0
-    ? modalCandidates.concat(pageCandidates)
-    : candidates;
+
+  const hasVisiblePrimaryAncestor = (el) => {
+    let anc = getComposedParent(el);
+    let guard = 0;
+    while (anc && guard < 48) {
+      if (visiblePrimarySet.has(anc)) return true;
+      anc = getComposedParent(anc);
+      guard += 1;
+    }
+    return false;
+  };
+
+  const hasDisqualifiedPointerAncestor = (el) => {
+    let anc = getComposedParent(el);
+    let guard = 0;
+    while (anc && anc !== document.body && anc !== document.documentElement && guard < 24) {
+      if (ancestorsOfPrimary.has(anc)) {
+        const aStyle = window.getComputedStyle(anc);
+        if (aStyle && aStyle.cursor === 'pointer') {
+          return true;
+        }
+      }
+      anc = getComposedParent(anc);
+      guard += 1;
+    }
+    return false;
+  };
+
+  // Non-ARIA clickable heuristic pass: detect clickable <div>/<span>/<label>/custom elements
+  // with cursor:pointer, explicit click handlers, or tabindex>=0 without spamming wrappers.
+  const heuristicCandidates = [];
+  const heuristicSet = new Set();
+
+  for (const nodeEntry of allVisitedNodes) {
+    const el = nodeEntry.el;
+    if (seen.has(el)) continue;
+    if (NON_CLICKABLE_TAGS.has(el.tagName)) continue;
+    if (typeof el.matches === 'function' && el.matches(DIALOG_SELECTOR)) continue;
+    if (ancestorsOfPrimary.has(el)) continue;
+    if (hasVisiblePrimaryAncestor(el)) continue;
+
+    const st = window.getComputedStyle(el);
+    if (
+      !st ||
+      st.display === 'none' ||
+      st.visibility === 'hidden' ||
+      parseFloat(st.opacity || '1') === 0 ||
+      st.pointerEvents === 'none'
+    ) {
+      continue;
+    }
+
+    const explicitClick = hasExplicitClickSignal(el);
+    const focusableTab = hasFocusableTabIndex(el);
+    const pointerCursor = st.cursor === 'pointer';
+
+    if (!explicitClick && !focusableTab && !pointerCursor) continue;
+
+    // Skip <label> when its associated control is already a visible primary mark.
+    if (el.tagName === 'LABEL') {
+      let associatedCtrl = el.control || null;
+      if (!associatedCtrl) {
+        const forId = (el.getAttribute('for') || '').trim();
+        if (forId) {
+          const rootNode = queryRoot(el);
+          try {
+            associatedCtrl = (rootNode.querySelector && rootNode.querySelector(`#${escapeCss(forId)}`))
+              || document.getElementById(forId);
+          } catch (e) {}
+        }
+      }
+      if (associatedCtrl && visiblePrimarySet.has(associatedCtrl)) {
+        continue;
+      }
+    }
+
+    // For cursor:pointer-only elements, skip headings/paragraphs inheriting pointer from
+    // containers or elements inheriting pointer from a container that wraps real controls.
+    if (!explicitClick && !focusableTab) {
+      if (hasDisqualifiedPointerAncestor(el)) continue;
+      if (/^H[1-6]$/.test(el.tagName)) {
+        const p = getComposedParent(el);
+        const pStyle = p && p.nodeType === 1 ? window.getComputedStyle(p) : null;
+        if (pStyle && pStyle.cursor === 'pointer') continue;
+      }
+    }
+
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+
+    // Skip oversized page-level layout containers for pointer-only heuristic.
+    if (!explicitClick && !focusableTab && r.width > vw * 0.85 && r.height > vh * 0.5) {
+      continue;
+    }
+
+    // Require meaningful label/text/identifier so empty decorative pointer divs are skipped.
+    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    const ariaLbl = (el.getAttribute('aria-label') || '').trim();
+    const titleAttr = (el.getAttribute('title') || '').trim();
+    const hasStableAttr = Boolean(
+      (el.id && !isEphemeralId(el.id)) ||
+      el.getAttribute('data-testid') ||
+      el.getAttribute('data-test-id') ||
+      el.getAttribute('data-test')
+    );
+    const hasIconAlt = Boolean(el.querySelector && el.querySelector('img[alt], svg[aria-label]'));
+    if (!txt && !ariaLbl && !titleAttr && !hasIconAlt && !hasStableAttr) continue;
+    if (!explicitClick && !focusableTab && txt.length > 160) continue;
+
+    heuristicCandidates.push({
+      el,
+      inShadow: nodeEntry.inShadow,
+      explicitClick,
+      focusableTab,
+      pointerCursor,
+      rect: r,
+      txt,
+      hasStableAttr,
+    });
+    heuristicSet.add(el);
+  }
+
+  // Deduplicate nested heuristic clickable elements:
+  // - If a container wraps explicit clickable children or multiple distinct block children,
+  //   drop the container and prefer the leaf/meaningful clickable items.
+  // - If a compact clickable control wraps purely decorative/inline child spans that merely
+  //   inherit cursor:pointer, keep the control and drop its inherited children.
+  const heuristicByEl = new Map();
+  for (const h of heuristicCandidates) {
+    heuristicByEl.set(h.el, h);
+  }
+  const heuristicChildrenMap = new Map();
+  for (const h of heuristicCandidates) {
+    let anc = getComposedParent(h.el);
+    let guard = 0;
+    while (anc && guard < 32) {
+      if (heuristicSet.has(anc)) {
+        let list = heuristicChildrenMap.get(anc);
+        if (!list) {
+          list = [];
+          heuristicChildrenMap.set(anc, list);
+        }
+        list.push(h);
+        break;
+      }
+      anc = getComposedParent(anc);
+      guard += 1;
+    }
+  }
+
+  const droppedHeuristic = new Set();
+  for (const h of heuristicCandidates) {
+    const childList = heuristicChildrenMap.get(h.el) || [];
+    if (childList.length === 0) continue;
+
+    const hasExplicitChild = childList.some((c) => c.explicitClick || c.focusableTab);
+    const distinctTextChildren = childList.filter((c) => c.txt && c.txt !== h.txt);
+    const isMultiItemContainer = (
+      childList.length > 1 &&
+      distinctTextChildren.length > 1 &&
+      (!h.explicitClick && !h.focusableTab) &&
+      (
+        h.rect.height > 80 ||
+        childList.some((c) => {
+          const cst = window.getComputedStyle(c.el);
+          return cst && (cst.display === 'block' || cst.display === 'flex' || cst.display === 'grid' || cst.display === 'list-item');
+        })
+      )
+    );
+    const isOversizedWrapper = (
+      !h.explicitClick && !h.focusableTab && !h.hasStableAttr &&
+      (h.rect.width > 500 || h.rect.height > 140)
+    );
+
+    if (hasExplicitChild && !h.explicitClick && !h.focusableTab) {
+      droppedHeuristic.add(h.el);
+    } else if (isMultiItemContainer || isOversizedWrapper) {
+      droppedHeuristic.add(h.el);
+    }
+  }
+
+  // Now drop any descendant whose nearest kept heuristic ancestor is already kept
+  // (unless the descendant itself has an explicit click handler/tabindex).
+  for (const h of heuristicCandidates) {
+    if (droppedHeuristic.has(h.el)) continue;
+    if (h.explicitClick || h.focusableTab) continue;
+    let anc = getComposedParent(h.el);
+    let guard = 0;
+    while (anc && guard < 32) {
+      if (heuristicSet.has(anc) && !droppedHeuristic.has(anc)) {
+        droppedHeuristic.add(h.el);
+        break;
+      }
+      anc = getComposedParent(anc);
+      guard += 1;
+    }
+  }
+
+  for (const h of heuristicCandidates) {
+    if (!droppedHeuristic.has(h.el) && !seen.has(h.el)) {
+      seen.add(h.el);
+      candidates.push({ el: h.el, inShadow: h.inShadow, isHeuristic: true });
+    }
+  }
+
+  // Prioritize interactive elements inside open modals/dialogs (tier 0) and fixed
+  // portal overlays (tier 1) before standard page elements (tier 2).
+  const tier0 = [];
+  const tier1 = [];
+  const tier2 = [];
+  for (const entry of candidates) {
+    const tier = getOverlayPriorityTier(entry.el);
+    if (tier === 0) {
+      tier0.push(entry);
+    } else if (tier === 1) {
+      tier1.push(entry);
+    } else {
+      tier2.push(entry);
+    }
+  }
+  const orderedCandidates = tier0.concat(tier1, tier2);
 
   const elements = [];
   const offscreenItems = [];
@@ -433,14 +859,11 @@
     if (!isHorizInView || !needVisible) {
       continue;
     }
-    const visLeft = Math.max(0, rect.left);
-    const visTop = Math.max(0, rect.top);
-    const visRight = Math.min(vw, rect.right);
-    const visBottom = Math.min(vh, rect.bottom);
-    const visW = visRight - visLeft;
-    const visH = visBottom - visTop;
-    if (visW < 2 || visH < 2) continue;
-    if (isOccluded(el, visLeft, visTop, visW, visH, inShadow)) continue;
+
+    const clipped = computeClippedVisibleRect(el, style, rect);
+    if (!clipped) continue;
+
+    if (isOccluded(el, clipped.left, clipped.top, clipped.width, clipped.height)) continue;
 
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute('role') || '';
@@ -515,10 +938,10 @@
       context,
       selector: buildSelector(el),
       bbox: {
-        x: visLeft,
-        y: visTop,
-        width: visW,
-        height: visH,
+        x: clipped.left,
+        y: clipped.top,
+        width: clipped.width,
+        height: clipped.height,
       },
       disabled,
       visible: true,
@@ -587,24 +1010,26 @@
   if (mainBodyText) {
     bodyTextParts.push(mainBodyText);
   }
-  try {
-    const iframes = document.querySelectorAll('iframe');
-    let iframeChars = 0;
-    for (const iframe of iframes) {
-      if (iframeChars >= 2000) break;
-      try {
-        const doc = iframe.contentDocument;
-        if (!doc || !doc.body || !doc.body.innerText) continue;
-        const ft = doc.body.innerText.replace(/\n{3,}/g, '\n\n').trim();
-        if (!ft) continue;
-        if (mainBodyText && mainBodyText.includes(ft)) continue;
-        const remaining = 2000 - iframeChars;
-        const clipped = ft.slice(0, remaining);
-        bodyTextParts.push(clipped);
-        iframeChars += clipped.length;
-      } catch (e) {}
-    }
-  } catch (e) {}
+  if (includeIframeText) {
+    try {
+      const iframes = document.querySelectorAll('iframe');
+      let iframeChars = 0;
+      for (const iframe of iframes) {
+        if (iframeChars >= 2000) break;
+        try {
+          const doc = iframe.contentDocument;
+          if (!doc || !doc.body || !doc.body.innerText) continue;
+          const ft = doc.body.innerText.replace(/\n{3,}/g, '\n\n').trim();
+          if (!ft) continue;
+          if (mainBodyText && mainBodyText.includes(ft)) continue;
+          const remaining = 2000 - iframeChars;
+          const clipped = ft.slice(0, remaining);
+          bodyTextParts.push(clipped);
+          iframeChars += clipped.length;
+        } catch (e) {}
+      }
+    } catch (e) {}
+  }
   const bodyText = bodyTextParts.join('\n\n').slice(0, 6000);
 
   return {
