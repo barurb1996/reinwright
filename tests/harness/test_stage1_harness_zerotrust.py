@@ -8,7 +8,8 @@ Covers:
 4. WeakSet driver attachment tracking (eliminating id() reuse after GC + non-weakref fallback).
 5. Glob vs regex separation in invariants._common.matches_pattern (no regex fallback on globs).
 6. _is_expected_error_status checking both redacted and unredacted URLs.
-7. SQLOracle rollback_on_retry default False, syntax-before-transient error ordering, and
+7. SQLOracle rollback_on_retry auto-default (True for non-sqlite3, False for sqlite3),
+   syntax-before-transient error ordering, and
    WebhookCall.verify_hmac algorithm validation.
 8. UpstreamMockServer & WebhookCaptureServer HTTP/1.1 hardening (max_body_bytes 413, chunked
    transfer encoding, socket timeout, silent handle_error, no Content-Length on 204/304,
@@ -569,7 +570,7 @@ class TestExpectedErrorStatusRedactedUrl:
 
 
 class TestSQLOracleAndWebhookHmacHardening:
-    def test_sql_oracle_does_not_rollback_external_dbapi_by_default(self) -> None:
+    def test_sql_oracle_auto_rolls_back_external_dbapi_and_honors_false_override(self) -> None:
         class _Cursor:
             def __init__(self, conn: Any) -> None:
                 self._conn = conn
@@ -597,17 +598,32 @@ class TestSQLOracleAndWebhookHmacHardening:
             def rollback(self) -> None:
                 self.rollbacks += 1
 
-        conn = _TxConn()
-        res = SQLOracle.expect_row(
-            conn,
+        # Default rollback_on_retry=None auto-enables rollback for non-sqlite3 connections
+        conn_auto = _TxConn()
+        res_auto = SQLOracle.expect_row(
+            conn_auto,
             "SELECT status FROM jobs",
             expected={"status": "ready"},
             timeout_s=1.0,
             poll_interval_ms=10,
         )
-        assert res.passed is True
-        assert conn.attempts >= 2
-        assert conn.rollbacks == 0
+        assert res_auto.passed is True
+        assert conn_auto.attempts >= 2
+        assert conn_auto.rollbacks >= 1
+
+        # Explicit rollback_on_retry=False disables rollback for external DB-API connections
+        conn_opt_out = _TxConn()
+        res_opt_out = SQLOracle.expect_row(
+            conn_opt_out,
+            "SELECT status FROM jobs",
+            expected={"status": "ready"},
+            timeout_s=1.0,
+            poll_interval_ms=10,
+            rollback_on_retry=False,
+        )
+        assert res_opt_out.passed is True
+        assert conn_opt_out.attempts >= 2
+        assert conn_opt_out.rollbacks == 0
 
     def test_sql_oracle_rolls_back_when_rollback_on_retry_opted_in(self) -> None:
         class _Cursor:

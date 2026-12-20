@@ -13,7 +13,7 @@ import json
 import posixpath
 from collections.abc import Callable, Sequence
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -81,8 +81,9 @@ def _normalize_path(raw_path: str) -> str:
     if not decoded.startswith("/"):
         decoded = f"/{decoded}"
     normalized = posixpath.normpath(decoded)
-    if not normalized.startswith("/"):
-        normalized = f"/{normalized}"
+    # Collapse POSIX double-leading-slash preservation ("//foo" -> "/foo")
+    # so encoded slashes like "/%2fevil.example" cannot become scheme-relative URLs.
+    normalized = f"/{normalized.lstrip('/')}"
     return normalized
 
 
@@ -143,18 +144,51 @@ def _aggregate_token_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
 def _is_path_allowed(raw_path: str, allowed_paths: Sequence[str]) -> bool:
     if not allowed_paths:
         return True
+    if _has_unsafe_path_syntax(raw_path):
+        return False
     norm_path = _normalize_path(raw_path)
     for pattern in allowed_paths:
+        if not pattern or not pattern.strip():
+            continue
+        if _has_unsafe_path_syntax(pattern):
+            continue
         norm_pattern = _normalize_path(pattern)
         if norm_path == norm_pattern:
             return True
-        if fnmatch.fnmatchcase(norm_path, norm_pattern):
-            return True
-        if "*" not in norm_pattern and "?" not in norm_pattern:
-            trimmed = norm_pattern.rstrip("/")
-            if trimmed and (norm_path == trimmed or norm_path.startswith(f"{trimmed}/")):
+        has_glob = any(ch in norm_pattern for ch in "*?[")
+        if has_glob:
+            if fnmatch.fnmatchcase(norm_path, norm_pattern):
                 return True
+            continue
+        if norm_pattern == "/":
+            return norm_path.startswith("/")
+        trimmed = norm_pattern.rstrip("/")
+        if trimmed and (norm_path == trimmed or norm_path.startswith(f"{trimmed}/")):
+            return True
     return False
+
+
+def _merge_query_params(
+    url_query: str,
+    proposal_query: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Merge query parameters embedded in the proposal URL with ``proposal.query``."""
+    merged: dict[str, Any] = {}
+    if url_query:
+        for key, value in parse_qsl(url_query, keep_blank_values=True):
+            if key not in merged:
+                merged[key] = value
+            elif isinstance(merged[key], list):
+                merged[key].append(value)
+            else:
+                merged[key] = [merged[key], value]
+    if proposal_query:
+        for key, value in proposal_query.items():
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+    return merged or None
 
 
 def _format_probe_snapshot(
@@ -233,8 +267,11 @@ class AIAPIExplorer:
         max_requests: int = 10,
         seed_context: str | None = None,
         max_rejections: int = 3,
+        max_llm_calls: int | None = None,
     ) -> APIExploreReport:
         """Probe API endpoints toward *goal* within deterministic safety guardrails."""
+        if max_llm_calls is not None and (isinstance(max_llm_calls, bool) or max_llm_calls < 1):
+            raise ValueError("max_llm_calls must be >= 1.")
         if (
             self._enforce_oracle_guard(goal, entrypoint="ai_api.explore") is None
             and seed_context
@@ -255,6 +292,7 @@ class AIAPIExplorer:
 
         probe_schema = _APIProbeProposal.model_json_schema()
         requests_sent = 0
+        llm_calls = 0
         endpoints_probed: list[str] = []
         records: list[NetworkRecord] = []
         history_lines: list[str] = []
@@ -263,6 +301,11 @@ class AIAPIExplorer:
         consecutive_rejections = 0
         last_rejection: str | None = None
         rejection_limit = max(1, int(max_rejections)) if max_rejections > 0 else 1
+        llm_call_limit = (
+            int(max_llm_calls)
+            if max_llm_calls is not None
+            else config.max_requests + rejection_limit
+        )
 
         def _handle_rejection(reason: str, detail: str) -> bool:
             """Record guardrail rejection feedback; return True if exploration should stop."""
@@ -280,6 +323,10 @@ class AIAPIExplorer:
             return False
 
         while requests_sent < config.max_requests:
+            if llm_calls >= llm_call_limit:
+                stopped_reason = "max_llm_calls_reached"
+                break
+            llm_calls += 1
             snapshot = _format_probe_snapshot(
                 base_url=self._client.base_url,
                 config=config,
@@ -391,17 +438,15 @@ class AIAPIExplorer:
             consecutive_rejections = 0
             last_rejection = None
 
-            dispatch_path = (
-                f"{norm_path}?{parsed_target.query}" if parsed_target.query else norm_path
-            )
+            merged_params = _merge_query_params(parsed_target.query, proposal.query)
             requests_sent += 1
             endpoints_probed.append(f"{method} {norm_path}")
 
             try:
                 response = self._client.request(
                     method,
-                    dispatch_path,
-                    params=proposal.query or None,
+                    norm_path,
+                    params=merged_params,
                     json=proposal.json_body,
                 )
             except httpx.HTTPError as exc:
