@@ -472,7 +472,7 @@ if TYPE_CHECKING:
         WebVitalsReport as WebVitalsReport,
     )
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 # Curated lazy subsystem entrypoints exposed in `__all__`.
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {

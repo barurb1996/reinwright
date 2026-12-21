@@ -226,7 +226,11 @@ def test_e2e_record_eject_and_execute_pytest_on_real_chromium(
     assert eject_res.ast_valid is True
     ast.parse(eject_res.code)
     assert "expect(page).to_have_url(" in eject_res.code
-    assert "/repeatable-rows/done" in eject_res.code
+    assert (
+        "/repeatable-rows/done" in eject_res.code
+        or "/repeatable\\\\-rows/done" in eject_res.code
+        or "/repeatable\\-rows/done" in eject_res.code
+    )
 
     # Execute the ejected test file on real Chromium via subprocess pytest!
     proc = _run_ejected_pytest(ejected_dir, ejected_file, base_url=spa_torture_server)
@@ -303,7 +307,11 @@ def test_e2e_record_eject_cli_and_execute_form_navigation_flow(
     code = ejected_file.read_text(encoding="utf-8")
     ast.parse(code)
     assert "expect(page).to_have_url(" in code
-    assert "/forms-and-actions/submitted" in code
+    assert (
+        "/forms-and-actions/submitted" in code
+        or "/forms\\\\-and\\\\-actions/submitted" in code
+        or "/forms\\-and\\-actions/submitted" in code
+    )
 
     proc = _run_ejected_pytest(ejected_dir, ejected_file, base_url=spa_torture_server)
     assert proc.returncode == 0, (
