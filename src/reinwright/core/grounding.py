@@ -530,7 +530,18 @@ _EPHEMERAL_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _SIMPLE_CSS_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _DOM_IFRAME_INDEX_JS = (
-    "(el) => Array.from(document.querySelectorAll('iframe, frame')).indexOf(el)"
+    "(el) => {"
+    " const found = [];"
+    " const walk = (root) => {"
+    "  if (!root || typeof root.querySelectorAll !== 'function') return;"
+    "  for (const node of root.querySelectorAll('iframe')) found.push(node);"
+    "  for (const node of root.querySelectorAll('*')) {"
+    "   if (node.shadowRoot) walk(node.shadowRoot);"
+    "  }"
+    " };"
+    " walk(document);"
+    " return found.indexOf(el);"
+    "}"
 )
 
 
@@ -574,13 +585,25 @@ def _frame_segment_selector(
     all_frames: Sequence[Any] | None,
 ) -> str:
     """Compute a single stable frame_path segment for *cur* within *parent*."""
-    # 1. Non-empty frame.name (highest priority, backwards-compatible).
+    siblings = _get_sibling_frames(parent, main_frame, all_frames)
+
+    # 1. Unique non-empty frame.name among direct siblings (highest priority, backwards-compatible).
     try:
         name = str(getattr(cur, "name", "") or "").strip()
     except Exception:
         name = ""
     if name:
-        return name
+        if not siblings:
+            return name
+        same_name_count = 0
+        for sib in siblings:
+            sib_name = ""
+            with contextlib.suppress(Exception):
+                sib_name = str(getattr(sib, "name", "") or "").strip()
+            if sib_name == name:
+                same_name_count += 1
+        if same_name_count <= 1:
+            return name
 
     # 2. Stable data-testid / data-test-id / data-test / id on frame_element().
     frame_el: Any = None
@@ -605,8 +628,6 @@ def _frame_segment_selector(
                 if _SIMPLE_CSS_IDENT_RE.fullmatch(el_id):
                     return f"iframe#{el_id}"
                 return f'iframe[id="{_escape_css_attr_value(el_id)}"]'
-
-    siblings = _get_sibling_frames(parent, main_frame, all_frames)
 
     # 3. Unique non-about: URL among direct siblings.
     try:

@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from reinwright.core.grounding import _load_dom_helpers_js
 from reinwright.types import PageSnapshot
 
 _LOGGER = logging.getLogger(__name__)
@@ -367,17 +368,6 @@ def match_anchored_text(text: str, spec: dict[str, Any]) -> str | None:
     if match is None:
         return None
     return match.group(1)
-
-
-@functools.lru_cache(maxsize=1)
-def _load_dom_helpers_js() -> str:
-    """Load shared DOM CSS-escaping and selector helpers from package assets."""
-    return (
-        importlib.resources.files("reinwright.core")
-        .joinpath("assets/dom_helpers.js")
-        .read_text(encoding="utf-8")
-        .strip()
-    )
 
 
 @functools.lru_cache(maxsize=1)
