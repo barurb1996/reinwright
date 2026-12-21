@@ -18,6 +18,7 @@ from reinwright.core import replay_cache as rc_mod
 from reinwright.core.compiler import (
     EjectOptions,
     _build_receiver,
+    _build_url_expect_stmt,
     _format_frame_selector,
     compile_cache_to_playwright,
     compile_steps_to_playwright,
@@ -413,6 +414,63 @@ class TestFailClosedAmbiguityDetection:
         assert compute_mark_similarity(old_btn, new_btn) > 0.9
         assert find_matching_mark(element_fingerprint(old_btn), [new_btn]) == new_btn
 
+    def test_p0_single_remaining_wrong_row_and_conflicting_testid_fail_closed(self) -> None:
+        # Case 1: Recorded Delete for Order 1002 (#row-2 > button.delete); only Order 1001 left.
+        rec = _mark(
+            2,
+            tag="button",
+            role="button",
+            name="Delete",
+            text="Delete",
+            aria_label="Delete",
+            selector="#row-2 > button.delete",
+            context="Order 1002",
+        )
+        cur = _mark(
+            1,
+            tag="button",
+            role="button",
+            name="Delete",
+            text="Delete",
+            aria_label="Delete",
+            selector="#row-1 > button.delete",
+            context="Order 1001",
+        )
+        assert find_matching_mark(element_fingerprint(rec), [cur]) is None
+
+        # Case 2: Generic shared class selector + conflicting row context -> must also fail closed.
+        rec_generic = _mark(2, name="Delete", text="Delete", selector="button.delete", context="Order 1002")
+        cur_generic = _mark(1, name="Delete", text="Delete", selector="button.delete", context="Order 1001")
+        assert find_matching_mark(element_fingerprint(rec_generic), [cur_generic]) is None
+
+        # Case 3: Price variant with conflicting data-testid MUST disqualify match.
+        rec_price = _mark(
+            1,
+            name="Buy Now",
+            text="Buy Now",
+            selector='button[data-testid="buy-19"]',
+            context="Widget $19.99",
+        )
+        cur_price_diff_tid = _mark(
+            2,
+            name="Buy Now",
+            text="Buy Now",
+            selector='button[data-testid="buy-24"]',
+            context="Widget $24.99",
+        )
+        assert compute_mark_similarity(rec_price, cur_price_diff_tid) == 0.0
+        assert find_matching_mark(element_fingerprint(rec_price), [cur_price_diff_tid]) is None
+
+        # Case 4: Same data-testid with updated price still matches cleanly!
+        cur_price_same_tid = _mark(
+            3,
+            name="Buy Now",
+            text="Buy Now",
+            selector='button[data-testid="buy-19"]',
+            context="Widget $24.99",
+        )
+        assert find_matching_mark(element_fingerprint(rec_price), [cur_price_same_tid]) == cur_price_same_tid
+
 
 # ---------------------------------------------------------------------------
 # 4. ReplayCacheStore v2: FileLock PID Liveness & Per-Process Cleanup
@@ -466,12 +524,12 @@ class TestFileLockPidLivenessAndCleanup:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         target = tmp_path / "live_pid.json"
-        lock = FileLock(target, timeout_s=0.05, stale_after_s=0.1)
+        lock = FileLock(target, timeout_s=0.05, stale_after_s=0.1, max_stale_after_s=120.0)
         lock.lock_path.write_text(
             f"pid=424242;tid=1;ns=1;host={rc_mod._LOCAL_HOST_ID}\n",
             encoding="ascii",
         )
-        old_ts = time.time() - 600.0
+        old_ts = time.time() - 10.0
         os.utime(lock.lock_path, (old_ts, old_ts))
 
         monkeypatch.setattr(rc_mod, "_is_pid_alive", lambda pid: pid == 424242)
@@ -479,6 +537,30 @@ class TestFileLockPidLivenessAndCleanup:
             lock.acquire()
         assert lock.lock_path.exists()
         lock.lock_path.unlink()
+
+    def test_p2_reused_or_namespaced_pid_reclaimed_after_max_stale_and_touch_heartbeat(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = tmp_path / "reused_pid.json"
+        lock = FileLock(target, timeout_s=0.5, stale_after_s=0.1, max_stale_after_s=1.0)
+        lock.lock_path.write_text(
+            f"pid=1;tid=1;ns=1;host={rc_mod._LOCAL_HOST_ID}\n",
+            encoding="ascii",
+        )
+        ancient_ts = time.time() - 60.0
+        os.utime(lock.lock_path, (ancient_ts, ancient_ts))
+
+        # PID 1 reports alive (e.g. PID reuse / container namespace), but age >= max_stale_after_s
+        # falls back to age-based reclaim instead of deadlocking forever.
+        monkeypatch.setattr(rc_mod, "_is_pid_alive", lambda _pid: True)
+        with lock:
+            assert lock.lock_path.exists()
+            before_mtime = os.lstat(lock.lock_path).st_mtime_ns
+            old_hold_ts = time.time() - 5.0
+            os.utime(lock.lock_path, (old_hold_ts, old_hold_ts))
+            assert lock.touch() is True
+            assert os.lstat(lock.lock_path).st_mtime_ns > before_mtime - 1_000_000_000
+        assert not lock.lock_path.exists()
 
     def test_dead_thread_tracking_cleanup_and_fork_reset(self) -> None:
         dead_tid = 999_999_999_123
@@ -564,15 +646,105 @@ class TestUrlAfterPersistenceAndEjectAssertions:
         meta3 = store.get_entry_meta(test_name, k3)
         assert meta3 is not None and "url_after" not in meta3
 
-        # Compile cache: should emit expect(page).to_have_url(...) ONLY for the /confirm navigation
+        # Compile cache: should emit path-only regex expect(page).to_have_url(...) ONLY for /confirm
         res = compile_cache_to_playwright(
             cache_path,
             options=EjectOptions(include_harness=False, emit_expect_assertions=True),
         )
         assert res.ast_valid is True
         ast.parse(res.code)
-        assert 'expect(page).to_have_url("https://shop.example.com/confirm?step=2")' in res.code
+        assert 'expect(page).to_have_url(re.compile("/confirm(?:[?#].*)?$"))' in res.code
+        assert "shop.example.com" not in res.code
         assert res.code.count("to_have_url") == 1
+
+    def test_p1_url_userinfo_query_secrets_and_frame_path_sanitization(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. userinfo URL must not crash with ValueError and must drop credentials cleanly
+        sanitized = rc_mod._sanitize_url_for_meta(
+            "https://alice:s3cr3tPass@app.example.com:8443/x?code=abc&otp=123456&"
+            "client_secret=cs_1&auth=a1&key=k1&secret=s1&assertion=as1&"
+            "SAMLResponse=saml1&api_key=sk-live-1234567890abcdef1234&tab=2"
+        )
+        assert sanitized == "https://app.example.com:8443/x?tab=2"
+        for leaked in (
+            "alice",
+            "s3cr3tPass",
+            "code=",
+            "otp=",
+            "client_secret",
+            "auth=",
+            "key=",
+            "secret=",
+            "assertion=",
+            "SAMLResponse",
+            "api_key",
+            "sk-live-",
+            "REDACTED",
+        ):
+            assert leaked not in sanitized
+
+        # 2. Malformed bracket URL falls back cleanly instead of raising ValueError
+        assert rc_mod._sanitize_url_for_meta("https://[not-ipv6]:bad/path?secret=x").startswith("/")
+
+        # 3. _normalize_url_path / meta["path"] strips sensitive query params and inline secrets
+        store = ReplayCacheStore(tmp_path)
+        iframe_mark = _mark(
+            1,
+            tag="button",
+            text="Confirm",
+            selector="#confirm",
+            frame_path=[
+                "https://u:p@auth.example.com/embed?client_secret=cs_999&token=tok_888&view=card",
+                "iframe >> nth=0",
+            ],
+        )
+        fp = element_fingerprint(iframe_mark)
+        assert fp["frame_path"] == ["https://auth.example.com/embed?view=card", "iframe >> nth=0"]
+
+        key = store.compute_key(
+            goal="Confirm OAuth",
+            url="https://app.example.com/callback?api_key=sk-live-1234567890abcdef1234&code=oauth_code&step=1",
+            step_index=1,
+            marks=[iframe_mark],
+        )
+        cache_path = store.put_action(
+            "test_url_hygiene",
+            key,
+            AgentAction(action=ActionType.CLICK, mark_id=1),
+            marks=[iframe_mark],
+            goal="Confirm OAuth",
+            url="https://app.example.com/callback?api_key=sk-live-1234567890abcdef1234&code=oauth_code&step=1",
+            url_after="https://user:pw@recording-host:9999/done?SAMLResponse=xyz&b=2&a=1",
+            step_index=1,
+        )
+        raw_json = cache_path.read_text(encoding="utf-8")
+        for leaked in ("sk-live-", "oauth_code", "cs_999", "tok_888", "user:pw", "SAMLResponse"):
+            assert leaked not in raw_json
+
+        meta = store.get_entry_meta("test_url_hygiene", key)
+        assert meta is not None
+        assert meta["path"] == "/callback?step=1"
+        assert meta["url_after"] == "https://recording-host:9999/done?a=1&b=2"
+
+        # 4. Ejected test uses path-only regex for cache-derived url_after (no hardcoded recording host)
+        res = compile_cache_to_playwright(cache_path, options=EjectOptions(include_harness=False))
+        assert res.ast_valid is True
+        ast.parse(res.code)
+        assert 'expect(page).to_have_url(re.compile("/done(?:[?#].*)?$"))' in res.code
+        assert "recording-host" not in res.code
+
+        # 5. _build_url_expect_stmt redacts inline secrets and never emits exact redacted full URLs
+        used: set[str] = set()
+        stmt = _build_url_expect_stmt(
+            "https://app.example.com/auth?token=ghp_1234567890abcdefghijklmnop",
+            await_prefix="",
+            used_imports=used,
+        )
+        assert "ghp_1234567890abcdefghijklmnop" not in stmt
+        assert "REDACTED" not in stmt
+        assert 're.compile("/auth(?:[?#].*)?$")' in stmt
+        assert "re" in used
 
 
 # ---------------------------------------------------------------------------

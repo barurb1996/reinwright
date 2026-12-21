@@ -21,7 +21,7 @@ import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pydantic import ValidationError
 
@@ -30,6 +30,7 @@ from reinwright.redaction import (
     REDACTED,
     is_sensitive_field,
     is_sensitive_key,
+    is_sensitive_query_param,
     redact_inline_secrets,
     redact_secret,
 )
@@ -131,18 +132,58 @@ _EXTRA_SENSITIVE_FIELD_RE = re.compile(
     r"recovery[\s_-]?code|auth[\s_-]?code|one[\s_-]?time)"
     r"(?![A-Za-z0-9])"
 )
+_TEST_ID_SELECTOR_RE = re.compile(
+    r"""\[\s*(data-test(?:-id|id)?)\s*=\s*(?:"((?:\\.|[^"\\])+)"|'((?:\\.|[^'\\])+)'|([^\]\s]+))\s*\]"""
+)
+_DESCENDANT_COMBINATOR_RE = re.compile(r"[\s>+~]")
+_HTML_NAME_ATTR_RE = re.compile(
+    r"""\[\s*name\s*=\s*(?:"((?:\\.|[^"\\])+)"|'((?:\\.|[^'\\])+)'|([^\]\s]+))\s*\]"""
+)
 _VOLATILE_QUERY_PARAMS: frozenset[str] = frozenset(
     {
         "token",
         "access_token",
+        "refresh_token",
         "id_token",
+        "oauth_token",
+        "oauth_verifier",
+        "request_token",
         "csrf",
         "csrf_token",
+        "xsrf",
+        "xsrf_token",
         "nonce",
         "state",
         "session",
         "session_id",
         "sid",
+        "code",
+        "otp",
+        "totp",
+        "mfa",
+        "2fa",
+        "auth",
+        "authorization",
+        "key",
+        "api_key",
+        "apikey",
+        "secret",
+        "client_secret",
+        "password",
+        "passwd",
+        "pwd",
+        "passcode",
+        "pin",
+        "private_key",
+        "credential",
+        "assertion",
+        "samlresponse",
+        "saml_response",
+        "samlrequest",
+        "saml_request",
+        "jwt",
+        "bearer",
+        "ticket",
         "utm",
         "fbclid",
         "gclid",
@@ -288,6 +329,7 @@ class FileLock:
         *,
         timeout_s: float = 10.0,
         stale_after_s: float = 30.0,
+        max_stale_after_s: float | None = None,
         poll_interval_s: float = 0.005,
         max_poll_interval_s: float = 0.05,
     ) -> None:
@@ -295,12 +337,27 @@ class FileLock:
         self.lock_path: Path = raw if raw.name.endswith(".lock") else Path(f"{raw}.lock")
         self.timeout_s = max(0.0, float(timeout_s))
         self.stale_after_s = max(0.0, float(stale_after_s))
+        self.max_stale_after_s = (
+            max(self.stale_after_s, float(max_stale_after_s))
+            if max_stale_after_s is not None
+            else max(self.stale_after_s * 5.0, 120.0)
+        )
         self.poll_interval_s = max(0.001, float(poll_interval_s))
         self.max_poll_interval_s = max(self.poll_interval_s, float(max_poll_interval_s))
         self._canonical_key = _canonical_lock_key(self.lock_path)
         self._thread_lock: threading.RLock = _lock_for_path(self.lock_path)
         self._acquired = False
         self._owner_tid: int | None = None
+
+    def touch(self) -> bool:
+        """Refresh the lockfile ``mtime`` heartbeat while held by this owner."""
+        if not self._acquired:
+            return False
+        try:
+            os.utime(self.lock_path, None)
+        except OSError:
+            return False
+        return True
 
     def acquire(self) -> FileLock:
         """Acquire both the in-process lock and cross-process atomic lockfile."""
@@ -419,11 +476,13 @@ class FileLock:
 
         age_s = time.time() - stat1.st_mtime
         dead_same_host_owner = same_host and pid_alive is False
+        hard_age_expired = age_s >= self.max_stale_after_s
         if not dead_same_host_owner:
             if age_s < self.stale_after_s:
                 return False
-            # Never steal a lock owned by a process that is confirmed still alive on this host.
-            if pid_alive is True:
+            # Protect live same-host owners until the hard max-age cap (handles PID reuse /
+            # cross-PID-namespace collisions when no heartbeat has refreshed mtime).
+            if pid_alive is True and not hard_age_expired:
                 return False
 
         reaper_path = Path(f"{self.lock_path}.reaping")
@@ -461,7 +520,7 @@ class FileLock:
                 return False
             if not dead_same_host_owner and (time.time() - stat2.st_mtime) < self.stale_after_s:
                 return False
-            if pid_alive is True:
+            if pid_alive is True and (time.time() - stat2.st_mtime) < self.max_stale_after_s:
                 return False
 
             with contextlib.suppress(OSError):
@@ -867,14 +926,27 @@ def compute_extraction_key(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _is_volatile_or_sensitive_query_param(key: str, value: str) -> bool:
+    """Return True if a query parameter should be stripped for stability or secret hygiene."""
+    low = key.strip().lower()
+    if not low or low in _VOLATILE_QUERY_PARAMS or low.startswith("utm_"):
+        return True
+    if (
+        is_sensitive_query_param(key)
+        or is_sensitive_key(key)
+        or _EXTRA_SENSITIVE_FIELD_RE.search(key) is not None
+    ):
+        return True
+    return bool(value and redact_inline_secrets(value) != value)
+
+
 def _normalize_query_string(query: str) -> str:
-    """Return a sorted, deterministic query string with volatile tracking/token params stripped."""
+    """Return a sorted, deterministic query string with volatile and sensitive params stripped."""
     if not query:
         return ""
     kept: list[tuple[str, str]] = []
     for key, value in parse_qsl(query, keep_blank_values=True):
-        low = key.strip().lower()
-        if not low or low in _VOLATILE_QUERY_PARAMS or low.startswith("utm_"):
+        if _is_volatile_or_sensitive_query_param(key, value):
             continue
         kept.append((key, value))
     if not kept:
@@ -890,20 +962,38 @@ def _normalize_fragment(fragment: str) -> str:
         return ""
     if "?" in frag:
         frag_route, frag_query = frag.split("?", 1)
+        safe_route = redact_inline_secrets(frag_route)
         norm_fq = _normalize_query_string(frag_query)
-        return f"{frag_route}?{norm_fq}" if norm_fq else frag_route
-    return frag
+        return f"{safe_route}?{norm_fq}" if norm_fq else safe_route
+    return redact_inline_secrets(frag)
+
+
+def _strip_netloc_userinfo(netloc: str) -> str:
+    """Drop any ``user:password@`` credentials from a URL authority string."""
+    if "@" in netloc:
+        return netloc.rsplit("@", 1)[1]
+    return netloc
 
 
 def _normalize_url_path(url: str) -> str:
     if not url:
         return "/"
-    parsed = urlparse(url)
+    raw = str(url).strip()
+    if not raw:
+        return "/"
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        cleaned = redact_inline_secrets(raw)
+        path_only = cleaned.split("?", 1)[0].split("#", 1)[0]
+        return path_only if path_only.startswith("/") else "/"
     scheme = parsed.scheme.lower()
+    safe_path = redact_inline_secrets(parsed.path or "")
     if scheme and scheme not in ("http", "https"):
-        base = f"{scheme}://{parsed.netloc}{parsed.path or ''}"
+        safe_netloc = _strip_netloc_userinfo(parsed.netloc)
+        base = f"{scheme}://{safe_netloc}{safe_path}"
     else:
-        base = parsed.path or "/"
+        base = safe_path or "/"
     norm_query = _normalize_query_string(parsed.query)
     norm_frag = _normalize_fragment(parsed.fragment)
     if norm_query:
@@ -954,25 +1044,29 @@ def _extract_native_ids(marks: Sequence[ElementMark]) -> list[str]:
 
 
 def _sanitize_url_for_meta(url: str) -> str:
-    """Return a cache-safe URL string with volatile query params and inline secrets stripped."""
-    cleaned = redact_inline_secrets(str(url or "").strip())
-    if not cleaned:
+    """Return a cache-safe URL string with userinfo, sensitive/volatile query params, and inline secrets stripped."""
+    raw = str(url or "").strip()
+    if not raw:
         return ""
-    parsed = urlparse(cleaned)
-    norm_query = _normalize_query_string(parsed.query)
-    norm_frag = _normalize_fragment(parsed.fragment)
-    if parsed.scheme and parsed.netloc:
-        return urlunparse(
-            (
-                parsed.scheme,
-                parsed.netloc,
-                parsed.path or "/",
-                "",
-                norm_query,
-                norm_frag,
+    try:
+        parsed = urlsplit(raw)
+        safe_netloc = _strip_netloc_userinfo(parsed.netloc)
+        safe_path = redact_inline_secrets(parsed.path or ("/" if parsed.scheme and safe_netloc else ""))
+        norm_query = _normalize_query_string(parsed.query)
+        norm_frag = _normalize_fragment(parsed.fragment)
+        if parsed.scheme and safe_netloc:
+            return urlunsplit(
+                (
+                    parsed.scheme,
+                    safe_netloc,
+                    safe_path or "/",
+                    norm_query,
+                    norm_frag,
+                )
             )
-        )
-    return _normalize_url_path(cleaned)
+    except ValueError:
+        return _normalize_url_path(raw)
+    return _normalize_url_path(raw)
 
 
 def _unescape_css_ident(value: str) -> str:
@@ -1084,6 +1178,23 @@ def _fingerprint_matches_page_structure(
     return False
 
 
+def _sanitize_frame_path_segment(segment: str) -> str:
+    """Sanitize a ``frame_path`` segment before persisting it to cache metadata."""
+    cleaned = str(segment or "").strip()
+    if not cleaned:
+        return ""
+    low = cleaned.lower()
+    if low.startswith(("about:",)):
+        return cleaned
+    if "://" in cleaned or cleaned.startswith("//"):
+        return _sanitize_url_for_meta(cleaned)
+    if cleaned.startswith("/") and ("?" in cleaned or "#" in cleaned or "@" in cleaned):
+        return _sanitize_url_for_meta(cleaned)
+    if low.startswith(("data:", "blob:", "javascript:")):
+        return redact_inline_secrets(cleaned)
+    return redact_inline_secrets(cleaned)
+
+
 def element_fingerprint(mark: ElementMark) -> dict[str, Any]:
     """Build a deterministic attribute fingerprint for a web or mobile `ElementMark`."""
     return {
@@ -1096,7 +1207,7 @@ def element_fingerprint(mark: ElementMark) -> dict[str, Any]:
         "input_type": mark.input_type,
         "selector": mark.selector,
         "context": mark.context,
-        "frame_path": list(mark.frame_path),
+        "frame_path": [_sanitize_frame_path_segment(seg) for seg in mark.frame_path],
         "accessibility_id": mark.accessibility_id or "",
         "resource_id": mark.resource_id or "",
         "element_class": mark.element_class or "",
@@ -1148,6 +1259,43 @@ _DYNAMIC_TEXT_FIELDS: frozenset[str] = frozenset(
 )
 
 
+def _extract_selector_test_id(selector: str) -> tuple[str, str] | None:
+    """Extract ``(attr_name, value)`` when *selector* directly targets an element's ``data-test*`` attribute."""
+    cleaned = str(selector or "").strip()
+    if not cleaned:
+        return None
+    matches = list(_TEST_ID_SELECTOR_RE.finditer(cleaned))
+    if not matches:
+        return None
+    last = matches[-1]
+    if _DESCENDANT_COMBINATOR_RE.search(cleaned[last.end() :]):
+        return None
+    attr_name = last.group(1).lower()
+    raw_val = (last.group(2) or last.group(3) or last.group(4) or "").strip()
+    if not raw_val:
+        return None
+    return attr_name, _unescape_css_ident(raw_val)
+
+
+def _is_specific_selector(selector: str) -> bool:
+    """Return True if *selector* encodes a strong element identity (test-id, stable #id, name, or structural path)."""
+    cleaned = str(selector or "").strip()
+    if not cleaned:
+        return False
+    if _extract_selector_test_id(cleaned) is not None:
+        return True
+    if _HTML_NAME_ATTR_RE.search(cleaned) is not None:
+        return True
+    for id_match in _SELECTOR_ID_RE.finditer(cleaned):
+        if not is_ephemeral_id(id_match.group(1)):
+            return True
+    for attr_match in _SELECTOR_ID_ATTR_RE.finditer(cleaned):
+        raw_val = (attr_match.group(1) or attr_match.group(2) or attr_match.group(3) or "").strip()
+        if raw_val and not is_ephemeral_id(raw_val):
+            return True
+    return ":nth-of-type(" in cleaned or ":nth-child(" in cleaned
+
+
 def compute_mark_similarity(
     reference: ElementMark | Mapping[str, Any],
     candidate: ElementMark | Mapping[str, Any],
@@ -1157,10 +1305,41 @@ def compute_mark_similarity(
     Strong weight is given to exact mobile `accessibility_id` and `resource_id`
     matches as well as `element_class`, while still supporting web selectors
     (normalized for ephemeral IDs), container `context`, `frame_path`, and
-    accessible names/text (normalized for dynamic counters/timestamps).
+    accessible names/text.
+
+    Safety invariants (fail-closed):
+    - Conflicting ``data-testid`` / ``data-test-id`` / ``data-test`` attributes
+      immediately disqualify the candidate (returns ``0.0``).
+    - Normalized/partial credit for dynamic text fields (e.g. counter/price
+      changes in ``context`` or ``text``) is granted ONLY when a strong identity
+      field (``accessibility_id``, ``resource_id``, ``data-test*``, or an exact
+      specific selector) also matches.
+    - Conflicting non-empty ``context`` values without a strong identity match
+      disqualify the candidate so a single remaining row never silently absorbs
+      a click recorded for a deleted/missing sibling row.
     """
     a = _as_fingerprint_dict(reference)
     b = _as_fingerprint_dict(candidate)
+
+    tid_a = _extract_selector_test_id(a["selector"])
+    tid_b = _extract_selector_test_id(b["selector"])
+    if tid_a is not None and tid_b is not None and tid_a != tid_b:
+        return 0.0
+
+    strong_identity_match = bool(
+        (a["accessibility_id"] and a["accessibility_id"] == b["accessibility_id"])
+        or (a["resource_id"] and a["resource_id"] == b["resource_id"])
+        or (tid_a is not None and tid_a == tid_b)
+        or (a["selector"] and a["selector"] == b["selector"] and _is_specific_selector(a["selector"]))
+    )
+
+    if (
+        a["context"]
+        and b["context"]
+        and a["context"] != b["context"]
+        and not strong_identity_match
+    ):
+        return 0.0
 
     weighted_fields: tuple[tuple[str, float], ...] = (
         ("accessibility_id", 0.45),
@@ -1195,7 +1374,7 @@ def compute_mark_similarity(
             nb = normalize_selector_for_fingerprint(vb)
             if na and na == nb:
                 matched_weight += weight * 0.85
-        elif field in _DYNAMIC_TEXT_FIELDS:
+        elif field in _DYNAMIC_TEXT_FIELDS and strong_identity_match:
             na = normalize_text_for_fingerprint(va)
             nb = normalize_text_for_fingerprint(vb)
             if na and na == nb:

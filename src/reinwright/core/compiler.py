@@ -176,6 +176,7 @@ class _NormalizedStep:
     context_hash: str | None = None
     session_id: str | None = None
     disambiguate_nth: int | None = None
+    from_cache: bool = False
 
 
 @dataclass
@@ -963,19 +964,49 @@ def _is_sensitive_fill(
     return bool(value and redact_inline_secrets(value) != value)
 
 
+def _extract_url_path_only(url: str) -> str:
+    """Return the normalized, secret-redacted URL path component for path-only regex assertions."""
+    raw = str(url or "").strip()
+    if not raw:
+        return "/"
+    try:
+        parsed = urlsplit(raw)
+        path = parsed.path or "/"
+    except ValueError:
+        cleaned = redact_inline_secrets(raw)
+        path = cleaned.split("?", 1)[0].split("#", 1)[0] or "/"
+    safe_path = redact_inline_secrets(path)
+    return safe_path if safe_path.startswith("/") else f"/{safe_path}"
+
+
 def _build_url_expect_stmt(
     url: str,
     *,
     await_prefix: str,
     used_imports: set[str],
+    path_only_regex: bool = False,
 ) -> str:
-    """Build a Playwright `expect(page).to_have_url(...)` statement for full or relative URLs."""
-    if _is_full_http_url(url):
-        return f"{await_prefix}expect(page).to_have_url({_py_str(url)})"
+    """Build a Playwright `expect(page).to_have_url(...)` statement for full or relative URLs.
+
+    Applies `redact_inline_secrets` to prevent credential leakage and emits a
+    path-only regex (`re.compile(re.escape(path) + r"(?:[?#].*)?$")`) for
+    cache-derived `url_after` transitions or sanitized/redacted URLs so ejected
+    tests never fail on re-sorted/dropped query params, redacted placeholders,
+    or mismatched recording hosts.
+    """
+    safe_url = redact_inline_secrets(str(url or "").strip())
+    has_redacted_marker = REDACTED in safe_url or "%5BREDACTED%5D" in safe_url.upper()
+    if path_only_regex or has_redacted_marker:
+        used_imports.add("re")
+        path = _extract_url_path_only(safe_url)
+        pattern = f"{re.escape(path)}(?:[?#].*)?$"
+        return f"{await_prefix}expect(page).to_have_url(re.compile({_py_str(pattern)}))"
+    if _is_full_http_url(safe_url):
+        return f"{await_prefix}expect(page).to_have_url({_py_str(safe_url)})"
     # Relative path (e.g. "/dashboard" from ReplayCacheStore): use regex suffix matcher
     used_imports.add("re")
-    escaped_path = re.escape(url)
-    pattern = rf"{escaped_path}(?:\?.*|#.*)?$" if "?" not in url and "#" not in url else rf"{escaped_path}$"
+    escaped_path = re.escape(safe_url)
+    pattern = rf"{escaped_path}(?:\?.*|#.*)?$" if "?" not in safe_url and "#" not in safe_url else rf"{escaped_path}$"
     return f"{await_prefix}expect(page).to_have_url(re.compile({_py_str(pattern)}))"
 
 
@@ -1236,6 +1267,7 @@ def _step_from_cache_entry(
         cache_path=cache_path,
         context_hash=context_hash,
         session_id=session_id,
+        from_cache=True,
     )
 
 
@@ -1498,6 +1530,17 @@ def _compile_single_test(
     initial_url = _rewrite_url(initial_raw_url, options.base_url) if initial_raw_url else ""
     current_url = ""
     last_asserted_url = ""
+    last_asserted_path_only = ""
+    current_url_from_cache_after = False
+
+    def _already_asserted(candidate_url: str, *, use_path_only: bool) -> bool:
+        if last_asserted_url and _urls_represent_same_location(candidate_url, last_asserted_url):
+            return True
+        if last_asserted_path_only and _extract_url_path_only(candidate_url) == last_asserted_path_only:
+            return True
+        if use_path_only and last_asserted_url:
+            return _extract_url_path_only(candidate_url) == _extract_url_path_only(last_asserted_url)
+        return False
 
     # Emit initial navigation when recording didn't start with an explicit NAVIGATE step
     if initial_url and not first_is_navigate:
@@ -1539,10 +1582,15 @@ def _compile_single_test(
                 observed_before
                 and current_url
                 and not _urls_represent_same_location(observed_before, current_url)
+                and not (
+                    last_asserted_path_only
+                    and _extract_url_path_only(observed_before) == last_asserted_path_only
+                )
             ):
                 current_url = observed_before
-                if options.emit_expect_assertions and not _urls_represent_same_location(
-                    observed_before, last_asserted_url
+                current_url_from_cache_after = False
+                if options.emit_expect_assertions and not _already_asserted(
+                    observed_before, use_path_only=False
                 ):
                     used_imports.add("expect")
                     body_lines.append(
@@ -1553,6 +1601,7 @@ def _compile_single_test(
                         )
                     )
                     last_asserted_url = observed_before
+                    last_asserted_path_only = ""
 
         if action_name == ActionType.NAVIGATE.value:
             raw_nav = (action.url if action is not None and action.url else "") or step.url_after or step.url_before
@@ -1581,19 +1630,29 @@ def _compile_single_test(
         if action_name == ActionType.DONE.value:
             reason_note = _sanitize_comment(step.reason) if step.reason else "flow completed"
             body_lines.append(f"# Recorded completion: {reason_note}")
+            done_from_cache_after = bool(step.from_cache and step.url_after)
             done_url = _rewrite_url(step.url_after or step.url_before or current_url, options.base_url)
             if done_url:
                 current_url = done_url
+                current_url_from_cache_after = done_from_cache_after
             if (
                 options.emit_expect_assertions
                 and current_url
-                and not _urls_represent_same_location(current_url, last_asserted_url)
+                and not _already_asserted(current_url, use_path_only=done_from_cache_after)
             ):
                 used_imports.add("expect")
                 body_lines.append(
-                    _build_url_expect_stmt(current_url, await_prefix=await_prefix, used_imports=used_imports)
+                    _build_url_expect_stmt(
+                        current_url,
+                        await_prefix=await_prefix,
+                        used_imports=used_imports,
+                        path_only_regex=done_from_cache_after,
+                    )
                 )
                 last_asserted_url = current_url
+                last_asserted_path_only = (
+                    _extract_url_path_only(current_url) if done_from_cache_after else ""
+                )
             continue
 
         if action_name in (ActionType.FAIL.value, "abort"):
@@ -1695,18 +1754,31 @@ def _compile_single_test(
                 _rewrite_url(step.url_before, options.base_url) if step.url_before else current_url
             )
             step_url_after = _rewrite_url(step.url_after, options.base_url) if step.url_after else ""
-            if step_url_after and not _urls_represent_same_location(step_url_after, step_url_before):
+            cache_after_only = bool(step.from_cache and step.url_after)
+            same_as_before = (
+                _extract_url_path_only(step_url_after) == _extract_url_path_only(step_url_before)
+                if cache_after_only and step_url_before
+                else _urls_represent_same_location(step_url_after, step_url_before)
+            )
+            if step_url_after and not same_as_before:
                 current_url = step_url_after
-                if options.emit_expect_assertions and not _urls_represent_same_location(
-                    step_url_after, last_asserted_url
+                current_url_from_cache_after = cache_after_only
+                if options.emit_expect_assertions and not _already_asserted(
+                    step_url_after, use_path_only=cache_after_only
                 ):
                     used_imports.add("expect")
                     body_lines.append(
                         _build_url_expect_stmt(
-                            step_url_after, await_prefix=await_prefix, used_imports=used_imports
+                            step_url_after,
+                            await_prefix=await_prefix,
+                            used_imports=used_imports,
+                            path_only_regex=cache_after_only,
                         )
                     )
                     last_asserted_url = step_url_after
+                    last_asserted_path_only = (
+                        _extract_url_path_only(step_url_after) if cache_after_only else ""
+                    )
             continue
 
         # Target-based actions: resolve Playwright locator
@@ -1863,16 +1935,31 @@ def _compile_single_test(
         # Emit URL transition assertion when an action navigates to a new URL
         step_url_before = _rewrite_url(step.url_before, options.base_url) if step.url_before else current_url
         step_url_after = _rewrite_url(step.url_after, options.base_url) if step.url_after else ""
-        if step_url_after and not _urls_represent_same_location(step_url_after, step_url_before):
+        cache_after_only = bool(step.from_cache and step.url_after)
+        same_as_before = (
+            _extract_url_path_only(step_url_after) == _extract_url_path_only(step_url_before)
+            if cache_after_only and step_url_before
+            else _urls_represent_same_location(step_url_after, step_url_before)
+        )
+        if step_url_after and not same_as_before:
             current_url = step_url_after
-            if options.emit_expect_assertions and not _urls_represent_same_location(
-                step_url_after, last_asserted_url
+            current_url_from_cache_after = cache_after_only
+            if options.emit_expect_assertions and not _already_asserted(
+                step_url_after, use_path_only=cache_after_only
             ):
                 used_imports.add("expect")
                 body_lines.append(
-                    _build_url_expect_stmt(step_url_after, await_prefix=await_prefix, used_imports=used_imports)
+                    _build_url_expect_stmt(
+                        step_url_after,
+                        await_prefix=await_prefix,
+                        used_imports=used_imports,
+                        path_only_regex=cache_after_only,
+                    )
                 )
                 last_asserted_url = step_url_after
+                last_asserted_path_only = (
+                    _extract_url_path_only(step_url_after) if cache_after_only else ""
+                )
         elif step_url_before and not current_url:
             current_url = step_url_before
 
@@ -1881,12 +1968,17 @@ def _compile_single_test(
     if (
         options.emit_expect_assertions
         and final_url
-        and not _urls_represent_same_location(final_url, last_asserted_url)
+        and not _already_asserted(final_url, use_path_only=current_url_from_cache_after)
         and not _urls_represent_same_location(final_url, initial_url)
     ):
         used_imports.add("expect")
         body_lines.append(
-            _build_url_expect_stmt(final_url, await_prefix=await_prefix, used_imports=used_imports)
+            _build_url_expect_stmt(
+                final_url,
+                await_prefix=await_prefix,
+                used_imports=used_imports,
+                path_only_regex=current_url_from_cache_after,
+            )
         )
 
     # Assemble function definition
