@@ -340,6 +340,10 @@ class TestLocatorFirstExecution:
             AgentAction(action=ActionType.RIGHT_CLICK, mark_id=4),
             AgentAction(action=ActionType.SELECT, mark_id=4, text="Option A"),
             AgentAction(action=ActionType.DRAG_AND_DROP, mark_id=4, target_mark_id=1),
+            AgentAction(action=ActionType.TAP, mark_id=4),
+            AgentAction(action=ActionType.LONG_PRESS, mark_id=4),
+            AgentAction(action=ActionType.PRESS, mark_id=4, key="Enter"),
+            AgentAction(action=ActionType.UPLOAD_FILE, mark_id=4, file_paths=["/tmp/a.txt"]),
         ],
     )
     def test_disabled_mark_fails_closed_before_execution(self, action: AgentAction) -> None:
@@ -355,6 +359,40 @@ class TestLocatorFirstExecution:
         assert page.mouse.events == []
         assert page.keyboard.events == []
         assert page.evaluated_scripts == []
+
+    def test_press_without_mark_still_executes_even_with_disabled_marks_on_page(self) -> None:
+        page = _RichPage()
+        driver = PlaywrightDriver(page, include_screenshots=False)
+        outcome = driver.execute_action(
+            AgentAction(action=ActionType.PRESS, key="Escape"),
+            _sample_marks(),
+        )
+        assert outcome.success is True
+        assert ("press", "Escape") in page.keyboard.events
+
+    def test_single_match_bbox_sanity_check_rejects_2d_jump_but_allows_scroll(self) -> None:
+        page = _RichPage()
+        page.locator_counts["#submit-btn"] = 1
+        # Pure vertical scroll (same X, scrolled Y) MUST keep native locator
+        page.locator_boxes["#submit-btn"] = [
+            {"x": 10.0, "y": 420.0, "width": 100.0, "height": 30.0},
+        ]
+        driver = PlaywrightDriver(page, include_screenshots=False)
+        marks = _sample_marks()
+        out_scrolled = driver.execute_action(AgentAction(action=ActionType.CLICK, mark_id=1), marks)
+        assert out_scrolled.success is True
+        assert len(page.locator_calls) == 1
+        assert page.mouse.events == []
+
+        # Severe 2D jump (both X and Y far away from mark_id=1 at (10, 20, 100x30)) rejects single match
+        page.locator_calls.clear()
+        page.locator_boxes["#submit-btn"] = [
+            {"x": 800.0, "y": 500.0, "width": 100.0, "height": 30.0},
+        ]
+        out_jumped = driver.execute_action(AgentAction(action=ActionType.CLICK, mark_id=1), marks)
+        assert out_jumped.success is True
+        assert page.locator_calls == []
+        assert ("click", 60.0, 35.0, "left") in page.mouse.events
 
     def test_drag_and_drop_uses_smooth_steps_10_and_handles_legacy_mouse_stub(self) -> None:
         page = _RichPage()
@@ -395,13 +433,66 @@ class TestLocatorFirstExecution:
 
 
 class TestSPASettling:
-    def test_spa_settle_scripts_include_mutation_observer_raf_and_inflight_tracking(self) -> None:
+    def test_spa_settle_scripts_loaded_from_asset_file_and_exclude_sse(self) -> None:
+        asset_path = (
+            Path(__file__).resolve().parents[2]
+            / "src"
+            / "reinwright"
+            / "core"
+            / "assets"
+            / "spa_settle.js"
+        )
+        assert asset_path.is_file()
+        asset_text = asset_path.read_text(encoding="utf-8")
+        assert "/* __SPA_SETTLE_SPLIT__ */" in asset_text
         assert "MutationObserver" in _SPA_SETTLE_JS
         assert "requestAnimationFrame" in _SPA_SETTLE_JS
         assert "__rwInflightCount" in _SPA_SETTLE_JS
         assert "__rwInflightCount" in _SPA_ACTIVITY_TRACKER_JS
         assert "XMLHttpRequest" in _SPA_ACTIVITY_TRACKER_JS
         assert "window.fetch" in _SPA_ACTIVITY_TRACKER_JS
+        assert "text/event-stream" in _SPA_ACTIVITY_TRACKER_JS
+        assert "MAX_INFLIGHT_TRACK_MS" in _SPA_ACTIVITY_TRACKER_JS
+        assert "__rwIsSseXhr" in _SPA_ACTIVITY_TRACKER_JS
+
+    def test_settle_uses_bounded_wait_for_function_and_skips_when_dialog_pending(self) -> None:
+        wf_calls: list[dict[str, Any]] = []
+
+        class _BoundedWaitPage(_RichPage):
+            def wait_for_function(
+                self,
+                expression: str,
+                *,
+                arg: Any = None,
+                timeout: int | None = None,
+            ) -> Any:
+                wf_calls.append({"expr": expression, "arg": arg, "timeout": timeout})
+                return {"settled": True}
+
+        page = _BoundedWaitPage()
+        driver = PlaywrightDriver(page, include_screenshots=False, action_timeout_ms=5_000)
+
+        # Uses bounded wait_for_function with explicit timeout (never unbounded page.evaluate)
+        driver._arm_spa_activity_tracker()
+        driver._settle_after_navigation()
+        assert len(wf_calls) == 2
+        assert wf_calls[0]["expr"] is _SPA_ACTIVITY_TRACKER_JS
+        assert wf_calls[0]["timeout"] == 250
+        assert wf_calls[1]["expr"] is _SPA_SETTLE_JS
+        assert wf_calls[1]["timeout"] is not None
+        assert wf_calls[1]["timeout"] <= 1_350
+        assert page.evaluated_scripts == []
+
+        # When a dialog listener is pending, tracker & settle JS are skipped to avoid deadlock
+        wf_calls.clear()
+        driver.execute_action(
+            AgentAction(action=ActionType.HANDLE_DIALOG, dialog_action="accept"),
+            _sample_marks(),
+        )
+        driver._arm_spa_activity_tracker()
+        driver._settle_after_navigation()
+        assert wf_calls == []
+        assert page.evaluated_scripts == []
 
     def test_settle_after_navigation_caps_timeout_and_retries_context_destroyed(self) -> None:
         attempts: list[dict[str, Any]] = []
@@ -516,6 +607,20 @@ class TestShadowDomIframesSSEAndRoutes:
         # Ambiguous multiple `about:srcdoc` without index fails closed (no silent top-level fallback!)
         with pytest.raises(ValueError, match="Ambiguous frame_path segment"):
             driver._resolve_locator("#opt", frame_path=["about:srcdoc"])
+
+        # Ambiguous sibling frames sharing the same name MUST fail closed (never silently pick first!)
+        dup_a = FakeFrame(name="dup_widget", url="https://app.example.test/a", parent_frame=page)
+        dup_b = FakeFrame(name="dup_widget", url="https://app.example.test/b", parent_frame=page)
+        page.frames.extend([dup_a, dup_b])
+        with pytest.raises(ValueError, match="same name"):
+            driver._resolve_locator("#btn", frame_path=["dup_widget"])
+
+        # Ambiguous sibling frames sharing the same non-about URL also fail closed
+        dup_url_a = FakeFrame(name="", url="https://app.example.test/same", parent_frame=page)
+        dup_url_b = FakeFrame(name="", url="https://app.example.test/same", parent_frame=page)
+        page.frames.extend([dup_url_a, dup_url_b])
+        with pytest.raises(ValueError, match="same URL"):
+            driver._resolve_locator("#btn", frame_path=["https://app.example.test/same"])
 
         # Non-existent frame NEVER falls back to top-level self._page.locator
         with pytest.raises(ValueError, match="Could not resolve iframe"):

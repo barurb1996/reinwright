@@ -9,6 +9,8 @@ errors) to deterministic `AssertionHarness` observers.
 from __future__ import annotations
 
 import contextlib
+import functools
+import importlib.resources
 import json
 import logging
 import os
@@ -258,166 +260,19 @@ _SELECT_BY_POINT_JS = """([x, y, desired]) => {
   return { ok: true };
 }"""
 
-_SPA_ACTIVITY_TRACKER_JS = """() => {
-  if (window.__rwSpaTrackerInstalled) return true;
-  window.__rwSpaTrackerInstalled = true;
-  window.__rwInflightCount = 0;
-  const origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
-  if (origFetch) {
-    window.fetch = function(...args) {
-      let isSse = false;
-      try {
-        const init = args[1];
-        const hdrs = init && init.headers;
-        if (hdrs) {
-          if (typeof hdrs.get === 'function') {
-            isSse = String(hdrs.get('accept') || '').toLowerCase().includes('text/event-stream');
-          } else if (typeof hdrs === 'object') {
-            for (const [k, v] of Object.entries(hdrs)) {
-              if (String(k).toLowerCase() === 'accept' && String(v).toLowerCase().includes('text/event-stream')) {
-                isSse = true;
-              }
-            }
-          }
-        }
-      } catch (e) {}
-      if (isSse) return origFetch(...args);
-      window.__rwInflightCount += 1;
-      const done = () => {
-        window.__rwInflightCount = Math.max(0, Number(window.__rwInflightCount || 0) - 1);
-      };
-      try {
-        const p = origFetch(...args);
-        if (p && typeof p.then === 'function') {
-          p.then(done, done);
-          return p;
-        }
-        done();
-        return p;
-      } catch (err) {
-        done();
-        throw err;
-      }
-    };
-  }
-  if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && XMLHttpRequest.prototype.send) {
-    const origSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.send = function(...args) {
-      let counted = false;
-      const done = () => {
-        if (!counted) return;
-        counted = false;
-        window.__rwInflightCount = Math.max(0, Number(window.__rwInflightCount || 0) - 1);
-      };
-      try {
-        window.__rwInflightCount += 1;
-        counted = true;
-        this.addEventListener('loadend', done, { once: true });
-        return origSend.apply(this, args);
-      } catch (err) {
-        done();
-        throw err;
-      }
-    };
-  }
-  return true;
-}"""
+@functools.lru_cache(maxsize=1)
+def _load_spa_settle_assets() -> tuple[str, str]:
+    """Load the SPA activity tracker and DOM settle JS scripts from package assets."""
+    raw = (
+        importlib.resources.files("reinwright.core")
+        .joinpath("assets/spa_settle.js")
+        .read_text(encoding="utf-8")
+    )
+    tracker_js, settle_js = raw.split("/* __SPA_SETTLE_SPLIT__ */", 1)
+    return tracker_js.strip(), settle_js.strip()
 
-_SPA_SETTLE_JS = """(opts) => new Promise((resolve) => {
-  const quietMs = Math.max(10, Number((opts && opts.quietMs) || 40));
-  const maxWaitMs = Math.max(quietMs, Math.min(1500, Number((opts && opts.maxWaitMs) || 1200)));
-  const start = Date.now();
-  let settled = false;
-  let observer = null;
-  let quietTimer = null;
-  let hardTimer = null;
-  let pollTimer = null;
-  let rafCount = 0;
 
-  const finish = (reason) => {
-    if (settled) return;
-    settled = true;
-    if (quietTimer) clearTimeout(quietTimer);
-    if (hardTimer) clearTimeout(hardTimer);
-    if (pollTimer) clearTimeout(pollTimer);
-    if (observer) {
-      try { observer.disconnect(); } catch (e) {}
-    }
-    resolve({ settled: true, reason, elapsedMs: Date.now() - start });
-  };
-
-  const isBusy = () => {
-    if (document.readyState === 'loading') return true;
-    return Number(window.__rwInflightCount || 0) > 0;
-  };
-
-  const scheduleQuietCheck = () => {
-    if (settled) return;
-    if (quietTimer) clearTimeout(quietTimer);
-    quietTimer = setTimeout(() => {
-      quietTimer = null;
-      if (settled) return;
-      if (isBusy() || rafCount < 2) {
-        scheduleQuietCheck();
-        return;
-      }
-      finish('quiet');
-    }, quietMs);
-  };
-
-  hardTimer = setTimeout(() => finish('timeout'), maxWaitMs);
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-      if (!settled) scheduleQuietCheck();
-    }, { once: true });
-  }
-
-  const root = document.documentElement || document.body;
-  if (root && typeof MutationObserver !== 'undefined') {
-    try {
-      observer = new MutationObserver(() => {
-        if (!settled) scheduleQuietCheck();
-      });
-      observer.observe(root, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        characterData: true,
-      });
-    } catch (e) {}
-  }
-
-  const stepRaf = () => {
-    if (settled) return;
-    rafCount += 1;
-    if (rafCount < 2 && typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(stepRaf);
-    } else {
-      rafCount = Math.max(rafCount, 2);
-      if (!quietTimer) scheduleQuietCheck();
-    }
-  };
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(stepRaf);
-  } else {
-    rafCount = 2;
-  }
-
-  const pollBusy = () => {
-    if (settled) return;
-    if (isBusy()) {
-      pollTimer = setTimeout(pollBusy, 25);
-    } else if (rafCount >= 2 && !quietTimer) {
-      scheduleQuietCheck();
-    }
-  };
-  if (isBusy()) {
-    pollTimer = setTimeout(pollBusy, 25);
-  } else {
-    scheduleQuietCheck();
-  }
-})"""
+_SPA_ACTIVITY_TRACKER_JS, _SPA_SETTLE_JS = _load_spa_settle_assets()
 
 MAX_ROUTE_DELAY_MS: int = 30_000
 _SPA_SETTLE_QUIET_MS: int = 40
@@ -441,6 +296,10 @@ _DISABLED_GUARDED_ACTIONS: frozenset[ActionType] = frozenset(
         ActionType.RIGHT_CLICK,
         ActionType.SELECT,
         ActionType.DRAG_AND_DROP,
+        ActionType.TAP,
+        ActionType.LONG_PRESS,
+        ActionType.PRESS,
+        ActionType.UPLOAD_FILE,
     }
 )
 
@@ -1989,13 +1848,17 @@ class PlaywrightDriver:
             return None
 
         # Match exact frame name first, then exact frame URL (including about:blank / about:srcdoc).
+        # Always fail closed when multiple sibling frames share the same name or URL.
         name_matches = [
             child for child in children if str(getattr(child, "name", "") or "").strip() == segment
         ]
         if len(name_matches) == 1:
             return name_matches[0]
         if len(name_matches) > 1:
-            return name_matches[0]
+            raise ValueError(
+                f"Ambiguous frame_path segment {segment!r}: matched {len(name_matches)} "
+                "sibling frames with the same name"
+            )
 
         url_matches = [
             child for child in children if str(getattr(child, "url", "") or "").strip() == segment
@@ -2003,12 +1866,10 @@ class PlaywrightDriver:
         if len(url_matches) == 1:
             return url_matches[0]
         if len(url_matches) > 1:
-            low = segment.lower()
-            if low in ("about:blank", "about:srcdoc"):
-                raise ValueError(
-                    f"Ambiguous frame_path segment {segment!r}: matched {len(url_matches)} child frames"
-                )
-            return url_matches[0]
+            raise ValueError(
+                f"Ambiguous frame_path segment {segment!r}: matched {len(url_matches)} "
+                "sibling frames with the same URL"
+            )
 
         return None
 
@@ -2094,7 +1955,7 @@ class PlaywrightDriver:
         return self._resolve_raw_locator(selector, frame_path).first
 
     def _disambiguate_locator_by_bbox(self, raw_locator: Any, mark: ElementMark) -> Any | None:
-        """Pick the unique locator match closest to `mark.bbox` when `raw_locator` matches >1 elements."""
+        """Sanity-check single-match bbox and pick the unique match closest to `mark.bbox` when >1."""
         count_fn = getattr(raw_locator, "count", None)
         if not callable(count_fn):
             return raw_locator.first
@@ -2105,10 +1966,49 @@ class PlaywrightDriver:
             return raw_locator.first
         if type(total) is not int:
             return raw_locator.first
-        if total <= 1:
-            # For count == 0, still return raw_locator.first so Playwright runs auto-wait
-            # and fails closed on detached/missing elements instead of faking coordinate clicks.
+        if total == 0:
+            # Keep raw_locator.first so Playwright runs auto-wait and fails closed on
+            # detached/missing elements instead of faking coordinate clicks.
             return raw_locator.first
+
+        if total == 1:
+            cand = raw_locator.first
+            # Cheap bbox sanity check for single matches when mark has a real non-origin bbox.
+            # Rejects only severe 2D jumps (both X and Y far away), preserving vertical/horizontal
+            # scrolls and synthetic (0, 0) unit-test bboxes.
+            if (
+                mark.bbox.width > 0.0
+                and mark.bbox.height > 0.0
+                and not (mark.bbox.x == 0.0 and mark.bbox.y == 0.0)
+            ):
+                bbox_fn = getattr(cand, "bounding_box", None)
+                if callable(bbox_fn):
+                    box: Any = None
+                    with contextlib.suppress(Exception):
+                        box = bbox_fn()
+                    if isinstance(box, dict):
+                        bw = float(box.get("width", 0.0))
+                        bh = float(box.get("height", 0.0))
+                        if bw > 0.0 and bh > 0.0:
+                            cx = float(box.get("x", 0.0)) + bw / 2.0
+                            cy = float(box.get("y", 0.0)) + bh / 2.0
+                            dx = abs(cx - mark.bbox.center_x)
+                            dy = abs(cy - mark.bbox.center_y)
+                            tol_x = max(150.0, mark.bbox.width * 2.0)
+                            tol_y = max(150.0, mark.bbox.height * 2.0)
+                            if dx > tol_x and dy > tol_y:
+                                _LOGGER.debug(
+                                    "Single-match locator %r bbox center (%.1f, %.1f) diverged "
+                                    "in 2D from mark_id=%d bbox center (%.1f, %.1f); rejecting match",
+                                    mark.selector,
+                                    cx,
+                                    cy,
+                                    mark.mark_id,
+                                    mark.bbox.center_x,
+                                    mark.bbox.center_y,
+                                )
+                                return None
+            return cand
 
         nth_fn = getattr(raw_locator, "nth", None)
         if not callable(nth_fn):
@@ -2211,7 +2111,13 @@ class PlaywrightDriver:
         self._select_option_on_locator(loc, option)
 
     def _arm_spa_activity_tracker(self) -> None:
-        """Idempotently install lightweight in-flight fetch/XHR tracking on the active page."""
+        """Idempotently install lightweight in-flight fetch/XHR tracking on the active page.
+
+        Skipped when a dialog listener is armed so an impending/open JS dialog can never
+        block execution, and bounded via `wait_for_function(..., timeout=...)` when supported.
+        """
+        if self._pending_dialog_listener is not None:
+            return
         add_init = getattr(self._page, "add_init_script", None)
         if callable(add_init) and self._mark_observed(
             self._page,
@@ -2220,6 +2126,17 @@ class PlaywrightDriver:
         ):
             with contextlib.suppress(Exception):
                 add_init(_SPA_ACTIVITY_TRACKER_JS)
+
+        tracker_timeout_ms = max(50, min(250, int(self._action_timeout_ms)))
+        wait_fn = getattr(self._page, "wait_for_function", None)
+        if callable(wait_fn):
+            try:
+                wait_fn(_SPA_ACTIVITY_TRACKER_JS, timeout=tracker_timeout_ms)
+                return
+            except Exception as exc:
+                _LOGGER.debug("Ignoring bounded SPA tracker install error: %s", exc)
+                return
+
         eval_fn = getattr(self._page, "evaluate", None)
         if callable(eval_fn):
             with contextlib.suppress(Exception):
@@ -2256,10 +2173,15 @@ class PlaywrightDriver:
 
         Waits for `domcontentloaded` (if a document load is in progress) followed by a
         lightweight in-page `requestAnimationFrame` + `MutationObserver` quiescence +
-        in-flight `fetch`/`XHR` check. Fast-exits in ~40-80ms on idle/static pages and is
-        strictly capped at `min(_SPA_SETTLE_MAX_WAIT_MS, action_timeout_ms)`. Fails safe
-        on fake/mock pages in unit tests.
+        in-flight `fetch`/`XHR` check. Fast-exits in ~40-80ms on idle/static pages,
+        uses Playwright's `wait_for_function(..., timeout=...)` so a stalled page or
+        unexpected dialog can never hang the step, skips JS evaluation while a dialog
+        listener is pending, and fails safe on fake/mock pages in unit tests.
         """
+        if self._pending_dialog_listener is not None:
+            _LOGGER.debug("Skipping SPA settle JS evaluation while a dialog listener is pending")
+            return
+
         budget_ms = max(50, min(_SPA_SETTLE_MAX_WAIT_MS, int(self._action_timeout_ms)))
         deadline = time.perf_counter() + (budget_ms / 1000.0)
 
@@ -2268,22 +2190,28 @@ class PlaywrightDriver:
             with contextlib.suppress(Exception):
                 wait_load("domcontentloaded", timeout=min(budget_ms, 1_000))
 
+        wait_fn = getattr(self._page, "wait_for_function", None)
         eval_fn = getattr(self._page, "evaluate", None)
-        if not callable(eval_fn):
+        if not callable(wait_fn) and not callable(eval_fn):
             return
 
         for attempt in range(2):
             remaining_ms = int((deadline - time.perf_counter()) * 1000.0)
             if remaining_ms < 20:
                 return
+            settle_opts = {
+                "quietMs": min(_SPA_SETTLE_QUIET_MS, remaining_ms),
+                "maxWaitMs": remaining_ms,
+            }
             try:
-                eval_fn(
-                    _SPA_SETTLE_JS,
-                    {
-                        "quietMs": min(_SPA_SETTLE_QUIET_MS, remaining_ms),
-                        "maxWaitMs": remaining_ms,
-                    },
-                )
+                if callable(wait_fn):
+                    wait_fn(
+                        _SPA_SETTLE_JS,
+                        arg=settle_opts,
+                        timeout=max(50, remaining_ms + 150),
+                    )
+                elif callable(eval_fn):
+                    eval_fn(_SPA_SETTLE_JS, settle_opts)
                 return
             except Exception as exc:
                 msg = str(exc).lower()
