@@ -244,3 +244,47 @@ class TestAIDriverReplayCacheIntegration:
         assert replay_result.completed is True
         assert replay_result.cache_hits == 3
         assert replay_result.steps[1].action.mark_id == 3
+
+
+class TestAIDriverRecordsUrlAfterForEject:
+    def test_record_persists_url_after_in_entry_meta(self, tmp_path: Path) -> None:
+        """v2.2.0: AIDriver wires `url_after` into cache metadata for `reinwright eject`."""
+        import json
+
+        driver = FakeBrowserDriver()
+        provider = MockProvider(
+            actions=[
+                AgentAction(action=ActionType.FILL, mark_id=1, text="alice", reason="Username"),
+                AgentAction(action=ActionType.CLICK, mark_id=3, reason="Submit"),
+                AgentAction(action=ActionType.DONE, reason="Completed"),
+            ]
+        )
+        ai = AIDriver(
+            driver,
+            provider,
+            config=AgentConfig(
+                step_delay_ms=0, cache_mode=CacheMode.RECORD, cache_dir=str(tmp_path)
+            ),
+            test_name="test_url_after_flow",
+        )
+        assert ai.achieve("Log into the application").completed is True
+
+        cache_files = list(tmp_path.rglob("*.json"))
+        assert cache_files, "RECORD mode must persist a replay cache file"
+        found: list[str] = []
+
+        def _walk(node: object) -> None:
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    if key == "url_after" and isinstance(value, str) and value:
+                        found.append(value)
+                    _walk(value)
+            elif isinstance(node, list):
+                for item in node:
+                    _walk(item)
+
+        for cache_file in cache_files:
+            _walk(json.loads(cache_file.read_text(encoding="utf-8")))
+        assert len(found) >= 3, f"expected url_after on every recorded step, got {found!r}"
+        current = driver.current_url()
+        assert all(current.split("?", 1)[0] in value or value in current for value in found)

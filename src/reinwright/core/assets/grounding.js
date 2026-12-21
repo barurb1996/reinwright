@@ -686,6 +686,29 @@
     }
   }
 
+  // Walk a single-child chain of same-text heuristic descendants and report whether its
+  // deepest element is materially smaller than `h` (the real visual click target).
+  const hasTighterSameTextLeaf = (h) => {
+    const area = Math.max(1, h.rect.width * h.rect.height);
+    let cur = h;
+    let guard = 0;
+    while (guard < 16) {
+      const kids = heuristicChildrenMap.get(cur.el) || [];
+      if (kids.length !== 1 || !kids[0].txt || kids[0].txt !== h.txt) break;
+      cur = kids[0];
+      guard += 1;
+    }
+    if (cur === h) return false;
+    // Plain inline children (e.g. `<span>` text inside a compact pointer control) merely
+    // inherit cursor:pointer; keep the control in that case.
+    const leafStyle = window.getComputedStyle(cur.el);
+    if (!leafStyle || leafStyle.display === 'inline' || leafStyle.display === 'contents') {
+      return false;
+    }
+    const leafArea = cur.rect.width * cur.rect.height;
+    return leafArea >= 4 && leafArea < area * 0.7;
+  };
+
   const droppedHeuristic = new Set();
   for (const h of heuristicCandidates) {
     const childList = heuristicChildrenMap.get(h.el) || [];
@@ -713,6 +736,10 @@
     if (hasExplicitChild && !h.explicitClick && !h.focusableTab) {
       droppedHeuristic.add(h.el);
     } else if (isMultiItemContainer || isOversizedWrapper) {
+      droppedHeuristic.add(h.el);
+    } else if (!h.explicitClick && !h.focusableTab && hasTighterSameTextLeaf(h)) {
+      // Padded pointer wrapper around a single, visually tighter same-text clickable leaf
+      // (e.g. `div#wrapper[cursor:pointer] > div > div#tile[cursor:pointer]`): prefer the leaf.
       droppedHeuristic.add(h.el);
     }
   }

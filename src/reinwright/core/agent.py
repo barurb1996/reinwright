@@ -1021,8 +1021,13 @@ class AIDriver:
         plan: _StepPlan,
         *,
         step_index: int,
+        url_after: str | None = None,
     ) -> None:
-        """Persist a resolved action into the replay cache when recording or healing."""
+        """Persist a resolved action into the replay cache when recording or healing.
+
+        `url_after` is stored in cache entry metadata so `reinwright eject` can emit
+        complete `expect(page).to_have_url(...)` navigation assertions.
+        """
         if plan.should_cache and state.cache_store is not None and plan.cache_key is not None:
             state.cache_store.put_action(
                 self._test_name,
@@ -1031,6 +1036,7 @@ class AIDriver:
                 marks=plan.snapshot.marks,
                 goal=state.goal,
                 url=plan.url_before,
+                url_after=url_after or None,
                 step_index=step_index,
                 context=state.context,
                 data=state.data,
@@ -1725,9 +1731,11 @@ class AIDriver:
         """Finalize `ActionType.DONE` or raise `ActionExecutionError` for `ActionType.FAIL`."""
         state.pending_batch.clear()
         if plan.action.action == ActionType.DONE:
-            self._cache_action_if_needed(state, plan, step_index=step_index)
-            step_duration_ms = (time.perf_counter() - step_start) * 1000.0
             url_after = self.driver.current_url() or plan.url_before
+            self._cache_action_if_needed(
+                state, plan, step_index=step_index, url_after=url_after
+            )
+            step_duration_ms = (time.perf_counter() - step_start) * 1000.0
             outcome = ActionOutcome(
                 success=True,
                 target_description="done",
@@ -1918,11 +1926,12 @@ class AIDriver:
                     timeout_s=self._remaining_timeout_s(state),
                 )
             )
-            if outcome.success:
-                self._cache_action_if_needed(state, plan, step_index=step_index)
-
             step_duration_ms = (time.perf_counter() - step_start) * 1000.0
             url_after = outcome.url_after or self.driver.current_url() or plan.url_before
+            if outcome.success:
+                self._cache_action_if_needed(
+                    state, plan, step_index=step_index, url_after=url_after
+                )
             if (
                 not outcome.success
                 or url_after != plan.url_before
