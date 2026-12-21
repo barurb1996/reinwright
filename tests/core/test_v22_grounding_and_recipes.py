@@ -8,9 +8,9 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from PIL import Image
 from pydantic import BaseModel, TypeAdapter
 
+from reinwright.core import extraction_recipes as extraction_recipes_mod
 from reinwright.core import grounding as grounding_mod
 from reinwright.core.agent import AIDriver, _prepare_step_screenshots
 from reinwright.core.extraction_recipes import (
@@ -237,6 +237,28 @@ class TestFramePathAndIframeDedupe:
             "iframe >> nth=1",
         ]
 
+    def test_duplicate_sibling_frame_name_falls_through_to_dom_index(self) -> None:
+        root = _FakeRootPage()
+        dup_a = _FakeNestedFrame(name="dup_widget", url="about:srcdoc", parent_frame=root)
+        dup_b = _FakeNestedFrame(name="dup_widget", url="about:srcdoc", parent_frame=root)
+        dup_c_testid = _FakeNestedFrame(
+            name="dup_widget",
+            url="about:srcdoc",
+            attrs={"data-testid": "widget-3"},
+            parent_frame=root,
+        )
+        all_frames: list[Any] = [root, dup_a, dup_b, dup_c_testid]
+        root.frames = all_frames
+
+        assert _compute_frame_path(dup_a, root, 1, all_frames=all_frames) == ["iframe >> nth=0"]
+        assert _compute_frame_path(dup_b, root, 2, all_frames=all_frames) == ["iframe >> nth=1"]
+        assert _compute_frame_path(dup_c_testid, root, 3, all_frames=all_frames) == [
+            'iframe[data-testid="widget-3"]'
+        ]
+
+    def test_load_dom_helpers_js_deduplicated_between_grounding_and_recipes(self) -> None:
+        assert extraction_recipes_mod._load_dom_helpers_js is grounding_mod._load_dom_helpers_js
+
     def test_extract_page_snapshot_suppresses_js_iframe_text_when_piercing_child_frames(
         self,
     ) -> None:
@@ -268,6 +290,7 @@ class TestFramePathAndIframeDedupe:
 
 class TestSinglePassScreenshotPipeline:
     def test_draw_som_overlay_and_action_marker_direct_jpeg_resize(self) -> None:
+        Image = pytest.importorskip("PIL.Image")
         raw_png = make_png_bytes(width=1280, height=720, color=(230, 238, 248))
         mark = ElementMark(
             mark_id=1,
@@ -305,6 +328,7 @@ class TestSinglePassScreenshotPipeline:
             assert img.size == (640, 360)
 
     def test_extract_page_snapshot_single_pil_open_when_compressing(self) -> None:
+        Image = pytest.importorskip("PIL.Image")
         raw_png = make_png_bytes(width=1280, height=720, color=(200, 220, 240))
         root = _FakeRootPage(
             elements=[
@@ -345,6 +369,7 @@ class TestSinglePassScreenshotPipeline:
         )
 
     def test_prepare_step_screenshots_single_pass_without_redundant_reencode(self) -> None:
+        Image = pytest.importorskip("PIL.Image")
         raw_png = make_png_bytes(width=1280, height=720, color=(215, 225, 235))
         raw_b64 = PageSnapshot.encode_png(raw_png)
         snap = PageSnapshot(
@@ -796,6 +821,57 @@ class TestGroundingV2LiveChromium:
             finally:
                 browser.close()
 
+    def test_shadow_dom_iframe_index_matches_playwright_nth_and_duplicate_names_fall_through(
+        self,
+    ) -> None:
+        playwright_sync = pytest.importorskip("playwright.sync_api")
+
+        html = """<!doctype html>
+        <html>
+          <body>
+            <div id="host-with-iframe"></div>
+            <iframe name="dup_frame" srcdoc="<button id='light-btn-1'>Light One</button>" width="200" height="60"></iframe>
+            <iframe name="dup_frame" srcdoc="<button id='light-btn-2'>Light Two</button>" width="200" height="60"></iframe>
+            <script>
+              (() => {
+                const sr = document.getElementById('host-with-iframe').attachShadow({ mode: 'open' });
+                sr.innerHTML = `<iframe srcdoc="<button id='shadow-iframe-btn'>Shadow Iframe CTA</button>" width="200" height="60"></iframe>`;
+              })();
+            </script>
+          </body>
+        </html>
+        """
+
+        with playwright_sync.sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 720})
+                page.set_content(html)
+                snap = extract_page_snapshot(page, include_screenshot=False, pierce_iframes=True)
+                by_sel = {m.selector: m for m in snap.marks}
+
+                # Playwright's CSS engine orders light-DOM iframes in the root first, then open shadow roots.
+                # Duplicate-named light iframes fall through to nth=0/nth=1; shadow-hosted iframe is nth=2.
+                assert by_sel["#light-btn-1"].frame_path == ["iframe >> nth=0"]
+                assert by_sel["#light-btn-2"].frame_path == ["iframe >> nth=1"]
+                assert by_sel["#shadow-iframe-btn"].frame_path == ["iframe >> nth=2"]
+
+                # Every emitted frame_path resolves to the exact expected button via Playwright frame_locator
+                assert (
+                    page.frame_locator("iframe >> nth=0").locator("#light-btn-1").inner_text()
+                    == "Light One"
+                )
+                assert (
+                    page.frame_locator("iframe >> nth=1").locator("#light-btn-2").inner_text()
+                    == "Light Two"
+                )
+                assert (
+                    page.frame_locator("iframe >> nth=2").locator("#shadow-iframe-btn").inner_text()
+                    == "Shadow Iframe CTA"
+                )
+            finally:
+                browser.close()
+
 
 @pytest.mark.browser
 class TestExtractionRecipesV2LiveChromium:
@@ -953,5 +1029,78 @@ class TestExtractionRecipesV2LiveChromium:
                 assert supported is True
                 assert found is True
                 assert text.strip() == "$399.75"
+            finally:
+                browser.close()
+
+    def test_container_scoped_anchor_fails_closed_and_exact_label_match_prevents_substring_corruption(
+        self,
+    ) -> None:
+        playwright_sync = pytest.importorskip("playwright.sync_api")
+
+        # 1. Two separate cards with identical "Total" heading; #card-b is recorded, then removed on replay.
+        # Replay MUST fail closed instead of falling back to document-wide search and reading #card-a!
+        two_cards_record = """<!doctype html>
+        <html>
+          <body>
+            <section id="card-a"><h3>Total</h3><span>$10.00</span></section>
+            <section id="card-b"><h3>Total</h3><span>$99.00</span></section>
+          </body>
+        </html>
+        """
+        two_cards_missing_b = """<!doctype html>
+        <html>
+          <body>
+            <section id="card-a"><h3>Total</h3><span>$10.00</span></section>
+          </body>
+        </html>
+        """
+
+        # 2. Substring collision: recorded anchor "Total" must NOT match "Subtotal" when DOM shifts!
+        subtotal_shift_html = """<!doctype html>
+        <html>
+          <body>
+            <section id="summary-box">
+              <div class="row"><strong>Subtotal</strong><span>$25.00</span></div>
+            </section>
+          </body>
+        </html>
+        """
+
+        with playwright_sync.sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 720})
+                page.set_content(two_cards_record)
+                rec_snap = extract_page_snapshot(page, include_screenshot=False, pierce_iframes=False)
+                recipe = synthesize_extraction_recipe(
+                    validated_serializable={"total": 99.0},
+                    wrapped=False,
+                    page=page,
+                    snapshot=rec_snap,
+                )
+                assert recipe is not None
+                assert recipe["fields"]["total"]["dom"]["anchor"]["container_selector"] == "#card-b"
+
+                # Removing #card-b must fail closed (never silently read $10.00 from #card-a)
+                page.set_content(two_cards_missing_b)
+                rep_snap = extract_page_snapshot(page, include_screenshot=False, pierce_iframes=False)
+                with pytest.raises(ValueError, match="not found"):
+                    execute_extraction_recipe(recipe, page=page, snapshot=rep_snap)
+
+                # Substring label collision ("Subtotal" contains "Total"): verifyElementAnchor MUST reject!
+                page.set_content(subtotal_shift_html)
+                supported, found, text = query_dom_selector_via_page(
+                    page,
+                    "#summary-box > div:nth-of-type(1) > span:nth-of-type(1)",
+                    anchor={
+                        "type": "label",
+                        "text": "Total",
+                        "container_selector": "#summary-box",
+                        "relative_selector": "span:nth-of-type(1)",
+                    },
+                )
+                assert supported is True
+                assert found is False
+                assert text == ""
             finally:
                 browser.close()

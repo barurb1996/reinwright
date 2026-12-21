@@ -440,16 +440,26 @@
     if (aType === 'heading' || aType === 'label' || aType === 'sibling-label') {
       let prev = el.previousElementSibling;
       while (prev) {
-        if (isVisible(prev) && normAnchorLabel(normText(prev)) === expectedNorm) {
+        if (!SKIP.has(prev.tagName) && isVisible(prev) && normAnchorLabel(normText(prev)) === expectedNorm) {
           return true;
         }
         prev = prev.previousElementSibling;
       }
+      const anchorQuery = aType === 'heading'
+        ? 'h1, h2, h3, h4, h5, h6, [role="heading"], legend, caption'
+        : 'label, dt, th, [class*="label"], [class*="title"], [class*="key"], [data-testid*="label"], strong, b, h1, h2, h3, h4, h5, h6, [role="heading"]';
       let cur = el.parentElement;
       let depth = 0;
       while (cur && cur !== document.body && cur !== document.documentElement && depth < 4) {
-        const cTxt = normText(cur).toLowerCase();
-        if (cTxt.includes(expectedNorm)) return true;
+        try {
+          for (const cand of cur.querySelectorAll(anchorQuery)) {
+            if (cand === el || el.contains(cand)) continue;
+            if (!isVisible(cand)) continue;
+            if (normAnchorLabel(normText(cand)) === expectedNorm) {
+              return true;
+            }
+          }
+        } catch (e) {}
         cur = cur.parentElement;
         depth += 1;
       }
@@ -515,22 +525,25 @@
     } else if (aType === 'form-label') {
       for (const node of nodes) {
         if (node.tagName === 'LABEL' && isVisible(node)) {
-          const lText = normAnchorLabel(normText(node));
-          if (lText === expectedNorm || lText.startsWith(expectedNorm)) {
-            let target = node.control || null;
-            if (!target) {
-              const forId = (node.getAttribute('for') || '').trim();
-              if (forId) {
-                const r = queryRoot(node);
-                try {
-                  target = (r.querySelector && r.querySelector(`#${escapeCss(forId)}`))
-                    || document.getElementById(forId);
-                } catch (e) {}
-              }
+          let target = node.control || null;
+          if (!target) {
+            const forId = (node.getAttribute('for') || '').trim();
+            if (forId) {
+              const r = queryRoot(node);
+              try {
+                target = (r.querySelector && r.querySelector(`#${escapeCss(forId)}`))
+                  || document.getElementById(forId);
+              } catch (e) {}
             }
-            if (target && isVisible(target)) {
-              candidates.push(target);
-            }
+          }
+          if (!target || !isVisible(target)) continue;
+          const rawLabel = normText(node);
+          const targetTxt = normText(target);
+          const strippedLabel = (targetTxt && node.contains(target) && rawLabel.includes(targetTxt))
+            ? rawLabel.replace(targetTxt, '').replace(/\s+/g, ' ').trim()
+            : rawLabel;
+          if (normAnchorLabel(strippedLabel) === expectedNorm || normAnchorLabel(rawLabel) === expectedNorm) {
+            candidates.push(target);
           }
         }
       }
@@ -590,10 +603,10 @@
     const containerSel = String(anchor.container_selector || '').trim();
     if (containerSel) {
       const containers = queryAllPiercing(containerSel, document).filter(isVisible);
-      if (containers.length === 1) {
-        const scoped = resolveByStructuralAnchorInRoots(anchor, [containers[0]]);
-        if (scoped) return scoped;
-      }
+      // Fail closed when a recorded container_selector is missing, ambiguous, or
+      // no longer contains the anchored field — never fall back to document-wide search.
+      if (containers.length !== 1) return null;
+      return resolveByStructuralAnchorInRoots(anchor, [containers[0]]);
     }
     return resolveByStructuralAnchorInRoots(anchor, [document]);
   };

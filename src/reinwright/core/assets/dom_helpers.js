@@ -207,6 +207,10 @@ const collectElementsDeep = (startRoot, pierceShadow) => {
       }
     }
   };
-  walk(startRoot || document, Boolean(startRoot && startRoot.host));
+  const rootToWalk = startRoot || document;
+  walk(rootToWalk, Boolean(rootToWalk && rootToWalk.host));
+  if (pierceShadow !== false && rootToWalk && rootToWalk.shadowRoot) {
+    walk(rootToWalk.shadowRoot, true);
+  }
   return results;
 };
