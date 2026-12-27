@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, TypeVar
 from urllib.parse import urlparse
 
-from reinwright.core.driver import validate_navigate_url, validate_upload_paths
+from reinwright.core._driver_security import validate_navigate_url, validate_upload_paths
 from reinwright.core.grounding import draw_action_marker, encode_compressed_screenshot
 from reinwright.core.replay_cache import ReplayCacheStore
 from reinwright.redaction import redact_inline_secrets

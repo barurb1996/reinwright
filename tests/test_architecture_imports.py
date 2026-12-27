@@ -831,17 +831,15 @@ def test_core_has_zero_mobile_or_xml_safe_references() -> None:
 # v3.1+ Zero-Bloat LOC Ratchet, Async Parity Guard & Async Blocking Guard
 # ---------------------------------------------------------------------------
 
-_MAX_TOTAL_SRC_LOC = 62_480
+_MAX_TOTAL_SRC_LOC = 60_500
 _MAX_ASSETS_LOC = 3_750
 _NEW_FILE_MAX_LOC = 600
 _MAX_COMPAT_LAZY_EXPORTS = 150
 
 # Ratchet ceilings for existing files > 600 LOC (must only decrease over time).
 _LEGACY_LARGE_FILE_CEILINGS: dict[str, int] = {
-    "core/driver.py": 3123,
     "harness/async_harness.py": 1100,
     "core/compiler.py": 2278,
-    "core/async_driver.py": 2261,
     "core/replay_cache.py": 2089,
     "reporter/summary.py": 1975,
     "harness/assertions.py": 1455,
@@ -864,7 +862,6 @@ _LEGACY_LARGE_FILE_CEILINGS: dict[str, int] = {
     "harness/plugin/lifecycle.py": 762,
     "harness/plugin/fixtures.py": 757,
     "contracts/openapi_schema.py": 736,
-    "harness/async_playwright_bridge.py": 701,
     "harness/plugin/options.py": 695,
     "core/providers/gemini.py": 694,
     "contracts/openapi.py": 685,
