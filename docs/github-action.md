@@ -25,7 +25,7 @@ Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_S
       zero-trust:
         runs-on: ubuntu-latest
         steps:
-          - uses: actions/checkout@v4
+          - uses: actions/checkout@v7
 
           - name: Run Reinwright Zero-Trust Suite
             id: reinwright
@@ -39,7 +39,7 @@ Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_S
 
           - name: Upload HTML5 Report & Traces
             if: always()
-            uses: actions/upload-artifact@v4
+            uses: actions/upload-artifact@v7
             with:
               name: reinwright-report-${{ github.run_id }}
               path: .reinwright-report/
@@ -56,7 +56,7 @@ Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_S
           pull-requests: write
           security-events: write
         steps:
-          - uses: actions/checkout@v4
+          - uses: actions/checkout@v7
 
           - name: Run Browserless API Zero-Trust Suite
             uses: barurb1996/reinwright/action@v3
@@ -76,7 +76,7 @@ Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_S
 | Input | Default | Description |
 | :--- | :--- | :--- |
 | `target` | `tests` | Pytest target path or nodeid. |
-| `python-version` | `3.12` | Python version configured via `actions/setup-python@v5`. |
+| `python-version` | `3.12` | Python version configured via `actions/setup-python@v7`. |
 | `extras` | `web` | Comma-separated extras (`web`, `a11y`, `openapi`, `mcp`, `all`, or empty for 2-dep core). |
 | `reinwright-version` | `""` | Optional PEP 440 version constraint for Reinwright (e.g. `==3.1.0` or `>=3.0.0,<4.0.0`). Empty installs latest. |
 | `install-command` | `""` | Optional shell command run before pytest to install your project and test dependencies (e.g. `pip install -e .`). |
@@ -86,7 +86,7 @@ Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_S
 | `report-dir` | `.reinwright-report` | Directory for evidence, HTML5 report, SARIF 2.1.0, and summary Markdown. |
 | `pytest-args` | `""` | Additional pytest flags (safely parsed with Python `shlex.split`, `shell=False`). |
 | `comment-pr` | `true` | Post or update a single PR comment tagged with `<!-- reinwright-zero-trust-summary -->`. |
-| `upload-sarif` | `true` | Upload `results.sarif` via `github/codeql-action/upload-sarif@v3`. |
+| `upload-sarif` | `true` | Upload `results.sarif` via `github/codeql-action/upload-sarif@v4`. |
 | `fail-on-error` | `true` | Exit non-zero if pytest or Zero-Trust invariants fail. |
 | `github-token` | `${{ github.token }}` | Token for PR comments and SARIF upload. |
 

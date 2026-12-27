@@ -85,7 +85,7 @@ runs:
   using: "composite"
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ inputs.python-version }}
 
@@ -307,7 +307,7 @@ runs:
         inputs.comment-pr == 'true' &&
         github.event_name == 'pull_request' &&
         steps.generate-reports.outputs.summary-exists == 'true'
-      uses: actions/github-script@v7
+      uses: actions/github-script@v9
       env:
         RW_SUMMARY_PATH: ${{ steps.generate-reports.outputs.summary-markdown }}
       with:
@@ -353,7 +353,7 @@ runs:
         always() &&
         inputs.upload-sarif == 'true' &&
         steps.generate-reports.outputs.sarif-exists == 'true'
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: ${{ steps.generate-reports.outputs.sarif-path }}
         category: reinwright-zero-trust
