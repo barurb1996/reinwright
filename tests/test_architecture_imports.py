@@ -831,7 +831,7 @@ def test_core_has_zero_mobile_or_xml_safe_references() -> None:
 # v3.1+ Zero-Bloat LOC Ratchet, Async Parity Guard & Async Blocking Guard
 # ---------------------------------------------------------------------------
 
-_MAX_TOTAL_SRC_LOC = 64_820
+_MAX_TOTAL_SRC_LOC = 62_480
 _MAX_ASSETS_LOC = 3_750
 _NEW_FILE_MAX_LOC = 600
 _MAX_COMPAT_LAZY_EXPORTS = 150
@@ -840,12 +840,10 @@ _MAX_COMPAT_LAZY_EXPORTS = 150
 _LEGACY_LARGE_FILE_CEILINGS: dict[str, int] = {
     "core/driver.py": 3123,
     "harness/async_harness.py": 1100,
-    "core/agent.py": 2286,
     "core/compiler.py": 2278,
     "core/async_driver.py": 2261,
     "core/replay_cache.py": 2089,
     "reporter/summary.py": 1975,
-    "core/async_agent.py": 1926,
     "harness/assertions.py": 1455,
     "harness/oracles.py": 1820,
     "contracts/fuzzer.py": 1545,
