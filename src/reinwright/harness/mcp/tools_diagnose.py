@@ -155,21 +155,14 @@ def _discover_screenshot_paths(evidence_dir: Path, ev: TestEvidence) -> list[str
 
 
 def _load_summary_deps() -> tuple[Any, Any, Any, Any]:
-    """Import summary helpers from ``reinwright.reporter.summary``, falling back to ``harness.cli``."""
-    try:
-        from reinwright.reporter.summary import (  # type: ignore[attr-defined]
-            _collect_test_violations,
-            _load_summary_evidences,
-            build_summary_payload,
-            format_markdown_summary,
-        )
-    except ImportError:
-        from reinwright.harness.cli import (
-            _collect_test_violations,
-            _load_summary_evidences,
-            build_summary_payload,
-            format_markdown_summary,
-        )
+    """Import summary helpers from ``reinwright.reporter.summary``."""
+    from reinwright.reporter.summary import (
+        _collect_test_violations,
+        _load_summary_evidences,
+        build_summary_payload,
+        format_markdown_summary,
+    )
+
     return _collect_test_violations, _load_summary_evidences, build_summary_payload, format_markdown_summary
 
 

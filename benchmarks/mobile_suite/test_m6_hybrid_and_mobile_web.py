@@ -5,9 +5,9 @@ from __future__ import annotations
 import time
 
 from pydantic import BaseModel, Field
+from reinwright_mobile.protocols import MobileDriver
 
 from reinwright import AIDriver, AssertionHarness
-from reinwright.protocols import MobileDriver
 from reinwright.types import ActionType, AgentAction
 
 
@@ -27,7 +27,10 @@ def test_m6a_hybrid_webview_saucedemo(
     harness: AssertionHarness,
 ) -> None:
     """M6a: Open SauceDemo inside My Demo App RN's WebView, switch to WEBVIEW_*, ground & drive DOM."""
-    harness.invariants(no_app_crashes=True, no_anr=True, no_secret_leaks=True)
+    harness.invariants(
+        no_secret_leaks=True,
+        plugin_options={"no_app_crashes": True, "no_anr": True},
+    )
 
     # Open the app's built-in WebView screen via deep link
     mobile_driver.open_deep_link("mydemoapprn://webview")

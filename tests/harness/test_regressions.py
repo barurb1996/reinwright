@@ -1271,7 +1271,7 @@ class TestRW07ScreenshotCompressionAndReporting:
         assets_dir = written.parent / "assets"
         assert assets_dir.is_dir()
         asset_files = list(assets_dir.iterdir())
-        assert any(p.suffix == ".jpg" for p in asset_files)
+        assert any(p.suffix in {".webp", ".jpg"} for p in asset_files)
         assert any(p.suffix == ".png" for p in asset_files)
         ext_html_text = written.read_text(encoding="utf-8")
         assert 'src="assets/' in ext_html_text

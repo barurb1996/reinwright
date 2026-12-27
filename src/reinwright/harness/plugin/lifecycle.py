@@ -114,6 +114,10 @@ def _ensure_reinwright_session_initialized(config: pytest.Config) -> None:
 
         report_dir = _resolve_report_dir(config)
         cleanup_stale_shards(report_dir)
+        stale_jsonl = report_dir / "evidence.jsonl"
+        with contextlib.suppress(OSError):
+            if stale_jsonl.is_file():
+                stale_jsonl.unlink()
 
 
 def _is_xdist_controller(config: pytest.Config) -> bool:
@@ -349,6 +353,18 @@ def _finalize_item_evidence(
         ):
             evidence = _strip_step_screenshots(evidence)
 
+    screenshot_mode = _resolve_screenshot_mode(item.config)
+    report_dir = _resolve_report_dir(item.config)
+    from reinwright.harness.xdist_merge import flush_test_evidence
+
+    if not _is_collect_only(item.config):
+        evidence = flush_test_evidence(
+            report_dir,
+            evidence,
+            worker_id=os.environ.get("PYTEST_XDIST_WORKER"),
+            screenshot_mode=screenshot_mode,
+        )
+
     evidences = _stash_get(item.config, _STASH_EVIDENCES, None, legacy_attr=_EVIDENCES_KEY)
     if evidences is None:
         evidences = []
@@ -556,6 +572,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         discover_worker_shards,
         generate_merged_reports,
         save_worker_shard,
+        shard_path_for_worker,
     )
 
     report_dir = _resolve_report_dir(session.config)
@@ -563,6 +580,10 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
     if worker_id:
         if not evidences:
+            return
+        # When streaming JSONL already flushed per-test evidence, keep it intact
+        # instead of overwriting with base64-stripped in-memory copies.
+        if shard_path_for_worker(report_dir, worker_id, jsonl=True).is_file():
             return
         screenshot_mode = _resolve_screenshot_mode(session.config)
         save_worker_shard(
@@ -574,8 +595,25 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         )
         return
 
+    local_jsonl = report_dir / "evidence.jsonl"
+    streamed_local: list[TestEvidence] = []
+    if local_jsonl.is_file():
+        from reinwright.reporter.summary import load_evidence_jsonl
+
+        with contextlib.suppress(Exception):
+            streamed_local = load_evidence_jsonl(local_jsonl)
+
+    if streamed_local:
+        streamed_keys = {(ev.test_name, ev.started_at) for ev in streamed_local}
+        extra_local = [
+            ev for ev in evidences if (ev.test_name, ev.started_at) not in streamed_keys
+        ]
+        effective_local = [*streamed_local, *extra_local]
+    else:
+        effective_local = list(evidences)
+
     has_worker_files = bool(discover_worker_shards(report_dir))
-    if not evidences and not has_worker_files:
+    if not effective_local and not has_worker_files:
         return
 
     screenshot_mode = _resolve_screenshot_mode(session.config)
@@ -583,7 +621,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     sarif_target = _resolve_sarif_path(session.config)
     merged_evidences, report_paths = generate_merged_reports(
         report_dir,
-        local_evidences=evidences,
+        local_evidences=effective_local,
         junit_path=junit_target,
         sarif_path=sarif_target,
         screenshot_mode=screenshot_mode,

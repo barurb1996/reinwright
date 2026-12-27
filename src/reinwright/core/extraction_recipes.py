@@ -316,8 +316,8 @@ def anchor_in_text(
             if has_label_prefix and match_anchored_text(norm, {**spec, "kind": kind}) == needle:
                 return spec
 
-            # On stacked mobile layouts (Android TextView / iOS StaticText), labels typically
-            # sit on the line immediately preceding the value (e.g. "DHL Standard Delivery\n$5.99").
+            # On stacked mobile web layouts, labels typically sit on the line immediately
+            # preceding the value (e.g. "DHL Standard Delivery\n$5.99").
             # Expand prefix up to 2 preceding lines when the single-line anchor lacks label context
             # or matches an earlier occurrence ambiguously.
             prev_anchor_start = line_start

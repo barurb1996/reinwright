@@ -160,9 +160,6 @@ class TestDotenvAutoLoading:
         monkeypatch.chdir(tmp_path)
         monkeypatch.delenv("RW_CLI_SECRET_VAR", raising=False)
         monkeypatch.delenv("REINWRIGHT_NO_DOTENV", raising=False)
-        monkeypatch.setattr(cli_mod, "_check_adb_status", lambda **kw: (False, "not installed"))
-        monkeypatch.setattr(cli_mod, "_check_simctl_status", lambda **kw: (False, "N/A"))
-        monkeypatch.setattr(cli_mod, "_check_appium_status", lambda *a, **kw: (False, "not reachable"))
 
         # --no-dotenv after subcommand prevents loading
         rc_disabled = cli_main(["doctor", "--no-dotenv"])
@@ -871,10 +868,6 @@ class TestCLIHardening:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        monkeypatch.setattr(cli_mod, "_check_adb_status", lambda **kw: (False, "not installed"))
-        monkeypatch.setattr(cli_mod, "_check_simctl_status", lambda **kw: (False, "N/A"))
-        monkeypatch.setattr(cli_mod, "_check_appium_status", lambda *a, **kw: (False, "not reachable"))
-
         # Check Chromium detection helper against a fake browsers dir
         fake_browsers = tmp_path / "ms-playwright"
         chrome_bin = fake_browsers / "chromium-1259" / "chrome-linux64" / "chrome"

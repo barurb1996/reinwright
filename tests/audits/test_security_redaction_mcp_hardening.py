@@ -807,7 +807,7 @@ class TestMCPServerHardening:
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": "inspect_evidence", "arguments": {"path": str(ev_file)}},
+                "params": {"name": "inspect_failure", "arguments": {"evidence_path": str(ev_file)}},
             }
         )
         assert uninit_resp is not None
@@ -828,7 +828,7 @@ class TestMCPServerHardening:
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "inspect_evidence", "arguments": {"path": str(ev_file)}},
+                "params": {"name": "inspect_failure", "arguments": {"evidence_path": str(ev_file)}},
             }
         )
         assert ok_resp is not None
@@ -844,14 +844,14 @@ class TestMCPServerHardening:
             print("STRAY_TOOL_STDOUT_NOISE")
             return {"ok": True}
 
-        server._tool_handlers["inspect_evidence"] = _noisy_tool
+        server._tool_handlers["inspect_failure"] = _noisy_tool
 
         resp = server.handle_message(
             {
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {"name": "inspect_evidence", "arguments": {}},
+                "params": {"name": "inspect_failure", "arguments": {}},
             }
         )
         captured = capsys.readouterr()

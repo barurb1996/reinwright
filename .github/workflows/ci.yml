@@ -328,7 +328,7 @@ jobs:
           pytest \
             tests/test_architecture_imports.py \
             tests/harness/test_lazy_subsystems.py \
-            tests/test_oracle_guard.py \
+            tests/core/test_oracle_guard.py \
             tests/api/test_api_testing.py \
             tests/harness/test_zero_trust_harness.py \
             tests/core/test_foundation_types_and_protocols.py \

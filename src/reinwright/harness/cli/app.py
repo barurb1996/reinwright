@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 from collections.abc import Sequence
-from typing import Any
 
 from reinwright import __version__
 from reinwright.harness.cli.cmd_contracts import (
@@ -23,20 +21,11 @@ from reinwright.harness.cli.cmd_trends import _cmd_trends
 def _cmd_mcp(args: argparse.Namespace) -> int:
     from reinwright.harness.mcp_server import run_stdio_server
 
-    kwargs: dict[str, Any] = {
-        "allow_private_network": bool(getattr(args, "allow_private_network", False)),
-    }
-    sig = inspect.signature(run_stdio_server)
-    has_var_kw = any(
-        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    run_stdio_server(
+        allow_private_network=bool(getattr(args, "allow_private_network", False)),
+        transport=getattr(args, "transport", "auto") or "auto",
+        include_legacy_tools=bool(getattr(args, "legacy_tools", False)),
     )
-    if has_var_kw or "transport" in sig.parameters:
-        transport = getattr(args, "transport", None)
-        if transport is not None:
-            kwargs["transport"] = transport
-    if has_var_kw or "include_legacy_tools" in sig.parameters:
-        kwargs["include_legacy_tools"] = bool(getattr(args, "legacy_tools", False))
-    run_stdio_server(**kwargs)
     return 0
 
 

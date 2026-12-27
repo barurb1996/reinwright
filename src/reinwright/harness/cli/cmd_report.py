@@ -3,81 +3,32 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 import sys
 import webbrowser
-from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
 from pydantic import ValidationError
 
-from reinwright.harness.cli import _summary_fallback
-from reinwright.types import TestEvidence, TestStatus
-
-
-def _resolve_summary_helper(name: str, fallback: Any, *, alt_name: str | None = None) -> Any:
-    try:
-        from reinwright.reporter import summary as summary_mod
-    except ImportError:
-        return fallback
-    if hasattr(summary_mod, name):
-        return getattr(summary_mod, name)
-    if alt_name is not None and hasattr(summary_mod, alt_name):
-        return getattr(summary_mod, alt_name)
-    return fallback
-
-
-def _md_escape(text: str) -> str:
-    """Escape Markdown control characters (delegates to ``reporter.summary`` when available)."""
-    fn = _resolve_summary_helper("_md_escape", _summary_fallback._md_escape)
-    return str(fn(text))
-
-
-def _md_code(text: str) -> str:
-    """Render *text* safely as a table-safe Markdown inline code span."""
-    fn = _resolve_summary_helper("_md_code", _summary_fallback._md_code)
-    return str(fn(text))
-
-
-def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
-    """Collect structured Zero-Trust, A11y, Security, Contract, and error findings for one test."""
-    fn = _resolve_summary_helper(
-        "_collect_test_violations", _summary_fallback._collect_test_violations
-    )
-    return list(fn(ev))
-
-
-def build_summary_payload(
-    evidences: TestEvidence | Sequence[TestEvidence],
-    *,
-    title: str = "Reinwright Zero-Trust Test Summary",
-) -> dict[str, Any]:
-    """Build a structured JSON-serializable summary dictionary for *evidences*."""
-    fn = _resolve_summary_helper("build_summary_payload", _summary_fallback.build_summary_payload)
-    return dict(fn(evidences, title=title))
-
-
-def format_markdown_summary(
-    evidences: TestEvidence | Sequence[TestEvidence],
-    *,
-    title: str = "Reinwright Zero-Trust Test Summary",
-) -> str:
-    """Format a PR-comment-ready Markdown summary for Reinwright ``TestEvidence`` records."""
-    fn = _resolve_summary_helper(
-        "format_markdown_summary", _summary_fallback.format_markdown_summary
-    )
-    return str(fn(evidences, title=title))
-
-
-def _load_summary_evidences(target: Path) -> list[TestEvidence]:
-    fn = _resolve_summary_helper(
-        "load_summary_evidences",
-        _summary_fallback._load_summary_evidences,
-        alt_name="_load_summary_evidences",
-    )
-    return list(fn(target))
+from reinwright.reporter.summary import (
+    _collect_test_violations as _collect_test_violations,
+)
+from reinwright.reporter.summary import (
+    _load_summary_evidences as _load_summary_evidences,
+)
+from reinwright.reporter.summary import (
+    _md_code as _md_code,
+)
+from reinwright.reporter.summary import (
+    _md_escape as _md_escape,
+)
+from reinwright.reporter.summary import (
+    build_summary_payload as build_summary_payload,
+)
+from reinwright.reporter.summary import (
+    format_markdown_summary as format_markdown_summary,
+)
+from reinwright.types import TestStatus
 
 
 def _locate_default_evidence() -> Path | None:
@@ -193,19 +144,12 @@ def _cmd_report(args: argparse.Namespace) -> int:
     else:
         output_path = target.with_suffix(".html")
 
-    report_kwargs: dict[str, Any] = {"title": args.title}
-    single_file = getattr(args, "single_file", None)
-    if single_file is not None:
-        sig = inspect.signature(generate_html_report)
-        has_var_kw = any(
-            param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-        )
-        if has_var_kw or "single_file" in sig.parameters:
-            report_kwargs["single_file"] = bool(single_file)
-        elif not bool(single_file) and "external_assets" in sig.parameters:
-            report_kwargs["external_assets"] = True
-
-    written = generate_html_report(evidences, output_path, **report_kwargs)
+    written = generate_html_report(
+        evidences,
+        output_path,
+        title=args.title,
+        single_file=getattr(args, "single_file", None),
+    )
     print(format_terminal_summary(evidences))
     print(f"HTML Report : {written}")
 

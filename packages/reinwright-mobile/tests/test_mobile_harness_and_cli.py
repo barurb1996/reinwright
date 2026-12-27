@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import io
 import json
 import subprocess
@@ -114,7 +113,9 @@ class TestPytestMobileAndOracleGuardPlugin:
             import pytest
             from reinwright.plugins import register_plugin
             from reinwright_mobile.plugin import MobilePlugin
-            pytest_plugins = ["reinwright_mobile.pytest_plugin"]
+            import importlib.metadata
+            if not any(ep.name == "reinwright_mobile" for ep in importlib.metadata.entry_points(group="pytest11")):
+                pytest_plugins = ["reinwright_mobile.pytest_plugin"]
 
             @pytest.fixture(autouse=True)
             def _reg_mobile():
@@ -263,7 +264,9 @@ class TestPytestMobileAndOracleGuardPlugin:
 
             from reinwright.plugins import register_plugin
             from reinwright_mobile.plugin import MobilePlugin
-            pytest_plugins = ["reinwright_mobile.pytest_plugin"]
+            import importlib.metadata
+            if not any(ep.name == "reinwright_mobile" for ep in importlib.metadata.entry_points(group="pytest11")):
+                pytest_plugins = ["reinwright_mobile.pytest_plugin"]
 
             @pytest.fixture(autouse=True)
             def _reg_mobile():
@@ -430,7 +433,9 @@ class TestPytestMobileAndOracleGuardPlugin:
 
             from reinwright.plugins import register_plugin
             from reinwright_mobile.plugin import MobilePlugin
-            pytest_plugins = ["reinwright_mobile.pytest_plugin"]
+            import importlib.metadata
+            if not any(ep.name == "reinwright_mobile" for ep in importlib.metadata.entry_points(group="pytest11")):
+                pytest_plugins = ["reinwright_mobile.pytest_plugin"]
 
             @pytest.fixture(autouse=True)
             def _reg_mobile():
@@ -941,12 +946,9 @@ class TestCLIMobileDoctorAndInit:
         )
         assert _parse_adb_devices_output(sample) == ["emulator-5554", "R5CT99999"]
 
-    def test_doctor_mobile_checks_available_and_reachable_offline(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        # Unit-level checks with mocked subprocess / platform / httpx.MockTransport
+    def test_doctor_mobile_checks_available_and_reachable_offline(self) -> None:
+        from reinwright_mobile.cli_doctor import run_mobile_doctor
+
         def _fake_which(cmd: str) -> str | None:
             return f"/usr/bin/{cmd}" if cmd in ("adb", "xcrun") else None
 
@@ -978,25 +980,23 @@ class TestCLIMobileDoctorAndInit:
         assert appium_ok is True
         assert "reachable" in appium_msg
 
-        # Full CLI invocation with monkeypatched helpers -> exit 0
-        monkeypatch.setattr("reinwright.harness.cli._check_adb_status", lambda: (True, adb_msg))
-        monkeypatch.setattr("reinwright.harness.cli._check_simctl_status", lambda: (True, sim_msg))
-        monkeypatch.setattr(
-            "reinwright.harness.cli._check_appium_status",
-            lambda url, **kw: (True, appium_msg),
+        report = run_mobile_doctor(
+            appium_url="http://127.0.0.1:4723",
+            appium_transport=ok_transport,
+            which_fn=_fake_which,
+            run_fn=_fake_run,
+            platform_name="darwin",
         )
-        rc = cli_main(["doctor"])
-        assert rc == 0
-        out = capsys.readouterr().out
-        assert "Mobile Environment (optional):" in out
-        assert "emulator-5554" in out
-        assert "reachable" in out
+        assert report["adb"][0] is True
+        assert "emulator-5554" in report["adb"][1]
+        assert report["simctl"][0] is True
+        assert "1 booted simulator" in report["simctl"][1]
+        assert report["appium"][0] is True
+        assert "reachable" in report["appium"][1]
 
-    def test_doctor_mobile_missing_and_unreachable_still_exits_zero(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
+    def test_doctor_mobile_missing_and_unreachable_still_exits_zero(self) -> None:
+        from reinwright_mobile.cli_doctor import run_mobile_doctor
+
         adb_ok, adb_msg = _check_adb_status(which_fn=lambda _: None)
         assert adb_ok is False
         assert "optional" in adb_msg
@@ -1014,43 +1014,17 @@ class TestCLIMobileDoctorAndInit:
         assert appium_ok is False
         assert "not reachable" in appium_msg
 
-        monkeypatch.setattr("reinwright.harness.cli._check_adb_status", lambda: (False, adb_msg))
-        monkeypatch.setattr("reinwright.harness.cli._check_simctl_status", lambda: (False, sim_msg))
-        monkeypatch.setattr(
-            "reinwright.harness.cli._check_appium_status",
-            lambda url, **kw: (False, appium_msg),
+        report = run_mobile_doctor(
+            appium_url="http://127.0.0.1:4723",
+            appium_transport=httpx.MockTransport(_refuse),
+            which_fn=lambda _: None,
+            platform_name="linux",
         )
-        rc = cli_main(["doctor"])
-        assert rc == 0
-        out = capsys.readouterr().out
-        assert "Mobile Environment (optional):" in out
-        assert "not installed (optional)" in out
-        assert "N/A (macOS only)" in out
-        assert "not reachable" in out
+        assert report["adb"] == (False, adb_msg)
+        assert report["simctl"] == (False, sim_msg)
+        assert report["appium"] == (False, appium_msg)
 
-    def test_init_template_mobile_scaffolds_files(self, tmp_path: Path) -> None:
-        rc = cli_main(["init", str(tmp_path), "--template", "mobile"])
-        assert rc == 0
-
-        mobile_test = tmp_path / "tests" / "test_reinwright_mobile_example.py"
-        pytest_ini = tmp_path / "pytest.ini"
-        env_example = tmp_path / ".env.example"
-
-        assert mobile_test.exists()
-        assert pytest_ini.exists()
-        assert env_example.exists()
-        assert not (tmp_path / "tests" / "test_reinwright_example.py").exists()
-
-        test_src = mobile_test.read_text(encoding="utf-8")
-        ast.parse(test_src)  # Valid Python syntax
-        assert "no_app_crashes=True" in test_src
-        assert "no_anr=True" in test_src
-        assert "audit_mobile_a11y" in test_src
-
-        ini_src = pytest_ini.read_text(encoding="utf-8")
-        assert "reinwright_platform = android" in ini_src
-        assert "reinwright_oracle_guard = strict" in ini_src
-
-        env_src = env_example.read_text(encoding="utf-8")
-        assert "REINWRIGHT_PLATFORM" in env_src
-        assert "REINWRIGHT_ORACLE_GUARD" in env_src
+    def test_core_init_no_longer_includes_mobile_template(self, tmp_path: Path) -> None:
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(["init", str(tmp_path), "--template", "mobile"])
+        assert exc_info.value.code == 2

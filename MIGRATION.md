@@ -1,4 +1,34 @@
-# Migrating from Reinwright v1.x to v2.0.0
+# Migrating to Reinwright v2.3.0 (and from v1.x to v2.x)
+
+---
+
+## Migrating from v2.2.x to v2.3.0
+
+### 1. Native Mobile Extracted to `reinwright-mobile`
+
+Native Android/iOS (Appium) support has moved into the standalone package `packages/reinwright-mobile`, connected to core exclusively via the public `reinwright.plugins` entry-point API:
+
+```bash
+pip install "reinwright-mobile>=2.3.0"
+```
+
+- Mobile types & drivers now live in `reinwright_mobile` (`MobileDriver`, `MobilePlatform`, `MobileDeviceConfig`, `AppLogRecord`, `MobileA11yReport`, `AppiumDriver`, `FakeMobileDriver`, `safe_parse_xml`, `audit_mobile_a11y`).
+- Playwright Mobile Web emulation (`DEVICE_PROFILES`, `DeviceProfile`, `--reinwright-device`) stays in core `reinwright`.
+- Legacy `evidence.json` files containing `app_logs`, `mobile_a11y_reports`, or `cdc_contracts` continue to load cleanly in `TestEvidence`.
+
+### 2. MCP v2 Default Tools (`--legacy-tools`)
+
+- Default `reinwright mcp` exposes 4 Verification Gate tools: `verify_url`, `verify_flow`, `diff_api_contract`, `inspect_failure`.
+- Legacy v1 tools (`probe_url_zero_trust`, `run_zero_trust_tests`, `inspect_evidence`, `summarize_evidence`) require `--legacy-tools`.
+
+### 3. Plugin API & Summary Helper Location
+
+- Summary helpers (`build_summary_payload`, `format_markdown_summary`, `load_summary_evidences`) now live in `reinwright.reporter.summary` (re-exported from `reinwright.harness.cli` for compatibility).
+- External extensions implement `ReinwrightPlugin` (`reinwright.plugins` entry-point group) and store structured payloads in `TestEvidence.extensions`.
+
+---
+
+## Migrating from v1.x to v2.0.0
 
 Reinwright `v2.0.0` moves from a monolithic package to a **lightweight 2-dependency core (`pydantic`, `httpx`) + modular optional extras** while adding native async support, Eject-to-Playwright compilation, `axe-core` WCAG auditing, Draft 2020-12 `jsonschema` OpenAPI validation, and official `mcp` SDK Verification Gate tools.
 

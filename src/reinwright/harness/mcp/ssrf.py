@@ -58,18 +58,12 @@ _VALUE_PYTEST_FLAGS = frozenset(
 def _allowed_platforms() -> frozenset[str]:
     """Return ``'web'`` plus any platform registered via ``reinwright.plugins``."""
     platforms: set[str] = {"web"}
-    try:
-        from reinwright.plugins import load_plugins
-    except ImportError:
-        return frozenset(platforms)
+    from reinwright.plugins import list_registered_platforms
+
     with contextlib.suppress(Exception):
-        for plugin in load_plugins():
-            raw = getattr(plugin, "platforms", None)
-            if raw is None:
-                raw = getattr(plugin, "supported_platforms", ())
-            for item in raw:
-                if isinstance(item, str) and item.strip():
-                    platforms.add(item.strip().lower())
+        for name in list_registered_platforms():
+            if isinstance(name, str) and name.strip():
+                platforms.add(name.strip().lower())
     return frozenset(platforms)
 
 _BLOCKED_METADATA_HOSTS = frozenset(

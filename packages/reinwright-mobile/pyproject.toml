@@ -23,3 +23,6 @@ reinwright_mobile = "reinwright_mobile.pytest_plugin"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/reinwright_mobile"]
+
+[tool.uv.sources]
+reinwright = { workspace = true }

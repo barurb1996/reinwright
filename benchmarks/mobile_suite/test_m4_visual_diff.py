@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import time
 
+from reinwright_mobile.protocols import MobileDriver
+
 from reinwright import AssertionHarness
-from reinwright.protocols import MobileDriver
 
 BASELINE_DIR = os.environ.get(
     "REINWRIGHT_MOBILE_BASELINE_DIR",
@@ -19,14 +20,13 @@ def test_m4_android_visual_regression_mask_bars(
     harness: AssertionHarness,
 ) -> None:
     """M4: Capture/verify Android catalog visual baseline with mobile status/nav bars masked."""
-    harness.invariants(no_app_crashes=True, no_anr=True)
+    harness.invariants(plugin_options={"no_app_crashes": True, "no_anr": True})
     time.sleep(1.5)
 
     diff = harness.expect_visual_match(
         "android_catalog",
         baseline_dir=BASELINE_DIR,
         threshold=0.01,
-        mask_mobile_bars=True,
     )
 
     harness.assert_that(

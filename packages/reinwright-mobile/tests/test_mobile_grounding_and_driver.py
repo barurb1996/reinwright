@@ -30,7 +30,6 @@ from reinwright_mobile.types import (
     MobilePlatform,
 )
 from reinwright_mobile.visual import default_mobile_mask_regions
-from tests.fakes import FakePage
 
 from conftest import make_png_bytes
 from reinwright.core.driver import (
@@ -541,12 +540,111 @@ class TestAppiumW3CDriverOffline:
         assert fake.closed is True
 
 
-def _make_mobile_fake_page(*, fail_touch: bool = False) -> FakePage:
-    return FakePage(
+class _TouchscreenStub:
+    def __init__(self, *, fail: bool = False) -> None:
+        self._fail = fail
+        self.taps: list[tuple[float, float]] = []
+
+    def tap(self, x: float, y: float) -> None:
+        if self._fail:
+            raise RuntimeError("touchscreen tap unavailable")
+        self.taps.append((x, y))
+
+
+class _MouseStub:
+    def __init__(self) -> None:
+        self.events: list[tuple[Any, ...]] = []
+        self.clicks: list[tuple[float, float]] = []
+        self.moves: list[tuple[float, float]] = []
+        self.downs: int = 0
+        self.ups: int = 0
+        self.wheels: list[tuple[float, float]] = []
+
+    def click(self, x: float, y: float, **_kwargs: Any) -> None:
+        self.clicks.append((x, y))
+        self.events.append(("click", x, y))
+
+    def move(self, x: float, y: float, **_kwargs: Any) -> None:
+        self.moves.append((x, y))
+        self.events.append(("move", x, y))
+
+    def down(self, **_kwargs: Any) -> None:
+        self.downs += 1
+        self.events.append(("down",))
+
+    def up(self, **_kwargs: Any) -> None:
+        self.ups += 1
+        self.events.append(("up",))
+
+    def wheel(self, dx: float, dy: float) -> None:
+        self.wheels.append((dx, dy))
+        self.events.append(("wheel", dx, dy))
+
+
+class _KeyboardStub:
+    def __init__(self) -> None:
+        self.typed: list[str] = []
+        self.pressed: list[str] = []
+
+    def type(self, text: str) -> None:
+        self.typed.append(text)
+
+    def press(self, key: str) -> None:
+        self.pressed.append(key)
+
+
+class _MobileFakePage:
+    """Minimal self-contained Playwright Page stub for offline mobile-web gesture tests."""
+
+    def __init__(self, *, url: str, viewport_size: dict[str, int], fail_touch: bool = False) -> None:
+        self.url = url
+        self.viewport_size = dict(viewport_size)
+        self.touchscreen = _TouchscreenStub(fail=fail_touch)
+        self.mouse = _MouseStub()
+        self.keyboard = _KeyboardStub()
+        self.went_back = 0
+        self.navigated_urls: list[str] = []
+        self.evaluated_scripts: list[str] = []
+        self.waits: list[int] = []
+
+    def title(self) -> str:
+        return "Mobile Web"
+
+    def content(self) -> str:
+        return "<html><body>Mobile</body></html>"
+
+    def is_closed(self) -> bool:
+        return False
+
+    def go_back(self, **_kwargs: Any) -> None:
+        self.went_back += 1
+
+    def goto(self, url: str, **_kwargs: Any) -> None:
+        self.url = url
+        self.navigated_urls.append(url)
+
+    def wait_for_load_state(self, state: str = "load", *, timeout: int = 2000) -> None:
+        return None
+
+    def wait_for_timeout(self, ms: int) -> None:
+        self.waits.append(ms)
+
+    def evaluate(self, script: str, _arg: Any = None) -> Any:
+        self.evaluated_scripts.append(script)
+        return None
+
+    def on(self, _event: str, _handler: Any) -> None:
+        return None
+
+    def off(self, _event: str, _handler: Any) -> None:
+        return None
+
+
+def _make_mobile_fake_page(*, fail_touch: bool = False) -> _MobileFakePage:
+    return _MobileFakePage(
         url="https://m.example.com/",
         viewport_size={"width": 393, "height": 852},
         fail_touch=fail_touch,
-        eval_result=None,
     )
 
 

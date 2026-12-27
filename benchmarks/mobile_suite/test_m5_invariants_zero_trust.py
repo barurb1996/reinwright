@@ -5,11 +5,12 @@ from __future__ import annotations
 import time
 
 import pytest
+from reinwright_mobile.plugin import record_app_log
+from reinwright_mobile.protocols import MobileDriver
+from reinwright_mobile.types import AppLogRecord, MobilePlatform
 
 from reinwright import AIDriver, AssertionHarness
 from reinwright.exceptions import AIOracleForbiddenError, InvariantViolationError
-from reinwright.protocols import MobileDriver
-from reinwright.types import AppLogRecord, MobilePlatform
 
 
 def test_m5_logcat_invariants_and_zero_trust_proof(
@@ -19,14 +20,15 @@ def test_m5_logcat_invariants_and_zero_trust_proof(
 ) -> None:
     """M5: Verify real Android logcat capture, Zero-Trust crash detection, and strict Oracle Guard."""
     harness.invariants(
-        no_app_crashes=True,
-        no_anr=True,
         no_secret_leaks=True,
+        plugin_options={"no_app_crashes": True, "no_anr": True},
     )
     time.sleep(1.0)
 
     # 1. Verify real logcat entries are fetched via Appium `/se/log`
-    logs = harness.collect_device_logs(clear=True)
+    logs = mobile_driver.device_logs(clear=True)
+    for entry in logs:
+        record_app_log(harness, entry)
     harness.assert_that(
         "m5_real_logcat_collected",
         len(logs) > 0,
@@ -44,15 +46,16 @@ def test_m5_logcat_invariants_and_zero_trust_proof(
 
     # 3. Zero-Trust proof #2: Independent harness proves 0% Silent False Positive on crash log
     negative_harness = AssertionHarness(test_name="m5_negative_crash_probe")
-    negative_harness.invariants(no_app_crashes=True, no_anr=True)
-    negative_harness.record_app_log(
+    negative_harness.invariants(plugin_options={"no_app_crashes": True, "no_anr": True})
+    record_app_log(
+        negative_harness,
         AppLogRecord(
             timestamp="2026-12-17T21:10:00Z",
             level="FATAL",
             tag="AndroidRuntime",
             message="FATAL EXCEPTION: main - java.lang.NullPointerException in CheckoutActivity",
             platform=MobilePlatform.ANDROID,
-        )
+        ),
     )
     with pytest.raises(InvariantViolationError) as exc_info:
         negative_harness.verify()
@@ -64,15 +67,16 @@ def test_m5_logcat_invariants_and_zero_trust_proof(
 
     # 4. Zero-Trust proof #3: ANR detection proof
     anr_harness = AssertionHarness(test_name="m5_negative_anr_probe")
-    anr_harness.invariants(no_anr=True)
-    anr_harness.record_app_log(
+    anr_harness.invariants(plugin_options={"no_anr": True})
+    record_app_log(
+        anr_harness,
         AppLogRecord(
             timestamp="2026-12-17T21:10:01Z",
             level="ERROR",
             tag="ActivityManager",
             message="ANR in com.saucelabs.mydemoapp.rn (com.saucelabs.mydemoapp.rn/.MainActivity)",
             platform=MobilePlatform.ANDROID,
-        )
+        ),
     )
     with pytest.raises(InvariantViolationError) as anr_exc:
         anr_harness.verify()

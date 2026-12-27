@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import time
 
+from reinwright_mobile.protocols import MobileDriver
+
 from reinwright import AssertionHarness
-from reinwright.protocols import MobileDriver
 from reinwright.types import ActionType, AgentAction
 
 
@@ -14,7 +15,10 @@ def test_m2_native_gestures_and_lifecycle(
     harness: AssertionHarness,
 ) -> None:
     """M2: Live verification of TAP, SWIPE, FILL+HIDE_KEYBOARD, PRESS_BACK, DEEP_LINK, BACKGROUND_APP."""
-    harness.invariants(no_app_crashes=True, no_anr=True, no_secret_leaks=True)
+    harness.invariants(
+        no_secret_leaks=True,
+        plugin_options={"no_app_crashes": True, "no_anr": True},
+    )
 
     time.sleep(1.5)
     snap_home = mobile_driver.snapshot()

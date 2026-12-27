@@ -30,9 +30,8 @@ class MobileDeliveryFee(BaseModel):
 def test_m1_android_native_e2e_checkout(ai: AIDriver, harness: AssertionHarness) -> None:
     """M1: Full native Android checkout flow on Sauce Labs My Demo App RN."""
     harness.invariants(
-        no_app_crashes=True,
-        no_anr=True,
         no_secret_leaks=True,
+        plugin_options={"no_app_crashes": True, "no_anr": True},
     )
 
     ai.achieve(

@@ -121,8 +121,10 @@ class _SamplePlugin(BaseReinwrightPlugin):
 
 
 @pytest.fixture(autouse=True)
-def _reset_plugins() -> Any:
+def _reset_plugins(monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setattr("reinwright.plugins.entry_points", lambda **_kw: ())
     clear_registered_plugins()
+    discover_plugins(reload=True)
     yield
     clear_registered_plugins()
 

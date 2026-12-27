@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import io
 import struct
 import zlib
@@ -11,7 +12,8 @@ from reinwright_mobile.plugin import MobilePlugin
 
 from reinwright.plugins import register_plugin
 
-pytest_plugins = ["reinwright_mobile.pytest_plugin"]
+if not any(ep.name == "reinwright_mobile" for ep in importlib.metadata.entry_points(group="pytest11")):
+    pytest_plugins = ["reinwright_mobile.pytest_plugin"]
 
 
 def make_png_bytes(

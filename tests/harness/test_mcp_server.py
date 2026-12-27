@@ -911,14 +911,33 @@ class TestCLIMcpSubcommand:
         assert args.command == "mcp"
         assert args.handler is _cmd_mcp
 
-        called: dict[str, Any] = {"count": 0, "allow_private_network": None}
+        called: dict[str, Any] = {
+            "count": 0,
+            "allow_private_network": None,
+            "transport": None,
+            "include_legacy_tools": None,
+        }
 
-        def _fake_stdio_server(*, allow_private_network: bool = False) -> None:
+        def _fake_stdio_server(
+            *,
+            allow_private_network: bool = False,
+            transport: str = "auto",
+            include_legacy_tools: bool = False,
+        ) -> None:
             called["count"] += 1
             called["allow_private_network"] = allow_private_network
+            called["transport"] = transport
+            called["include_legacy_tools"] = include_legacy_tools
 
         monkeypatch.setattr(mcp_server, "run_stdio_server", _fake_stdio_server)
         rc = cli_main(["mcp"])
         assert rc == 0
         assert called["count"] == 1
         assert called["allow_private_network"] is False
+        assert called["transport"] == "auto"
+        assert called["include_legacy_tools"] is False
+
+        rc_legacy = cli_main(["mcp", "--legacy-tools"])
+        assert rc_legacy == 0
+        assert called["count"] == 2
+        assert called["include_legacy_tools"] is True

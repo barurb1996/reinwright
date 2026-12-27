@@ -790,11 +790,6 @@ def test_core_has_zero_mobile_or_xml_safe_references() -> None:
         assert not path.exists(), f"Removed mobile module still exists in core: {path}"
 
     for py_file in sorted(SRC_ROOT.rglob("*.py")):
-        rel = py_file.relative_to(SRC_ROOT).as_posix()
-        # TODO(merge): remove after merging mcp-v2-pool and cli-tests-docs
-        if rel == "harness/cli.py" or rel.startswith("harness/mcp/"):
-            continue
-
         for lineno, imported in _collect_all_imports(py_file):
             assert _FORBIDDEN_CORE_IMPORT_RE.search(imported) is None, (
                 f"{py_file.relative_to(REPO_ROOT)}:{lineno} imports forbidden module {imported!r}"

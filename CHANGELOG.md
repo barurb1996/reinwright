@@ -5,6 +5,36 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-27
+
+### Plugin API + Extract Mobile, MCP v2 Warm Pool, Streaming Evidence & De-Monolithing
+
+#### Breaking Changes & Mobile Extraction (`packages/reinwright-mobile/`)
+- **Clean Extraction of Native Mobile (`reinwright-mobile`)**: Moved Appium driver, mobile grounding, `xml_safe`, `mobile_a11y`, `no_app_crashes` / `no_anr` invariants, mobile HTML/SARIF renderers, Appium CLI flags (`--reinwright-appium-url`, `--reinwright-app`, `--reinwright-udid`), `mobile_driver` / `reinwright_mobile_transport` fixtures, mobile doctor checks (`adb`/`simctl`/`appium`), and mobile tests out of core into the standalone workspace package `packages/reinwright-mobile` (`reinwright>=2.3.0,<3.0.0`).
+- **Zero Mobile References in Core**: Core retains **only** Playwright Mobile Web emulation (`DEVICE_PROFILES`, `DeviceProfile`, `--reinwright-device`) with `DeviceProfile.platform = "web"`. Enforced automatically by `tests/test_architecture_imports.py::test_core_has_zero_mobile_or_xml_safe_references`.
+- **Removed from Core Foundation/Harness**: `MobileDriver`, `MobilePlatform`, `MobileDeviceConfig`, `AppLogRecord`, `MobileA11yViolation`, `MobileA11yReport`, `xml_safe`, `default_mobile_mask_regions`, `no_app_crashes`, `no_anr`, `harness.audit_mobile_a11y`, `harness.record_app_log`, `harness.collect_device_logs`, and `mask_mobile_bars`. Pre-v2.3 `evidence.json` files containing legacy `app_logs`, `mobile_a11y_reports`, or `cdc_contracts` keys (or legacy nested `invariants`/`verification` keys) still deserialize cleanly via `TestEvidence`'s pre-validator.
+
+#### Minimal, Stable Plugin API (`src/reinwright/plugins.py`, `types.py`)
+- **Entry-Point Discovery (`reinwright.plugins`)**: Added `ReinwrightPlugin` Protocol, `BaseReinwrightPlugin`, `PluginHTMLSection`, `PluginSARIFEntry`, and registry/hook runners (`discover_plugins`, `register_plugin`, `unregister_plugin`, `get_plugins`, `list_registered_platforms`, `get_platform_driver_factory`, `get_plugin_prompt_addenda`, `collect_plugin_extensions`, `evaluate_plugin_invariants`, `render_plugin_html_sections`, `collect_plugin_sarif_entries`).
+- **Generic Extensions**: Added `TestEvidence.extensions: dict[str, Any]` and `InvariantConfig.plugin_options: dict[str, Any]`, plus `harness.set_extension` / `get_extension` / `extensions` (mirrored on `AsyncAssertionHarness`).
+
+#### MCP v2 Warm Pool & Progress Notifications (`src/reinwright/harness/mcp/`)
+- **4 Default Verification Gate Tools + `--legacy-tools`**: Default `tools/list` exposes only `verify_url`, `verify_flow`, `diff_api_contract`, and `inspect_failure` with consistent `timeout_s` units. The 4 deprecated v1 tools (`probe_url_zero_trust`, `run_zero_trust_tests`, `inspect_evidence`, `summarize_evidence`) are gated behind `--legacy-tools` with deprecation notices.
+- **Warm Chromium Browser Pool (`MCPBrowserPool`)**: Lazily launches a single shared Chromium process pinned to a dedicated single-thread executor (Playwright Sync API thread-safe), isolates each request in a fresh `BrowserContext`, recovers automatically from crashes/disconnects, and cleans up gracefully on shutdown (~3.5x faster warm calls).
+- **Progress Notifications**: `verify_flow` streams `notifications/progress` updates over both stdlib JSON-RPC and official `mcp` SDK transports using `Popen` line streaming with timeout process-group kill and ~2s heartbeats.
+- **Zero Inverted Dependency**: Removed all `mcp -> cli` imports; MCP now imports summary helpers strictly from `reinwright.reporter.summary`.
+
+#### Streaming Evidence & Scalable HTML5 Reporter (`src/reinwright/reporter/`, `harness/xdist_merge.py`)
+- **Incremental JSONL Persistence (`evidence.jsonl`)**: Added `append_evidence_jsonl`, `save_evidence_jsonl`, `iter_evidence_jsonl`, `load_evidence_jsonl`, `EvidenceJSONLWriter`, `flush_test_evidence`, and `StreamingEvidenceSession`. Wired into pytest teardown (`harness/plugin/lifecycle.py`) to flush every test immediately to `evidence.jsonl` / `evidence.<worker_id>.jsonl` and drop base64 screenshots from RAM.
+- **External Assets Mode & Single-File Control**: Added `StepRecord.screenshot_path`, WebP/JPEG external asset writing under `assets/` with zero base64 duplication in `evidence.json`/`evidence.jsonl` when `screenshot_mode="external"`, `single_file: bool | None` auto-switching on large suites (`>=25` tests or `>=10 MiB`), and elimination of triple screenshot storage in `StepRecord`.
+- **Summary Logic Consolidated**: Moved `build_summary_payload`, `_collect_test_violations`, `format_markdown_summary`, and `load_summary_evidences` from `harness/cli.py` into `reporter/summary.py`.
+
+#### De-Monolithing & Test Organization (`harness/plugin/`, `harness/cli/`, `tests/`)
+- Split `harness/plugin.py` (2,387 LOC) into `harness/plugin/` (`__init__.py`, `options.py`, `fixtures.py`, `lifecycle.py`, `dropin.py`).
+- Split `harness/cli.py` (1,899 LOC) into `harness/cli/` (`__init__.py`, `__main__.py`, `app.py`, `cmd_init.py`, `cmd_report.py`, `cmd_contracts.py`, `cmd_doctor.py`, `cmd_eject.py`, `cmd_trends.py`, `templates.py`), adding `--single-file/--no-single-file` and `--legacy-tools`.
+- Organized flat and sprint-named test files into domain directories (`tests/{core,api,contracts,perf,audits,reporter,harness,async,browser_e2e}/`).
+- Updated `README.md`, `ARCHITECTURE.md`, `docs/MCP_SERVER.md`, `MIGRATION.md`, and `.github/workflows/ci.yml`.
+
 ## [2.2.0] - 2026-12-21
 
 ### Production-Grade Web Core, Grounding v2, Reliable Replay/Eject & Real SPA E2E Suite

@@ -5,17 +5,17 @@ from __future__ import annotations
 import time
 
 import pytest
-
-from reinwright import AssertionHarness
-from reinwright.audits.mobile_a11y import (
+from reinwright_mobile.a11y import (
     RULE_DUPLICATE_ID,
     RULE_MISSING_LABEL,
     RULE_TOUCH_TARGET_SIZE,
     MobileA11yAuditor,
 )
+from reinwright_mobile.protocols import MobileDriver
+from reinwright_mobile.types import MobilePlatform
+
+from reinwright import AssertionHarness
 from reinwright.exceptions import AccessibilityViolationError
-from reinwright.protocols import MobileDriver
-from reinwright.types import MobilePlatform
 
 
 def test_m3_mobile_a11y_and_xxe_safety(
@@ -23,7 +23,7 @@ def test_m3_mobile_a11y_and_xxe_safety(
     harness: AssertionHarness,
 ) -> None:
     """M3: Audit real catalog & login screens with auto-detected density and verify XXE protection."""
-    harness.invariants(no_app_crashes=True, no_anr=True)
+    harness.invariants(plugin_options={"no_app_crashes": True, "no_anr": True})
     time.sleep(1.5)
 
     # 1. Verify driver auto-detects real Pixel 7 display density (420dpi -> 2.625)
