@@ -12,7 +12,7 @@ Native Android/iOS (Appium) support has moved into the standalone package `packa
 pip install "reinwright-mobile>=2.3.0"
 ```
 
-- Mobile types & drivers now live in `reinwright_mobile` (`MobileDriver`, `MobilePlatform`, `MobileDeviceConfig`, `AppLogRecord`, `MobileA11yReport`, `AppiumDriver`, `FakeMobileDriver`, `safe_parse_xml`, `audit_mobile_a11y`).
+- Mobile types & drivers now live in `reinwright_mobile` (`MobileDriver`, `MobilePlatform`, `MobileDeviceConfig`, `AppLogRecord`, `MobileA11yReport`, `AppiumW3CDriver`, `FakeMobileDriver`, `safe_parse_xml`, `audit_mobile_a11y`).
 - Playwright Mobile Web emulation (`DEVICE_PROFILES`, `DeviceProfile`, `--reinwright-device`) stays in core `reinwright`.
 - Legacy `evidence.json` files containing `app_logs`, `mobile_a11y_reports`, or `cdc_contracts` continue to load cleanly in `TestEvidence`.
 
