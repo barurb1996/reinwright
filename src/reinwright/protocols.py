@@ -58,6 +58,38 @@ class LLMProvider(Protocol):
 
 
 @runtime_checkable
+class AsyncLLMProvider(Protocol):
+    """Native asynchronous contract implemented by async-capable LLM providers."""
+
+    @property
+    def name(self) -> str:
+        """Short provider identifier (e.g. 'openai', 'anthropic', 'gemini', 'mock')."""
+        ...
+
+    async def adecide_action(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+    ) -> AgentAction:
+        """Asynchronously choose the next browser action for the goal and snapshot."""
+        ...
+
+    async def aextract(
+        self,
+        *,
+        prompt: str,
+        json_schema: dict[str, Any],
+        snapshot: PageSnapshot,
+        include_screenshot: bool = True,
+    ) -> Any:
+        """Asynchronously extract raw structured data matching `json_schema`."""
+        ...
+
+
+@runtime_checkable
 class BrowserDriver(Protocol):
     """Contract implemented by PlaywrightDriver and offline FakeBrowserDriver."""
 
@@ -109,6 +141,61 @@ class BrowserDriver(Protocol):
 
     def close(self) -> None:
         """Release browser resources cleanly."""
+        ...
+
+
+@runtime_checkable
+class AsyncBrowserDriver(Protocol):
+    """Native async contract implemented by AsyncPlaywrightDriver and async test doubles."""
+
+    async def goto(self, url: str) -> None:
+        """Navigate the active page to `url`."""
+        ...
+
+    async def snapshot(self) -> PageSnapshot:
+        """Capture current URL, title, Set-of-Mark elements, text, and screenshots."""
+        ...
+
+    async def execute_action(
+        self,
+        action: AgentAction,
+        marks: Sequence[ElementMark],
+    ) -> ActionOutcome:
+        """Execute a single proposed action against the browser page."""
+        ...
+
+    async def current_url(self) -> str:
+        """Return the current page URL."""
+        ...
+
+    async def title(self) -> str:
+        """Return the current page title."""
+        ...
+
+    async def page_text(self) -> str:
+        """Return visible body text of the current page."""
+        ...
+
+    async def cookies(self) -> list[dict[str, Any]]:
+        """Return current browser context cookies."""
+        ...
+
+    async def local_storage(self) -> dict[str, str]:
+        """Return key/value pairs from `window.localStorage`."""
+        ...
+
+    def attach_observer(
+        self,
+        *,
+        on_network: Callable[[NetworkRecord], None] | None = None,
+        on_console_error: Callable[[str], None] | None = None,
+        on_page_error: Callable[[str], None] | None = None,
+    ) -> None:
+        """Register deterministic runtime observers on the browser session."""
+        ...
+
+    async def aclose(self) -> None:
+        """Asynchronously release browser resources cleanly."""
         ...
 
 
@@ -170,6 +257,19 @@ class RouteMockableDriver(Protocol):
         ...
 
     def clear_routes(self) -> None:
+        """Remove all registered route mocks."""
+        ...
+
+
+@runtime_checkable
+class AsyncRouteMockableDriver(Protocol):
+    """Optional async protocol for browser drivers supporting network route interception."""
+
+    async def mock_route(self, config: MockRouteConfig) -> None:
+        """Register a deterministic route mock or abort rule."""
+        ...
+
+    async def clear_routes(self) -> None:
         """Remove all registered route mocks."""
         ...
 

@@ -26,7 +26,7 @@ from pydantic import ValidationError
 
 from reinwright.core.grounding import compress_vision_screenshot_b64, format_marks_for_prompt
 from reinwright.exceptions import ProviderError
-from reinwright.redaction import redact_secret
+from reinwright.redaction import redact_inline_secrets, redact_secret
 from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepRecord, TokenUsage
 
 PRICING_OVERRIDES_ENV_VAR = "REINWRIGHT_PRICING_OVERRIDES"
@@ -943,8 +943,8 @@ def select_extract_screenshot_b64(
     return selected
 
 
-class BaseHTTPProvider:
-    """Base helper managing `httpx.Client` lifecycle, error handling, and key redaction."""
+class _ProviderCore:
+    """Shared config, token-tracking, secret redaction, and JSON response decoding."""
 
     provider_name: str = "base"
 
@@ -955,26 +955,21 @@ class BaseHTTPProvider:
         api_key: str,
         model: str,
         base_url: str,
-        transport: httpx.BaseTransport | None = None,
         max_retries: int | None = None,
         backoff_base_s: float = DEFAULT_HTTP_BACKOFF_BASE_S,
         backoff_max_s: float = DEFAULT_HTTP_BACKOFF_MAX_S,
-        sleep_fn: Callable[[float], None] | None = None,
+        **kwargs: Any,
     ) -> None:
+        super().__init__(**kwargs)
         self.config = config
         self._api_key = api_key
         self._model = model
         self._base_url = base_url.rstrip("/")
-        self._client = httpx.Client(
-            timeout=config.timeout_s,
-            transport=transport,
-        )
         self._max_retries = (
             DEFAULT_HTTP_MAX_RETRIES if max_retries is None else max(0, int(max_retries))
         )
         self._backoff_base_s = max(0.0, float(backoff_base_s))
         self._backoff_max_s = max(0.0, float(backoff_max_s))
-        self._sleep: Callable[[float], None] = sleep_fn if sleep_fn is not None else time.sleep
         self._usage_lock = threading.Lock()
         self._last_token_usage: TokenUsage | None = None
         self._total_token_usage = TokenUsage(model=model, provider=self.provider_name)
@@ -1000,6 +995,30 @@ class BaseHTTPProvider:
     def _clear_last_usage(self) -> None:
         with self._usage_lock:
             self._last_token_usage = None
+
+    def _redact_error_text(self, text: str) -> str:
+        """Redact both the configured API key and any inline secrets from error text."""
+        return redact_inline_secrets(redact_secret(text, self._api_key))
+
+    def _decode_json_response(self, response: httpx.Response) -> dict[str, Any]:
+        """Decode and validate a JSON object response body with secret redaction on failure."""
+        try:
+            decoded = response.json()
+        except ValueError as exc:
+            body_preview = self._redact_error_text(response.text[:300])
+            raise ProviderError(
+                f"{self.provider_name} returned invalid JSON body: {body_preview}",
+                provider=self.provider_name,
+                status_code=response.status_code,
+            ) from exc
+
+        if not isinstance(decoded, dict):
+            raise ProviderError(
+                f"{self.provider_name} returned unexpected non-object response payload",
+                provider=self.provider_name,
+                status_code=response.status_code,
+            )
+        return decoded
 
     def _record_usage(
         self,
@@ -1053,6 +1072,42 @@ class BaseHTTPProvider:
                 cache_read_tokens=prev.cache_read_tokens + cr,
             )
         return usage
+
+
+class BaseHTTPProvider(_ProviderCore):
+    """Base helper managing `httpx.Client` lifecycle, error handling, and key redaction."""
+
+    provider_name: str = "base"
+
+    def __init__(
+        self,
+        config: ProviderConfig,
+        *,
+        api_key: str,
+        model: str,
+        base_url: str,
+        transport: httpx.BaseTransport | None = None,
+        max_retries: int | None = None,
+        backoff_base_s: float = DEFAULT_HTTP_BACKOFF_BASE_S,
+        backoff_max_s: float = DEFAULT_HTTP_BACKOFF_MAX_S,
+        sleep_fn: Callable[[float], None] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            config,
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            max_retries=max_retries,
+            backoff_base_s=backoff_base_s,
+            backoff_max_s=backoff_max_s,
+            **kwargs,
+        )
+        self._client = httpx.Client(
+            timeout=config.timeout_s,
+            transport=transport,
+        )
+        self._sleep: Callable[[float], None] = sleep_fn if sleep_fn is not None else time.sleep
 
     def _post_json(
         self,
@@ -1115,7 +1170,7 @@ class BaseHTTPProvider:
                     if deadline is not None:
                         remaining_s = deadline - time.perf_counter()
                         if remaining_s <= 0.0 or delay >= remaining_s:
-                            safe_msg = redact_secret(str(exc), self._api_key)
+                            safe_msg = self._redact_error_text(str(exc))
                             raise ProviderError(
                                 f"{self.provider_name} request failed: {safe_msg}",
                                 provider=self.provider_name,
@@ -1123,7 +1178,7 @@ class BaseHTTPProvider:
                             ) from None
                     sleeper(delay)
                     continue
-                safe_msg = redact_secret(str(exc), self._api_key)
+                safe_msg = self._redact_error_text(str(exc))
                 raise ProviderError(
                     f"{self.provider_name} request failed: {safe_msg}",
                     provider=self.provider_name,
@@ -1149,7 +1204,7 @@ class BaseHTTPProvider:
                     if deadline is not None:
                         remaining_s = deadline - time.perf_counter()
                         if remaining_s <= 0.0 or delay >= remaining_s:
-                            body_preview = redact_secret(response.text[:500], self._api_key)
+                            body_preview = self._redact_error_text(response.text[:500])
                             raise ProviderError(
                                 f"{self.provider_name} API returned HTTP {response.status_code}: {body_preview}",
                                 provider=self.provider_name,
@@ -1158,7 +1213,7 @@ class BaseHTTPProvider:
                             )
                     sleeper(delay)
                     continue
-                body_preview = redact_secret(response.text[:500], self._api_key)
+                body_preview = self._redact_error_text(response.text[:500])
                 raise ProviderError(
                     f"{self.provider_name} API returned HTTP {response.status_code}: {body_preview}",
                     provider=self.provider_name,
@@ -1173,23 +1228,7 @@ class BaseHTTPProvider:
                 provider=self.provider_name,
             )
 
-        try:
-            decoded = response.json()
-        except ValueError as exc:
-            body_preview = redact_secret(response.text[:300], self._api_key)
-            raise ProviderError(
-                f"{self.provider_name} returned invalid JSON body: {body_preview}",
-                provider=self.provider_name,
-                status_code=response.status_code,
-            ) from exc
-
-        if not isinstance(decoded, dict):
-            raise ProviderError(
-                f"{self.provider_name} returned unexpected non-object response payload",
-                provider=self.provider_name,
-                status_code=response.status_code,
-            )
-        return decoded
+        return self._decode_json_response(response)
 
     def close(self) -> None:
         """Close the underlying `httpx.Client`."""

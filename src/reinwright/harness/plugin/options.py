@@ -107,6 +107,8 @@ _REINWRIGHT_FIXTURE_NAMES: frozenset[str] = frozenset(
         "zero_trust_page",
         "async_harness",
         "async_api_client",
+        "async_driver",
+        "async_ai",
         "reinwright_driver",
         "reinwright_provider",
         "reinwright_provider_config",

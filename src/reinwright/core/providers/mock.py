@@ -11,7 +11,7 @@ from reinwright.types import ActionType, AgentAction, PageSnapshot, StepRecord, 
 
 
 class MockProvider:
-    """Offline scripted implementation of `LLMProvider` and `TokenAwareProvider`."""
+    """Offline scripted implementation of `LLMProvider`, `AsyncLLMProvider`, and `TokenAwareProvider`."""
 
     def __init__(
         self,
@@ -119,3 +119,51 @@ class MockProvider:
                 provider=self.name,
             )
         return self._extractions.popleft()
+
+    async def adecide_action(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+    ) -> AgentAction:
+        return self.decide_action(
+            goal=goal,
+            snapshot=snapshot,
+            history=history,
+            context=context,
+        )
+
+    async def aextract(
+        self,
+        *,
+        prompt: str,
+        json_schema: dict[str, Any],
+        snapshot: PageSnapshot,
+        include_screenshot: bool = True,
+    ) -> Any:
+        return self.extract(
+            prompt=prompt,
+            json_schema=json_schema,
+            snapshot=snapshot,
+            include_screenshot=include_screenshot,
+        )
+
+    def close(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+    def __enter__(self) -> MockProvider:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> MockProvider:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()

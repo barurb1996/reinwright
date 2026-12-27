@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from reinwright.core.agent import AIDriver
+from reinwright.core.async_agent import AsyncAIDriver
+from reinwright.core.async_driver import AsyncPlaywrightDriver
 from reinwright.core.compiler import (
     CompiledTestSpec,
     EjectOptions,
@@ -21,16 +23,19 @@ from reinwright.core.grounding import (
     draw_action_marker,
     draw_som_overlay,
     extract_page_snapshot,
+    extract_page_snapshot_async,
     format_marks_for_prompt,
 )
 from reinwright.core.providers import (
     DEFAULT_MODELS,
     MODEL_PRICING_PER_1M,
     AnthropicProvider,
+    AsyncBaseHTTPProvider,
     GeminiProvider,
     MockProvider,
     OllamaProvider,
     OpenAIProvider,
+    create_async_provider,
     create_provider,
     estimate_cost_usd,
 )
@@ -45,6 +50,9 @@ from reinwright.core.visual import compare_screenshots
 __all__ = [
     "AIDriver",
     "AnthropicProvider",
+    "AsyncAIDriver",
+    "AsyncBaseHTTPProvider",
+    "AsyncPlaywrightDriver",
     "CompiledTestSpec",
     "DEFAULT_MODELS",
     "DEVICE_PROFILES",
@@ -62,12 +70,14 @@ __all__ = [
     "compile_cache_to_playwright",
     "compile_steps_to_playwright",
     "compute_mark_similarity",
+    "create_async_provider",
     "create_provider",
     "draw_action_marker",
     "draw_som_overlay",
     "element_fingerprint",
     "estimate_cost_usd",
     "extract_page_snapshot",
+    "extract_page_snapshot_async",
     "find_matching_mark",
     "format_marks_for_prompt",
     "resolve_device_profile",

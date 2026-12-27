@@ -10,6 +10,7 @@ import base64
 import contextlib
 import functools
 import importlib.resources
+import inspect
 import io
 import logging
 import re
@@ -693,6 +694,295 @@ def _normalize_dedupe_text(text: str) -> str:
     return " ".join(text.split())
 
 
+async def _maybe_await(value: Any) -> Any:
+    """Await *value* if it is awaitable, otherwise return it directly."""
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _collect_child_frames(
+    page: Any,
+    *,
+    pierce_iframes: bool,
+) -> tuple[Any, Any, list[tuple[int, Any]]]:
+    """Return `(frames, main_frame, child_frames)` for *page*."""
+    frames = getattr(page, "frames", None) if pierce_iframes else None
+    main_frame = getattr(page, "main_frame", None) if pierce_iframes else None
+    child_frames: list[tuple[int, Any]] = []
+    if pierce_iframes and isinstance(frames, Sequence):
+        for idx, frame in enumerate(frames):
+            if frame is main_frame:
+                continue
+            if main_frame is None and getattr(frame, "parent_frame", None) is None:
+                continue
+            child_frames.append((idx, frame))
+    return frames, main_frame, child_frames
+
+
+def _build_dom_eval_arg(
+    *,
+    max_elements: int,
+    pierce_shadow_dom: bool,
+    container_hints: Sequence[str] | None,
+    has_child_frames: bool,
+) -> tuple[dict[str, Any], list[str]]:
+    """Build the JS evaluation argument dict and normalized container hints."""
+    normalized_hints = (
+        [hint.strip() for hint in container_hints if isinstance(hint, str) and hint.strip()]
+        if container_hints is not None
+        else []
+    )
+    eval_arg: dict[str, Any] = {
+        "maxElements": max_elements,
+        "pierceShadowDom": pierce_shadow_dom,
+    }
+    if normalized_hints:
+        eval_arg["containerHints"] = normalized_hints
+    if has_child_frames:
+        # Playwright frame traversal below collects & labels every child frame directly;
+        # suppress same-origin iframe text scraping in grounding.js to prevent duplication.
+        eval_arg["includeIframeText"] = False
+    return eval_arg, normalized_hints
+
+
+def _extract_dom_metadata(
+    dom_data: dict[str, Any],
+    *,
+    max_elements: int,
+) -> tuple[int, int, str, list[str], list[ElementMark]]:
+    """Extract viewport dims, text excerpt, offscreen summary, and top-level marks."""
+    viewport_width = int(dom_data.get("viewportWidth") or 1280)
+    viewport_height = int(dom_data.get("viewportHeight") or 720)
+    text_excerpt = str(dom_data.get("textExcerpt") or "")
+    raw_offscreen = dom_data.get("offscreenSummary") or []
+    offscreen_summary: list[str] = (
+        [str(item) for item in raw_offscreen if isinstance(item, str) and item.strip()]
+        if isinstance(raw_offscreen, Sequence) and not isinstance(raw_offscreen, (str, bytes))
+        else []
+    )
+    marks: list[ElementMark] = []
+    _append_dom_elements(
+        marks,
+        dom_data.get("elements") or [],
+        max_elements=max_elements,
+    )
+    return viewport_width, viewport_height, text_excerpt, offscreen_summary, marks
+
+
+def _append_iframe_text_if_new(
+    iframe_text_sections: list[str],
+    frame_dom: dict[str, Any],
+    frame_path: Sequence[str],
+    *,
+    norm_main_text: str,
+    seen_iframe_norm_texts: set[str],
+) -> None:
+    """Append deduplicated iframe text section to *iframe_text_sections*."""
+    frame_text = str(frame_dom.get("textExcerpt") or "").strip()
+    norm_frame_text = _normalize_dedupe_text(frame_text)
+    if (
+        frame_text
+        and norm_frame_text
+        and norm_frame_text not in norm_main_text
+        and norm_frame_text not in seen_iframe_norm_texts
+    ):
+        seen_iframe_norm_texts.add(norm_frame_text)
+        frame_label = "/".join(frame_path)
+        section = f"[iframe: {frame_label}]\n{frame_text}" if frame_label else frame_text
+        iframe_text_sections.append(section)
+
+
+def _merge_iframe_text_sections(text_excerpt: str, iframe_text_sections: Sequence[str]) -> str:
+    """Merge deduplicated iframe text sections into the main page text excerpt."""
+    if not iframe_text_sections:
+        return text_excerpt
+    iframe_block = "\n\n".join(iframe_text_sections)[:4000]
+    return f"{text_excerpt}\n\n{iframe_block}" if text_excerpt else iframe_block
+
+
+def _encode_snapshot_screenshots(
+    raw_png: bytes | None,
+    marks: Sequence[ElementMark],
+    *,
+    viewport_width: int,
+    viewport_height: int,
+    annotate_som: bool,
+    screenshot_format: str,
+    screenshot_quality: int,
+    screenshot_max_width: int | None,
+) -> tuple[str | None, str | None]:
+    """Encode raw screenshot bytes and optional Set-of-Mark annotated overlay."""
+    if raw_png is None:
+        return None, None
+
+    screenshot_b64: str | None = None
+    annotated_b64: str | None = None
+    norm_fmt = screenshot_format.strip().lower()
+    if norm_fmt == "jpg":
+        norm_fmt = "jpeg"
+    needs_reencode = norm_fmt != "png" or screenshot_max_width is not None
+
+    if not needs_reencode:
+        screenshot_b64 = PageSnapshot.encode_png(raw_png)
+        if annotate_som:
+            try:
+                annotated_png = draw_som_overlay(
+                    raw_png,
+                    marks,
+                    viewport_width=viewport_width,
+                    viewport_height=viewport_height,
+                )
+                annotated_b64 = PageSnapshot.encode_png(annotated_png)
+            except Exception:
+                annotated_b64 = screenshot_b64
+        return screenshot_b64, annotated_b64
+
+    # Single PIL decode for both raw compressed and SoM-annotated outputs.
+    try:
+        Image, _, _ = _require_pillow()
+        with Image.open(io.BytesIO(raw_png)) as source:
+            raw_encoded = _encode_pil_image(
+                source,
+                fmt=norm_fmt,
+                quality=screenshot_quality,
+                max_width=screenshot_max_width,
+                optimize_png=True,
+            )
+            screenshot_b64 = base64.b64encode(raw_encoded).decode("ascii")
+            if annotate_som:
+                composited = _compose_som_overlay_pil(
+                    source.convert("RGBA"),
+                    marks,
+                    viewport_width=viewport_width,
+                    viewport_height=viewport_height,
+                )
+                ann_encoded = _encode_pil_image(
+                    composited,
+                    fmt=norm_fmt,
+                    quality=screenshot_quality,
+                    max_width=screenshot_max_width,
+                    optimize_png=True,
+                )
+                annotated_b64 = base64.b64encode(ann_encoded).decode("ascii")
+    except Exception:
+        screenshot_b64 = PageSnapshot.encode_png(raw_png)
+        if annotate_som:
+            annotated_b64 = screenshot_b64
+    return screenshot_b64, annotated_b64
+
+
+async def _frame_segment_selector_async(
+    cur: Any,
+    parent: Any,
+    main_frame: Any,
+    fallback_idx: int,
+    all_frames: Sequence[Any] | None,
+) -> str:
+    """Async counterpart to `_frame_segment_selector` for `playwright.async_api` frames."""
+    siblings = _get_sibling_frames(parent, main_frame, all_frames)
+
+    # 1. Unique non-empty frame.name among direct siblings.
+    try:
+        name = str(getattr(cur, "name", "") or "").strip()
+    except Exception:
+        name = ""
+    if name:
+        if not siblings:
+            return name
+        same_name_count = 0
+        for sib in siblings:
+            sib_name = ""
+            with contextlib.suppress(Exception):
+                sib_name = str(getattr(sib, "name", "") or "").strip()
+            if sib_name == name:
+                same_name_count += 1
+        if same_name_count <= 1:
+            return name
+
+    # 2. Stable data-testid / data-test-id / data-test / id on await frame_element().
+    frame_el: Any = None
+    frame_el_fn = getattr(cur, "frame_element", None)
+    if callable(frame_el_fn):
+        with contextlib.suppress(Exception):
+            frame_el = await _maybe_await(frame_el_fn())
+
+    if frame_el is not None:
+        get_attr = getattr(frame_el, "get_attribute", None)
+        if callable(get_attr):
+            for attr in ("data-testid", "data-test-id", "data-test"):
+                attr_val = ""
+                with contextlib.suppress(Exception):
+                    attr_val = str((await _maybe_await(get_attr(attr))) or "").strip()
+                if attr_val:
+                    return f'iframe[{attr}="{_escape_css_attr_value(attr_val)}"]'
+            el_id = ""
+            with contextlib.suppress(Exception):
+                el_id = str((await _maybe_await(get_attr("id"))) or "").strip()
+            if el_id and not _is_ephemeral_dom_id(el_id):
+                if _SIMPLE_CSS_IDENT_RE.fullmatch(el_id):
+                    return f"iframe#{el_id}"
+                return f'iframe[id="{_escape_css_attr_value(el_id)}"]'
+
+    # 3. Unique non-about: URL among direct siblings.
+    try:
+        url = str(getattr(cur, "url", "") or "").strip()
+    except Exception:
+        url = ""
+    if url and not url.lower().startswith("about:"):
+        if not siblings:
+            return url
+        same_url_count = 0
+        for sib in siblings:
+            sib_url = ""
+            with contextlib.suppress(Exception):
+                sib_url = str(getattr(sib, "url", "") or "").strip()
+            if sib_url == url:
+                same_url_count += 1
+        if same_url_count <= 1:
+            return url
+
+    # 4. Per-parent 0-based sibling index (`iframe >> nth=<k>`), preferring live DOM order.
+    if parent is not None and frame_el is not None:
+        parent_eval = getattr(parent, "evaluate", None)
+        if callable(parent_eval):
+            with contextlib.suppress(Exception):
+                dom_idx = await _maybe_await(parent_eval(_DOM_IFRAME_INDEX_JS, frame_el))
+                if isinstance(dom_idx, int) and not isinstance(dom_idx, bool) and dom_idx >= 0:
+                    return f"iframe >> nth={dom_idx}"
+
+    for sib_idx, sib in enumerate(siblings):
+        if sib is cur:
+            return f"iframe >> nth={sib_idx}"
+
+    return f"iframe >> nth={max(0, fallback_idx - 1)}"
+
+
+async def _compute_frame_path_async(
+    frame: Any,
+    main_frame: Any,
+    fallback_idx: int = 0,
+    *,
+    all_frames: Sequence[Any] | None = None,
+) -> list[str]:
+    """Async counterpart to `_compute_frame_path` for `playwright.async_api` frames."""
+    segments: list[str] = []
+    cur = frame
+    guard = 0
+    while cur is not None and cur is not main_frame and guard < 16:
+        try:
+            parent = getattr(cur, "parent_frame", None)
+        except Exception:
+            parent = None
+        segments.append(
+            await _frame_segment_selector_async(cur, parent, main_frame, fallback_idx, all_frames)
+        )
+        cur = parent
+        guard += 1
+    segments.reverse()
+    return segments
+
+
 def extract_page_snapshot(
     page: Any,
     *,
@@ -719,32 +1009,15 @@ def extract_page_snapshot(
     except Exception:
         raw_title = ""
 
-    frames = getattr(page, "frames", None) if pierce_iframes else None
-    main_frame = getattr(page, "main_frame", None) if pierce_iframes else None
-    child_frames: list[tuple[int, Any]] = []
-    if pierce_iframes and isinstance(frames, Sequence):
-        for idx, frame in enumerate(frames):
-            if frame is main_frame:
-                continue
-            if main_frame is None and getattr(frame, "parent_frame", None) is None:
-                continue
-            child_frames.append((idx, frame))
-
-    normalized_hints = (
-        [hint.strip() for hint in container_hints if isinstance(hint, str) and hint.strip()]
-        if container_hints is not None
-        else []
+    frames, main_frame, child_frames = _collect_child_frames(
+        page, pierce_iframes=pierce_iframes
     )
-    eval_arg: dict[str, Any] = {
-        "maxElements": max_elements,
-        "pierceShadowDom": pierce_shadow_dom,
-    }
-    if normalized_hints:
-        eval_arg["containerHints"] = normalized_hints
-    if child_frames:
-        # Playwright frame traversal below collects & labels every child frame directly;
-        # suppress same-origin iframe text scraping in grounding.js to prevent duplication.
-        eval_arg["includeIframeText"] = False
+    eval_arg, normalized_hints = _build_dom_eval_arg(
+        max_elements=max_elements,
+        pierce_shadow_dom=pierce_shadow_dom,
+        container_hints=container_hints,
+        has_child_frames=bool(child_frames),
+    )
 
     dom_data: dict[str, Any] = {}
     try:
@@ -754,21 +1027,8 @@ def extract_page_snapshot(
     except Exception:
         dom_data = {}
 
-    viewport_width = int(dom_data.get("viewportWidth") or 1280)
-    viewport_height = int(dom_data.get("viewportHeight") or 720)
-    text_excerpt = str(dom_data.get("textExcerpt") or "")
-    raw_offscreen = dom_data.get("offscreenSummary") or []
-    offscreen_summary: list[str] = (
-        [str(item) for item in raw_offscreen if isinstance(item, str) and item.strip()]
-        if isinstance(raw_offscreen, Sequence) and not isinstance(raw_offscreen, (str, bytes))
-        else []
-    )
-
-    marks: list[ElementMark] = []
-    _append_dom_elements(
-        marks,
-        dom_data.get("elements") or [],
-        max_elements=max_elements,
+    viewport_width, viewport_height, text_excerpt, offscreen_summary, marks = _extract_dom_metadata(
+        dom_data, max_elements=max_elements
     )
 
     iframe_text_sections: list[str] = []
@@ -817,30 +1077,18 @@ def extract_page_snapshot(
                     frame_path=frame_path,
                 )
 
-            frame_text = str(frame_dom.get("textExcerpt") or "").strip()
-            norm_frame_text = _normalize_dedupe_text(frame_text)
-            if (
-                frame_text
-                and norm_frame_text
-                and norm_frame_text not in norm_main_text
-                and norm_frame_text not in seen_iframe_norm_texts
-            ):
-                seen_iframe_norm_texts.add(norm_frame_text)
-                frame_label = "/".join(frame_path)
-                section = (
-                    f"[iframe: {frame_label}]\n{frame_text}" if frame_label else frame_text
-                )
-                iframe_text_sections.append(section)
+            _append_iframe_text_if_new(
+                iframe_text_sections,
+                frame_dom,
+                frame_path,
+                norm_main_text=norm_main_text,
+                seen_iframe_norm_texts=seen_iframe_norm_texts,
+            )
 
-    if iframe_text_sections:
-        iframe_block = "\n\n".join(iframe_text_sections)[:4000]
-        text_excerpt = f"{text_excerpt}\n\n{iframe_block}" if text_excerpt else iframe_block
+    text_excerpt = _merge_iframe_text_sections(text_excerpt, iframe_text_sections)
 
-    screenshot_b64: str | None = None
-    annotated_b64: str | None = None
-
+    raw_png: bytes | None = None
     if include_screenshot:
-        raw_png: bytes | None = None
         try:
             captured = page.screenshot(type="png")
             if isinstance(captured, (bytes, bytearray)):
@@ -848,57 +1096,16 @@ def extract_page_snapshot(
         except Exception:
             raw_png = None
 
-        if raw_png is not None:
-            norm_fmt = screenshot_format.strip().lower()
-            if norm_fmt == "jpg":
-                norm_fmt = "jpeg"
-            needs_reencode = norm_fmt != "png" or screenshot_max_width is not None
-
-            if not needs_reencode:
-                screenshot_b64 = PageSnapshot.encode_png(raw_png)
-                if annotate_som:
-                    try:
-                        annotated_png = draw_som_overlay(
-                            raw_png,
-                            marks,
-                            viewport_width=viewport_width,
-                            viewport_height=viewport_height,
-                        )
-                        annotated_b64 = PageSnapshot.encode_png(annotated_png)
-                    except Exception:
-                        annotated_b64 = screenshot_b64
-            else:
-                # Single PIL decode for both raw compressed and SoM-annotated outputs.
-                try:
-                    Image, _, _ = _require_pillow()
-                    with Image.open(io.BytesIO(raw_png)) as source:
-                        raw_encoded = _encode_pil_image(
-                            source,
-                            fmt=norm_fmt,
-                            quality=screenshot_quality,
-                            max_width=screenshot_max_width,
-                            optimize_png=True,
-                        )
-                        screenshot_b64 = base64.b64encode(raw_encoded).decode("ascii")
-                        if annotate_som:
-                            composited = _compose_som_overlay_pil(
-                                source.convert("RGBA"),
-                                marks,
-                                viewport_width=viewport_width,
-                                viewport_height=viewport_height,
-                            )
-                            ann_encoded = _encode_pil_image(
-                                composited,
-                                fmt=norm_fmt,
-                                quality=screenshot_quality,
-                                max_width=screenshot_max_width,
-                                optimize_png=True,
-                            )
-                            annotated_b64 = base64.b64encode(ann_encoded).decode("ascii")
-                except Exception:
-                    screenshot_b64 = PageSnapshot.encode_png(raw_png)
-                    if annotate_som:
-                        annotated_b64 = screenshot_b64
+    screenshot_b64, annotated_b64 = _encode_snapshot_screenshots(
+        raw_png,
+        marks,
+        viewport_width=viewport_width,
+        viewport_height=viewport_height,
+        annotate_som=annotate_som,
+        screenshot_format=screenshot_format,
+        screenshot_quality=screenshot_quality,
+        screenshot_max_width=screenshot_max_width,
+    )
 
     # Refresh URL/title after DOM evaluation & screenshot so an in-flight navigation
     # (e.g. slow HTTP 302 form submit redirect) never produces a torn snapshot with
@@ -913,6 +1120,162 @@ def extract_page_snapshot(
         latest_title = str(page.title() or "")
         if latest_title:
             raw_title = latest_title
+    except Exception:
+        pass
+
+    return PageSnapshot(
+        url=raw_url,
+        title=raw_title,
+        viewport_width=viewport_width,
+        viewport_height=viewport_height,
+        marks=marks,
+        offscreen_summary=offscreen_summary,
+        text_excerpt=text_excerpt,
+        screenshot_b64=screenshot_b64,
+        annotated_screenshot_b64=annotated_b64,
+    )
+
+
+async def extract_page_snapshot_async(
+    page: Any,
+    *,
+    annotate_som: bool = True,
+    max_elements: int = 120,
+    include_screenshot: bool = True,
+    pierce_shadow_dom: bool = True,
+    pierce_iframes: bool = True,
+    container_hints: Sequence[str] | None = None,
+    screenshot_format: str = "png",
+    screenshot_quality: int = 72,
+    screenshot_max_width: int | None = None,
+) -> PageSnapshot:
+    """Async counterpart to `extract_page_snapshot` sharing all JS scripts and SoM logic."""
+    raw_url = ""
+    try:
+        raw_url = str(page.url or "")
+    except Exception:
+        raw_url = ""
+
+    raw_title = ""
+    try:
+        title_fn = getattr(page, "title", None)
+        if callable(title_fn):
+            raw_title = str((await _maybe_await(title_fn())) or "")
+    except Exception:
+        raw_title = ""
+
+    frames, main_frame, child_frames = _collect_child_frames(
+        page, pierce_iframes=pierce_iframes
+    )
+    eval_arg, normalized_hints = _build_dom_eval_arg(
+        max_elements=max_elements,
+        pierce_shadow_dom=pierce_shadow_dom,
+        container_hints=container_hints,
+        has_child_frames=bool(child_frames),
+    )
+
+    dom_data: dict[str, Any] = {}
+    try:
+        evaluated = await _maybe_await(page.evaluate(_DOM_EXTRACT_JS, eval_arg))
+        if isinstance(evaluated, dict):
+            dom_data = evaluated
+    except Exception:
+        dom_data = {}
+
+    viewport_width, viewport_height, text_excerpt, offscreen_summary, marks = _extract_dom_metadata(
+        dom_data, max_elements=max_elements
+    )
+
+    iframe_text_sections: list[str] = []
+    norm_main_text = _normalize_dedupe_text(text_excerpt)
+    seen_iframe_norm_texts: set[str] = set()
+    if child_frames:
+        for idx, frame in child_frames:
+            remaining_marks = max(0, max_elements - len(marks))
+            offset_x = 0.0
+            offset_y = 0.0
+            if remaining_marks > 0:
+                with contextlib.suppress(Exception):
+                    frame_el = await _maybe_await(frame.frame_element())
+                    if frame_el is not None:
+                        fbox = await _maybe_await(frame_el.bounding_box())
+                        if isinstance(fbox, dict):
+                            offset_x = float(fbox.get("x", 0.0) or 0.0)
+                            offset_y = float(fbox.get("y", 0.0) or 0.0)
+
+            frame_eval_arg: dict[str, Any] = {
+                "maxElements": remaining_marks,
+                "pierceShadowDom": pierce_shadow_dom,
+                "includeIframeText": False,
+            }
+            if normalized_hints:
+                frame_eval_arg["containerHints"] = normalized_hints
+            frame_dom: dict[str, Any] = {}
+            try:
+                frame_res = await _maybe_await(frame.evaluate(_DOM_EXTRACT_JS, frame_eval_arg))
+                if isinstance(frame_res, dict):
+                    frame_dom = frame_res
+            except Exception as exc:
+                logging.getLogger(__name__).debug(
+                    "Skipping inaccessible child frame #%d during async grounding: %s", idx, exc
+                )
+                continue
+
+            frame_path = await _compute_frame_path_async(
+                frame, main_frame, idx, all_frames=frames
+            )
+            if remaining_marks > 0:
+                _append_dom_elements(
+                    marks,
+                    frame_dom.get("elements") or [],
+                    max_elements=max_elements,
+                    offset_x=offset_x,
+                    offset_y=offset_y,
+                    frame_path=frame_path,
+                )
+
+            _append_iframe_text_if_new(
+                iframe_text_sections,
+                frame_dom,
+                frame_path,
+                norm_main_text=norm_main_text,
+                seen_iframe_norm_texts=seen_iframe_norm_texts,
+            )
+
+    text_excerpt = _merge_iframe_text_sections(text_excerpt, iframe_text_sections)
+
+    raw_png: bytes | None = None
+    if include_screenshot:
+        try:
+            captured = await _maybe_await(page.screenshot(type="png"))
+            if isinstance(captured, (bytes, bytearray)):
+                raw_png = bytes(captured)
+        except Exception:
+            raw_png = None
+
+    screenshot_b64, annotated_b64 = _encode_snapshot_screenshots(
+        raw_png,
+        marks,
+        viewport_width=viewport_width,
+        viewport_height=viewport_height,
+        annotate_som=annotate_som,
+        screenshot_format=screenshot_format,
+        screenshot_quality=screenshot_quality,
+        screenshot_max_width=screenshot_max_width,
+    )
+
+    try:
+        latest_url = str(page.url or "")
+        if latest_url:
+            raw_url = latest_url
+    except Exception:
+        pass
+    try:
+        title_fn = getattr(page, "title", None)
+        if callable(title_fn):
+            latest_title = str((await _maybe_await(title_fn())) or "")
+            if latest_title:
+                raw_title = latest_title
     except Exception:
         pass
 

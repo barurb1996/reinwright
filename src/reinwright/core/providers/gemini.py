@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from reinwright.core.providers.async_base import AsyncBaseHTTPProvider
 from reinwright.core.providers.base import (
     EXTRACT_SYSTEM_PROMPT,
     BaseHTTPProvider,
@@ -295,8 +296,8 @@ def _is_response_schema_error(exc: ProviderError) -> bool:
     return any(marker in msg for marker in _GEMINI_SCHEMA_ERROR_MARKERS)
 
 
-class GeminiProvider(BaseHTTPProvider):
-    """Native Google Gemini REST adapter implementing `LLMProvider`."""
+class GeminiProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
+    """Native Google Gemini REST adapter implementing `LLMProvider` and `AsyncLLMProvider`."""
 
     provider_name = "gemini"
 
@@ -305,8 +306,10 @@ class GeminiProvider(BaseHTTPProvider):
         config: ProviderConfig,
         *,
         transport: httpx.BaseTransport | None = None,
+        async_transport: httpx.AsyncBaseTransport | None = None,
         max_retries: int | None = None,
         sleep_fn: Any = None,
+        async_sleep_fn: Any = None,
         thinking_budget: int | None = _UNSET,
         use_response_schema: bool = True,
     ) -> None:
@@ -324,8 +327,10 @@ class GeminiProvider(BaseHTTPProvider):
             model=model,
             base_url=base_url,
             transport=transport,
+            async_transport=async_transport,
             max_retries=max_retries,
             sleep_fn=sleep_fn,
+            async_sleep_fn=async_sleep_fn,
         )
         if thinking_budget is not _UNSET:
             self._thinking_budget: int | None = (
@@ -344,14 +349,14 @@ class GeminiProvider(BaseHTTPProvider):
         """Return the configured Gemini `thinkingBudget`, or `None` when omitted."""
         return self._thinking_budget
 
-    def _generate_json(
+    def _build_generate_request(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
         screenshot_b64: str | None,
         response_schema: dict[str, Any] | None = None,
-    ) -> str:
+    ) -> tuple[str, dict[str, str], dict[str, Any], dict[str, Any]]:
         parts: list[dict[str, Any]] = [{"text": user_prompt}]
         if screenshot_b64:
             parts.append(
@@ -391,22 +396,9 @@ class GeminiProvider(BaseHTTPProvider):
             "Content-Type": "application/json",
         }
         url = f"{self._base_url}/models/{self._model}:generateContent"
-        try:
-            data = self._post_json(url, headers=headers, payload=payload)
-        except ProviderError as exc:
-            if (
-                exc.status_code in (400, 422)
-                and "responseSchema" in generation_config
-                and _is_response_schema_error(exc)
-            ):
-                fallback_gen = dict(generation_config)
-                fallback_gen.pop("responseSchema", None)
-                fallback_payload = dict(payload)
-                fallback_payload["generationConfig"] = fallback_gen
-                data = self._post_json(url, headers=headers, payload=fallback_payload)
-            else:
-                raise
+        return url, headers, payload, generation_config
 
+    def _parse_generate_response(self, data: dict[str, Any]) -> str:
         usage = data.get("usageMetadata")
         if isinstance(usage, dict):
             raw_prompt_tokens = max(0, int(usage.get("promptTokenCount") or 0))
@@ -463,6 +455,68 @@ class GeminiProvider(BaseHTTPProvider):
             )
         return combined
 
+    def _generate_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> str:
+        url, headers, payload, generation_config = self._build_generate_request(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            screenshot_b64=screenshot_b64,
+            response_schema=response_schema,
+        )
+        try:
+            data = self._post_json(url, headers=headers, payload=payload)
+        except ProviderError as exc:
+            if (
+                exc.status_code in (400, 422)
+                and "responseSchema" in generation_config
+                and _is_response_schema_error(exc)
+            ):
+                fallback_gen = dict(generation_config)
+                fallback_gen.pop("responseSchema", None)
+                fallback_payload = dict(payload)
+                fallback_payload["generationConfig"] = fallback_gen
+                data = self._post_json(url, headers=headers, payload=fallback_payload)
+            else:
+                raise
+        return self._parse_generate_response(data)
+
+    async def _agenerate_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> str:
+        url, headers, payload, generation_config = self._build_generate_request(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            screenshot_b64=screenshot_b64,
+            response_schema=response_schema,
+        )
+        try:
+            data = await self._apost_json(url, headers=headers, payload=payload)
+        except ProviderError as exc:
+            if (
+                exc.status_code in (400, 422)
+                and "responseSchema" in generation_config
+                and _is_response_schema_error(exc)
+            ):
+                fallback_gen = dict(generation_config)
+                fallback_gen.pop("responseSchema", None)
+                fallback_payload = dict(payload)
+                fallback_payload["generationConfig"] = fallback_gen
+                data = await self._apost_json(url, headers=headers, payload=fallback_payload)
+            else:
+                raise
+        return self._parse_generate_response(data)
+
     def decide_action(
         self,
         *,
@@ -478,6 +532,33 @@ class GeminiProvider(BaseHTTPProvider):
             context=context,
         )
         raw_text = self._generate_json(
+            system_prompt=build_action_system_prompt(snapshot, batch=False),
+            user_prompt=user_prompt,
+            screenshot_b64=select_action_screenshot_b64(
+                snapshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
+            ),
+            response_schema=_GEMINI_ACTION_SCHEMA,
+        )
+        return parse_agent_action(raw_text, provider=self.provider_name, secret=self._api_key)
+
+    async def adecide_action(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+    ) -> AgentAction:
+        user_prompt = build_action_user_prompt(
+            goal=goal,
+            snapshot=snapshot,
+            history=history,
+            context=context,
+        )
+        raw_text = await self._agenerate_json(
             system_prompt=build_action_system_prompt(snapshot, batch=False),
             user_prompt=user_prompt,
             screenshot_b64=select_action_screenshot_b64(
@@ -524,6 +605,40 @@ class GeminiProvider(BaseHTTPProvider):
             max_actions=max_actions,
         )
 
+    async def adecide_actions(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+        max_actions: int = 4,
+    ) -> list[AgentAction]:
+        user_prompt = build_batch_action_user_prompt(
+            goal=goal,
+            snapshot=snapshot,
+            history=history,
+            context=context,
+            max_actions=max_actions,
+        )
+        raw_text = await self._agenerate_json(
+            system_prompt=build_action_system_prompt(snapshot, batch=True),
+            user_prompt=user_prompt,
+            screenshot_b64=select_action_screenshot_b64(
+                snapshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
+            ),
+            response_schema=_GEMINI_BATCH_ACTION_SCHEMA,
+        )
+        return parse_agent_actions(
+            raw_text,
+            provider=self.provider_name,
+            secret=self._api_key,
+            max_actions=max_actions,
+        )
+
     def extract(
         self,
         *,
@@ -538,6 +653,33 @@ class GeminiProvider(BaseHTTPProvider):
             snapshot=snapshot,
         )
         raw_text = self._generate_json(
+            system_prompt=EXTRACT_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            screenshot_b64=select_extract_screenshot_b64(
+                snapshot,
+                include_screenshot=include_screenshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
+            ),
+            response_schema=to_gemini_response_schema(json_schema),
+        )
+        return parse_json_payload(raw_text, provider=self.provider_name, secret=self._api_key)
+
+    async def aextract(
+        self,
+        *,
+        prompt: str,
+        json_schema: dict[str, Any],
+        snapshot: PageSnapshot,
+        include_screenshot: bool = True,
+    ) -> Any:
+        user_prompt = build_extract_user_prompt(
+            prompt=prompt,
+            json_schema=json_schema,
+            snapshot=snapshot,
+        )
+        raw_text = await self._agenerate_json(
             system_prompt=EXTRACT_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             screenshot_b64=select_extract_screenshot_b64(

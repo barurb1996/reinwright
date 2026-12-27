@@ -52,11 +52,48 @@ if TYPE_CHECKING:
     from reinwright.api.client import ReinwrightAPIClient
     from reinwright.api.explorer import AIAPIExplorer
     from reinwright.core.agent import AIDriver
+    from reinwright.core.async_agent import AsyncAIDriver
+    from reinwright.core.async_driver import AsyncPlaywrightDriver
     from reinwright.harness.assertions import AssertionHarness
     from reinwright.harness.async_harness import AsyncAssertionHarness
-    from reinwright.protocols import BrowserDriver, LLMProvider
+    from reinwright.protocols import (
+        AsyncBrowserDriver,
+        AsyncLLMProvider,
+        BrowserDriver,
+        LLMProvider,
+    )
 
 _PENDING_ASYNC_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _schedule_async_close(resource: Any, *, owner_loop_attr: str = "_loop") -> None:
+    """Safely close an async resource from a sync pytest fixture finalizer."""
+    aclose_fn = getattr(resource, "aclose", None)
+    if not callable(aclose_fn):
+        return
+    owner_loop = getattr(resource, owner_loop_attr, None)
+    running_loop: asyncio.AbstractEventLoop | None = None
+    with contextlib.suppress(RuntimeError):
+        running_loop = asyncio.get_running_loop()
+
+    if running_loop is not None and (owner_loop is None or owner_loop is running_loop):
+        with contextlib.suppress(Exception):
+            task = running_loop.create_task(aclose_fn())
+            _PENDING_ASYNC_CLOSE_TASKS.add(task)
+            task.add_done_callback(_PENDING_ASYNC_CLOSE_TASKS.discard)
+    elif (
+        running_loop is None
+        and owner_loop is not None
+        and not owner_loop.is_closed()
+        and not owner_loop.is_running()
+    ):
+        with contextlib.suppress(Exception):
+            owner_loop.run_until_complete(aclose_fn())
+    else:
+        fallback = getattr(resource, "_close_sync_fallback", None)
+        if callable(fallback):
+            with contextlib.suppress(Exception):
+                fallback()
 
 
 class _ReplayOnlyProvider:
@@ -81,6 +118,15 @@ class _ReplayOnlyProvider:
             "No LLM API key configured in `--reinwright-cache=replay` mode; "
             "all extractions must be served from the replay cache."
         )
+
+    async def adecide_action(self, **kwargs: Any) -> Any:
+        return self.decide_action(**kwargs)
+
+    async def aextract(self, **kwargs: Any) -> Any:
+        return self.extract(**kwargs)
+
+    async def aclose(self) -> None:
+        return None
 
 
 def _has_fixture(request: pytest.FixtureRequest, name: str) -> bool:
@@ -158,6 +204,9 @@ def reinwright_provider(
     try:
         yield provider
     finally:
+        async_client = getattr(provider, "_async_client", None)
+        if async_client is not None and not getattr(async_client, "is_closed", True):
+            _schedule_async_close(provider, owner_loop_attr="_async_loop")
         close_fn = getattr(provider, "close", None)
         if callable(close_fn):
             with contextlib.suppress(Exception):
@@ -605,26 +654,89 @@ def async_api_client(
         yield client
     finally:
         if not client.closed:
-            owner_loop = getattr(client, "_loop", None)
-            running_loop: asyncio.AbstractEventLoop | None = None
-            with contextlib.suppress(RuntimeError):
-                running_loop = asyncio.get_running_loop()
+            _schedule_async_close(client, owner_loop_attr="_loop")
 
-            if running_loop is not None and (owner_loop is None or owner_loop is running_loop):
-                with contextlib.suppress(Exception):
-                    task = running_loop.create_task(client.aclose())
-                    _PENDING_ASYNC_CLOSE_TASKS.add(task)
-                    task.add_done_callback(_PENDING_ASYNC_CLOSE_TASKS.discard)
-            elif (
-                running_loop is None
-                and owner_loop is not None
-                and not owner_loop.is_closed()
-                and not owner_loop.is_running()
-            ):
-                with contextlib.suppress(Exception):
-                    owner_loop.run_until_complete(client.aclose())
+
+@pytest.fixture
+def async_driver(
+    request: pytest.FixtureRequest,
+    reinwright_agent_config: AgentConfig,
+) -> Generator[AsyncPlaywrightDriver, None, None]:
+    """Lazily configured native async Playwright driver (works with or without pytest-asyncio)."""
+    from reinwright.core.async_driver import AsyncPlaywrightDriver
+
+    browser_name = _resolve_browser(request.config)
+    headed = bool(request.config.getoption("--reinwright-headed"))
+    device = _resolve_device(request.config)
+
+    driver = AsyncPlaywrightDriver.lazy(
+        browser_type=browser_name,
+        headless=not headed,
+        device=device,
+        annotate_som=reinwright_agent_config.annotate_som,
+        max_elements=reinwright_agent_config.max_dom_elements,
+        include_screenshots=reinwright_agent_config.include_screenshots,
+        pierce_shadow_dom=reinwright_agent_config.pierce_shadow_dom,
+        pierce_iframes=reinwright_agent_config.pierce_iframes,
+        allowed_navigate_origins=reinwright_agent_config.allowed_navigate_origins,
+        allowed_navigate_domains=reinwright_agent_config.allowed_navigate_domains,
+    )
+    if reinwright_agent_config.allowed_upload_dirs is not None:
+        driver._allowed_upload_dirs = tuple(
+            Path(d) for d in reinwright_agent_config.allowed_upload_dirs
+        )
+    try:
+        yield driver
+    finally:
+        if not driver.closed:
+            if driver.started:
+                _schedule_async_close(driver, owner_loop_attr="_loop")
             else:
-                client._close_sync_fallback()
+                driver._close_sync_fallback()
+
+
+@pytest.fixture
+def async_ai(
+    request: pytest.FixtureRequest,
+    async_driver: AsyncBrowserDriver,
+    reinwright_provider: LLMProvider | AsyncLLMProvider,
+    reinwright_agent_config: AgentConfig,
+    async_harness: AsyncAssertionHarness,
+    harness: AssertionHarness,
+) -> AsyncAIDriver:
+    """Native async bounded AI actuator & typed sensor wired to `async_driver` and `async_harness`."""
+    from reinwright.core.async_agent import AsyncAIDriver
+
+    attach_driver_fn = getattr(async_harness, "attach_async_driver", None)
+    if callable(attach_driver_fn):
+        attach_driver_fn(async_driver)
+    else:
+        attach_obs_fn = getattr(async_driver, "attach_observer", None)
+        if callable(attach_obs_fn):
+            try:
+                attach_obs_fn(
+                    on_network=async_harness.record_network,
+                    on_console_error=async_harness.record_console_error,
+                    on_page_error=async_harness.record_page_error,
+                    on_ws_message=async_harness.record_ws_message,
+                )
+            except TypeError:
+                attach_obs_fn(
+                    on_network=async_harness.record_network,
+                    on_console_error=async_harness.record_console_error,
+                    on_page_error=async_harness.record_page_error,
+                )
+
+    hooks: list[Any] = (
+        [async_harness] if hasattr(async_harness, "on_goal_start") else [harness]
+    )
+    return AsyncAIDriver(
+        async_driver,
+        reinwright_provider,
+        config=reinwright_agent_config,
+        hooks=hooks,
+        test_name=request.node.nodeid,
+    )
 
 
 @pytest.fixture

@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import importlib.resources
+import inspect
 import json
 import logging
 import os
@@ -853,18 +854,308 @@ def validate_navigate_url(
 
 _LOGGER = logging.getLogger(__name__)
 
+_NO_BODY_HTTP_STATUSES: frozenset[int] = frozenset({204, 301, 302, 303, 304, 307, 308})
+
+
+def _safe_raw_headers(obj: Any) -> dict[str, str]:
+    """Return lowercased unredacted HTTP headers dict without ever raising or awaiting."""
+    if obj is None:
+        return {}
+    try:
+        raw = obj.headers
+        if callable(raw) and not inspect.iscoroutinefunction(raw):
+            raw = raw()
+        if isinstance(raw, Mapping):
+            return {str(k).lower(): str(v) for k, v in raw.items()}
+    except Exception as exc:
+        _LOGGER.debug("Failed to extract raw headers from %s: %s", type(obj).__name__, exc)
+    return {}
+
 
 def _safe_headers(obj: Any) -> dict[str, str]:
     """Return lowercased, secret-redacted HTTP headers dict without ever raising."""
+    raw = _safe_raw_headers(obj)
+    return _redact_headers(raw) if raw else {}
+
+
+def _parse_response_body_text(raw_text: str, content_type: str) -> Any:
+    """Parse captured HTTP response text as JSON when applicable, else truncate."""
+    if "json" in content_type or raw_text.lstrip().startswith(("{", "[")):
+        return _safe_parse_json(raw_text)
+    return raw_text[:4000]
+
+
+def _build_mock_route_fulfillment(
+    config: MockRouteConfig,
+) -> tuple[dict[str, str], str, Any, dict[str, str]]:
+    """Build `(raw_headers, body_str, parsed_body, redacted_headers)` for a `MockRouteConfig`."""
+    resp_headers = {str(k): str(v) for k, v in config.headers.items()}
+    if config.json_body is not None:
+        body_str = json.dumps(config.json_body)
+        if not any(k.lower() == "content-type" for k in resp_headers):
+            resp_headers["content-type"] = "application/json"
+        resp_body: Any = config.json_body
+    else:
+        body_str = config.body if config.body is not None else ""
+        resp_body = _safe_parse_json(body_str) if body_str else None
+    return resp_headers, body_str, resp_body, _redact_headers(resp_headers)
+
+
+def resolve_action_target(
+    action: AgentAction,
+    marks: Sequence[ElementMark],
+) -> tuple[ElementMark | None, float | None, float | None, str, str | None]:
+    """Resolve an action's target mark or fallback coordinates into `(mark, x, y, desc, err)`."""
+    if action.mark_id is not None:
+        for mark in marks:
+            if mark.mark_id == action.mark_id:
+                label = mark.name or mark.text or mark.placeholder or mark.tag
+                desc = f"[{mark.mark_id}] <{mark.tag}> {label}".strip()
+                return mark, mark.bbox.center_x, mark.bbox.center_y, desc, None
+        if action.x is not None and action.y is not None:
+            return None, action.x, action.y, f"({action.x:.0f}, {action.y:.0f})", None
+        return (
+            None,
+            None,
+            None,
+            f"[{action.mark_id}]",
+            f"Element mark_id={action.mark_id} not found in current snapshot",
+        )
+
+    if action.x is not None and action.y is not None:
+        return None, action.x, action.y, f"({action.x:.0f}, {action.y:.0f})", None
+
+    return None, None, None, "", None
+
+
+def resolve_drag_destination(
+    action: AgentAction,
+    marks: Sequence[ElementMark],
+) -> tuple[float, float]:
+    """Resolve destination `(x, y)` coordinates for `DRAG_AND_DROP` / explicit `SWIPE`."""
+    if action.target_mark_id is not None:
+        for mark in marks:
+            if mark.mark_id == action.target_mark_id:
+                return mark.bbox.center_x, mark.bbox.center_y
+        if action.target_x is not None and action.target_y is not None:
+            return action.target_x, action.target_y
+        raise ValueError(
+            f"Destination target_mark_id={action.target_mark_id} not found in current snapshot"
+        )
+    if action.target_x is not None and action.target_y is not None:
+        return action.target_x, action.target_y
+    raise ValueError(
+        "DRAG_AND_DROP action requires `target_mark_id` or `(target_x, target_y)` destination"
+    )
+
+
+def compute_scroll_delta(action: AgentAction) -> tuple[int, int]:
+    """Compute `(dx, dy)` wheel scroll offsets for a `SCROLL` action."""
+    direction = (action.direction or "down").lower()
+    amount = int(action.amount if action.amount is not None else 400)
+    if direction == "down":
+        return 0, amount
+    if direction == "up":
+        return 0, -amount
+    if direction == "right":
+        return amount, 0
+    if direction == "left":
+        return -amount, 0
+    return 0, amount
+
+
+def compute_swipe_endpoints(
+    action: AgentAction,
+    marks: Sequence[ElementMark],
+    target_x: float | None,
+    target_y: float | None,
+    viewport: Mapping[str, Any] | None,
+) -> tuple[float, float, float, float, str]:
+    """Compute `(start_x, start_y, end_x, end_y, direction)` for a `SWIPE` action."""
+    vw = int(viewport.get("width") or 390) if isinstance(viewport, Mapping) else 390
+    vh = int(viewport.get("height") or 844) if isinstance(viewport, Mapping) else 844
+    has_explicit_dest = action.target_mark_id is not None or (
+        action.target_x is not None and action.target_y is not None
+    )
+    direction = (action.direction or action.text or "up").strip().lower()
+    if target_x is not None and target_y is not None and has_explicit_dest:
+        sx, sy = target_x, target_y
+        ex, ey = resolve_drag_destination(action, marks)
+        return sx, sy, ex, ey, direction
+
+    sx = target_x if target_x is not None else vw / 2.0
+    sy = target_y if target_y is not None else vh / 2.0
+    distance = (
+        int(action.amount)
+        if action.amount is not None
+        else max(40, int(min(vw, vh) * 0.45))
+    )
+    if direction == "up":
+        ex, ey = sx, max(10.0, sy - distance)
+    elif direction == "down":
+        ex, ey = sx, min(float(vh - 10), sy + distance)
+    elif direction == "left":
+        ex, ey = max(10.0, sx - distance), sy
+    elif direction == "right":
+        ex, ey = min(float(vw - 10), sx + distance), sy
+    else:
+        ex, ey = sx, max(10.0, sy - distance)
+    return sx, sy, ex, ey, direction
+
+
+def annotate_action_screenshot_bytes(
+    png_bytes: bytes,
+    action: AgentAction,
+    target_x: float | None,
+    target_y: float | None,
+    viewport: Mapping[str, Any] | None,
+) -> str:
+    """Optionally draw an action target marker onto PNG bytes and return base64 string."""
+    if target_x is not None and target_y is not None:
+        label = action.action.value.upper()
+        if action.mark_id is not None:
+            label = f"{label} #{action.mark_id}"
+        try:
+            png_bytes = draw_action_marker(
+                png_bytes,
+                target_x,
+                target_y,
+                label=label,
+                viewport_width=viewport.get("width") if isinstance(viewport, Mapping) else None,
+                viewport_height=viewport.get("height") if isinstance(viewport, Mapping) else None,
+            )
+        except Exception as exc:
+            _LOGGER.debug("Failed to annotate action marker on screenshot: %s", exc)
+    encoded = PageSnapshot.encode_png(png_bytes)
+    return encoded if encoded is not None else ""
+
+
+def _is_single_match_bbox_divergent(box: Mapping[str, Any], mark: ElementMark) -> bool:
+    """Return True when a single-match locator's bbox diverged severely in 2D from *mark*."""
+    bw = float(box.get("width", 0.0))
+    bh = float(box.get("height", 0.0))
+    if bw <= 0.0 or bh <= 0.0:
+        return False
+    cx = float(box.get("x", 0.0)) + bw / 2.0
+    cy = float(box.get("y", 0.0)) + bh / 2.0
+    dx = abs(cx - mark.bbox.center_x)
+    dy = abs(cy - mark.bbox.center_y)
+    tol_x = max(150.0, mark.bbox.width * 2.0)
+    tol_y = max(150.0, mark.bbox.height * 2.0)
+    return dx > tol_x and dy > tol_y
+
+
+def _select_closest_bbox_index(
+    indexed_boxes: Sequence[tuple[int, Mapping[str, Any]]],
+    mark: ElementMark,
+) -> int | None:
+    """Pick the unique match index closest to `mark.bbox`, or `None` if ambiguous/distant."""
+    target_cx = mark.bbox.center_x
+    target_cy = mark.bbox.center_y
+    max_dist = max(24.0, max(mark.bbox.width, mark.bbox.height))
+    candidates: list[tuple[float, int]] = []
+    for idx, box in indexed_boxes:
+        bx = float(box.get("x", 0.0))
+        by = float(box.get("y", 0.0))
+        bw = float(box.get("width", 0.0))
+        bh = float(box.get("height", 0.0))
+        if bw <= 0.0 or bh <= 0.0:
+            continue
+        cx = bx + bw / 2.0
+        cy = by + bh / 2.0
+        dist = ((cx - target_cx) ** 2 + (cy - target_cy) ** 2) ** 0.5
+        if dist <= max_dist:
+            candidates.append((dist, idx))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    if len(candidates) > 1 and (candidates[1][0] - candidates[0][0]) < 2.0:
+        return None
+    return candidates[0][1]
+
+
+def _direct_child_frames_of(page: Any, parent_frame: Any) -> list[Any]:
+    """Return ordered direct child `Frame` objects of *parent_frame*."""
+    direct = getattr(parent_frame, "child_frames", None)
+    if isinstance(direct, Sequence) and not isinstance(direct, (str, bytes)):
+        return [f for f in direct if f is not parent_frame]
+    all_frames = getattr(page, "frames", None) or []
+    children: list[Any] = []
+    for frame in all_frames:
+        if frame is parent_frame:
+            continue
+        if getattr(frame, "parent_frame", None) is parent_frame:
+            children.append(frame)
+    return children
+
+
+def _remove_event_listener(target: Any, event_name: str, handler: Callable[[Any], None]) -> None:
+    """Safely remove an event listener from a Playwright Page/WebSocket without raising."""
+    remove_fn = getattr(target, "remove_listener", None)
+    if not callable(remove_fn):
+        remove_fn = getattr(target, "off", None)
+    if callable(remove_fn):
+        with contextlib.suppress(Exception):
+            remove_fn(event_name, handler)
+
+
+def _mark_observed_obj(
+    obj: Any,
+    weak_set: weakref.WeakSet[Any],
+    fallback: dict[int, Any],
+) -> bool:
+    """Return True if *obj* is newly registered as observed, False if already observed."""
     try:
-        raw = obj.headers
-        if callable(raw):
-            raw = raw()
-        if isinstance(raw, dict):
-            return _redact_headers(raw)
-    except Exception as exc:
-        _LOGGER.debug("Failed to extract headers from %s: %s", type(obj).__name__, exc)
-    return {}
+        if obj in weak_set:
+            return False
+        weak_set.add(obj)
+        return True
+    except TypeError:
+        obj_id = id(obj)
+        if fallback.get(obj_id) is obj:
+            return False
+        if len(fallback) >= 2000:
+            oldest_key = next(iter(fallback))
+            fallback.pop(oldest_key, None)
+        fallback[obj_id] = obj
+        return True
+
+
+def _record_weak_entry(
+    key: Any,
+    value: Any,
+    weak_map: weakref.WeakKeyDictionary[Any, Any],
+    fallback: dict[int, tuple[Any, Any]],
+) -> None:
+    """Store `(key -> value)` in *weak_map*, falling back to a bounded id-keyed dict."""
+    if key is None:
+        return
+    try:
+        weak_map[key] = value
+    except TypeError:
+        if len(fallback) >= 2000:
+            oldest_key = next(iter(fallback))
+            fallback.pop(oldest_key, None)
+        fallback[id(key)] = (key, value)
+
+
+def _pop_weak_entry(
+    key: Any,
+    weak_map: weakref.WeakKeyDictionary[Any, Any],
+    fallback: dict[int, tuple[Any, Any]],
+) -> Any | None:
+    """Retrieve and remove *key* from *weak_map* or *fallback*."""
+    if key is None:
+        return None
+    try:
+        return weak_map.pop(key, None)
+    except TypeError:
+        entry = fallback.get(id(key))
+        if entry is not None and entry[0] is key:
+            fallback.pop(id(key), None)
+            return entry[1]
+        return None
 
 
 class _WeakPageIdProxy:
@@ -1116,26 +1407,7 @@ class PlaywrightDriver:
         marks: Sequence[ElementMark],
     ) -> tuple[ElementMark | None, float | None, float | None, str, str | None]:
         """Resolve an action's target mark or coordinates."""
-        if action.mark_id is not None:
-            for mark in marks:
-                if mark.mark_id == action.mark_id:
-                    label = mark.name or mark.text or mark.placeholder or mark.tag
-                    desc = f"[{mark.mark_id}] <{mark.tag}> {label}".strip()
-                    return mark, mark.bbox.center_x, mark.bbox.center_y, desc, None
-            if action.x is not None and action.y is not None:
-                return None, action.x, action.y, f"({action.x:.0f}, {action.y:.0f})", None
-            return (
-                None,
-                None,
-                None,
-                f"[{action.mark_id}]",
-                f"Element mark_id={action.mark_id} not found in current snapshot",
-            )
-
-        if action.x is not None and action.y is not None:
-            return None, action.x, action.y, f"({action.x:.0f}, {action.y:.0f})", None
-
-        return None, None, None, "", None
+        return resolve_action_target(action, marks)
 
     def _capture_action_screenshot(
         self,
@@ -1154,23 +1426,14 @@ class PlaywrightDriver:
         except Exception:
             return None
 
-        if target_x is not None and target_y is not None:
-            label = action.action.value.upper()
-            if action.mark_id is not None:
-                label = f"{label} #{action.mark_id}"
-            try:
-                viewport = getattr(self._page, "viewport_size", None) or {}
-                png_bytes = draw_action_marker(
-                    png_bytes,
-                    target_x,
-                    target_y,
-                    label=label,
-                    viewport_width=viewport.get("width") if isinstance(viewport, dict) else None,
-                    viewport_height=viewport.get("height") if isinstance(viewport, dict) else None,
-                )
-            except Exception as exc:
-                _LOGGER.debug("Failed to annotate action marker on screenshot: %s", exc)
-        return PageSnapshot.encode_png(png_bytes)
+        viewport = getattr(self._page, "viewport_size", None)
+        return annotate_action_screenshot_bytes(
+            png_bytes,
+            action,
+            target_x,
+            target_y,
+            viewport if isinstance(viewport, Mapping) else None,
+        )
 
     def _action_click(self, ctx: _ActionContext) -> str | None:
         loc = self._resolve_mark_locator(ctx.mark, required_methods=("click",))
@@ -1291,19 +1554,7 @@ class PlaywrightDriver:
         return None
 
     def _action_scroll(self, ctx: _ActionContext) -> str | None:
-        direction = (ctx.action.direction or "down").lower()
-        amount = int(ctx.action.amount if ctx.action.amount is not None else 400)
-        dx, dy = 0, 0
-        if direction == "down":
-            dy = amount
-        elif direction == "up":
-            dy = -amount
-        elif direction == "right":
-            dx = amount
-        elif direction == "left":
-            dx = -amount
-        else:
-            dy = amount
+        dx, dy = compute_scroll_delta(ctx.action)
         self._page.mouse.wheel(dx, dy)
         return None
 
@@ -1487,35 +1738,14 @@ class PlaywrightDriver:
         return None
 
     def _action_swipe(self, ctx: _ActionContext) -> str | None:
-        action = ctx.action
-        viewport = getattr(self._page, "viewport_size", None) or {}
-        vw = int(viewport.get("width") or 390) if isinstance(viewport, dict) else 390
-        vh = int(viewport.get("height") or 844) if isinstance(viewport, dict) else 844
-        has_explicit_dest = action.target_mark_id is not None or (
-            action.target_x is not None and action.target_y is not None
+        viewport = getattr(self._page, "viewport_size", None)
+        sx, sy, ex, ey, direction = compute_swipe_endpoints(
+            ctx.action,
+            ctx.marks,
+            ctx.target_x,
+            ctx.target_y,
+            viewport if isinstance(viewport, Mapping) else None,
         )
-        direction = (action.direction or action.text or "up").strip().lower()
-        if ctx.target_x is not None and ctx.target_y is not None and has_explicit_dest:
-            sx, sy = ctx.target_x, ctx.target_y
-            ex, ey = self._resolve_drag_destination(action, ctx.marks)
-        else:
-            sx = ctx.target_x if ctx.target_x is not None else vw / 2.0
-            sy = ctx.target_y if ctx.target_y is not None else vh / 2.0
-            distance = (
-                int(action.amount)
-                if action.amount is not None
-                else max(40, int(min(vw, vh) * 0.45))
-            )
-            if direction == "up":
-                ex, ey = sx, max(10.0, sy - distance)
-            elif direction == "down":
-                ex, ey = sx, min(float(vh - 10), sy + distance)
-            elif direction == "left":
-                ex, ey = max(10.0, sx - distance), sy
-            elif direction == "right":
-                ex, ey = min(float(vw - 10), sx + distance), sy
-            else:
-                ex, ey = sx, max(10.0, sy - distance)
         self._page.mouse.move(sx, sy)
         self._page.mouse.down()
         try:
@@ -1755,34 +1985,11 @@ class PlaywrightDriver:
         marks: Sequence[ElementMark],
     ) -> tuple[float, float]:
         """Resolve destination `(x, y)` coordinates for `DRAG_AND_DROP`."""
-        if action.target_mark_id is not None:
-            for mark in marks:
-                if mark.mark_id == action.target_mark_id:
-                    return mark.bbox.center_x, mark.bbox.center_y
-            if action.target_x is not None and action.target_y is not None:
-                return action.target_x, action.target_y
-            raise ValueError(
-                f"Destination target_mark_id={action.target_mark_id} not found in current snapshot"
-            )
-        if action.target_x is not None and action.target_y is not None:
-            return action.target_x, action.target_y
-        raise ValueError(
-            "DRAG_AND_DROP action requires `target_mark_id` or `(target_x, target_y)` destination"
-        )
+        return resolve_drag_destination(action, marks)
 
     def _direct_child_frames(self, parent_frame: Any) -> list[Any]:
         """Return ordered direct child `Frame` objects of `parent_frame`."""
-        direct = getattr(parent_frame, "child_frames", None)
-        if isinstance(direct, Sequence) and not isinstance(direct, (str, bytes)):
-            return [f for f in direct if f is not parent_frame]
-        all_frames = getattr(self._page, "frames", None) or []
-        children: list[Any] = []
-        for frame in all_frames:
-            if frame is parent_frame:
-                continue
-            if getattr(frame, "parent_frame", None) is parent_frame:
-                children.append(frame)
-        return children
+        return _direct_child_frames_of(self._page, parent_frame)
 
     def _match_child_frame_in_tree(self, parent_frame: Any, segment: str) -> Any | None:
         """Resolve a single `frame_path` segment among `parent_frame`'s direct children."""
@@ -1985,38 +2192,20 @@ class PlaywrightDriver:
                     box: Any = None
                     with contextlib.suppress(Exception):
                         box = bbox_fn()
-                    if isinstance(box, dict):
-                        bw = float(box.get("width", 0.0))
-                        bh = float(box.get("height", 0.0))
-                        if bw > 0.0 and bh > 0.0:
-                            cx = float(box.get("x", 0.0)) + bw / 2.0
-                            cy = float(box.get("y", 0.0)) + bh / 2.0
-                            dx = abs(cx - mark.bbox.center_x)
-                            dy = abs(cy - mark.bbox.center_y)
-                            tol_x = max(150.0, mark.bbox.width * 2.0)
-                            tol_y = max(150.0, mark.bbox.height * 2.0)
-                            if dx > tol_x and dy > tol_y:
-                                _LOGGER.debug(
-                                    "Single-match locator %r bbox center (%.1f, %.1f) diverged "
-                                    "in 2D from mark_id=%d bbox center (%.1f, %.1f); rejecting match",
-                                    mark.selector,
-                                    cx,
-                                    cy,
-                                    mark.mark_id,
-                                    mark.bbox.center_x,
-                                    mark.bbox.center_y,
-                                )
-                                return None
+                    if isinstance(box, dict) and _is_single_match_bbox_divergent(box, mark):
+                        _LOGGER.debug(
+                            "Single-match locator %r bbox diverged in 2D from mark_id=%d; rejecting match",
+                            mark.selector,
+                            mark.mark_id,
+                        )
+                        return None
             return cand
 
         nth_fn = getattr(raw_locator, "nth", None)
         if not callable(nth_fn):
             return None
 
-        target_cx = mark.bbox.center_x
-        target_cy = mark.bbox.center_y
-        max_dist = max(24.0, max(mark.bbox.width, mark.bbox.height))
-        candidates: list[tuple[float, int]] = []
+        indexed_boxes: list[tuple[int, Mapping[str, Any]]] = []
         for idx in range(min(total, 25)):
             cand = nth_fn(idx)
             bbox_fn = getattr(cand, "bounding_box", None)
@@ -2026,26 +2215,13 @@ class PlaywrightDriver:
                 box = bbox_fn()
             except Exception:
                 continue
-            if not isinstance(box, dict):
-                continue
-            bx = float(box.get("x", 0.0))
-            by = float(box.get("y", 0.0))
-            bw = float(box.get("width", 0.0))
-            bh = float(box.get("height", 0.0))
-            if bw <= 0.0 or bh <= 0.0:
-                continue
-            cx = bx + bw / 2.0
-            cy = by + bh / 2.0
-            dist = ((cx - target_cx) ** 2 + (cy - target_cy) ** 2) ** 0.5
-            if dist <= max_dist:
-                candidates.append((dist, idx))
+            if isinstance(box, dict):
+                indexed_boxes.append((idx, box))
 
-        if not candidates:
+        chosen_idx = _select_closest_bbox_index(indexed_boxes, mark)
+        if chosen_idx is None:
             return None
-        candidates.sort(key=lambda item: item[0])
-        if len(candidates) > 1 and (candidates[1][0] - candidates[0][0]) < 2.0:
-            return None
-        return nth_fn(candidates[0][1])
+        return nth_fn(chosen_idx)
 
     def _resolve_mark_locator(
         self,
@@ -2309,22 +2485,14 @@ class PlaywrightDriver:
                     source="mock",
                 )
             else:
-                resp_headers = {str(k): str(v) for k, v in config.headers.items()}
-                if config.json_body is not None:
-                    body_str = json.dumps(config.json_body)
-                    if not any(k.lower() == "content-type" for k in resp_headers):
-                        resp_headers["content-type"] = "application/json"
-                    resp_body: Any = config.json_body
-                else:
-                    body_str = config.body if config.body is not None else ""
-                    resp_body = _safe_parse_json(body_str) if body_str else None
-
+                resp_headers, body_str, resp_body, redacted_resp_headers = (
+                    _build_mock_route_fulfillment(config)
+                )
                 route.fulfill(
                     status=config.status,
                     headers=resp_headers,
                     body=body_str,
                 )
-                redacted_resp_headers = _redact_headers(resp_headers)
                 if (
                     body_str
                     and "text/event-stream" in redacted_resp_headers.get("content-type", "").lower()
@@ -2499,45 +2667,19 @@ class PlaywrightDriver:
         fallback: dict[int, Any],
     ) -> bool:
         """Return True if *obj* is newly registered as observed, False if already observed."""
-        try:
-            if obj in weak_set:
-                return False
-            weak_set.add(obj)
-            return True
-        except TypeError:
-            obj_id = id(obj)
-            if fallback.get(obj_id) is obj:
-                return False
-            if len(fallback) >= 2000:
-                oldest_key = next(iter(fallback))
-                fallback.pop(oldest_key, None)
-            fallback[obj_id] = obj
-            return True
+        return _mark_observed_obj(obj, weak_set, fallback)
 
     def _record_request_start(self, request: Any, ts: float) -> None:
         """Track request start timestamp via weak reference (avoiding `id()` GC reuse bugs)."""
-        if request is None:
-            return
-        try:
-            self._request_start_times[request] = ts
-        except TypeError:
-            if len(self._request_start_times_fallback) >= 2000:
-                oldest_key = next(iter(self._request_start_times_fallback))
-                self._request_start_times_fallback.pop(oldest_key, None)
-            self._request_start_times_fallback[id(request)] = (request, ts)
+        _record_weak_entry(
+            request, ts, self._request_start_times, self._request_start_times_fallback
+        )
 
     def _pop_request_start(self, request: Any) -> float | None:
         """Retrieve and remove a tracked request start timestamp."""
-        if request is None:
-            return None
-        try:
-            return self._request_start_times.pop(request, None)
-        except TypeError:
-            entry = self._request_start_times_fallback.get(id(request))
-            if entry is not None and entry[0] is request:
-                self._request_start_times_fallback.pop(id(request), None)
-                return entry[1]
-            return None
+        return _pop_weak_entry(
+            request, self._request_start_times, self._request_start_times_fallback
+        )
 
     def _mark_request_mocked(self, request: Any) -> None:
         """Mark a request as fulfilled/aborted by `mock_route` to deduplicate browser events."""

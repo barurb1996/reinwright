@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from reinwright.core.providers.async_base import AsyncBaseHTTPProvider
 from reinwright.core.providers.base import (
     EXTRACT_SYSTEM_PROMPT,
     BaseHTTPProvider,
@@ -95,8 +96,8 @@ def _normalize_tool_schema(json_schema: dict[str, Any]) -> tuple[dict[str, Any],
     return wrapper, True
 
 
-class AnthropicProvider(BaseHTTPProvider):
-    """Native Anthropic Messages REST adapter implementing `LLMProvider`."""
+class AnthropicProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
+    """Native Anthropic Messages REST adapter implementing `LLMProvider` and `AsyncLLMProvider`."""
 
     provider_name = "anthropic"
 
@@ -105,8 +106,10 @@ class AnthropicProvider(BaseHTTPProvider):
         config: ProviderConfig,
         *,
         transport: httpx.BaseTransport | None = None,
+        async_transport: httpx.AsyncBaseTransport | None = None,
         max_retries: int | None = None,
         sleep_fn: Any = None,
+        async_sleep_fn: Any = None,
     ) -> None:
         api_key = config.api_key or os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
@@ -122,11 +125,13 @@ class AnthropicProvider(BaseHTTPProvider):
             model=model,
             base_url=base_url,
             transport=transport,
+            async_transport=async_transport,
             max_retries=max_retries,
             sleep_fn=sleep_fn,
+            async_sleep_fn=async_sleep_fn,
         )
 
-    def _messages_request(
+    def _build_messages_request(
         self,
         *,
         system_prompt: str,
@@ -134,7 +139,7 @@ class AnthropicProvider(BaseHTTPProvider):
         screenshot_b64: str | None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: dict[str, Any] | None = None,
-    ) -> Any:
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
         content_blocks: list[dict[str, Any]] = []
         if screenshot_b64:
             content_blocks.append(
@@ -182,12 +187,10 @@ class AnthropicProvider(BaseHTTPProvider):
             "anthropic-version": ANTHROPIC_API_VERSION,
             "Content-Type": "application/json",
         }
-        data = self._post_json(
-            f"{self._base_url}/messages",
-            headers=headers,
-            payload=payload,
-        )
+        url = f"{self._base_url}/messages"
+        return url, headers, payload
 
+    def _parse_messages_response(self, data: dict[str, Any]) -> Any:
         usage = data.get("usage")
         if isinstance(usage, dict):
             self._record_usage(
@@ -224,6 +227,44 @@ class AnthropicProvider(BaseHTTPProvider):
             )
         return combined
 
+    def _messages_request(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: dict[str, Any] | None = None,
+    ) -> Any:
+        url, headers, payload = self._build_messages_request(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            screenshot_b64=screenshot_b64,
+            tools=tools,
+            tool_choice=tool_choice,
+        )
+        data = self._post_json(url, headers=headers, payload=payload)
+        return self._parse_messages_response(data)
+
+    async def _amessages_request(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: dict[str, Any] | None = None,
+    ) -> Any:
+        url, headers, payload = self._build_messages_request(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            screenshot_b64=screenshot_b64,
+            tools=tools,
+            tool_choice=tool_choice,
+        )
+        data = await self._apost_json(url, headers=headers, payload=payload)
+        return self._parse_messages_response(data)
+
     def decide_action(
         self,
         *,
@@ -239,6 +280,40 @@ class AnthropicProvider(BaseHTTPProvider):
             context=context,
         )
         raw = self._messages_request(
+            system_prompt=build_action_system_prompt(snapshot, batch=False),
+            user_prompt=user_prompt,
+            screenshot_b64=select_action_screenshot_b64(
+                snapshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
+            ),
+            tools=[
+                {
+                    "name": "reinwright_action",
+                    "description": "Propose the next single browser UI action toward the goal.",
+                    "input_schema": _ACTION_TOOL_SCHEMA,
+                }
+            ],
+            tool_choice={"type": "tool", "name": "reinwright_action"},
+        )
+        return parse_agent_action(raw, provider=self.provider_name, secret=self._api_key)
+
+    async def adecide_action(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+    ) -> AgentAction:
+        user_prompt = build_action_user_prompt(
+            goal=goal,
+            snapshot=snapshot,
+            history=history,
+            context=context,
+        )
+        raw = await self._amessages_request(
             system_prompt=build_action_system_prompt(snapshot, batch=False),
             user_prompt=user_prompt,
             screenshot_b64=select_action_screenshot_b64(
@@ -299,6 +374,47 @@ class AnthropicProvider(BaseHTTPProvider):
             max_actions=max_actions,
         )
 
+    async def adecide_actions(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+        max_actions: int = 4,
+    ) -> list[AgentAction]:
+        user_prompt = build_batch_action_user_prompt(
+            goal=goal,
+            snapshot=snapshot,
+            history=history,
+            context=context,
+            max_actions=max_actions,
+        )
+        raw = await self._amessages_request(
+            system_prompt=build_action_system_prompt(snapshot, batch=True),
+            user_prompt=user_prompt,
+            screenshot_b64=select_action_screenshot_b64(
+                snapshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
+            ),
+            tools=[
+                {
+                    "name": "reinwright_actions",
+                    "description": "Propose a sequence of same-page browser UI actions.",
+                    "input_schema": _BATCH_ACTION_TOOL_SCHEMA,
+                }
+            ],
+            tool_choice={"type": "tool", "name": "reinwright_actions"},
+        )
+        return parse_agent_actions(
+            raw,
+            provider=self.provider_name,
+            secret=self._api_key,
+            max_actions=max_actions,
+        )
+
     def extract(
         self,
         *,
@@ -314,6 +430,48 @@ class AnthropicProvider(BaseHTTPProvider):
         )
         tool_schema, wrapped = _normalize_tool_schema(json_schema)
         raw = self._messages_request(
+            system_prompt=EXTRACT_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            screenshot_b64=select_extract_screenshot_b64(
+                snapshot,
+                include_screenshot=include_screenshot,
+                compress_jpeg=self.config.compress_vision_jpeg,
+                max_width=self.config.vision_max_width,
+                quality=self.config.vision_jpeg_quality,
+            ),
+            tools=[
+                {
+                    "name": "reinwright_extract",
+                    "description": "Return structured data extracted from the current page.",
+                    "input_schema": tool_schema,
+                }
+            ],
+            tool_choice={"type": "tool", "name": "reinwright_extract"},
+        )
+        parsed = (
+            parse_json_payload(raw, provider=self.provider_name, secret=self._api_key)
+            if isinstance(raw, str)
+            else raw
+        )
+        if wrapped and isinstance(parsed, dict) and "value" in parsed:
+            return parsed["value"]
+        return parsed
+
+    async def aextract(
+        self,
+        *,
+        prompt: str,
+        json_schema: dict[str, Any],
+        snapshot: PageSnapshot,
+        include_screenshot: bool = True,
+    ) -> Any:
+        user_prompt = build_extract_user_prompt(
+            prompt=prompt,
+            json_schema=json_schema,
+            snapshot=snapshot,
+        )
+        tool_schema, wrapped = _normalize_tool_schema(json_schema)
+        raw = await self._amessages_request(
             system_prompt=EXTRACT_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             screenshot_b64=select_extract_screenshot_b64(
