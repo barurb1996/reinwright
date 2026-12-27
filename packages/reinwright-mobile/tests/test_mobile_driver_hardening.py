@@ -115,6 +115,9 @@ def _build_appium_server(
                 if fail_deep_link:
                     return httpx.Response(500, json={"value": {"error": "activity not found"}})
                 return httpx.Response(200, json={"value": None})
+            if script == "mobile: getLogs":
+                entries = logs_provider() if logs_provider is not None else []
+                return httpx.Response(200, json={"value": entries})
             if "localStorage" in script:
                 return httpx.Response(
                     200,
@@ -149,9 +152,6 @@ def _build_appium_server(
             "/session/s-p1/actions",
         ):
             return httpx.Response(200, json={"value": None})
-        if request.method == "POST" and path == "/session/s-p1/se/log":
-            entries = logs_provider() if logs_provider is not None else []
-            return httpx.Response(200, json={"value": entries})
         return httpx.Response(404, json={"value": {"error": f"unhandled {request.method} {path}"}})
 
     return httpx.MockTransport(handler), recorded, state
@@ -350,7 +350,7 @@ class TestAppiumW3CDriverWebViewAndHardening:
             assert ok_driver.current_url() == "shop://product/99"
 
     def test_fill_fallback_clears_existing_text_before_typing_android_and_ios(self) -> None:
-        # Android fallback (element lookup 404): tap -> Ctrl+a + Backspace -> send keys
+        # Android fallback (element lookup & active element 404): tap -> bounded Backspaces (NEVER Ctrl+A) -> send keys
         transport_android, recorded_android, _ = _build_appium_server(enable_element_lookup=False)
         cfg_android = MobileDeviceConfig(
             platform=MobilePlatform.ANDROID,
@@ -371,21 +371,21 @@ class TestAppiumW3CDriverWebViewAndHardening:
             )
             assert out_fill.success is True
             action_payloads = [b for _, p, b in recorded_android if p == "/session/s-p1/actions"]
-            # 1: pointer tap, 2: clear (Ctrl+a + Backspace), 3: type "shoes"
+            # 1: pointer tap (with origin=viewport), 2: bounded Backspaces, 3: type "shoes"
             assert len(action_payloads) == 3
             assert action_payloads[0]["actions"][0]["type"] == "pointer"
+            assert action_payloads[0]["actions"][0]["actions"][0]["origin"] == "viewport"
 
             clear_keys = action_payloads[1]["actions"][0]["actions"]
             clear_values = [(step["type"], step["value"]) for step in clear_keys]
-            assert ("keyDown", "\uE009") in clear_values  # Ctrl
-            assert ("keyDown", "a") in clear_values
             assert ("keyDown", "\uE003") in clear_values  # Backspace
+            assert all(val not in ("\uE009", "\uE03D") for _, val in clear_values)
 
             typed_keys = action_payloads[2]["actions"][0]["actions"]
             typed_chars = "".join(step["value"] for step in typed_keys if step["type"] == "keyDown")
             assert typed_chars == "shoes"
 
-            # TYPE fallback does NOT send select-all + backspace
+            # TYPE fallback does NOT send clearing backspaces
             recorded_android.clear()
             out_type = driver.execute_action(
                 AgentAction(action=ActionType.TYPE, mark_id=1, text="more"),
@@ -395,7 +395,7 @@ class TestAppiumW3CDriverWebViewAndHardening:
             type_payloads = [b for _, p, b in recorded_android if p == "/session/s-p1/actions"]
             assert len(type_payloads) == 2  # pointer tap + send keys only
 
-        # iOS fallback uses Meta (Command \uE03D) + a + Backspace
+        # iOS fallback also uses bounded Backspaces and NEVER sends desktop Cmd+A (\uE03D)
         transport_ios, recorded_ios, _ = _build_appium_server(enable_element_lookup=False)
         cfg_ios = MobileDeviceConfig(
             platform=MobilePlatform.IOS,
@@ -413,6 +413,5 @@ class TestAppiumW3CDriverWebViewAndHardening:
             ios_clear_values = [
                 (step["type"], step["value"]) for step in ios_payloads[1]["actions"][0]["actions"]
             ]
-            assert ("keyDown", "\uE03D") in ios_clear_values  # Meta/Cmd
-            assert ("keyDown", "a") in ios_clear_values
             assert ("keyDown", "\uE003") in ios_clear_values  # Backspace
+            assert all(val not in ("\uE009", "\uE03D") for _, val in ios_clear_values)

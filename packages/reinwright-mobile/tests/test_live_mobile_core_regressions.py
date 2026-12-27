@@ -163,8 +163,6 @@ class TestAppiumW3CDriverLiveRegressions:
                         }
                     },
                 )
-            if path.endswith("/appium/device/display_density"):
-                return httpx.Response(200, json={"value": 420})
             if path.endswith("/context") and request.method == "GET":
                 return httpx.Response(200, json={"value": "NATIVE_APP"})
             if path.endswith("/context") and request.method == "POST":
@@ -176,6 +174,12 @@ class TestAppiumW3CDriverLiveRegressions:
             if path.endswith("/url") and request.method == "GET":
                 return httpx.Response(200, json={"value": "https://www.saucedemo.com/"})
             if path.endswith("/execute/sync"):
+                script = str((body or {}).get("script") or "")
+                if script == "mobile: deviceInfo":
+                    return httpx.Response(
+                        200,
+                        json={"value": {"displayDensity": 420, "realDisplaySize": "1080x2400"}},
+                    )
                 return httpx.Response(200, json={"value": None})
             if request.method == "DELETE":
                 return httpx.Response(200, json={"value": None})
@@ -386,7 +390,7 @@ class TestMobileProfilePromptAndCoreRegressions:
             transport=httpx.MockTransport(handler),
         )
 
-        # 1. Native Android EditText (e.g. Country* text input) handles ActionType.SELECT via clear+value
+        # 1. Native Android EditText (e.g. Country* text input) handles ActionType.SELECT via mobile: replaceElementValue
         country_mark = ElementMark(
             mark_id=10,
             tag="input",
@@ -402,11 +406,20 @@ class TestMobileProfilePromptAndCoreRegressions:
             capture_screenshot=False,
         )
         assert outcome.success is True, f"SELECT failed on Android EditText: {outcome.error}"
-        value_calls = [
-            b for m, p, b in calls if m == "POST" and p == "/session/sid-select/element/el-country/value"
+        replace_calls = [
+            b
+            for m, p, b in calls
+            if m == "POST"
+            and p == "/session/sid-select/execute/sync"
+            and isinstance(b, dict)
+            and b.get("script") == "mobile: replaceElementValue"
         ]
-        assert value_calls and value_calls[0] is not None
-        assert value_calls[0]["text"] == "United Kingdom"
+        assert replace_calls == [
+            {
+                "script": "mobile: replaceElementValue",
+                "args": [{"elementId": "el-country", "text": "United Kingdom"}],
+            }
+        ]
 
         # 2. WebView <select> handles ActionType.SELECT via W3C execute/sync JS
         drv.switch_context("WEBVIEW_com.example.shop")

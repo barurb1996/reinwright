@@ -1,35 +1,32 @@
-"""Zero-bloat synchronous Appium W3C WebDriver protocol client & offline `FakeMobileDriver`.
+"""Zero-bloat synchronous Appium 2 W3C WebDriver protocol client & offline `FakeMobileDriver`.
 
-Speaks the standard W3C WebDriver + Appium HTTP protocol directly over `httpx.Client`
-with zero third-party Appium or Selenium SDK dependencies, and satisfies the
-`reinwright_mobile.protocols.MobileDriver` (and core `BrowserDriver`) protocols.
+Speaks the standard W3C WebDriver + Appium 2 (`mobile:*`) HTTP protocol directly over
+`httpx.Client` with zero third-party Appium or Selenium SDK dependencies, and satisfies
+the `reinwright_mobile.protocols.MobileDriver` (and core `BrowserDriver`) protocols.
 """
 
 from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import io
 import logging
 import re
 import time
 import warnings
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import httpx
 
-from reinwright.core.grounding import (
-    _DOM_EXTRACT_JS,
-    _append_dom_elements,
-    draw_action_marker,
-    draw_som_overlay,
-)
 from reinwright.types import (
     ActionOutcome,
     ActionType,
     AgentAction,
+    BoundingBox,
     ElementMark,
     NetworkRecord,
     PageSnapshot,
@@ -40,18 +37,287 @@ from reinwright_mobile.fakes import (
     _validate_deep_link_url,
     default_mobile_marks,
 )
-from reinwright_mobile.grounding import MobileGrounding, extract_page_text_from_xml
+from reinwright_mobile.gestures import (
+    W3C_KEY_CODES,
+    build_backspace_actions,
+    build_long_press_actions,
+    build_pinch_actions,
+    build_send_keys_actions,
+    build_swipe_actions,
+    build_tap_actions,
+)
+from reinwright_mobile.grounding import (
+    MobileGrounding,
+    annotate_mobile_screenshot,
+    extract_page_text_from_xml,
+)
 from reinwright_mobile.types import (
     AppLogRecord,
     MobileDeviceConfig,
     MobilePlatform,
 )
+from reinwright_mobile.xml_safe import safe_parse_xml
 
 _W3C_ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
-_W3C_KEY_CONTROL = "\uE009"
-_W3C_KEY_META = "\uE03D"
 
-_WEBVIEW_DOM_EXTRACT_SCRIPT = f"return ({_DOM_EXTRACT_JS})(arguments[0]);"
+_RETRYABLE_TRANSPORT_ERRORS = (
+    httpx.ConnectError,
+    httpx.ReadTimeout,
+    httpx.RemoteProtocolError,
+)
+_RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({502, 503, 504})
+
+_WEBVIEW_DOM_EXTRACT_JS = r"""(arg) => {
+  const maxElements = (arg && typeof arg === 'object' && typeof arg.maxElements === 'number')
+    ? Math.max(0, arg.maxElements)
+    : 120;
+  const pierceShadowDom = (arg && typeof arg === 'object' && 'pierceShadowDom' in arg)
+    ? Boolean(arg.pierceShadowDom)
+    : true;
+
+  const INTERACTIVE_SELECTOR = [
+    'a[href]',
+    'button',
+    'input:not([type="hidden"])',
+    'textarea',
+    'select',
+    '[role="button"]',
+    '[role="link"]',
+    '[role="checkbox"]',
+    '[role="radio"]',
+    '[role="tab"]',
+    '[role="menuitem"]',
+    '[role="switch"]',
+    '[role="combobox"]',
+    '[role="textbox"]',
+    '[role="option"]',
+    '[onclick]',
+    '[contenteditable="true"]',
+    'summary'
+  ].join(', ');
+
+  const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 390;
+  const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 844;
+
+  const escapeCss = (val) => {
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      return CSS.escape(val);
+    }
+    return String(val).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+  };
+
+  const queryRoot = (el) => {
+    const root = el && el.getRootNode ? el.getRootNode() : document;
+    return (root && typeof root.querySelectorAll === 'function') ? root : document;
+  };
+
+  const buildSelector = (el) => {
+    const rootNode = queryRoot(el);
+    if (el.id) {
+      const sel = '#' + escapeCss(el.id);
+      try {
+        if (rootNode.querySelectorAll(sel).length === 1) return sel;
+      } catch (e) {}
+    }
+    for (const attr of ['data-testid', 'data-test-id', 'data-test']) {
+      const v = el.getAttribute(attr);
+      if (v) {
+        const sel = `[${attr}="${escapeCss(v)}"]`;
+        try {
+          if (rootNode.querySelectorAll(sel).length === 1) return sel;
+        } catch (e) {}
+      }
+    }
+    const nameAttr = el.getAttribute('name');
+    if (nameAttr) {
+      const sel = `${el.tagName.toLowerCase()}[name="${escapeCss(nameAttr)}"]`;
+      try {
+        if (rootNode.querySelectorAll(sel).length === 1) return sel;
+      } catch (e) {}
+    }
+    const parts = [];
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && cur !== document.body && depth < 5) {
+      const tag = cur.tagName.toLowerCase();
+      if (cur.id) {
+        parts.unshift('#' + escapeCss(cur.id));
+        break;
+      }
+      let idx = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) {
+        if (sib.tagName === cur.tagName) idx += 1;
+        sib = sib.previousElementSibling;
+      }
+      parts.unshift(`${tag}:nth-of-type(${idx})`);
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return parts.join(' > ');
+  };
+
+  const getLabelText = (el) => {
+    const rootNode = queryRoot(el);
+    const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+    if (labelledBy) {
+      const texts = [];
+      for (const refId of labelledBy.split(/\s+/)) {
+        if (!refId) continue;
+        try {
+          const refEl = (rootNode.querySelector && rootNode.querySelector('#' + escapeCss(refId)))
+            || document.getElementById(refId);
+          if (refEl) {
+            const t = (refEl.innerText || refEl.textContent || '').replace(/\s+/g, ' ').trim();
+            if (t) texts.push(t);
+          }
+        } catch (e) {}
+      }
+      if (texts.length > 0) return texts.join(' ');
+    }
+    if (el.id) {
+      try {
+        const lbl = (rootNode.querySelector && rootNode.querySelector(`label[for="${escapeCss(el.id)}"]`))
+          || document.querySelector(`label[for="${escapeCss(el.id)}"]`);
+        if (lbl && lbl.innerText) return lbl.innerText.trim();
+      } catch (e) {}
+    }
+    const parentLabel = typeof el.closest === 'function' ? el.closest('label') : null;
+    if (parentLabel && parentLabel.innerText) return parentLabel.innerText.trim();
+    return '';
+  };
+
+  const seen = new Set();
+  const candidates = [];
+  const walk = (root, inShadow) => {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    for (const el of root.querySelectorAll(INTERACTIVE_SELECTOR)) {
+      if (!seen.has(el)) {
+        seen.add(el);
+        candidates.push({ el, inShadow });
+      }
+    }
+    if (pierceShadowDom) {
+      for (const node of root.querySelectorAll('*')) {
+        if (node.shadowRoot) walk(node.shadowRoot, true);
+      }
+    }
+  };
+  walk(document, false);
+
+  const elements = [];
+  const offscreenSummary = [];
+  for (const entry of candidates) {
+    if (elements.length >= maxElements && offscreenSummary.length >= 6) break;
+    const el = entry.el;
+    const style = window.getComputedStyle(el);
+    if (
+      !style ||
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      parseFloat(style.opacity || '1') === 0 ||
+      style.pointerEvents === 'none'
+    ) {
+      continue;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute('role') || '';
+    const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+    const placeholder = (el.getAttribute('placeholder') || '').trim();
+    const inputType = (tag === 'input' || tag === 'button')
+      ? (el.getAttribute('type') || el.type || '')
+      : '';
+    const href = tag === 'a' ? (el.getAttribute('href') || '') : '';
+    const rawText = tag === 'select'
+      ? ''
+      : (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const labelText = getLabelText(el).replace(/\s+/g, ' ').trim().slice(0, 120);
+    const titleAttr = (el.getAttribute('title') || '').trim();
+    const altAttr = (el.getAttribute('alt') || '').trim();
+    const name = (ariaLabel || labelText || rawText || titleAttr || altAttr).slice(0, 120);
+    const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+
+    const isBelow = rect.top >= vh;
+    const isAbove = rect.bottom <= 0;
+    const isHorizInView = rect.right > 0 && rect.left < vw;
+    if (isBelow || isAbove) {
+      if (isHorizInView && !disabled && offscreenSummary.length < 6 && name) {
+        const dir = isBelow ? 'BELOW VIEWPORT' : 'ABOVE VIEWPORT';
+        offscreenSummary.push(`OFF-SCREEN ${dir}: <${tag}> "${name.slice(0, 80)}"`);
+      }
+      continue;
+    }
+    if (!isHorizInView || elements.length >= maxElements) continue;
+
+    let value = '';
+    const options = [];
+    if (tag === 'input' || tag === 'textarea') {
+      value = inputType.toLowerCase() === 'password' ? '' : String(el.value || '').slice(0, 120);
+    } else if (tag === 'select') {
+      const sel = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+      value = sel ? String(sel.text || sel.value || '').slice(0, 120) : '';
+      if (el.options) {
+        const lim = Math.min(el.options.length, 50);
+        for (let i = 0; i < lim; i += 1) {
+          const opt = el.options[i];
+          options.push({
+            value: String(opt.value || '').slice(0, 120),
+            text: String(opt.text || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+            selected: Boolean(opt.selected),
+          });
+        }
+      }
+    }
+
+    const visLeft = Math.max(0, rect.left);
+    const visTop = Math.max(0, rect.top);
+    const visRight = Math.min(vw, rect.right);
+    const visBottom = Math.min(vh, rect.bottom);
+    if (visRight - visLeft < 2 || visBottom - visTop < 2) continue;
+
+    elements.push({
+      tag,
+      role,
+      name,
+      text: rawText,
+      placeholder,
+      aria_label: ariaLabel,
+      input_type: inputType,
+      href,
+      value,
+      options,
+      selector: buildSelector(el),
+      bbox: {
+        x: visLeft,
+        y: visTop,
+        width: visRight - visLeft,
+        height: visBottom - visTop,
+      },
+      disabled,
+      visible: true,
+      in_shadow_dom: entry.inShadow,
+    });
+  }
+
+  const textExcerpt = document.body && document.body.innerText
+    ? document.body.innerText.replace(/\n{3,}/g, '\n\n').trim().slice(0, 4000)
+    : '';
+
+  return {
+    viewportWidth: vw,
+    viewportHeight: vh,
+    url: (typeof window !== 'undefined' && window.location) ? String(window.location.href || '') : '',
+    title: String(document.title || ''),
+    textExcerpt,
+    elements,
+    offscreenSummary,
+  };
+}"""
+
+_WEBVIEW_DOM_EXTRACT_SCRIPT = f"return ({_WEBVIEW_DOM_EXTRACT_JS})(arguments[0]);"
 _WEBVIEW_PAGE_TEXT_SCRIPT = (
     "return (document.body && document.body.innerText) ? document.body.innerText : '';"
 )
@@ -68,22 +334,8 @@ _WEBVIEW_LOCAL_STORAGE_SCRIPT = (
 
 _validate_mobile_deep_link_url = _validate_deep_link_url
 
-_W3C_KEY_CODES: dict[str, str] = {
-    "enter": "\uE007",
-    "return": "\uE006",
-    "backspace": "\uE003",
-    "tab": "\uE004",
-    "escape": "\uE00C",
-    "space": "\uE00D",
-    "arrowleft": "\uE012",
-    "arrowup": "\uE013",
-    "arrowright": "\uE014",
-    "arrowdown": "\uE015",
-    "delete": "\uE017",
-}
-
 _LOGCAT_LINE_RE = re.compile(
-    r"^(?:\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\d+\s+)?([VDIWEFA])[/\s]+([^:(]+?)(?:\(\s*\d+\))?:\s*(.*)$"
+    r"^(?:(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+)\s+\d+\s+\d+\s+)?([VDIWEFA])[/\s]+([^:(]+?)(?:\(\s*\d+\))?:\s*(.*)$"
 )
 _LOGCAT_LEVEL_MAP: dict[str, str] = {
     "V": "VERBOSE",
@@ -94,6 +346,30 @@ _LOGCAT_LEVEL_MAP: dict[str, str] = {
     "F": "FATAL",
     "A": "FATAL",
 }
+_IOS_SYSLOG_LINE_RE = re.compile(
+    r"^(?:([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{4}|Z)?)\s+)?"
+    r"(?:\S+\s+)?([A-Za-z0-9_.-]+)(?:\([^)]*\))?\[\d+(?::\d+)?\](?:\s*<([A-Za-z]+)>)?:\s*(.*)$"
+)
+_IOS_SYSLOG_LEVEL_MAP: dict[str, str] = {
+    "DEBUG": "DEBUG",
+    "INFO": "INFO",
+    "NOTICE": "INFO",
+    "DEFAULT": "INFO",
+    "WARN": "WARN",
+    "WARNING": "WARN",
+    "ERR": "ERROR",
+    "ERROR": "ERROR",
+    "CRIT": "FATAL",
+    "CRITICAL": "FATAL",
+    "FAULT": "FATAL",
+    "ALERT": "FATAL",
+    "EMERG": "FATAL",
+    "EMERGENCY": "FATAL",
+}
+
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+_DEFAULT_FALLBACK_BACKSPACES = 16
 
 
 @dataclass(frozen=True)
@@ -111,8 +387,154 @@ class _MobileActionContext:
     target_desc: str
 
 
+def _normalize_webview_options(raw_options: Any) -> list[dict[str, str | bool]]:
+    """Sanitize raw JS `<select>` option entries into `ElementMark.options` dicts."""
+    if not isinstance(raw_options, Sequence) or isinstance(raw_options, (str, bytes)):
+        return []
+    out: list[dict[str, str | bool]] = []
+    for opt in raw_options[:50]:
+        if not isinstance(opt, dict):
+            continue
+        out.append(
+            {
+                "value": str(opt.get("value") or ""),
+                "text": str(opt.get("text") or ""),
+                "selected": bool(opt.get("selected", False)),
+            }
+        )
+    return out
+
+
+def _append_webview_dom_elements(
+    marks: list[ElementMark],
+    elements_raw: Sequence[Any],
+    *,
+    max_elements: int,
+) -> None:
+    """Convert raw WebView JS element dicts into sequentially numbered `ElementMark` objects."""
+    for item in elements_raw:
+        if len(marks) >= max_elements:
+            break
+        if not isinstance(item, dict):
+            continue
+        bbox_raw = item.get("bbox") or {}
+        if not isinstance(bbox_raw, dict):
+            continue
+        try:
+            bbox = BoundingBox(
+                x=float(bbox_raw.get("x", 0.0)),
+                y=float(bbox_raw.get("y", 0.0)),
+                width=float(bbox_raw.get("width", 0.0)),
+                height=float(bbox_raw.get("height", 0.0)),
+            )
+            marks.append(
+                ElementMark(
+                    mark_id=len(marks) + 1,
+                    tag=str(item.get("tag") or "div"),
+                    role=str(item.get("role") or ""),
+                    name=str(item.get("name") or ""),
+                    text=str(item.get("text") or ""),
+                    placeholder=str(item.get("placeholder") or ""),
+                    aria_label=str(item.get("aria_label") or ""),
+                    input_type=str(item.get("input_type") or ""),
+                    href=str(item.get("href") or ""),
+                    value=str(item.get("value") or ""),
+                    selector=str(item.get("selector") or ""),
+                    bbox=bbox,
+                    disabled=bool(item.get("disabled", False)),
+                    visible=bool(item.get("visible", True)),
+                    in_shadow_dom=bool(item.get("in_shadow_dom", False)),
+                    options=_normalize_webview_options(item.get("options")),
+                    context=str(item.get("context") or "")[:80],
+                )
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Skipping malformed WebView element mark: %s", exc)
+            continue
+
+
+def _draw_action_marker(
+    screenshot_png: bytes,
+    x: float,
+    y: float,
+    *,
+    label: str = "",
+    viewport_width: int | None = None,
+    viewport_height: int | None = None,
+) -> bytes:
+    """Lazily import Pillow to draw a concentric target marker and optional label at `(x, y)`."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    with Image.open(io.BytesIO(screenshot_png)) as source:
+        base = source.convert("RGBA")
+
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    img_w, img_h = base.size
+    sx = (img_w / viewport_width) if viewport_width and viewport_width > 0 else 1.0
+    sy = (img_h / viewport_height) if viewport_height and viewport_height > 0 else 1.0
+
+    px = max(0, min(img_w - 1, int(round(x * sx))))
+    py = max(0, min(img_h - 1, int(round(y * sy))))
+
+    outer_r, mid_r, inner_r = 22, 14, 6
+    draw.ellipse(
+        [px - outer_r, py - outer_r, px + outer_r, py + outer_r],
+        fill=(239, 68, 68, 55),
+        outline=(220, 38, 38, 220),
+        width=2,
+    )
+    draw.ellipse(
+        [px - mid_r, py - mid_r, px + mid_r, py + mid_r],
+        outline=(255, 255, 255, 245),
+        width=3,
+    )
+    draw.ellipse(
+        [px - inner_r, py - inner_r, px + inner_r, py + inner_r],
+        fill=(220, 38, 38, 255),
+        outline=(255, 255, 255, 255),
+        width=1,
+    )
+
+    if label:
+        try:
+            font: Any = ImageFont.load_default(size=12)
+        except TypeError:  # pragma: no cover - Pillow < 10.1 fallback
+            font = ImageFont.load_default()
+        text_box = draw.textbbox((0, 0), label, font=font)
+        text_w = text_box[2] - text_box[0]
+        text_h = text_box[3] - text_box[1]
+        pad_x, pad_y = 6, 3
+        pill_w = text_w + pad_x * 2
+        pill_h = text_h + pad_y * 2
+
+        lx = float(px + outer_r + 6)
+        if lx + pill_w > img_w:
+            lx = max(0.0, float(px - outer_r - 6) - pill_w)
+        ly = max(0, min(img_h - pill_h, py - pill_h // 2))
+
+        draw.rounded_rectangle(
+            [lx, ly, lx + pill_w, ly + pill_h],
+            radius=4,
+            fill=(15, 23, 42, 230),
+            outline=(239, 68, 68, 245),
+            width=1,
+        )
+        draw.text(
+            (lx + pad_x, ly + pad_y - text_box[1]),
+            label,
+            fill=(255, 255, 255, 255),
+            font=font,
+        )
+
+    composited = Image.alpha_composite(base, overlay)
+    out = io.BytesIO()
+    composited.save(out, format="PNG")
+    return out.getvalue()
+
+
 def _parse_log_entry(raw: Any, platform: MobilePlatform) -> AppLogRecord:
-    """Convert a raw Appium `/se/log` entry into an `AppLogRecord`."""
+    """Convert a raw Appium 2 `mobile: getLogs` or broadcast log entry into an `AppLogRecord`."""
     if isinstance(raw, AppLogRecord):
         return raw
     if isinstance(raw, dict):
@@ -121,12 +543,24 @@ def _parse_log_entry(raw: Any, platform: MobilePlatform) -> AppLogRecord:
         level = str(raw.get("level") or "INFO").upper()
         tag = str(raw.get("tag") or "")
         message = str(raw.get("message") or "")
-        if not tag and platform == MobilePlatform.ANDROID and message:
-            m = _LOGCAT_LINE_RE.match(message.strip())
-            if m:
-                level = _LOGCAT_LEVEL_MAP.get(m.group(1), level)
-                tag = m.group(2).strip()
-                message = m.group(3).strip()
+        if not tag and message:
+            if platform == MobilePlatform.ANDROID:
+                m = _LOGCAT_LINE_RE.match(message.strip())
+                if m:
+                    if not timestamp and m.group(1):
+                        timestamp = m.group(1).strip()
+                    level = _LOGCAT_LEVEL_MAP.get(m.group(2), level)
+                    tag = m.group(3).strip()
+                    message = m.group(4).strip()
+            elif platform == MobilePlatform.IOS:
+                m = _IOS_SYSLOG_LINE_RE.match(message.strip())
+                if m:
+                    if not timestamp and m.group(1):
+                        timestamp = m.group(1).strip()
+                    tag = m.group(2).strip()
+                    if m.group(3):
+                        level = _IOS_SYSLOG_LEVEL_MAP.get(m.group(3).upper(), level)
+                    message = m.group(4).strip()
         return AppLogRecord(
             timestamp=timestamp,
             level=level,
@@ -134,17 +568,121 @@ def _parse_log_entry(raw: Any, platform: MobilePlatform) -> AppLogRecord:
             message=message,
             platform=platform,
         )
+    text = str(raw).strip()
+    if platform == MobilePlatform.ANDROID:
+        m = _LOGCAT_LINE_RE.match(text)
+        if m:
+            return AppLogRecord(
+                timestamp=(m.group(1) or "").strip(),
+                level=_LOGCAT_LEVEL_MAP.get(m.group(2), "INFO"),
+                tag=m.group(3).strip(),
+                message=m.group(4).strip(),
+                platform=platform,
+            )
+    elif platform == MobilePlatform.IOS:
+        m = _IOS_SYSLOG_LINE_RE.match(text)
+        if m:
+            raw_lvl = (m.group(3) or "INFO").upper()
+            return AppLogRecord(
+                timestamp=(m.group(1) or "").strip(),
+                level=_IOS_SYSLOG_LEVEL_MAP.get(raw_lvl, raw_lvl),
+                tag=m.group(2).strip(),
+                message=m.group(4).strip(),
+                platform=platform,
+            )
     return AppLogRecord(
         timestamp="",
         level="INFO",
         tag="",
-        message=str(raw),
+        message=text,
         platform=platform,
     )
 
 
+def _slugify_screen_name(raw: str) -> str:
+    """Turn a screen/navigation title into a compact URL-safe slug."""
+    cleaned = _SLUG_RE.sub("-", raw.strip().lower()).strip("-")
+    return cleaned[:32] if cleaned else "screen"
+
+
+def _compute_ios_screen_suffix(xml_source: str) -> str:
+    """Compute a deterministic `<view_slug>-<hash8>` screen suffix from iOS XCUITest XML."""
+    stripped = xml_source.strip()
+    if not stripped:
+        return ""
+    try:
+        root = safe_parse_xml(stripped)
+    except Exception:
+        digest = hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:8]
+        return f"screen-{digest}"
+
+    nav_title = ""
+    fallback_title = ""
+    signature_parts: list[str] = []
+
+    for elem in root.iter():
+        attrs = elem.attrib
+        elem_type = (attrs.get("type") or elem.tag or "").strip()
+        if elem_type in ("XCUIElementTypeKeyboard", "XCUIElementTypeStatusBar"):
+            continue
+        visible_raw = attrs.get("visible")
+        if visible_raw is not None and visible_raw.strip().lower() in ("false", "0", "no"):
+            continue
+        name = (attrs.get("name") or "").strip()
+        label = (attrs.get("label") or "").strip()
+
+        if elem_type == "XCUIElementTypeNavigationBar" and not nav_title:
+            nav_title = label or name
+            if not nav_title:
+                for child in elem:
+                    c_attrs = child.attrib
+                    c_title = (c_attrs.get("label") or c_attrs.get("name") or "").strip()
+                    if c_title:
+                        nav_title = c_title
+                        break
+        elif (
+            elem_type == "XCUIElementTypeStaticText"
+            and not fallback_title
+            and (label or name)
+        ):
+            candidate = label or name
+            if len(candidate) <= 64:
+                fallback_title = candidate
+
+        if elem_type not in ("AppiumAUT", "XCUIElementTypeApplication", "XCUIElementTypeWindow"):
+            signature_parts.append(f"{elem_type}|{name}|{label}")
+
+    fingerprint = "\n".join(signature_parts) if signature_parts else stripped
+    digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:8]
+    slug = _slugify_screen_name(nav_title or fallback_title or "screen")
+    return f"{slug}-{digest}"
+
+
+def _parse_display_size(raw: Any) -> tuple[int, int] | None:
+    """Parse Appium `deviceScreenSize` / `realDisplaySize` (`'1080x2400'` or `{'width', 'height'}`)."""
+    if isinstance(raw, str) and "x" in raw.lower():
+        parts = raw.lower().split("x", 1)
+        with contextlib.suppress(ValueError):
+            sw, sh = int(parts[0].strip()), int(parts[1].strip())
+            if sw > 0 and sh > 0:
+                return (sw, sh)
+    elif isinstance(raw, dict):
+        w_val = raw.get("width")
+        h_val = raw.get("height")
+        if (
+            isinstance(w_val, (int, float))
+            and not isinstance(w_val, bool)
+            and isinstance(h_val, (int, float))
+            and not isinstance(h_val, bool)
+        ):
+            sw, sh = int(round(w_val)), int(round(h_val))
+            if sw > 0 and sh > 0:
+                return (sw, sh)
+    return None
+
+
 class AppiumW3CDriver:
-    """Zero-bloat synchronous Appium W3C WebDriver client implementing `MobileDriver`."""
+    """Zero-bloat synchronous Appium 2 W3C WebDriver client implementing `MobileDriver`."""
 
     def __init__(
         self,
@@ -157,6 +695,11 @@ class AppiumW3CDriver:
         include_screenshots: bool = True,
         capture_action_screenshots: bool = False,
         max_elements: int = 120,
+        max_retries: int = 2,
+        retry_backoff_s: float = 0.05,
+        focus_timeout_s: float = 0.5,
+        focus_poll_interval_s: float = 0.05,
+        max_log_buffer: int = 2000,
     ) -> None:
         self._config = config
         self._client = httpx.Client(
@@ -168,6 +711,11 @@ class AppiumW3CDriver:
         self._include_screenshots = include_screenshots
         self._capture_action_screenshots = capture_action_screenshots
         self._grounding = MobileGrounding(platform=config.platform, max_elements=max_elements)
+        self._max_retries = max(0, int(max_retries))
+        self._retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self._focus_timeout_s = max(0.0, float(focus_timeout_s))
+        self._focus_poll_interval_s = max(0.0, float(focus_poll_interval_s))
+        self._max_log_buffer = max(1, int(max_log_buffer))
 
         self._session_id: str | None = None
         self._closed = False
@@ -181,6 +729,7 @@ class AppiumW3CDriver:
         self._device_screen_size: tuple[int, int] | None = None
         self._last_url = self._default_app_url()
         self._last_source = ""
+        self._last_native_source = ""
         self._last_viewport: tuple[int, int] = (
             (390, 844) if config.platform == MobilePlatform.IOS else (1080, 1920)
         )
@@ -188,8 +737,9 @@ class AppiumW3CDriver:
         self._network_callbacks: list[Callable[[NetworkRecord], None]] = []
         self._console_callbacks: list[Callable[[str], None]] = []
         self._page_error_callbacks: list[Callable[[str], None]] = []
-        self._log_buffer: list[AppLogRecord] = []
+        self._log_buffer: deque[AppLogRecord] = deque(maxlen=self._max_log_buffer)
         self._seen_log_counts: dict[tuple[str, str, str, str], int] = {}
+        self._logs_broadcasting = False
 
         if auto_start:
             self.start_session()
@@ -210,34 +760,29 @@ class AppiumW3CDriver:
 
     @property
     def display_density(self) -> float | None:
-        """Display density multiplier (`px / density = dp`), auto-probed once on Android."""
+        """Display density multiplier (`px / density = dp`), probed once on Android via `mobile: deviceInfo`."""
         if self._display_density_probed:
             return self._display_density
         self._display_density_probed = True
         if self._config.platform != MobilePlatform.ANDROID or self._session_id is None:
             return None
-        raw_dpi: float | None = None
         with contextlib.suppress(Exception):
-            resp = self._client.get(f"/session/{self._session_id}/appium/device/display_density")
-            if resp.status_code == 200 and resp.content:
-                body = resp.json()
-                val = body.get("value") if isinstance(body, dict) else body
-                if isinstance(val, (int, float)) and val > 0:
+            info = self._request_json(
+                "POST",
+                f"/session/{self._session_id}/execute/sync",
+                json_body={"script": "mobile: deviceInfo", "args": []},
+            )
+            if isinstance(info, dict):
+                val = info.get("displayDensity")
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
                     raw_dpi = float(val)
-        if raw_dpi is None:
-            with contextlib.suppress(Exception):
-                info = self._request_json(
-                    "POST",
-                    f"/session/{self._session_id}/execute/sync",
-                    json_body={"script": "mobile: deviceInfo", "args": []},
-                )
-                if isinstance(info, dict):
-                    val = info.get("displayDensity")
-                    if isinstance(val, (int, float)) and val > 0:
-                        raw_dpi = float(val)
-        if raw_dpi is not None:
-            # Android reports DPI (e.g. 420 -> 2.625x); treat values <= 10 as already a density factor.
-            self._display_density = raw_dpi / 160.0 if raw_dpi > 10.0 else raw_dpi
+                    # Android reports DPI (e.g. 420 -> 2.625x); treat values <= 10 as already a density factor.
+                    self._display_density = raw_dpi / 160.0 if raw_dpi > 10.0 else raw_dpi
+                if self._device_screen_size is None:
+                    parsed_size = _parse_display_size(info.get("realDisplaySize"))
+                    if parsed_size is not None:
+                        self._device_screen_size = parsed_size
+                        self._last_viewport = parsed_size
         return self._display_density
 
     @property
@@ -288,20 +833,81 @@ class AppiumW3CDriver:
         return {"capabilities": {"alwaysMatch": always_match}}
 
     @staticmethod
-    def _raise_for_w3c_status(resp: httpx.Response) -> None:
-        if resp.is_success:
-            return
-        detail = ""
+    def _extract_w3c_error(resp: httpx.Response) -> tuple[str, str]:
+        """Extract `(error_code, message)` from a W3C WebDriver JSON error response."""
         with contextlib.suppress(Exception):
             body = resp.json()
             val = body.get("value") if isinstance(body, dict) else None
             if isinstance(val, dict):
                 err = str(val.get("error") or "").strip()
                 msg = str(val.get("message") or "").strip()
-                if err and msg:
-                    detail = f" [W3C {err}: {msg}]"
-                elif msg or err:
-                    detail = f" [W3C {msg or err}]"
+                return err, msg
+        return "", ""
+
+    @classmethod
+    def _is_stale_element_error(cls, exc: httpx.HTTPStatusError) -> bool:
+        """Return True when an HTTP error represents W3C `stale element reference`."""
+        err, msg = cls._extract_w3c_error(exc.response)
+        combined = f"{err} {msg} {exc}".lower()
+        return err.lower() == "stale element reference" or "stale element" in combined
+
+    @classmethod
+    def _is_unsupported_command_error(cls, exc: httpx.HTTPStatusError) -> bool:
+        """Return True when an Appium `mobile:*` command is unsupported (excluding stale elements)."""
+        if cls._is_stale_element_error(exc):
+            return False
+        if exc.response.status_code in (404, 405, 501):
+            return True
+        err, msg = cls._extract_w3c_error(exc.response)
+        err_low = err.lower()
+        msg_low = msg.lower()
+        return err_low in (
+            "unknown command",
+            "unknown method",
+            "unsupported operation",
+        ) or any(
+            token in msg_low
+            for token in (
+                "unknown command",
+                "unknown method",
+                "not implemented",
+                "unsupported",
+            )
+        )
+
+    @classmethod
+    def _is_keyboard_not_present_error(cls, exc: httpx.HTTPStatusError) -> bool:
+        """Return True when `mobile: hideKeyboard` failed only because no keyboard is shown."""
+        err, msg = cls._extract_w3c_error(exc.response)
+        combined = f"{err} {msg} {exc}".lower()
+        if "keyboard" not in combined:
+            return False
+        return any(
+            phrase in combined
+            for phrase in (
+                "not present",
+                "not shown",
+                "not visible",
+                "not open",
+                "not displayed",
+                "no keyboard",
+                "already hidden",
+                "cannot be hidden",
+                "cannot hide",
+                "unable to hide",
+            )
+        )
+
+    @classmethod
+    def _raise_for_w3c_status(cls, resp: httpx.Response) -> None:
+        if resp.is_success:
+            return
+        detail = ""
+        err, msg = cls._extract_w3c_error(resp)
+        if err and msg:
+            detail = f" [W3C {err}: {msg}]"
+        elif msg or err:
+            detail = f" [W3C {msg or err}]"
         if detail:
             raise httpx.HTTPStatusError(
                 f"Appium HTTP {resp.status_code} for {resp.request.method} {resp.request.url}{detail}",
@@ -310,12 +916,42 @@ class AppiumW3CDriver:
             )
         resp.raise_for_status()
 
+    def _send_with_retry(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        """Send an HTTP request with bounded exponential backoff on transient transport/5xx errors."""
+        attempts = self._max_retries + 1
+        last_resp: httpx.Response | None = None
+        for attempt in range(attempts):
+            try:
+                resp = self._client.request(method, path, json=json_body)
+            except _RETRYABLE_TRANSPORT_ERRORS:
+                if attempt + 1 >= attempts:
+                    raise
+                if self._retry_backoff_s > 0.0:
+                    time.sleep(self._retry_backoff_s * (2**attempt))
+                continue
+
+            last_resp = resp
+            if resp.status_code in _RETRYABLE_HTTP_STATUSES and attempt + 1 < attempts:
+                if self._retry_backoff_s > 0.0:
+                    time.sleep(self._retry_backoff_s * (2**attempt))
+                continue
+            return resp
+        if last_resp is None:  # pragma: no cover - loop always returns or raises
+            raise RuntimeError(f"Appium request {method} {path} produced no response")
+        return last_resp
+
     def start_session(self) -> str:
         """Create a new W3C Appium session via `POST /session` and return its session ID."""
         if self._session_id is not None:
             return self._session_id
         payload = self._build_capabilities()
-        resp = self._client.post("/session", json=payload)
+        resp = self._send_with_retry("POST", "/session", json_body=payload)
         self._raise_for_w3c_status(resp)
         body = resp.json()
         value = body.get("value") if isinstance(body, dict) else None
@@ -355,14 +991,10 @@ class AppiumW3CDriver:
                     float(cap_density) / 160.0 if float(cap_density) > 10.0 else float(cap_density)
                 )
                 self._display_density_probed = True
-            cap_screen_size = caps.get("deviceScreenSize")
-            if isinstance(cap_screen_size, str) and "x" in cap_screen_size.lower():
-                parts = cap_screen_size.lower().split("x", 1)
-                with contextlib.suppress(ValueError):
-                    sw, sh = int(parts[0].strip()), int(parts[1].strip())
-                    if sw > 0 and sh > 0:
-                        self._device_screen_size = (sw, sh)
-                        self._last_viewport = (sw, sh)
+            parsed_screen = _parse_display_size(caps.get("deviceScreenSize"))
+            if parsed_screen is not None:
+                self._device_screen_size = parsed_screen
+                self._last_viewport = parsed_screen
             self._last_url = self._default_app_url()
         return sid
 
@@ -380,7 +1012,7 @@ class AppiumW3CDriver:
         *,
         json_body: dict[str, Any] | None = None,
     ) -> Any:
-        resp = self._client.request(method, path, json=json_body)
+        resp = self._send_with_retry(method, path, json_body=json_body)
         self._raise_for_w3c_status(resp)
         if not resp.content:
             return None
@@ -400,6 +1032,8 @@ class AppiumW3CDriver:
         value = self._request_json("GET", f"/session/{sid}/source")
         source = str(value or "")
         self._last_source = source
+        if not self._current_context.upper().startswith("WEBVIEW"):
+            self._last_native_source = source
         return source
 
     def _capture_raw_screenshot(self) -> bytes | None:
@@ -418,7 +1052,14 @@ class AppiumW3CDriver:
                     body = resp.json()
                     val = body.get("value") if isinstance(body, dict) else body
                     if isinstance(val, str) and val.strip():
-                        self._current_context = val.strip()
+                        new_ctx = val.strip()
+                        if (
+                            not self._current_context.upper().startswith("WEBVIEW")
+                            and new_ctx.upper().startswith("WEBVIEW")
+                            and self._last_source
+                        ):
+                            self._last_native_source = self._last_source
+                        self._current_context = new_ctx
         return self._current_context
 
     def _is_webview_context(self, *, refresh: bool = False) -> bool:
@@ -455,11 +1096,13 @@ class AppiumW3CDriver:
             dom_data = {}
 
         marks: list[ElementMark] = []
-        _append_dom_elements(
-            marks,
-            dom_data.get("elements") or [],
-            max_elements=self._grounding.max_elements,
-        )
+        raw_elements = dom_data.get("elements")
+        if isinstance(raw_elements, Sequence) and not isinstance(raw_elements, (str, bytes)):
+            _append_webview_dom_elements(
+                marks,
+                raw_elements,
+                max_elements=self._grounding.max_elements,
+            )
 
         text_excerpt = str(dom_data.get("textExcerpt") or "")
         raw_offscreen = dom_data.get("offscreenSummary") or []
@@ -492,7 +1135,7 @@ class AppiumW3CDriver:
         if screenshot_png is not None:
             if annotate_som and marks:
                 try:
-                    annotated_png = draw_som_overlay(
+                    annotated_png = annotate_mobile_screenshot(
                         screenshot_png,
                         marks,
                         viewport_width=vw,
@@ -568,44 +1211,16 @@ class AppiumW3CDriver:
         return snap
 
     def _perform_w3c_actions(self, actions: list[dict[str, Any]]) -> None:
+        if not actions:
+            return
         sid = self._ensure_session()
         self._request_json("POST", f"/session/{sid}/actions", json_body={"actions": actions})
 
     def _w3c_tap(self, x: float, y: float) -> None:
-        ix, iy = int(round(x)), int(round(y))
-        self._perform_w3c_actions(
-            [
-                {
-                    "type": "pointer",
-                    "id": "finger1",
-                    "parameters": {"pointerType": "touch"},
-                    "actions": [
-                        {"type": "pointerMove", "duration": 0, "x": ix, "y": iy},
-                        {"type": "pointerDown", "button": 0},
-                        {"type": "pause", "duration": 50},
-                        {"type": "pointerUp", "button": 0},
-                    ],
-                }
-            ]
-        )
+        self._perform_w3c_actions(build_tap_actions(x, y))
 
     def _w3c_long_press(self, x: float, y: float, *, duration_ms: int = 800) -> None:
-        ix, iy = int(round(x)), int(round(y))
-        self._perform_w3c_actions(
-            [
-                {
-                    "type": "pointer",
-                    "id": "finger1",
-                    "parameters": {"pointerType": "touch"},
-                    "actions": [
-                        {"type": "pointerMove", "duration": 0, "x": ix, "y": iy},
-                        {"type": "pointerDown", "button": 0},
-                        {"type": "pause", "duration": max(50, int(duration_ms))},
-                        {"type": "pointerUp", "button": 0},
-                    ],
-                }
-            ]
-        )
+        self._perform_w3c_actions(build_long_press_actions(x, y, duration_ms=duration_ms))
 
     def _w3c_swipe(
         self,
@@ -617,29 +1232,7 @@ class AppiumW3CDriver:
         duration_ms: int = 400,
     ) -> None:
         self._perform_w3c_actions(
-            [
-                {
-                    "type": "pointer",
-                    "id": "finger1",
-                    "parameters": {"pointerType": "touch"},
-                    "actions": [
-                        {
-                            "type": "pointerMove",
-                            "duration": 0,
-                            "x": int(round(start_x)),
-                            "y": int(round(start_y)),
-                        },
-                        {"type": "pointerDown", "button": 0},
-                        {
-                            "type": "pointerMove",
-                            "duration": max(50, int(duration_ms)),
-                            "x": int(round(end_x)),
-                            "y": int(round(end_y)),
-                        },
-                        {"type": "pointerUp", "button": 0},
-                    ],
-                }
-            ]
+            build_swipe_actions(start_x, start_y, end_x, end_y, duration_ms=duration_ms)
         )
 
     def _w3c_pinch(
@@ -652,114 +1245,91 @@ class AppiumW3CDriver:
         duration_ms: int = 400,
     ) -> None:
         vw, vh = self._last_viewport
-        max_x = max(0, int(vw) - 1)
-        max_y = max(0, int(vh) - 1)
-
-        def _clamp_x(val: int) -> int:
-            return max(0, min(max_x, val))
-
-        def _clamp_y(val: int) -> int:
-            return max(0, min(max_y, val))
-
-        cx = _clamp_x(int(round(center_x)))
-        cy = _clamp_y(int(round(center_y)))
-        near = 20
-        far = max(near + 20, int(distance))
-        dur = max(50, int(duration_ms))
-        if zoom_in:
-            f1_start, f1_end = _clamp_x(cx - near), _clamp_x(cx - far)
-            f2_start, f2_end = _clamp_x(cx + near), _clamp_x(cx + far)
-        else:
-            f1_start, f1_end = _clamp_x(cx - far), _clamp_x(cx - near)
-            f2_start, f2_end = _clamp_x(cx + far), _clamp_x(cx + near)
-
         self._perform_w3c_actions(
-            [
-                {
-                    "type": "pointer",
-                    "id": "finger1",
-                    "parameters": {"pointerType": "touch"},
-                    "actions": [
-                        {"type": "pointerMove", "duration": 0, "x": f1_start, "y": cy},
-                        {"type": "pointerDown", "button": 0},
-                        {"type": "pointerMove", "duration": dur, "x": f1_end, "y": cy},
-                        {"type": "pointerUp", "button": 0},
-                    ],
-                },
-                {
-                    "type": "pointer",
-                    "id": "finger2",
-                    "parameters": {"pointerType": "touch"},
-                    "actions": [
-                        {"type": "pointerMove", "duration": 0, "x": f2_start, "y": cy},
-                        {"type": "pointerDown", "button": 0},
-                        {"type": "pointerMove", "duration": dur, "x": f2_end, "y": cy},
-                        {"type": "pointerUp", "button": 0},
-                    ],
-                },
-            ]
+            build_pinch_actions(
+                center_x,
+                center_y,
+                viewport_width=vw,
+                viewport_height=vh,
+                zoom_in=zoom_in,
+                distance=distance,
+                duration_ms=duration_ms,
+            )
         )
 
-    def _clear_active_element(self) -> bool:
-        """Attempt native W3C active-element clear (`GET /element/active` -> `POST /element/{id}/clear`)."""
+    def _poll_active_element(self) -> str | None:
+        """Poll `GET /session/{sid}/element/active` briefly for focused input after a tap."""
         sid = self._ensure_session()
-        try:
-            resp = self._client.get(f"/session/{sid}/element/active")
-        except httpx.HTTPError:
-            return False
-        if resp.status_code != 200 or not resp.content:
-            return False
-        try:
-            body = resp.json()
-        except ValueError:
-            return False
-        val = body.get("value") if isinstance(body, dict) else None
-        eid: str | None = None
-        if isinstance(val, dict):
-            raw_eid = val.get(_W3C_ELEMENT_KEY) or val.get("ELEMENT")
-            if isinstance(raw_eid, str) and raw_eid:
-                eid = raw_eid
+        deadline = time.monotonic() + self._focus_timeout_s
+        interval = self._focus_poll_interval_s
+        while True:
+            try:
+                resp = self._client.get(f"/session/{sid}/element/active")
+            except httpx.HTTPError:
+                return None
+
+            if resp.status_code == 200 and resp.content:
+                with contextlib.suppress(ValueError):
+                    body = resp.json()
+                    val = body.get("value") if isinstance(body, dict) else None
+                    if isinstance(val, dict):
+                        raw_eid = val.get(_W3C_ELEMENT_KEY) or val.get("ELEMENT")
+                        if isinstance(raw_eid, str) and raw_eid:
+                            return raw_eid
+            elif resp.status_code in (405, 501):
+                return None
+            elif resp.status_code == 404:
+                err, _ = self._extract_w3c_error(resp)
+                # Return immediately if endpoint is unsupported/unhandled rather than "no such element".
+                if err.lower() != "no such element":
+                    return None
+            elif resp.status_code >= 400:
+                return None
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return None
+            if interval > 0.0:
+                time.sleep(min(interval, remaining))
+
+    def _clear_active_element(self) -> bool:
+        """Poll active element and clear it via native W3C `/clear` (with `mobile: replaceElementValue` fallback)."""
+        sid = self._ensure_session()
+        eid = self._poll_active_element()
         if eid is None:
             return False
         try:
             clear_resp = self._client.post(f"/session/{sid}/element/{eid}/clear", json={})
+            if clear_resp.status_code == 200:
+                return True
         except httpx.HTTPError:
-            return False
-        return clear_resp.status_code == 200
+            pass
+        if not self._is_webview_context():
+            with contextlib.suppress(Exception):
+                self._request_json(
+                    "POST",
+                    f"/session/{sid}/execute/sync",
+                    json_body={
+                        "script": "mobile: replaceElementValue",
+                        "args": [{"elementId": eid, "text": ""}],
+                    },
+                )
+                return True
+        return False
 
-    def _w3c_clear_focused_input(self) -> None:
-        """Clear existing text in the focused input using native element `/clear` with key fallback."""
+    def _w3c_clear_focused_input(self, *, existing_text: str = "") -> None:
+        """Clear focused mobile input via active element `/clear` or bounded backspaces (never Ctrl+A/Cmd+A)."""
         if self._clear_active_element():
             return
-        modifier = _W3C_KEY_META if self._config.platform == MobilePlatform.IOS else _W3C_KEY_CONTROL
-        backspace = _W3C_KEY_CODES["backspace"]
-        self._perform_w3c_actions(
-            [
-                {
-                    "type": "key",
-                    "id": "keyboard",
-                    "actions": [
-                        {"type": "keyDown", "value": modifier},
-                        {"type": "keyDown", "value": "a"},
-                        {"type": "keyUp", "value": "a"},
-                        {"type": "keyUp", "value": modifier},
-                        {"type": "keyDown", "value": backspace},
-                        {"type": "keyUp", "value": backspace},
-                    ],
-                }
-            ]
+        backspace_count = (
+            min(max(len(existing_text) + 4, _DEFAULT_FALLBACK_BACKSPACES), 64)
+            if existing_text
+            else _DEFAULT_FALLBACK_BACKSPACES
         )
+        self._perform_w3c_actions(build_backspace_actions(backspace_count))
 
     def _w3c_send_keys(self, text: str) -> None:
-        if not text:
-            return
-        key_actions: list[dict[str, Any]] = []
-        for ch in text:
-            key_actions.append({"type": "keyDown", "value": ch})
-            key_actions.append({"type": "keyUp", "value": ch})
-        self._perform_w3c_actions(
-            [{"type": "key", "id": "keyboard", "actions": key_actions}]
-        )
+        self._perform_w3c_actions(build_send_keys_actions(text))
 
     def _find_element(self, mark: ElementMark) -> str | None:
         """Attempt W3C element lookup by CSS selector (WebView), accessibility id, resource id, or xpath."""
@@ -795,6 +1365,93 @@ class AppiumW3CDriver:
                     return eid
         return None
 
+    def _click_element_with_recovery(self, sid: str, mark: ElementMark) -> bool:
+        """Click an element by locator, retrying once on W3C `stale element reference`."""
+        eid = self._find_element(mark)
+        if eid is None:
+            return False
+        for attempt in range(2):
+            try:
+                self._request_json("POST", f"/session/{sid}/element/{eid}/click", json_body={})
+                return True
+            except httpx.HTTPStatusError as exc:
+                if self._is_stale_element_error(exc) and attempt == 0:
+                    eid = self._find_element(mark)
+                    if eid is None:
+                        return False
+                    continue
+                return False
+            except httpx.HTTPError:
+                return False
+        return False
+
+    def _fill_element_by_id(
+        self,
+        sid: str,
+        eid: str,
+        text: str,
+        *,
+        clear_first: bool,
+    ) -> None:
+        """Replace or type text into *eid* using Appium 2 `mobile: replaceElementValue` with W3C fallback."""
+        if clear_first and not self._is_webview_context():
+            try:
+                self._request_json(
+                    "POST",
+                    f"/session/{sid}/execute/sync",
+                    json_body={
+                        "script": "mobile: replaceElementValue",
+                        "args": [{"elementId": eid, "text": text}],
+                    },
+                )
+                return
+            except httpx.HTTPStatusError as exc:
+                if not self._is_unsupported_command_error(exc):
+                    raise
+
+        if clear_first:
+            try:
+                self._request_json("POST", f"/session/{sid}/element/{eid}/clear", json_body={})
+            except httpx.HTTPStatusError as exc:
+                if self._is_stale_element_error(exc):
+                    raise
+            except httpx.HTTPError:
+                pass
+        self._request_json(
+            "POST",
+            f"/session/{sid}/element/{eid}/value",
+            json_body={"text": text, "value": list(text)},
+        )
+
+    def _fill_element_with_recovery(
+        self,
+        sid: str,
+        mark: ElementMark | None,
+        text: str,
+        *,
+        clear_first: bool,
+    ) -> bool:
+        """Fill/type an element by locator, retrying once on `stale element reference`."""
+        if mark is None:
+            return False
+        eid = self._find_element(mark)
+        if eid is None:
+            return False
+        for attempt in range(2):
+            try:
+                self._fill_element_by_id(sid, eid, text, clear_first=clear_first)
+                return True
+            except httpx.HTTPStatusError as exc:
+                if not self._is_stale_element_error(exc):
+                    raise
+                if attempt == 0:
+                    eid = self._find_element(mark)
+                    if eid is None:
+                        return False
+                    continue
+                return False
+        return False
+
     def _capture_action_screenshot(
         self,
         action: AgentAction,
@@ -814,7 +1471,7 @@ class AppiumW3CDriver:
             if action.mark_id is not None:
                 label = f"{label} #{action.mark_id}"
             with contextlib.suppress(Exception):
-                raw_png = draw_action_marker(
+                raw_png = _draw_action_marker(
                     raw_png,
                     target_x,
                     target_y,
@@ -832,11 +1489,7 @@ class AppiumW3CDriver:
             or mark.resource_id
             or (self._is_webview_context() and mark.selector)
         ):
-            eid = self._find_element(mark)
-            if eid is not None:
-                resp = self._client.post(f"/session/{ctx.sid}/element/{eid}/click", json={})
-                if resp.status_code == 200:
-                    clicked = True
+            clicked = self._click_element_with_recovery(ctx.sid, mark)
         if not clicked:
             if ctx.target_x is None or ctx.target_y is None:
                 raise ValueError(
@@ -907,22 +1560,16 @@ class AppiumW3CDriver:
     def _action_fill_or_type(self, ctx: _MobileActionContext) -> str | None:
         action = ctx.action
         text = "" if action.text is None else action.text
-        eid = self._find_element(ctx.mark) if ctx.mark is not None else None
-        if eid is not None:
-            if action.action == ActionType.FILL:
-                with contextlib.suppress(httpx.HTTPError):
-                    self._client.post(f"/session/{ctx.sid}/element/{eid}/clear", json={})
-            self._request_json(
-                "POST",
-                f"/session/{ctx.sid}/element/{eid}/value",
-                json_body={"text": text, "value": list(text)},
-            )
-        else:
-            if ctx.target_x is not None and ctx.target_y is not None:
-                self._w3c_tap(ctx.target_x, ctx.target_y)
-            if action.action == ActionType.FILL:
-                self._w3c_clear_focused_input()
-            self._w3c_send_keys(text)
+        is_fill = action.action == ActionType.FILL
+        if self._fill_element_with_recovery(ctx.sid, ctx.mark, text, clear_first=is_fill):
+            return None
+
+        if ctx.target_x is not None and ctx.target_y is not None:
+            self._w3c_tap(ctx.target_x, ctx.target_y)
+        if is_fill:
+            existing = ctx.mark.value if ctx.mark is not None else ""
+            self._w3c_clear_focused_input(existing_text=existing)
+        self._w3c_send_keys(text)
         return None
 
     def _action_select(self, ctx: _MobileActionContext) -> str | None:
@@ -960,7 +1607,6 @@ class AppiumW3CDriver:
         # use plain text inputs for fields like Country/State where LLMs may
         # emit `select`. Handle text-input marks identically to FILL; for native
         # pickers/spinners, tap to open.
-        eid = self._find_element(mark) if mark is not None else None
         is_text_input = mark is None or (
             mark.tag.lower() in ("input", "textarea")
             or (mark.element_class or "")
@@ -968,35 +1614,27 @@ class AppiumW3CDriver:
             .endswith(("edittext", "textfield", "securetextfield", "searchfield"))
         )
         if is_text_input and option_text:
-            if eid is not None:
-                with contextlib.suppress(httpx.HTTPError):
-                    self._client.post(f"/session/{ctx.sid}/element/{eid}/clear", json={})
-                self._request_json(
-                    "POST",
-                    f"/session/{ctx.sid}/element/{eid}/value",
-                    json_body={"text": option_text, "value": list(option_text)},
-                )
-            else:
+            if self._fill_element_with_recovery(ctx.sid, mark, option_text, clear_first=True):
+                return None
+            if ctx.target_x is not None and ctx.target_y is not None:
+                self._w3c_tap(ctx.target_x, ctx.target_y)
+            existing = mark.value if mark is not None else ""
+            self._w3c_clear_focused_input(existing_text=existing)
+            self._w3c_send_keys(option_text)
+        else:
+            clicked = mark is not None and self._click_element_with_recovery(ctx.sid, mark)
+            if not clicked:
                 if ctx.target_x is not None and ctx.target_y is not None:
                     self._w3c_tap(ctx.target_x, ctx.target_y)
-                self._w3c_clear_focused_input()
-                self._w3c_send_keys(option_text)
-        else:
-            if eid is not None:
-                self._request_json(
-                    "POST",
-                    f"/session/{ctx.sid}/element/{eid}/click",
-                    json_body={},
-                )
-            elif ctx.target_x is not None and ctx.target_y is not None:
-                self._w3c_tap(ctx.target_x, ctx.target_y)
-            else:
-                raise ValueError("SELECT action requires a valid mark_id or (x, y) coordinates")
+                else:
+                    raise ValueError(
+                        "SELECT action requires a valid mark_id or (x, y) coordinates"
+                    )
         return None
 
     def _action_press(self, ctx: _MobileActionContext) -> str | None:
         raw_key = (ctx.action.key or "Enter").strip()
-        mapped = _W3C_KEY_CODES.get(raw_key.lower(), raw_key)
+        mapped = W3C_KEY_CODES.get(raw_key.lower(), raw_key)
         self._w3c_send_keys(mapped)
         return ctx.target_desc or f"press:{raw_key}"
 
@@ -1005,11 +1643,15 @@ class AppiumW3CDriver:
         return ctx.target_desc or "press_back"
 
     def _action_hide_keyboard(self, ctx: _MobileActionContext) -> str | None:
-        self._request_json(
-            "POST",
-            f"/session/{ctx.sid}/appium/device/hide_keyboard",
-            json_body={},
-        )
+        try:
+            self._request_json(
+                "POST",
+                f"/session/{ctx.sid}/execute/sync",
+                json_body={"script": "mobile: hideKeyboard", "args": []},
+            )
+        except httpx.HTTPStatusError as exc:
+            if not self._is_keyboard_not_present_error(exc):
+                raise
         return ctx.target_desc or "hide_keyboard"
 
     def _action_deep_link(self, ctx: _MobileActionContext) -> str | None:
@@ -1031,8 +1673,8 @@ class AppiumW3CDriver:
         )
         self._request_json(
             "POST",
-            f"/session/{ctx.sid}/appium/app/background",
-            json_body={"seconds": seconds},
+            f"/session/{ctx.sid}/execute/sync",
+            json_body={"script": "mobile: backgroundApp", "args": [{"seconds": seconds}]},
         )
         return ctx.target_desc or f"background_app:{seconds}s"
 
@@ -1076,7 +1718,7 @@ class AppiumW3CDriver:
         *,
         capture_screenshot: bool | None = None,
     ) -> ActionOutcome:
-        """Execute a single proposed `AgentAction` via Appium W3C WebDriver endpoints."""
+        """Execute a single proposed `AgentAction` via Appium 2 W3C WebDriver endpoints."""
         start = time.perf_counter()
         mark, target_x, target_y, target_desc, resolve_error = _resolve_target_mark(action, marks)
 
@@ -1102,7 +1744,7 @@ class AppiumW3CDriver:
                 success=False,
                 error=resolve_error,
                 target_description=target_desc,
-                url_after=self.current_url(),
+                url_after=self._last_url,
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
 
@@ -1126,6 +1768,17 @@ class AppiumW3CDriver:
             updated_desc = handler(self, ctx)
             if updated_desc is not None:
                 target_desc = updated_desc
+        except ValueError as exc:
+            # Local validation failure (e.g. blocked deep link scheme): avoid extra HTTP calls.
+            return ActionOutcome(
+                success=False,
+                error=str(exc),
+                target_x=target_x,
+                target_y=target_y,
+                target_description=target_desc,
+                url_after=self._last_url,
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+            )
         except Exception as exc:
             shot = (
                 None
@@ -1171,9 +1824,10 @@ class AppiumW3CDriver:
 
         resolved_pkg = self._resolved_app_package or self._config.app_package
         if self._config.platform == MobilePlatform.ANDROID and resolved_pkg:
-            resp = self._client.post(
+            resp = self._send_with_retry(
+                "POST",
                 f"/session/{sid}/execute/sync",
-                json={
+                json_body={
                     "script": "mobile: deepLink",
                     "args": [{"url": validated_url, "package": resolved_pkg}],
                 },
@@ -1201,6 +1855,11 @@ class AppiumW3CDriver:
     def switch_context(self, context_name: str) -> None:
         """Switch active Appium context via `POST /session/{id}/context`."""
         sid = self._ensure_session()
+        if (
+            not self._current_context.upper().startswith("WEBVIEW")
+            and context_name.upper().startswith("WEBVIEW")
+        ):
+            self._last_native_source = self._last_source
         self._request_json("POST", f"/session/{sid}/context", json_body={"name": context_name})
         self._current_context = context_name
         if not context_name.upper().startswith("WEBVIEW"):
@@ -1248,25 +1907,67 @@ class AppiumW3CDriver:
             json_body={"script": "mobile: terminateApp", "args": [{arg_key: target}]},
         )
 
-    def device_logs(self, *, clear: bool = False) -> list[AppLogRecord]:
-        """Fetch Android `logcat` or iOS `syslog` entries via `POST /session/{id}/se/log`.
+    def start_logs_broadcast(self) -> None:
+        """Start Appium 2 WebSocket log streaming via `mobile: startLogsBroadcast`."""
+        sid = self._ensure_session()
+        self._request_json(
+            "POST",
+            f"/session/{sid}/execute/sync",
+            json_body={"script": "mobile: startLogsBroadcast", "args": []},
+        )
+        self._logs_broadcasting = True
 
-        Maintains an internal buffer so `clear=False` preserves accumulated logs across
-        calls and `clear=True` returns and flushes the buffer cleanly (filtering out
-        already-cleared entries even when the backend does not auto-drain `/se/log`).
+    def stop_logs_broadcast(self) -> None:
+        """Stop Appium 2 WebSocket log streaming via `mobile: stopLogsBroadcast`."""
+        sid = self._ensure_session()
+        self._request_json(
+            "POST",
+            f"/session/{sid}/execute/sync",
+            json_body={"script": "mobile: stopLogsBroadcast", "args": []},
+        )
+        self._logs_broadcasting = False
+
+    def ingest_log_lines(
+        self,
+        lines: Sequence[str | dict[str, Any] | AppLogRecord] | str,
+    ) -> list[AppLogRecord]:
+        """Parse and buffer streamed logcat/syslog lines into the bounded log ring buffer."""
+        raw_items: Sequence[str | dict[str, Any] | AppLogRecord] = (
+            lines.splitlines() if isinstance(lines, str) else lines
+        )
+        ingested: list[AppLogRecord] = []
+        for item in raw_items:
+            if isinstance(item, str) and not item.strip():
+                continue
+            rec = _parse_log_entry(item, self._config.platform)
+            self._log_buffer.append(rec)
+            ingested.append(rec)
+        return ingested
+
+    def device_logs(self, *, clear: bool = False) -> list[AppLogRecord]:
+        """Fetch Android `logcat` or iOS `syslog` entries via Appium 2 `mobile: getLogs`.
+
+        Maintains a bounded `deque` ring buffer so `clear=False` preserves accumulated
+        logs across calls and `clear=True` returns and flushes the buffer cleanly
+        (filtering out already-seen entries even when the backend does not auto-drain).
         """
         sid = self._ensure_session()
         log_type = "syslog" if self._config.platform == MobilePlatform.IOS else "logcat"
         fetched: list[AppLogRecord] = []
         fetch_ok = False
         try:
-            resp = self._client.post(f"/session/{sid}/se/log", json={"type": log_type})
-            if resp.status_code not in (404, 405, 501) and resp.status_code < 400:
-                body = resp.json()
-                entries = body.get("value") if isinstance(body, dict) else body
-                if isinstance(entries, list):
-                    fetched = [_parse_log_entry(entry, self._config.platform) for entry in entries]
-                    fetch_ok = True
+            entries = self._request_json(
+                "POST",
+                f"/session/{sid}/execute/sync",
+                json_body={"script": "mobile: getLogs", "args": [{"type": log_type}]},
+            )
+            if isinstance(entries, list):
+                fetched = [_parse_log_entry(entry, self._config.platform) for entry in entries]
+                fetch_ok = True
+            elif isinstance(entries, str):
+                raw_lines = [ln for ln in entries.splitlines() if ln.strip()]
+                fetched = [_parse_log_entry(ln, self._config.platform) for ln in raw_lines]
+                fetch_ok = True
         except (httpx.HTTPError, ValueError):
             fetched = []
 
@@ -1280,8 +1981,8 @@ class AppiumW3CDriver:
                 if count_in_batch > prev_seen:
                     self._log_buffer.append(rec)
             # Replace _seen_log_counts with the current poll's counts so when Appium drains
-            # /se/log (returning [] or only newly emitted lines), previously drained entries
-            # are forgotten and repeated identical log lines on later polls are never dropped.
+            # its log buffer (returning [] or only newly emitted lines), previously drained
+            # entries are forgotten and repeated identical log lines on later polls are kept.
             while len(batch_seen) > 10_000:
                 oldest = next(iter(batch_seen))
                 batch_seen.pop(oldest, None)
@@ -1293,13 +1994,78 @@ class AppiumW3CDriver:
         return out
 
     def current_url(self) -> str:
-        """Return the active WebView URL or synthetic native screen URI."""
-        if self._current_context.upper().startswith("WEBVIEW") and self._session_id:
+        """Return the active WebView URL or dynamically resolved native Android/iOS screen URI."""
+        if self._session_id is None:
+            return self._last_url or self._default_app_url()
+
+        if self._current_context.upper().startswith("WEBVIEW"):
             with contextlib.suppress(Exception):
                 val = self._request_json("GET", f"/session/{self._session_id}/url")
                 if val:
                     self._last_url = str(val)
-        return self._last_url
+            return self._last_url
+
+        if self._config.platform == MobilePlatform.ANDROID:
+            activity = ""
+            with contextlib.suppress(Exception):
+                val = self._request_json(
+                    "POST",
+                    f"/session/{self._session_id}/execute/sync",
+                    json_body={"script": "mobile: getCurrentActivity", "args": []},
+                )
+                if isinstance(val, str) and val.strip():
+                    activity = val.strip()
+
+            if activity:
+                pkg = self._resolved_app_package or self._config.app_package
+                if not pkg:
+                    with contextlib.suppress(Exception):
+                        pkg_val = self._request_json(
+                            "POST",
+                            f"/session/{self._session_id}/execute/sync",
+                            json_body={"script": "mobile: getCurrentPackage", "args": []},
+                        )
+                        if isinstance(pkg_val, str) and pkg_val.strip():
+                            self._resolved_app_package = pkg_val.strip()
+                            pkg = self._resolved_app_package
+                pkg = pkg or self._config.device_name or "app"
+                clean_act = activity.lstrip("/")
+                self._resolved_app_activity = activity
+                self._last_url = (
+                    f"android://{pkg}/{clean_act}" if clean_act else f"android://{pkg}"
+                )
+                return self._last_url
+
+            return self._last_url or self._default_app_url()
+
+        if self._config.platform == MobilePlatform.IOS:
+            bundle_resolved_from_api = False
+            with contextlib.suppress(Exception):
+                info = self._request_json(
+                    "POST",
+                    f"/session/{self._session_id}/execute/sync",
+                    json_body={"script": "mobile: activeAppInfo", "args": []},
+                )
+                if isinstance(info, dict):
+                    bid = info.get("bundleId")
+                    if isinstance(bid, str) and bid.strip():
+                        self._resolved_bundle_id = bid.strip()
+                        bundle_resolved_from_api = True
+
+            bundle = (
+                self._resolved_bundle_id
+                or self._config.bundle_id
+                or self._config.device_name
+                or "app"
+            )
+            suffix = _compute_ios_screen_suffix(self._last_source) if self._last_source else ""
+            if suffix:
+                self._last_url = f"ios://{bundle}/{suffix}"
+            elif bundle_resolved_from_api or not self._last_url or self._last_url.startswith("ios://"):
+                self._last_url = f"ios://{bundle}"
+            return self._last_url
+
+        return self._last_url or self._default_app_url()
 
     def title(self) -> str:
         """Return the active WebView title or configured native app/activity identifier."""

@@ -295,24 +295,27 @@ class TestPytestMobileAndOracleGuardPlugin:
                         return httpx.Response(
                             200, json={"value": {"x": 0, "y": 0, "width": 360, "height": 640}}
                         )
-                    if request.method == "POST" and path == "/session/mob-1/se/log":
-                        if state["emit_crash"]:
-                            entries = [
-                                {
-                                    "timestamp": 1700000000000,
-                                    "level": "SEVERE",
-                                    "message": "E/AndroidRuntime: FATAL EXCEPTION: main NullPointerException",
-                                }
-                            ]
-                        else:
-                            entries = [
-                                {
-                                    "timestamp": 1700000000000,
-                                    "level": "INFO",
-                                    "message": "I/DemoApp: MainActivity resumed",
-                                }
-                            ]
-                        return httpx.Response(200, json={"value": entries})
+                    if request.method == "POST" and path == "/session/mob-1/execute/sync":
+                        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+                        if body.get("script") == "mobile: getLogs":
+                            if state["emit_crash"]:
+                                entries = [
+                                    {
+                                        "timestamp": 1700000000000,
+                                        "level": "SEVERE",
+                                        "message": "E/AndroidRuntime: FATAL EXCEPTION: main NullPointerException",
+                                    }
+                                ]
+                            else:
+                                entries = [
+                                    {
+                                        "timestamp": 1700000000000,
+                                        "level": "INFO",
+                                        "message": "I/DemoApp: MainActivity resumed",
+                                    }
+                                ]
+                            return httpx.Response(200, json={"value": entries})
+                        return httpx.Response(200, json={"value": None})
                     if request.method == "DELETE" and path == "/session/mob-1":
                         return httpx.Response(200, json={"value": None})
                     return httpx.Response(200, json={"value": None})
@@ -455,8 +458,13 @@ class TestPytestMobileAndOracleGuardPlugin:
                             '</XCUIElementTypeApplication></AppiumAUT>'
                         )
                         return httpx.Response(200, json={"value": xml})
-                    if request.method == "POST" and path == "/session/ios-1/se/log":
-                        return httpx.Response(200, json={"value": []})
+                    if request.method == "POST" and path == "/session/ios-1/execute/sync":
+                        import json as _json
+
+                        body = _json.loads(request.content.decode("utf-8")) if request.content else {}
+                        if body.get("script") == "mobile: getLogs":
+                            return httpx.Response(200, json={"value": []})
+                        return httpx.Response(200, json={"value": None})
                     return httpx.Response(200, json={"value": None})
 
                 return httpx.MockTransport(_handler)

@@ -206,11 +206,14 @@ def _make_appium_transport(
             return httpx.Response(404, json={"value": {"error": "no such element"}})
         if request.method == "POST" and path.endswith(("/clear", "/value", "/click", "/actions")):
             return httpx.Response(200, json={"value": None})
-        if request.method == "POST" and path == "/session/sid-stage1/se/log":
-            if logs_provider is not None:
-                status, payload = logs_provider()
-                return httpx.Response(status, json={"value": payload})
-            return httpx.Response(200, json={"value": []})
+        if request.method == "POST" and path == "/session/sid-stage1/execute/sync":
+            script = str((body or {}).get("script") or "")
+            if script == "mobile: getLogs":
+                if logs_provider is not None:
+                    status, payload = logs_provider()
+                    return httpx.Response(status, json={"value": payload})
+                return httpx.Response(200, json={"value": []})
+            return httpx.Response(200, json={"value": None})
         return httpx.Response(404, json={"value": {"error": f"unhandled {request.method} {path}"}})
 
     return httpx.MockTransport(handler), recorded
@@ -249,7 +252,7 @@ class TestAppiumW3CDriverP0Hardening:
             p1 = driver.device_logs(clear=True)
             assert [r.message for r in p1] == ["Retrying request"]
 
-            # Empty poll indicates Appium drained its /se/log buffer
+            # Empty poll indicates Appium drained its mobile: getLogs buffer
             p2 = driver.device_logs(clear=True)
             assert p2 == []
 

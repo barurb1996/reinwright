@@ -268,10 +268,24 @@ class TestAppiumW3CDriverOffline:
                 "/session/sess-123/element/el-42/value",
                 "/session/sess-123/actions",
                 "/session/sess-123/back",
-                "/session/sess-123/appium/device/hide_keyboard",
-                "/session/sess-123/appium/app/background",
-                "/session/sess-123/execute/sync",
             ):
+                return httpx.Response(200, json={"value": None})
+            if request.method == "POST" and path == "/session/sess-123/execute/sync":
+                script = str((body or {}).get("script") or "")
+                if script == "mobile: getLogs":
+                    if logs_status != 200:
+                        return httpx.Response(logs_status, json={"value": {"error": "unsupported"}})
+                    default_logs = [
+                        {
+                            "timestamp": "1713170401000",
+                            "level": "INFO",
+                            "message": "04-15 10:00:01.123  1234  1234 E AndroidRuntime: FATAL EXCEPTION: main",
+                        }
+                    ]
+                    return httpx.Response(
+                        200,
+                        json={"value": logs_payload if logs_payload is not None else default_logs},
+                    )
                 return httpx.Response(200, json={"value": None})
             if request.method == "POST" and path == "/session/sess-123/url":
                 if isinstance(body, dict) and body.get("url"):
@@ -288,19 +302,6 @@ class TestAppiumW3CDriverOffline:
             if request.method == "POST" and path == "/session/sess-123/context":
                 current_ctx["name"] = body["name"]
                 return httpx.Response(200, json={"value": None})
-            if request.method == "POST" and path == "/session/sess-123/se/log":
-                if logs_status != 200:
-                    return httpx.Response(logs_status, json={"value": {"error": "unsupported"}})
-                default_logs = [
-                    {
-                        "timestamp": "1713170401000",
-                        "level": "INFO",
-                        "message": "04-15 10:00:01.123  1234  1234 E AndroidRuntime: FATAL EXCEPTION: main",
-                    }
-                ]
-                return httpx.Response(
-                    200, json={"value": logs_payload if logs_payload is not None else default_logs}
-                )
             return httpx.Response(404, json={"value": {"error": f"unhandled {request.method} {path}"}})
 
         return httpx.MockTransport(handler), recorded
@@ -347,16 +348,22 @@ class TestAppiumW3CDriverOffline:
         assert out_tap.success is True
         assert any(p == "/session/sess-123/element/el-42/click" for _, p, _ in recorded)
 
-        # FILL via clear + value
+        # FILL via Appium 2 mobile: replaceElementValue
         out_fill = driver.execute_action(
             AgentAction(action=ActionType.FILL, mark_id=1, text="alice@example.com"),
             snap.marks,
         )
         assert out_fill.success is True
-        value_calls = [b for _, p, b in recorded if p == "/session/sess-123/element/el-42/value"]
-        assert value_calls[-1]["text"] == "alice@example.com"
+        replace_calls = [
+            b
+            for _, p, b in recorded
+            if p == "/session/sess-123/execute/sync"
+            and isinstance(b, dict)
+            and b.get("script") == "mobile: replaceElementValue"
+        ]
+        assert replace_calls[-1]["args"] == [{"elementId": "el-42", "text": "alice@example.com"}]
 
-        # LONG_PRESS via W3C touch pointer actions
+        # LONG_PRESS via W3C touch pointer actions (explicit viewport origin)
         out_lp = driver.execute_action(
             AgentAction(action=ActionType.LONG_PRESS, mark_id=3, duration_ms=900),
             snap.marks,
@@ -364,6 +371,7 @@ class TestAppiumW3CDriverOffline:
         assert out_lp.success is True
         actions_calls = [b for _, p, b in recorded if p == "/session/sess-123/actions"]
         lp_steps = actions_calls[-1]["actions"][0]["actions"]
+        assert lp_steps[0]["origin"] == "viewport"
         assert any(s["type"] == "pause" and s["duration"] == 900 for s in lp_steps)
 
         # SWIPE via W3C touch pointer actions
@@ -374,6 +382,8 @@ class TestAppiumW3CDriverOffline:
         assert out_swipe.success is True
         actions_calls = [b for _, p, b in recorded if p == "/session/sess-123/actions"]
         swipe_steps = actions_calls[-1]["actions"][0]["actions"]
+        assert swipe_steps[0]["origin"] == "viewport"
+        assert swipe_steps[2]["origin"] == "viewport"
         assert swipe_steps[0]["y"] > swipe_steps[2]["y"]
 
         # PINCH (two-finger touch actions)
@@ -385,25 +395,27 @@ class TestAppiumW3CDriverOffline:
         actions_calls = [b for _, p, b in recorded if p == "/session/sess-123/actions"]
         assert len(actions_calls[-1]["actions"]) == 2
 
-        # PRESS_BACK, HIDE_KEYBOARD, DEEP_LINK, BACKGROUND_APP
+        # PRESS_BACK, HIDE_KEYBOARD, DEEP_LINK, BACKGROUND_APP (all Appium 2 W3C / mobile:*)
         assert driver.execute_action(AgentAction(action=ActionType.PRESS_BACK), snap.marks).success
         assert any(p == "/session/sess-123/back" for _, p, _ in recorded)
 
         assert driver.execute_action(AgentAction(action=ActionType.HIDE_KEYBOARD), snap.marks).success
-        assert any(p == "/session/sess-123/appium/device/hide_keyboard" for _, p, _ in recorded)
+        exec_calls = [b for _, p, b in recorded if p == "/session/sess-123/execute/sync"]
+        assert any(c["script"] == "mobile: hideKeyboard" for c in exec_calls)
 
         assert driver.execute_action(
             AgentAction(action=ActionType.DEEP_LINK, url="shop://product/42"), snap.marks
         ).success
         exec_calls = [b for _, p, b in recorded if p == "/session/sess-123/execute/sync"]
-        assert exec_calls[-1]["script"] == "mobile: deepLink"
-        assert exec_calls[-1]["args"][0]["url"] == "shop://product/42"
+        deep_link_calls = [c for c in exec_calls if c["script"] == "mobile: deepLink"]
+        assert deep_link_calls[-1]["args"][0]["url"] == "shop://product/42"
 
         assert driver.execute_action(
             AgentAction(action=ActionType.BACKGROUND_APP, duration_ms=2000), snap.marks
         ).success
-        bg_calls = [b for _, p, b in recorded if p == "/session/sess-123/appium/app/background"]
-        assert bg_calls[-1] == {"seconds": 2}
+        exec_calls = [b for _, p, b in recorded if p == "/session/sess-123/execute/sync"]
+        bg_calls = [c for c in exec_calls if c["script"] == "mobile: backgroundApp"]
+        assert bg_calls[-1]["args"] == [{"seconds": 2}]
 
         # Context switching Native <-> WebView
         ctxs = driver.contexts()
@@ -459,7 +471,7 @@ class TestAppiumW3CDriverOffline:
             assert out.success is True
             assert any(p == "/session/sess-123/actions" for _, p, _ in recorded)
 
-            # Unsupported /se/log gracefully returns []
+            # Unsupported mobile: getLogs gracefully returns []
             assert driver.device_logs() == []
 
     def test_appium_open_deep_link_blocks_dangerous_and_empty_schemes(self) -> None:
