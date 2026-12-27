@@ -78,7 +78,7 @@ from reinwright.core.loop_guard import (
     _step_repeat_signature as _step_repeat_signature,
 )
 from reinwright.core.loop_guard import apply_loop_guard
-from reinwright.core.providers.base import is_mobile_snapshot, provider_timeout_budget
+from reinwright.core.providers.base import is_native_snapshot, provider_timeout_budget
 from reinwright.core.replay_cache import (
     ReplayCacheStore,
     find_matching_mark,
@@ -1587,14 +1587,14 @@ class AIDriver:
                 if batched:
                     chosen_action = batched[0]
                     step_token_usage = batch_usage
-                    mobile_screen = is_mobile_snapshot(snapshot)
+                    native_screen = is_native_snapshot(snapshot)
                     if (
                         len(batched) > 1
                         and chosen_action.action in _BATCHABLE_ACTIONS
                         and chosen_action.action
                         not in (ActionType.DONE, ActionType.FAIL, ActionType.SELECT)
                         and not (
-                            mobile_screen
+                            native_screen
                             and chosen_action.action in (ActionType.CLICK, ActionType.TAP)
                         )
                     ):
@@ -1605,7 +1605,7 @@ class AIDriver:
                             safe_tail.append(next_act)
                             if next_act.action == ActionType.DONE:
                                 break
-                            if mobile_screen and next_act.action in (
+                            if native_screen and next_act.action in (
                                 ActionType.CLICK,
                                 ActionType.TAP,
                             ):
@@ -1937,7 +1937,7 @@ class AIDriver:
                 or url_after != plan.url_before
                 or plan.action.action == ActionType.SELECT
                 or (
-                    is_mobile_snapshot(plan.snapshot)
+                    is_native_snapshot(plan.snapshot)
                     and plan.action.action in (ActionType.CLICK, ActionType.TAP)
                 )
             ):

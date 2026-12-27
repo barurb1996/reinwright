@@ -14,8 +14,9 @@ import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 
 from reinwright.core.grounding import draw_som_overlay
-from reinwright.types import BoundingBox, ElementMark, MobilePlatform, PageSnapshot
-from reinwright.xml_safe import safe_parse_xml
+from reinwright.types import BoundingBox, ElementMark, PageSnapshot
+from reinwright_mobile.types import MobilePlatform
+from reinwright_mobile.xml_safe import safe_parse_xml
 
 _ANDROID_BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 

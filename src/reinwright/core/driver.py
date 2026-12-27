@@ -34,7 +34,6 @@ from reinwright.types import (
     AgentAction,
     DeviceProfile,
     ElementMark,
-    MobilePlatform,
     MockRouteConfig,
     NetworkRecord,
     PageSnapshot,
@@ -44,7 +43,7 @@ from reinwright.types import (
 DEVICE_PROFILES: dict[str, DeviceProfile] = {
     "iPhone 15": DeviceProfile(
         name="iPhone 15",
-        platform=MobilePlatform.IOS,
+        platform="web",
         viewport_width=393,
         viewport_height=852,
         device_scale_factor=3.0,
@@ -59,7 +58,7 @@ DEVICE_PROFILES: dict[str, DeviceProfile] = {
     ),
     "iPhone 15 Pro": DeviceProfile(
         name="iPhone 15 Pro",
-        platform=MobilePlatform.IOS,
+        platform="web",
         viewport_width=393,
         viewport_height=852,
         device_scale_factor=3.0,
@@ -74,7 +73,7 @@ DEVICE_PROFILES: dict[str, DeviceProfile] = {
     ),
     "Pixel 7": DeviceProfile(
         name="Pixel 7",
-        platform=MobilePlatform.ANDROID,
+        platform="web",
         viewport_width=412,
         viewport_height=915,
         device_scale_factor=2.625,
@@ -89,7 +88,7 @@ DEVICE_PROFILES: dict[str, DeviceProfile] = {
     ),
     "Pixel 8": DeviceProfile(
         name="Pixel 8",
-        platform=MobilePlatform.ANDROID,
+        platform="web",
         viewport_width=412,
         viewport_height=915,
         device_scale_factor=2.625,
@@ -104,7 +103,7 @@ DEVICE_PROFILES: dict[str, DeviceProfile] = {
     ),
     "Galaxy S24": DeviceProfile(
         name="Galaxy S24",
-        platform=MobilePlatform.ANDROID,
+        platform="web",
         viewport_width=360,
         viewport_height=780,
         device_scale_factor=3.0,
@@ -119,7 +118,7 @@ DEVICE_PROFILES: dict[str, DeviceProfile] = {
     ),
     "iPad Air": DeviceProfile(
         name="iPad Air",
-        platform=MobilePlatform.IOS,
+        platform="web",
         viewport_width=820,
         viewport_height=1180,
         device_scale_factor=2.0,

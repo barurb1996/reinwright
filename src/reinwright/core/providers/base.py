@@ -490,20 +490,11 @@ Rules:
 - Only include actions whose target `mark_id` already exists on the current page.
 """
 
-MOBILE_ACTION_PROMPT_ADDENDUM = """Mobile App Actions:
-- You are driving a native mobile screen (Android/iOS).
-- Use `tap` (with `mark_id` or fallback `x`/`y`) for standard touch interactions and `long_press` (with optional `duration_ms`) for context menus or press-and-hold gestures.
-- Use `swipe` (prefer `swipe` over `scroll` on mobile) with `direction`: `"up"` | `"down"` | `"left"` | `"right"` and optional `amount`. `direction` is the **finger gesture direction**: `"up"` drags the finger upward to scroll content DOWN (revealing items below the screen), `"down"` drags the finger downward to scroll content UP (revealing items above the screen). Use `pinch` (`direction`: `"in"` | `"out"`) for zoom gestures.
-- Use `hide_keyboard` if the on-screen keyboard obscures controls after `fill`/`type`.
-- For `<input>` text fields on native mobile forms (including fields like Country, State, or Expiration Date), always use `fill` (not `select`).
-- Use `press_back` for native back navigation, `deep_link` (with `url`) to open an app deep link, and `background_app` (with optional `duration_ms`) to background and resume the app.
-"""
-
 _WEB_SCHEMES: frozenset[str] = frozenset({"", "http", "https", "about", "data", "file", "blob"})
 
 
-def is_mobile_snapshot(snapshot: PageSnapshot) -> bool:
-    """Return True when `snapshot` represents a native mobile app screen."""
+def is_native_snapshot(snapshot: PageSnapshot) -> bool:
+    """Return True when `snapshot` represents a non-web native app view hierarchy."""
     if snapshot.url:
         scheme = urlparse(snapshot.url.strip()).scheme.lower()
         if scheme not in _WEB_SCHEMES:
@@ -518,10 +509,13 @@ def is_mobile_snapshot(snapshot: PageSnapshot) -> bool:
 
 
 def build_action_system_prompt(snapshot: PageSnapshot, *, batch: bool = False) -> str:
-    """Return the action system prompt, appending mobile guidance for native mobile snapshots."""
+    """Return the action system prompt, appending any registered plugin prompt addenda."""
+    from reinwright.plugins import get_plugin_prompt_addenda
+
     base = BATCH_ACTION_SYSTEM_PROMPT if batch else ACTION_SYSTEM_PROMPT
-    if is_mobile_snapshot(snapshot):
-        return f"{base}\n{MOBILE_ACTION_PROMPT_ADDENDUM}"
+    addenda = get_plugin_prompt_addenda(snapshot)
+    if addenda:
+        return "\n".join([base, *addenda])
     return base
 
 EXTRACT_SYSTEM_PROMPT = """You are Reinwright's typed page data sensor.

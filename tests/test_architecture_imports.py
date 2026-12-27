@@ -2,7 +2,7 @@
 
 Enforces:
 1. Foundation isolation (`__init__.py` top-level, `types.py`, `protocols.py`, `exceptions.py`,
-   `oracle_guard.py`, `redaction.py`, `xml_safe.py`).
+   `oracle_guard.py`, `redaction.py`, `plugins.py`).
 2. Strict acyclicity across the 6 independent pillars (`core`, `api`, `contracts`, `perf`,
    `audits`, `reporter`) — none may import each other or `harness` anywhere in the AST,
    including nested subpackages (e.g. `core/mobile/`, `reporter/sections/`) and dynamic
@@ -42,7 +42,7 @@ SRC_ROOT = REPO_ROOT / "src" / "reinwright"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 
 FOUNDATION_MODULES = frozenset(
-    {"types", "protocols", "exceptions", "oracle_guard", "redaction", "xml_safe"}
+    {"types", "protocols", "exceptions", "oracle_guard", "redaction", "plugins"}
 )
 INDEPENDENT_PILLARS = frozenset({"core", "api", "contracts", "perf", "audits", "reporter"})
 FORBIDDEN_ZERO_TRUST_NAMES = frozenset(
@@ -598,16 +598,16 @@ def test_optional_dependencies_never_eagerly_imported_at_top_level() -> None:
 
 
 def test_recursive_subpackage_relative_import_resolution() -> None:
-    """Nested subpackages under pillars (e.g. `core/mobile/`) resolve relative imports accurately."""
-    nested_file = SRC_ROOT / "core" / "mobile" / "appium_driver.py"
-    nested_init = SRC_ROOT / "core" / "mobile" / "__init__.py"
+    """Nested subpackages under pillars (e.g. `core/providers/`) resolve relative imports accurately."""
+    nested_file = SRC_ROOT / "core" / "providers" / "openai.py"
+    nested_init = SRC_ROOT / "core" / "providers" / "__init__.py"
 
-    assert _module_parts_for_file(nested_file) == ["reinwright", "core", "mobile", "appium_driver"]
-    assert _module_parts_for_file(nested_init) == ["reinwright", "core", "mobile"]
+    assert _module_parts_for_file(nested_file) == ["reinwright", "core", "providers", "openai"]
+    assert _module_parts_for_file(nested_init) == ["reinwright", "core", "providers"]
 
-    # Sibling within core/mobile
-    node_local = ast.ImportFrom(module="gestures", names=[ast.alias(name="tap")], level=1)
-    assert _resolve_import_from(nested_file, node_local) == ["reinwright.core.mobile.gestures"]
+    # Sibling within core/providers
+    node_local = ast.ImportFrom(module="base", names=[ast.alias(name="BaseLLMProvider")], level=1)
+    assert _resolve_import_from(nested_file, node_local) == ["reinwright.core.providers.base"]
 
     # Parent within core
     node_core = ast.ImportFrom(module="agent", names=[ast.alias(name="AIDriver")], level=2)
@@ -624,11 +624,11 @@ def test_recursive_subpackage_relative_import_resolution() -> None:
     # Re-export from nested __init__.py
     node_init_local = ast.ImportFrom(
         module=None,
-        names=[ast.alias(name="appium_driver")],
+        names=[ast.alias(name="openai")],
         level=1,
     )
     assert _resolve_import_from(nested_init, node_init_local) == [
-        "reinwright.core.mobile.appium_driver"
+        "reinwright.core.providers.openai"
     ]
 
 
@@ -667,18 +667,18 @@ def _lazy():
 
 def test_dynamic_relative_import_module_resolution() -> None:
     """Relative `importlib.import_module('.sub', package=...)` resolves to fully-qualified paths."""
-    fake_file = SRC_ROOT / "core" / "mobile" / "appium_driver.py"
+    fake_file = SRC_ROOT / "core" / "providers" / "openai.py"
     source = """
 import importlib
 from importlib import import_module
 
 a = importlib.import_module(".sub", package="reinwright.core")
-b = importlib.import_module(".gestures", __package__)
+b = importlib.import_module(".base", __package__)
 c = import_module("..harness.assertions", "reinwright.core")
 """
     mods = [mod for _ln, mod in _collect_all_imports_from_source(source, fake_file)]
     assert "reinwright.core.sub" in mods
-    assert "reinwright.core.mobile.gestures" in mods
+    assert "reinwright.core.providers.base" in mods
     assert "reinwright.harness.assertions" in mods
 
 
@@ -765,3 +765,55 @@ def test_init_getattr_caches_resolved_attribute_and_docstring_matches_all() -> N
     doc = reinwright.__doc__ or ""
     for exported in reinwright.__all__:
         assert f"`{exported}`" in doc, f"Symbol {exported!r} in __all__ missing from __init__ docstring"
+
+
+_FORBIDDEN_CORE_MOBILE_PATHS = (
+    SRC_ROOT / "core" / "mobile",
+    SRC_ROOT / "audits" / "mobile_a11y.py",
+    SRC_ROOT / "xml_safe.py",
+    SRC_ROOT / "harness" / "invariants" / "mobile.py",
+    SRC_ROOT / "reporter" / "sections" / "mobile.py",
+)
+_FORBIDDEN_CORE_IMPORT_RE = re.compile(
+    r"(?:^|\.)(?:appium|mobile_a11y|xml_safe|reinwright_mobile)(?:\.|$)"
+)
+_FORBIDDEN_CORE_IDENT_RE = re.compile(
+    r"^(?:.*appium.*|.*mobile_a11y.*|.*xml_safe.*|safe_parse_xml|no_app_crashes|no_anr"
+    r"|MobileDriver|MobilePlatform|MobileDeviceConfig|AppLogRecord|MobileA11y.*)$",
+    re.IGNORECASE,
+)
+
+
+def test_core_has_zero_mobile_or_xml_safe_references() -> None:
+    """Core `src/reinwright/` must contain zero native mobile or `xml_safe` code/imports."""
+    for path in _FORBIDDEN_CORE_MOBILE_PATHS:
+        assert not path.exists(), f"Removed mobile module still exists in core: {path}"
+
+    for py_file in sorted(SRC_ROOT.rglob("*.py")):
+        rel = py_file.relative_to(SRC_ROOT).as_posix()
+        # TODO(merge): remove after merging mcp-v2-pool and cli-tests-docs
+        if rel == "harness/cli.py" or rel.startswith("harness/mcp/"):
+            continue
+
+        for lineno, imported in _collect_all_imports(py_file):
+            assert _FORBIDDEN_CORE_IMPORT_RE.search(imported) is None, (
+                f"{py_file.relative_to(REPO_ROOT)}:{lineno} imports forbidden module {imported!r}"
+            )
+
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.append(node.name)
+            elif isinstance(node, ast.Name):
+                names.append(node.id)
+            elif isinstance(node, ast.Attribute):
+                names.append(node.attr)
+            elif isinstance(node, ast.arg):
+                names.append(node.arg)
+            for ident in names:
+                if _FORBIDDEN_CORE_IDENT_RE.fullmatch(ident):
+                    raise AssertionError(
+                        f"{py_file.relative_to(REPO_ROOT)}:{getattr(node, 'lineno', 0)} "
+                        f"contains forbidden mobile/xml_safe identifier {ident!r}"
+                    )

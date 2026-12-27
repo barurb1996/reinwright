@@ -36,69 +36,6 @@ def test_unified_redaction_module_helpers() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P1: Mobile XML XXE / Billion Laughs / Oversized Payload Guard
-# ---------------------------------------------------------------------------
-
-
-def test_p1_mobile_xml_guard_rejects_xxe_billion_laughs_and_oversized() -> None:
-    from reinwright.audits.mobile_a11y import MobileA11yAuditor
-    from reinwright.core.mobile.grounding import (
-        extract_page_text_from_xml,
-        parse_mobile_xml,
-    )
-    from reinwright.xml_safe import safe_parse_xml
-
-    xxe_payload = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
-        '<hierarchy><node text="&xxe;" bounds="[0,0][100,100]" clickable="true"/></hierarchy>'
-    )
-    billion_laughs_payload = (
-        '<?xml version="1.0"?>'
-        '<!DOCTYPE lolz ['
-        '<!ENTITY lol "lol">'
-        '<!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">'
-        ']>'
-        '<hierarchy><node text="&lol2;" bounds="[0,0][100,100]"/></hierarchy>'
-    )
-    orphan_entity_payload = '<!ENTITY secret "x"><hierarchy/>'
-    oversized_payload = "<hierarchy>" + ("a" * (10 * 1024 * 1024 + 64)) + "</hierarchy>"
-
-    auditor = MobileA11yAuditor()
-
-    for bad_xml in (xxe_payload, billion_laughs_payload, orphan_entity_payload):
-        with pytest.raises(ValueError, match="DOCTYPE|ENTITY|forbidden"):
-            safe_parse_xml(bad_xml)
-        with pytest.raises(ValueError, match="DOCTYPE|ENTITY|forbidden"):
-            parse_mobile_xml(bad_xml)
-        with pytest.raises(ValueError, match="DOCTYPE|ENTITY|forbidden"):
-            extract_page_text_from_xml(bad_xml)
-        with pytest.raises(ValueError, match="DOCTYPE|ENTITY|forbidden"):
-            auditor.audit_xml(bad_xml)
-
-    # Oversized payload (>10 MiB) rejected before ET.fromstring
-    with pytest.raises(ValueError, match="exceeds limit"):
-        safe_parse_xml(oversized_payload)
-    with pytest.raises(ValueError, match="exceeds limit"):
-        parse_mobile_xml(oversized_payload)
-    with pytest.raises(ValueError, match="exceeds limit"):
-        auditor.audit_xml(oversized_payload)
-
-    # Valid Android XML still parses cleanly
-    valid_xml = (
-        '<hierarchy rotation="0">'
-        '<node class="android.widget.Button" text="Pay Now" content-desc="Pay Now" '
-        'clickable="true" enabled="true" displayed="true" bounds="[10,10][200,100]"/>'
-        "</hierarchy>"
-    )
-    marks = parse_mobile_xml(valid_xml)
-    assert len(marks) == 1
-    assert marks[0].text == "Pay Now"
-    a11y_rep = auditor.audit_xml(valid_xml)
-    assert a11y_rep.passed is True
-
-
-# ---------------------------------------------------------------------------
 # P2: OpenAI Structured Outputs (`json_schema` + fallback) & `cached_tokens`
 # ---------------------------------------------------------------------------
 
@@ -339,21 +276,6 @@ def test_p0_k6_journey_bridge_always_redacts_json_and_raw_bodies() -> None:
         assert "[REDACTED]" in script
 
 
-def test_p0_xml_safe_nesting_depth_limit_prevents_recursion_dos() -> None:
-    """xml_safe.safe_parse_xml rejects deeply nested XML before ElementTree recursion."""
-    from reinwright.xml_safe import DEFAULT_MAX_XML_DEPTH, safe_parse_xml
-
-    deep_xml = "<a>" * (DEFAULT_MAX_XML_DEPTH + 10) + "</a>" * (DEFAULT_MAX_XML_DEPTH + 10)
-    with pytest.raises(ValueError, match="nesting depth"):
-        safe_parse_xml(deep_xml)
-
-    ok_xml = "<a>" * 10 + "ok" + "</a>" * 10
-    root = safe_parse_xml(ok_xml, max_depth=10)
-    assert root.tag == "a"
-    with pytest.raises(ValueError, match="nesting depth"):
-        safe_parse_xml(ok_xml, max_depth=9)
-
-
 def test_p0_replay_cache_legacy_migration_and_heal_stale_cleanup(tmp_path: Any) -> None:
     """First write migrates legacy unhashed cache file (no eclipse); replace_stale removes old step entry."""
     from reinwright.core.replay_cache import ReplayCacheStore, sanitize_test_name
@@ -576,19 +498,14 @@ def test_p1_loop_guard_pricing_boundary_driver_sse_mobile_and_extraction_js(
     from reinwright.core.driver import PlaywrightDriver
     from reinwright.core.extraction_recipes import _EXTRACTION_RECIPES_JS
     from reinwright.core.loop_guard import apply_loop_guard, step_repeat_signature
-    from reinwright.core.mobile.appium_driver import AppiumW3CDriver
-    from reinwright.core.mobile.grounding import MobileGrounding
     from reinwright.core.providers.base import MODEL_PRICING_PER_1M, _lookup_model_rates
     from reinwright.types import (
         ActionOutcome,
         ActionType,
         AgentAction,
-        MobileDeviceConfig,
-        MobilePlatform,
         StepRecord,
         WebSocketMessageRecord,
     )
-    from tests.conftest import make_png_bytes
     from tests.fakes import FakePage
 
     # 1. Loop guard: consecutive SCROLL/SWIPE on a long page do NOT false-trigger LOOP WARNING
@@ -703,81 +620,6 @@ def test_p1_loop_guard_pricing_boundary_driver_sse_mobile_and_extraction_js(
     page2.emit("requestfinished", req1)
     assert len(ws_events) == 1
     assert ws_events[0].payload == {"ok": True}
-
-    # 4. MobileGrounding.build_snapshot parses XML ONCE and prefers screenshot_size on Android
-    import reinwright.core.mobile.grounding as mg_mod
-
-    parse_count = 0
-    real_safe_parse = mg_mod.safe_parse_xml
-
-    def counting_safe_parse(*args: Any, **kwargs: Any) -> Any:
-        nonlocal parse_count
-        parse_count += 1
-        return real_safe_parse(*args, **kwargs)
-
-    monkeypatch.setattr(mg_mod, "safe_parse_xml", counting_safe_parse)
-    partial_android_xml = (
-        '<hierarchy rotation="0">'
-        '<android.widget.Button text="OK" clickable="true" displayed="true" bounds="[100,200][400,320]"/>'
-        "</hierarchy>"
-    )
-    snap = MobileGrounding(platform=MobilePlatform.ANDROID).build_snapshot(
-        xml_source=partial_android_xml,
-        screenshot_png=make_png_bytes(1080, 2400),
-    )
-    assert parse_count == 1
-    assert (snap.viewport_width, snap.viewport_height) == (1080, 2400)
-
-    # 5. AppiumW3CDriver passes deviceScreenSize/pixelRatio & fixes falsy-zero target_x/target_y in _action_swipe
-    swipe_payloads: list[dict[str, Any]] = []
-
-    def appium_handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        body = json.loads(request.content.decode("utf-8")) if request.content else None
-        if request.method == "POST" and path == "/session":
-            return httpx.Response(
-                200,
-                json={
-                    "value": {
-                        "sessionId": "sid-z",
-                        "capabilities": {"deviceScreenSize": "1080x2400", "pixelRatio": 3},
-                    }
-                },
-            )
-        if path.endswith("/source"):
-            return httpx.Response(200, json={"value": partial_android_xml})
-        if path.endswith("/actions"):
-            if isinstance(body, dict):
-                swipe_payloads.append(body)
-            return httpx.Response(200, json={"value": None})
-        return httpx.Response(200, json={"value": None})
-
-    with AppiumW3CDriver(
-        MobileDeviceConfig(platform=MobilePlatform.ANDROID),
-        transport=httpx.MockTransport(appium_handler),
-        include_screenshots=False,
-    ) as appium_drv:
-        snap_no_shot = appium_drv.snapshot(include_screenshot=False)
-        assert (snap_no_shot.viewport_width, snap_no_shot.viewport_height) == (1080, 2400)
-
-        appium_drv.execute_action(
-            AgentAction(
-                action=ActionType.SWIPE,
-                x=500.0,
-                y=500.0,
-                target_x=0.0,
-                target_y=0.0,
-            ),
-            [],
-        )
-        assert len(swipe_payloads) == 1
-        moves = [
-            a
-            for a in swipe_payloads[0]["actions"][0]["actions"]
-            if a.get("type") == "pointerMove"
-        ]
-        assert moves[-1]["x"] == 0
-        assert moves[-1]["y"] == 0
 
     # 6. extraction_recipes.js checks visibility before text extraction (never falls back to hidden textContent)
     assert "isVisible" in _EXTRACTION_RECIPES_JS

@@ -2,7 +2,7 @@
 
 Speaks the standard W3C WebDriver + Appium HTTP protocol directly over `httpx.Client`
 with zero third-party Appium or Selenium SDK dependencies, and satisfies the
-`reinwright.protocols.MobileDriver` (and `BrowserDriver`) protocols.
+`reinwright_mobile.protocols.MobileDriver` (and core `BrowserDriver`) protocols.
 """
 
 from __future__ import annotations
@@ -26,23 +26,25 @@ from reinwright.core.grounding import (
     draw_action_marker,
     draw_som_overlay,
 )
-from reinwright.core.mobile.fakes import (
+from reinwright.types import (
+    ActionOutcome,
+    ActionType,
+    AgentAction,
+    ElementMark,
+    NetworkRecord,
+    PageSnapshot,
+)
+from reinwright_mobile.fakes import (
     FakeMobileDriver,
     _resolve_target_mark,
     _validate_deep_link_url,
     default_mobile_marks,
 )
-from reinwright.core.mobile.grounding import MobileGrounding, extract_page_text_from_xml
-from reinwright.types import (
-    ActionOutcome,
-    ActionType,
-    AgentAction,
+from reinwright_mobile.grounding import MobileGrounding, extract_page_text_from_xml
+from reinwright_mobile.types import (
     AppLogRecord,
-    ElementMark,
     MobileDeviceConfig,
     MobilePlatform,
-    NetworkRecord,
-    PageSnapshot,
 )
 
 _W3C_ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"

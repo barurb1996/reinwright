@@ -66,9 +66,6 @@ from reinwright.types import (
     InvariantConfig,
     InvariantViolation,
     LoadTestResult,
-    MobileA11yReport,
-    MobileA11yViolation,
-    MobilePlatform,
     NetworkRecord,
     SecurityFinding,
     SecurityReport,
@@ -1997,20 +1994,6 @@ class TestP0SdkAsyncAndToolFixes:
             total_pixels=1000,
             baseline_path="baselines/checkout.png",
         )
-        mob_a11y = MobileA11yReport(
-            platform=MobilePlatform.ANDROID,
-            screen="CheckoutActivity",
-            passed=False,
-            violations=[
-                MobileA11yViolation(
-                    rule_id="touch-target-size",
-                    impact=A11yImpact.SERIOUS,
-                    element_id="btn_pay",
-                    message="Touch target 24x24dp below 48x48dp minimum",
-                    suggestion="Increase btn_pay touch target to >= 48x48dp.",
-                )
-            ],
-        )
         auth_rep = AuthMatrixReport(
             total_checks=2,
             passed_checks=1,
@@ -2089,7 +2072,6 @@ class TestP0SdkAsyncAndToolFixes:
             ],
             load_results=[sla],
             visual_diffs=[vis],
-            mobile_a11y_reports=[mob_a11y],
             auth_matrix_reports=[auth_rep],
             fuzz_reports=[fuzz_rep],
             idempotency_reports=[idem_rep],
@@ -2098,7 +2080,6 @@ class TestP0SdkAsyncAndToolFixes:
                 network_results=[net_assert],
                 sla_results=[sla],
                 visual_diffs=[vis],
-                mobile_a11y_reports=[mob_a11y],
                 auth_matrix_reports=[auth_rep],
                 fuzz_reports=[fuzz_rep],
                 idempotency_reports=[idem_rep],
@@ -2127,7 +2108,6 @@ class TestP0SdkAsyncAndToolFixes:
         assert {
             "network_assertion",
             "visual_regression",
-            "mobile_a11y_violation",
             "auth_matrix_violation",
             "fuzz_finding",
             "idempotency_violation",

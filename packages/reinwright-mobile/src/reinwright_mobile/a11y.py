@@ -20,13 +20,13 @@ import xml.etree.ElementTree as ET
 from collections.abc import Collection
 from typing import Any
 
-from reinwright.types import (
-    A11yImpact,
+from reinwright.types import A11yImpact
+from reinwright_mobile.types import (
     MobileA11yReport,
     MobileA11yViolation,
     MobilePlatform,
 )
-from reinwright.xml_safe import safe_parse_xml
+from reinwright_mobile.xml_safe import safe_parse_xml
 
 RULE_MISSING_LABEL = "mobile-a11y/missing-label"
 RULE_TOUCH_TARGET_SIZE = "mobile-a11y/touch-target-size"

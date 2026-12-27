@@ -12,9 +12,27 @@ from typing import Any
 import httpx
 import pytest
 from PIL import Image
+from reinwright_mobile import FakeMobileDriver
+from reinwright_mobile.cli_doctor import (
+    _check_adb_status,
+    _check_appium_status,
+    _check_simctl_status,
+    _parse_adb_devices_output,
+)
+from reinwright_mobile.plugin import (
+    audit_mobile_a11y,
+    collect_device_logs,
+    get_app_logs,
+    get_mobile_a11y_reports,
+    record_app_log,
+)
+from reinwright_mobile.types import (
+    AppLogRecord,
+    MobilePlatform,
+)
+from reinwright_mobile.visual import default_mobile_mask_regions
 
 from reinwright.core.agent import AIDriver
-from reinwright.core.mobile import FakeMobileDriver
 from reinwright.core.providers import MockProvider
 from reinwright.exceptions import (
     AccessibilityViolationError,
@@ -23,12 +41,6 @@ from reinwright.exceptions import (
     ZeroTrustViolationError,
 )
 from reinwright.harness.assertions import AssertionHarness
-from reinwright.harness.cli import (
-    _check_adb_status,
-    _check_appium_status,
-    _check_simctl_status,
-    _parse_adb_devices_output,
-)
 from reinwright.harness.cli import main as cli_main
 from reinwright.harness.evaluator import ZeroTrustEvaluator
 from reinwright.reporter.html_report import render_html_report
@@ -36,10 +48,8 @@ from reinwright.reporter.sarif import render_sarif_report
 from reinwright.reporter.summary import load_evidence, save_evidence
 from reinwright.types import (
     AgentConfig,
-    AppLogRecord,
     InvariantConfig,
     InvariantViolation,
-    MobilePlatform,
     OracleGuardEvent,
     TestEvidence,
     TestStatus,
@@ -99,16 +109,30 @@ class TestPytestMobileAndOracleGuardPlugin:
         pytester: pytest.Pytester,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        pytester.makeconftest(
+            """
+            import pytest
+            from reinwright.plugins import register_plugin
+            from reinwright_mobile.plugin import MobilePlugin
+            pytest_plugins = ["reinwright_mobile.pytest_plugin"]
+
+            @pytest.fixture(autouse=True)
+            def _reg_mobile():
+                register_plugin(MobilePlugin())
+            """
+        )
         pytester.makepyfile(
             test_flags="""
             import os
             from reinwright.harness.plugin import (
-                _build_mobile_device_config,
-                _resolve_app,
-                _resolve_appium_url,
                 _resolve_device,
                 _resolve_oracle_guard_mode,
                 _resolve_platform,
+            )
+            from reinwright_mobile.pytest_plugin import (
+                _build_mobile_device_config,
+                _resolve_app,
+                _resolve_appium_url,
                 _resolve_udid,
             )
 
@@ -116,7 +140,7 @@ class TestPytestMobileAndOracleGuardPlugin:
                 cfg = request.config
                 assert _resolve_oracle_guard_mode(cfg) == os.environ["EXP_GUARD"]
                 assert reinwright_agent_config.oracle_guard_mode == os.environ["EXP_GUARD"]
-                assert _resolve_platform(cfg).value == os.environ["EXP_PLATFORM"]
+                assert _resolve_platform(cfg) == os.environ["EXP_PLATFORM"]
                 assert _resolve_device(cfg) == (os.environ.get("EXP_DEVICE") or None)
                 assert _resolve_appium_url(cfg) == os.environ["EXP_APPIUM_URL"]
                 assert _resolve_app(cfg) == (os.environ.get("EXP_APP") or None)
@@ -186,7 +210,7 @@ class TestPytestMobileAndOracleGuardPlugin:
             """
             import pytest
             from reinwright.core.driver import PlaywrightDriver
-            from reinwright.core.mobile import FakeMobileDriver
+            from reinwright_mobile import FakeMobileDriver
 
             LAUNCH_CALLS = []
 
@@ -236,6 +260,14 @@ class TestPytestMobileAndOracleGuardPlugin:
                 buf = io.BytesIO()
                 Image.new("RGB", (360, 640), (255, 255, 255)).save(buf, format="PNG")
                 return base64.b64encode(buf.getvalue()).decode("ascii")
+
+            from reinwright.plugins import register_plugin
+            from reinwright_mobile.plugin import MobilePlugin
+            pytest_plugins = ["reinwright_mobile.pytest_plugin"]
+
+            @pytest.fixture(autouse=True)
+            def _reg_mobile():
+                register_plugin(MobilePlugin())
 
             @pytest.fixture
             def reinwright_mobile_transport():
@@ -296,8 +328,8 @@ class TestPytestMobileAndOracleGuardPlugin:
 
         pytester.makepyfile(
             test_polymorphic_mobile="""
-            from reinwright.core.mobile import AppiumW3CDriver
-            from reinwright.types import MobilePlatform
+            from reinwright_mobile import AppiumW3CDriver
+            from reinwright_mobile.types import MobilePlatform
 
             def test_polymorphic_clean_mobile_flow(ai, harness):
                 assert isinstance(ai.driver, AppiumW3CDriver)
@@ -330,9 +362,9 @@ class TestPytestMobileAndOracleGuardPlugin:
         clean_ev = next(e for e in evidences if "clean_mobile_flow" in e.test_name)
         crash_ev = next(e for e in evidences if "crash_fails_auto_verify" in e.test_name)
         assert clean_ev.metadata.get("platform") == "android"
-        assert len(clean_ev.app_logs) == 1
-        assert len(crash_ev.app_logs) == 1
-        assert "FATAL EXCEPTION" in crash_ev.app_logs[0].message
+        assert len(get_app_logs(clean_ev)) == 1
+        assert len(get_app_logs(crash_ev)) == 1
+        assert "FATAL EXCEPTION" in get_app_logs(crash_ev)[0].message
 
         sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
         rule_ids = {r["ruleId"] for r in sarif["runs"][0]["results"]}
@@ -396,6 +428,14 @@ class TestPytestMobileAndOracleGuardPlugin:
             import httpx
             import pytest
 
+            from reinwright.plugins import register_plugin
+            from reinwright_mobile.plugin import MobilePlugin
+            pytest_plugins = ["reinwright_mobile.pytest_plugin"]
+
+            @pytest.fixture(autouse=True)
+            def _reg_mobile():
+                register_plugin(MobilePlugin())
+
             @pytest.fixture
             def reinwright_mobile_transport():
                 def _handler(request: httpx.Request) -> httpx.Response:
@@ -419,13 +459,14 @@ class TestPytestMobileAndOracleGuardPlugin:
         )
         pytester.makepyfile(
             test_ios_direct="""
-            from reinwright.protocols import MobileDriver
-            from reinwright.types import MobilePlatform
+            from reinwright_mobile.protocols import MobileDriver
+            from reinwright_mobile.plugin import audit_mobile_a11y
+            from reinwright_mobile.types import MobilePlatform
 
             def test_direct_mobile_driver_and_a11y(mobile_driver, harness):
                 assert isinstance(mobile_driver, MobileDriver)
                 assert mobile_driver.platform == MobilePlatform.IOS
-                rep = harness.audit_mobile_a11y()
+                rep = audit_mobile_a11y(harness, mobile_driver)
                 assert rep.passed is True
                 assert rep.platform == MobilePlatform.IOS
             """
@@ -512,7 +553,8 @@ class TestMobileCrashAndANRInvariants:
         expected_rule: str,
     ) -> None:
         harness = AssertionHarness(test_name="test_mobile_crash_marker")
-        harness.record_app_log(
+        record_app_log(
+            harness,
             AppLogRecord(
                 timestamp="2026-12-16T12:00:00Z",
                 level="ERROR",
@@ -542,15 +584,16 @@ class TestMobileCrashAndANRInvariants:
         clean_harness = AssertionHarness(driver=clean_driver, test_name="test_clean_logs")
         report = clean_harness.verify()
         assert report.passed is True
-        assert len(clean_harness.app_logs) == 1
+        assert len(get_app_logs(clean_harness)) == 1
         # Calling evaluate() again does not duplicate logs
         clean_harness.evaluate()
-        assert len(clean_harness.app_logs) == 1
+        assert len(get_app_logs(clean_harness)) == 1
 
         # Crash + ANR logs suppressed when no_app_crashes=False and no_anr=False
         suppressed = AssertionHarness(test_name="test_suppressed_mobile_invariants")
-        suppressed.invariants(no_app_crashes=False, no_anr=False)
-        suppressed.record_app_log(
+        suppressed.invariants(plugin_options={"mobile": {"no_app_crashes": False, "no_anr": False}})
+        record_app_log(
+            suppressed,
             AppLogRecord(
                 level="ERROR",
                 tag="AndroidRuntime",
@@ -558,7 +601,8 @@ class TestMobileCrashAndANRInvariants:
                 platform=MobilePlatform.ANDROID,
             )
         )
-        suppressed.record_app_log(
+        record_app_log(
+            suppressed,
             AppLogRecord(
                 level="ERROR",
                 tag="ActivityManager",
@@ -576,9 +620,9 @@ class TestMobileCrashAndANRInvariants:
             ],
         )
         harness = AssertionHarness(test_name="test_collect_logs")
-        collected = harness.collect_device_logs(driver, clear=True)
+        collected = collect_device_logs(harness, driver, clear=True)
         assert len(collected) == 1
-        assert len(harness.app_logs) == 1
+        assert len(get_app_logs(harness)) == 1
         assert driver.device_logs() == []
 
 
@@ -594,13 +638,13 @@ class TestMobileA11yAndVisualHarness:
             xml_source=_CLEAN_ANDROID_XML,
         )
         harness_ok = AssertionHarness(driver=clean_driver, test_name="test_mobile_a11y_clean")
-        rep_ok = harness_ok.audit_mobile_a11y()
+        rep_ok = audit_mobile_a11y(harness_ok)
         assert rep_ok.passed is True
-        assert len(harness_ok.mobile_a11y_reports) == 1
+        assert len(get_mobile_a11y_reports(harness_ok)) == 1
         assert harness_ok.verify().passed is True
 
         # Clean iOS XML via direct XML string
-        ios_rep = harness_ok.audit_mobile_a11y(_CLEAN_IOS_XML, platform=MobilePlatform.IOS)
+        ios_rep = audit_mobile_a11y(harness_ok, _CLEAN_IOS_XML, platform=MobilePlatform.IOS)
         assert ios_rep.passed is True
 
         # Bad Android XML fails immediately when fail_on_violation=True
@@ -610,10 +654,10 @@ class TestMobileA11yAndVisualHarness:
         )
         harness_bad = AssertionHarness(driver=bad_driver, test_name="test_mobile_a11y_bad")
         with pytest.raises(AccessibilityViolationError) as exc_info:
-            harness_bad.audit_mobile_a11y(bad_driver, fail_on_violation=True)
+            audit_mobile_a11y(harness_bad, bad_driver, fail_on_violation=True)
         assert isinstance(exc_info.value, ZeroTrustViolationError)
-        assert len(harness_bad.mobile_a11y_reports) == 1
-        rule_ids = {v.rule_id for v in harness_bad.mobile_a11y_reports[0].violations}
+        assert len(get_mobile_a11y_reports(harness_bad)) == 1
+        rule_ids = {v.rule_id for v in get_mobile_a11y_reports(harness_bad)[0].violations}
         assert "mobile-a11y/missing-label" in rule_ids
         assert "mobile-a11y/touch-target-size" in rule_ids
         assert "mobile-a11y/duplicate-id" in rule_ids
@@ -622,9 +666,9 @@ class TestMobileA11yAndVisualHarness:
         harness_deferred = AssertionHarness(
             driver=bad_driver, test_name="test_mobile_a11y_deferred"
         )
-        rep_deferred = harness_deferred.audit_mobile_a11y(fail_on_violation=False)
+        rep_deferred = audit_mobile_a11y(harness_deferred, fail_on_violation=False)
         assert rep_deferred.passed is False
-        with pytest.raises(AccessibilityViolationError):
+        with pytest.raises(InvariantViolationError):
             harness_deferred.verify()
 
     def test_expect_visual_match_mask_mobile_bars(self, tmp_path: Path) -> None:
@@ -649,7 +693,7 @@ class TestMobileA11yAndVisualHarness:
         res1 = h1.expect_visual_match(
             "ios_home",
             baseline_dir=tmp_path,
-            mask_mobile_bars=True,
+            mask_regions=default_mobile_mask_regions(390, 844, MobilePlatform.IOS),
             update_baseline=True,
         )
         assert res1.passed is True
@@ -664,7 +708,7 @@ class TestMobileA11yAndVisualHarness:
         res2 = h2.expect_visual_match(
             "ios_home",
             baseline_dir=tmp_path,
-            mask_mobile_bars=True,
+            mask_regions=default_mobile_mask_regions(390, 844, MobilePlatform.IOS),
         )
         assert res2.passed is True
         assert res2.diff_pixels == 0
@@ -707,7 +751,7 @@ class TestOracleGuardAndMobileReporting:
                 mode="warn",
             )
         )
-        harness.audit_mobile_a11y(driver, fail_on_violation=False)
+        audit_mobile_a11y(harness, driver, fail_on_violation=False)
         driver.add_log(
             AppLogRecord(
                 timestamp="2026-12-16T12:01:00Z",
@@ -729,11 +773,10 @@ class TestOracleGuardAndMobileReporting:
 
         ev = harness.build_evidence(metadata={"platform": "android"})
         assert len(ev.oracle_violations) == 2
-        assert len(ev.mobile_a11y_reports) == 1
-        assert len(ev.app_logs) == 2
+        assert len(get_mobile_a11y_reports(ev)) == 1
+        assert len(get_app_logs(ev)) == 2
         assert ev.verification is not None
         assert ev.verification.passed is False
-        assert len(ev.verification.mobile_a11y_reports) == 1
 
         # Verify disk persistence redacts inline secrets
         ev_file = save_evidence([ev], tmp_path / "evidence.json")
@@ -785,29 +828,33 @@ class TestOracleGuardAndMobileReporting:
         # 1. ZeroTrustEvaluator redacts Bearer, sk-proj-*, api_key=*, access_token=* in crash/ANR
         evaluator = ZeroTrustEvaluator()
         ver = evaluator.evaluate(
-            invariants=InvariantConfig(no_app_crashes=True, no_anr=True, no_secret_leaks=False),
+            invariants=InvariantConfig(no_secret_leaks=False),
             network_records=[],
             network_rules=[],
             console_errors=[],
             page_errors=[],
             steps=[],
             assertions=[],
-            app_logs=[
-                AppLogRecord(
-                    level="ERROR",
-                    tag="AndroidRuntime",
-                    message=(
-                        f"FATAL EXCEPTION: main api_key={api_key_val} {bearer_tok} {openai_key}"
-                    ),
-                    platform=MobilePlatform.ANDROID,
-                ),
-                AppLogRecord(
-                    level="ERROR",
-                    tag="ActivityManager",
-                    message=f"ANR in com.demo.app access_token={access_tok}",
-                    platform=MobilePlatform.ANDROID,
-                ),
-            ],
+            extensions={
+                "mobile": {
+                    "app_logs": [
+                        AppLogRecord(
+                            level="ERROR",
+                            tag="AndroidRuntime",
+                            message=(
+                                f"FATAL EXCEPTION: main api_key={api_key_val} {bearer_tok} {openai_key}"
+                            ),
+                            platform=MobilePlatform.ANDROID,
+                        ).model_dump(mode="json"),
+                        AppLogRecord(
+                            level="ERROR",
+                            tag="ActivityManager",
+                            message=f"ANR in com.demo.app access_token={access_tok}",
+                            platform=MobilePlatform.ANDROID,
+                        ).model_dump(mode="json"),
+                    ]
+                }
+            },
         )
         assert ver.passed is False
         ver_json = ver.model_dump_json()
@@ -829,14 +876,18 @@ class TestOracleGuardAndMobileReporting:
                 f"Zero-Trust Oracle Guard blocked ai.read. Prompt excerpt: "
                 f"'Verify {openai_key} api_key={api_key_val} {bearer_tok}'"
             ),
-            app_logs=[
-                AppLogRecord(
-                    level="ERROR",
-                    tag="DemoApp",
-                    message=f"FATAL EXCEPTION api_key={api_key_val} {bearer_tok}",
-                    platform=MobilePlatform.ANDROID,
-                )
-            ],
+            extensions={
+                "mobile": {
+                    "app_logs": [
+                        AppLogRecord(
+                            level="ERROR",
+                            tag="DemoApp",
+                            message=f"FATAL EXCEPTION api_key={api_key_val} {bearer_tok}",
+                            platform=MobilePlatform.ANDROID,
+                        ).model_dump(mode="json")
+                    ]
+                }
+            },
             oracle_violations=[
                 OracleGuardEvent(
                     entrypoint="ai.read",

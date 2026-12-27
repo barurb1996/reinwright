@@ -28,21 +28,16 @@ from reinwright.core.agent import (
     _coerce_extracted_scalar,
     _value_regex_for_kind,
 )
-from reinwright.core.mobile import FakeMobileDriver, default_mobile_marks
 from reinwright.core.providers import (
-    AnthropicProvider,
     GeminiProvider,
     MockProvider,
-    OllamaProvider,
     OpenAIProvider,
 )
 from reinwright.core.providers.base import (
     ACTION_SYSTEM_PROMPT,
     BATCH_ACTION_SYSTEM_PROMPT,
-    MOBILE_ACTION_PROMPT_ADDENDUM,
     BaseHTTPProvider,
     build_action_system_prompt,
-    is_mobile_snapshot,
 )
 from reinwright.core.providers.gemini import to_gemini_response_schema
 from reinwright.core.replay_cache import (
@@ -60,7 +55,6 @@ from reinwright.types import (
     BoundingBox,
     CacheMode,
     ElementMark,
-    MobilePlatform,
     PageSnapshot,
     ProviderConfig,
     ProviderName,
@@ -549,65 +543,6 @@ class TestResilientCacheKeysAndFuzzyMatching:
         assert heal_res.healed_steps == 0
         assert len(heal_provider.action_calls) == 0
 
-    def test_mobile_shifted_marks_replay_at_zero_cost_via_fingerprint(
-        self, tmp_path: Path
-    ) -> None:
-        rec_driver = FakeMobileDriver(platform=MobilePlatform.ANDROID)
-        rec_ai = AIDriver(
-            rec_driver,
-            MockProvider(
-                actions=[
-                    AgentAction(action=ActionType.FILL, mark_id=1, text="u@example.com"),
-                    AgentAction(action=ActionType.TAP, mark_id=3, reason="Tap Sign In"),
-                    AgentAction(action=ActionType.DONE, reason="Done"),
-                ]
-            ),
-            config=AgentConfig(
-                cache_mode=CacheMode.RECORD,
-                cache_dir=str(tmp_path),
-                step_delay_ms=0,
-            ),
-            test_name="mobile_shift_test",
-        )
-        assert rec_ai.achieve("Sign in on mobile").completed is True
-
-        # Insert a top banner so every existing mark_id shifts by +1
-        banner = ElementMark(
-            mark_id=1,
-            tag="button",
-            role="button",
-            name="New Feature Banner",
-            text="New Feature Banner",
-            selector="~promo_banner",
-            bbox=BoundingBox(x=0, y=40, width=1080, height=80),
-            accessibility_id="promo_banner",
-            resource_id="com.example.app:id/promo_banner",
-            element_class="android.widget.Button",
-        )
-        shifted_mobile = [banner] + [
-            m.model_copy(update={"mark_id": m.mark_id + 1})
-            for m in default_mobile_marks(MobilePlatform.ANDROID)
-        ]
-
-        rep_driver = FakeMobileDriver(platform=MobilePlatform.ANDROID, marks=shifted_mobile)
-        rep_provider = MockProvider()
-        rep_ai = AIDriver(
-            rep_driver,
-            rep_provider,
-            config=AgentConfig(
-                cache_mode=CacheMode.REPLAY,
-                cache_dir=str(tmp_path),
-                step_delay_ms=0,
-            ),
-            test_name="mobile_shift_test",
-        )
-        rep_res = rep_ai.achieve("Sign in on mobile")
-        assert rep_res.completed is True
-        assert rep_res.cache_hits == 3
-        assert len(rep_provider.action_calls) == 0
-        assert rep_driver.executed_actions[0].mark_id == 2
-        assert rep_driver.executed_actions[1].mark_id == 4
-
     def test_fuzzy_replay_rejects_completely_unrelated_page(self, tmp_path: Path) -> None:
         rec_driver = FakeBrowserDriver(url="https://app.example.com/login")
         rec_ai = AIDriver(
@@ -736,122 +671,36 @@ class TestProviderPromptsAndMobileAddendum:
             for phrase in forbidden_ecommerce_phrases:
                 assert phrase not in prompt
 
-    def test_build_action_system_prompt_appends_mobile_addendum_only_for_mobile(
+    def test_build_action_system_prompt_appends_plugin_addendum_for_matching_snapshot(
         self, sample_snapshot: PageSnapshot
     ) -> None:
-        assert is_mobile_snapshot(sample_snapshot) is False
-        assert build_action_system_prompt(sample_snapshot, batch=False) == ACTION_SYSTEM_PROMPT
-        assert (
-            build_action_system_prompt(sample_snapshot, batch=True) == BATCH_ACTION_SYSTEM_PROMPT
+        from reinwright.plugins import (
+            BaseReinwrightPlugin,
+            clear_registered_plugins,
+            register_plugin,
         )
 
-        mobile_snap = PageSnapshot(
-            url="myapp://login",
-            title="Login",
-            viewport_width=1080,
-            viewport_height=2400,
-            marks=default_mobile_marks(MobilePlatform.ANDROID),
-        )
-        assert is_mobile_snapshot(mobile_snap) is True
-        single_mobile_prompt = build_action_system_prompt(mobile_snap, batch=False)
-        batch_mobile_prompt = build_action_system_prompt(mobile_snap, batch=True)
-        assert MOBILE_ACTION_PROMPT_ADDENDUM in single_mobile_prompt
-        assert MOBILE_ACTION_PROMPT_ADDENDUM in batch_mobile_prompt
+        class _AddendumPlugin(BaseReinwrightPlugin):
+            name = "test-addendum"
 
-    def test_all_http_providers_send_mobile_addendum_for_mobile_snapshot(self) -> None:
-        mobile_snap = PageSnapshot(
-            url="myapp://home",
-            title="Home",
-            viewport_width=1080,
-            viewport_height=2400,
-            marks=default_mobile_marks(MobilePlatform.ANDROID),
-        )
+            def prompt_addendum(self, snapshot: PageSnapshot | None = None) -> str | None:
+                if snapshot is not None and snapshot.url.startswith("custom://"):
+                    return "CUSTOM_PLUGIN_ADDENDUM"
+                return None
 
-        # OpenAI
-        oa_body: dict[str, Any] = {}
-
-        def oa_handler(req: httpx.Request) -> httpx.Response:
-            nonlocal oa_body
-            oa_body = json.loads(req.content.decode("utf-8"))
-            return httpx.Response(
-                200,
-                json={"choices": [{"message": {"content": json.dumps({"action": "done"})}}]},
+        clear_registered_plugins()
+        try:
+            assert build_action_system_prompt(sample_snapshot, batch=False) == ACTION_SYSTEM_PROMPT
+            assert (
+                build_action_system_prompt(sample_snapshot, batch=True) == BATCH_ACTION_SYSTEM_PROMPT
             )
-
-        OpenAIProvider(
-            ProviderConfig(provider=ProviderName.OPENAI, api_key="sk-test"),
-            transport=httpx.MockTransport(oa_handler),
-        ).decide_action(goal="Tap login", snapshot=mobile_snap, history=[])
-        assert MOBILE_ACTION_PROMPT_ADDENDUM in oa_body["messages"][0]["content"]
-
-        # Anthropic
-        ant_body: dict[str, Any] = {}
-
-        def ant_handler(req: httpx.Request) -> httpx.Response:
-            nonlocal ant_body
-            ant_body = json.loads(req.content.decode("utf-8"))
-            return httpx.Response(
-                200,
-                json={
-                    "id": "msg_1",
-                    "content": [
-                        {
-                            "type": "tool_use",
-                            "id": "t1",
-                            "name": "reinwright_action",
-                            "input": {"action": "tap", "mark_id": 3},
-                        }
-                    ],
-                },
-            )
-
-        AnthropicProvider(
-            ProviderConfig(provider=ProviderName.ANTHROPIC, api_key="sk-ant-test"),
-            transport=httpx.MockTransport(ant_handler),
-        ).decide_action(goal="Tap login", snapshot=mobile_snap, history=[])
-        ant_sys = (
-            ant_body["system"][0]["text"]
-            if isinstance(ant_body["system"], list)
-            else ant_body["system"]
-        )
-        assert MOBILE_ACTION_PROMPT_ADDENDUM in ant_sys
-
-        # Gemini
-        gem_body: dict[str, Any] = {}
-
-        def gem_handler(req: httpx.Request) -> httpx.Response:
-            nonlocal gem_body
-            gem_body = json.loads(req.content.decode("utf-8"))
-            return httpx.Response(
-                200,
-                json={"candidates": [{"content": {"parts": [{"text": '{"action":"done"}'}]}}]},
-            )
-
-        GeminiProvider(
-            ProviderConfig(provider=ProviderName.GEMINI, api_key="AIza-test"),
-            transport=httpx.MockTransport(gem_handler),
-        ).decide_action(goal="Tap login", snapshot=mobile_snap, history=[])
-        assert (
-            MOBILE_ACTION_PROMPT_ADDENDUM
-            in gem_body["systemInstruction"]["parts"][0]["text"]
-        )
-
-        # Ollama
-        ol_body: dict[str, Any] = {}
-
-        def ol_handler(req: httpx.Request) -> httpx.Response:
-            nonlocal ol_body
-            ol_body = json.loads(req.content.decode("utf-8"))
-            return httpx.Response(
-                200,
-                json={"message": {"role": "assistant", "content": '{"action":"done"}'}},
-            )
-
-        OllamaProvider(
-            ProviderConfig(provider=ProviderName.OLLAMA, model="llama3.2-vision"),
-            transport=httpx.MockTransport(ol_handler),
-        ).decide_action(goal="Tap login", snapshot=mobile_snap, history=[])
-        assert MOBILE_ACTION_PROMPT_ADDENDUM in ol_body["messages"][0]["content"]
+            register_plugin(_AddendumPlugin())
+            custom_snap = PageSnapshot(url="custom://home", title="Home")
+            assert "CUSTOM_PLUGIN_ADDENDUM" in build_action_system_prompt(custom_snap, batch=False)
+            assert "CUSTOM_PLUGIN_ADDENDUM" in build_action_system_prompt(custom_snap, batch=True)
+            assert "CUSTOM_PLUGIN_ADDENDUM" not in build_action_system_prompt(sample_snapshot)
+        finally:
+            clear_registered_plugins()
 
 
 class TestGeminiThinkingConfigAndResponseSchema:

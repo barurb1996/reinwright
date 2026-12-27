@@ -89,6 +89,9 @@ Issues = "https://github.com/barurb1996/reinwright/issues"
 [tool.hatch.build.targets.wheel]
 packages = ["src/reinwright"]
 
+[tool.uv.workspace]
+members = ["packages/*"]
+
 [tool.ruff]
 target-version = "py311"
 line-length = 100
@@ -100,6 +103,7 @@ ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["S101", "S314"]
+"packages/*/tests/**/*.py" = ["S101", "S314"]
 "examples/**/*.py" = ["S101", "S314"]
 "benchmarks/**/*.py" = ["S101", "S314"]
 

@@ -329,7 +329,6 @@ class AsyncAssertionHarness:
             should_auto_a11y = (
                 invariants.no_a11y_violations
                 and not self._sync._a11y_reports
-                and not self._sync._mobile_a11y_reports
             )
 
         if should_auto_a11y:
@@ -531,6 +530,20 @@ class AsyncAssertionHarness:
         """Configure runtime invariants on the composed harness."""
         self._sync.invariants(**kwargs)
         return self
+
+    @property
+    def extensions(self) -> dict[str, Any]:
+        """Return a shallow copy of plugin-owned evidence extensions."""
+        return self._sync.extensions
+
+    def set_extension(self, namespace: str, value: Any) -> AsyncAssertionHarness:
+        """Store plugin-owned data under *namespace* in ``TestEvidence.extensions``."""
+        self._sync.set_extension(namespace, value)
+        return self
+
+    def get_extension(self, namespace: str, default: Any = None) -> Any:
+        """Retrieve plugin-owned data stored under *namespace*."""
+        return self._sync.get_extension(namespace, default)
 
     def ensure_default_invariants(self, **kwargs: Any) -> None:
         """Apply default invariants only if caller has not customized them."""

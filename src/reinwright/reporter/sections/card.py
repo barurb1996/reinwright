@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from reinwright.plugins import render_plugin_html_sections
 from reinwright.reporter.sections.api_waterfall import (
     _collect_load_results,
     _render_network_section,
@@ -31,10 +32,6 @@ from reinwright.reporter.sections.invariants import (
     _render_oracle_guard_section,
     _render_oracle_section,
     _render_runtime_errors_section,
-)
-from reinwright.reporter.sections.mobile import (
-    _collect_mobile_a11y_reports,
-    _render_mobile_logs_section,
 )
 from reinwright.reporter.sections.security_a11y import (
     _collect_a11y_reports,
@@ -242,7 +239,13 @@ def _render_test_card(
     oracle_html = _render_oracle_section(ev)
     oracle_guard_html = _render_oracle_guard_section(ev)
     runtime_err_html = _render_runtime_errors_section(ev)
-    mobile_logs_html = _render_mobile_logs_section(ev)
+    plugin_sections = render_plugin_html_sections(ev)
+    plugin_body_html = "".join(
+        section.html for section in plugin_sections if section.placement == "body"
+    )
+    plugin_tab_sections = [
+        section for section in plugin_sections if section.placement == "tab"
+    ]
     timeline_html = _render_timeline_section(
         ev,
         test_idx,
@@ -270,7 +273,6 @@ def _render_test_card(
     perf_count = len(ev.web_vitals) + len(_collect_load_results(ev))
     a11y_sec_count = (
         sum(len(r.violations) for r in _collect_a11y_reports(ev))
-        + sum(len(r.violations) for r in _collect_mobile_a11y_reports(ev))
         + sum(len(r.findings) for r in _collect_security_reports(ev))
         + sum(r.failed_checks or len(r.violations) for r in _collect_auth_matrix_reports(ev))
         + sum(len(r.findings) for r in _collect_fuzz_reports(ev))
@@ -281,7 +283,7 @@ def _render_test_card(
     raw_platform = ev.metadata.get("platform")
     platform_pill_html = (
         f'<span class="chip mono">{esc(raw_platform)}</span>'
-        if isinstance(raw_platform, str) and raw_platform in ("android", "ios")
+        if isinstance(raw_platform, str) and raw_platform.strip() and raw_platform.strip().lower() != "web"
         else ""
     )
 
@@ -299,6 +301,15 @@ def _render_test_card(
         ("visual", "Visual Diff", str(visual_count), visual_html),
         ("llm-cost", "LLM Cost", f"${agg_tokens.cost_usd:.4f}", llm_cost_html),
     ]
+    for p_sec in plugin_tab_sections:
+        tabs.append(
+            (
+                p_sec.section_id,
+                p_sec.title,
+                str(p_sec.badge_count) if p_sec.badge_count != "" else "",
+                p_sec.html,
+            )
+        )
 
     tab_buttons: list[str] = []
     tab_panels: list[str] = []
@@ -349,7 +360,7 @@ def _render_test_card(
         f"{oracle_html}"
         f"{oracle_guard_html}"
         f"{runtime_err_html}"
-        f"{mobile_logs_html}"
+        f"{plugin_body_html}"
         f"{tabs_html}"
         "</div>"
         "</details>"

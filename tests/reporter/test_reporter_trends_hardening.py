@@ -46,9 +46,6 @@ from reinwright.types import (
     IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
-    MobileA11yReport,
-    MobileA11yViolation,
-    MobilePlatform,
     NetworkExpectation,
     NetworkRecord,
     OracleGuardEvent,
@@ -581,27 +578,8 @@ class TestSARIFHardening:
                     mode="strict",
                 )
             ],
-            mobile_a11y_reports=[
-                MobileA11yReport(
-                    platform=MobilePlatform.ANDROID,
-                    screen="CheckoutActivity",
-                    passed=False,
-                    violations=[
-                        MobileA11yViolation(
-                            rule_id="touch-target",
-                            impact=A11yImpact.SERIOUS,
-                            element_id="btn_pay",
-                            message="Target too small",
-                        )
-                    ],
-                )
-            ],
             verification=VerificationReport(
                 passed=False,
-                invariant_violations=[
-                    InvariantViolation(rule="no_app_crashes", message="FATAL EXCEPTION"),
-                    InvariantViolation(rule="no_anr", message="ANR in com.example.app"),
-                ],
             ),
         )
 
@@ -610,7 +588,7 @@ class TestSARIFHardening:
         results1 = sarif1["runs"][0]["results"]
         results2 = sarif2["runs"][0]["results"]
 
-        assert len(results1) == 6
+        assert len(results1) == 3
         fps1 = [r["partialFingerprints"]["primaryLocationLineHash"] for r in results1]
         fps2 = [r["partialFingerprints"]["primaryLocationLineHash"] for r in results2]
 

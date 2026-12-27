@@ -13,14 +13,7 @@ from typing import Any
 import httpx
 import pytest
 from PIL import Image, ImageDraw
-
-from reinwright.core.driver import (
-    DEVICE_PROFILES,
-    PlaywrightDriver,
-    build_device_context_options,
-    resolve_device_profile,
-)
-from reinwright.core.mobile import (
+from reinwright_mobile import (
     AppiumW3CDriver,
     FakeMobileDriver,
     MobileGrounding,
@@ -30,18 +23,29 @@ from reinwright.core.mobile import (
     parse_android_bounds,
     parse_mobile_xml,
 )
-from reinwright.core.visual import compare_screenshots, default_mobile_mask_regions
-from reinwright.protocols import BrowserDriver, MobileDriver
-from reinwright.types import (
-    ActionType,
-    AgentAction,
+from reinwright_mobile.protocols import MobileDriver
+from reinwright_mobile.types import (
     AppLogRecord,
-    DeviceProfile,
     MobileDeviceConfig,
     MobilePlatform,
 )
-from tests.conftest import make_png_bytes
+from reinwright_mobile.visual import default_mobile_mask_regions
 from tests.fakes import FakePage
+
+from conftest import make_png_bytes
+from reinwright.core.driver import (
+    DEVICE_PROFILES,
+    PlaywrightDriver,
+    build_device_context_options,
+    resolve_device_profile,
+)
+from reinwright.core.visual import compare_screenshots
+from reinwright.protocols import BrowserDriver
+from reinwright.types import (
+    ActionType,
+    AgentAction,
+    DeviceProfile,
+)
 
 ANDROID_SAMPLE_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <hierarchy rotation="0">

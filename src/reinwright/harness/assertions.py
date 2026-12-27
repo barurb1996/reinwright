@@ -10,6 +10,7 @@ and enforces Zero-Trust verification via lazily-instantiated subsystems.
 from __future__ import annotations
 
 import contextlib
+import copy
 import fnmatch
 import inspect
 import threading
@@ -36,7 +37,6 @@ from reinwright.redaction import redact_inline_secrets
 from reinwright.types import (
     A11yImpact,
     A11yReport,
-    AppLogRecord,
     AssertionResult,
     AuthMatrixCase,
     AuthMatrixReport,
@@ -51,8 +51,6 @@ from reinwright.types import (
     LoadTestConfig,
     LoadTestResult,
     MaskRegion,
-    MobileA11yReport,
-    MobilePlatform,
     NetworkExpectation,
     NetworkRecord,
     OracleGuardEvent,
@@ -208,14 +206,12 @@ class AssertionHarness:
         self._web_vitals: list[WebVitalsReport] = []
         self._load_results: list[LoadTestResult] = []
         self._a11y_reports: list[A11yReport] = []
-        self._mobile_a11y_reports: list[MobileA11yReport] = []
         self._security_reports: list[SecurityReport] = []
         self._auth_matrix_reports: list[AuthMatrixReport] = []
         self._fuzz_reports: list[FuzzReport] = []
         self._idempotency_reports: list[IdempotencyReport] = []
-        self._app_logs: list[AppLogRecord] = []
         self._oracle_violations: list[OracleGuardEvent] = []
-        self._last_drained_log_batch: tuple[str, ...] = ()
+        self._extensions: dict[str, Any] = {}
 
         self._evaluator = ZeroTrustEvaluator()
         self._last_report: VerificationReport | None = None
@@ -459,8 +455,7 @@ class AssertionHarness:
         merge_ignores: bool = True,
         ignore_aborted_requests: bool | None = None,
         ignore_failure_patterns: Sequence[str] | None = None,
-        no_app_crashes: bool | None = None,
-        no_anr: bool | None = None,
+        plugin_options: Mapping[str, Any] | None = None,
     ) -> AssertionHarness:
         """Configure background runtime invariants enforced during verification."""
         updates: dict[str, Any] = {}
@@ -522,12 +517,16 @@ class AssertionHarness:
             updates["ignore_aborted_requests"] = ignore_aborted_requests
         if ignore_failure_patterns is not None:
             updates["ignore_failure_patterns"] = list(ignore_failure_patterns)
-        if no_app_crashes is not None:
-            updates["no_app_crashes"] = no_app_crashes
-        if no_anr is not None:
-            updates["no_anr"] = no_anr
 
         with self._lock:
+            if plugin_options is not None:
+                merged_opts = copy.deepcopy(self._invariants.plugin_options)
+                for key, val in plugin_options.items():
+                    if isinstance(merged_opts.get(key), dict) and isinstance(val, Mapping):
+                        merged_opts[key] = {**merged_opts[key], **copy.deepcopy(dict(val))}
+                    else:
+                        merged_opts[key] = copy.deepcopy(val)
+                updates["plugin_options"] = merged_opts
             if ignore_http_urls is not None:
                 if merge_ignores:
                     self._ignore_http_urls = list(
@@ -806,16 +805,21 @@ class AssertionHarness:
             return list(self._a11y_reports)
 
     @property
-    def mobile_a11y_reports(self) -> list[MobileA11yReport]:
-        """Return all recorded mobile accessibility audit reports."""
+    def extensions(self) -> dict[str, Any]:
+        """Return a shallow copy of plugin-owned evidence extensions."""
         with self._lock:
-            return list(self._mobile_a11y_reports)
+            return dict(self._extensions)
 
-    @property
-    def app_logs(self) -> list[AppLogRecord]:
-        """Return all recorded native mobile device/application logs."""
+    def set_extension(self, namespace: str, value: Any) -> AssertionHarness:
+        """Store plugin-owned data under *namespace* in ``TestEvidence.extensions``."""
         with self._lock:
-            return list(self._app_logs)
+            self._extensions[namespace] = value
+        return self
+
+    def get_extension(self, namespace: str, default: Any = None) -> Any:
+        """Retrieve plugin-owned data stored under *namespace*, or *default*."""
+        with self._lock:
+            return self._extensions.get(namespace, default)
 
     @property
     def oracle_violations(self) -> list[OracleGuardEvent]:
@@ -1119,7 +1123,6 @@ class AssertionHarness:
         baseline_dir: str | Path = ".reinwright-baselines",
         threshold: float = 0.01,
         mask_regions: Sequence[MaskRegion] = (),
-        mask_mobile_bars: bool = False,
         update_baseline: bool | None = None,
     ) -> VisualDiffResult:
         """Capture current page screenshot and compare against deterministic baseline."""
@@ -1128,7 +1131,6 @@ class AssertionHarness:
             baseline_dir=baseline_dir,
             threshold=threshold,
             mask_regions=mask_regions,
-            mask_mobile_bars=mask_mobile_bars,
             update_baseline=update_baseline,
         )
 
@@ -1154,30 +1156,6 @@ class AssertionHarness:
             context=context,
             options=options,
             include_frames=include_frames,
-        )
-
-    def audit_mobile_a11y(
-        self,
-        driver_or_xml: Any = None,
-        *,
-        platform: MobilePlatform | str | None = None,
-        screen: str = "",
-        min_impact: A11yImpact | str = A11yImpact.MODERATE,
-        density: float | None = None,
-        scale: float | None = None,
-        rules: Collection[str] | None = None,
-        fail_on_violation: bool = True,
-    ) -> MobileA11yReport:
-        """Run a deterministic mobile view-hierarchy accessibility audit (Android / iOS)."""
-        return self.audits.audit_mobile_a11y(
-            driver_or_xml,
-            platform=platform,
-            screen=screen,
-            min_impact=min_impact,
-            density=density,
-            scale=scale,
-            rules=rules,
-            fail_on_violation=fail_on_violation,
         )
 
     def audit_security(
@@ -1452,38 +1430,6 @@ class AssertionHarness:
         with self._lock:
             self._page_errors.append(message)
 
-    def record_app_log(self, record: AppLogRecord) -> None:
-        """Record a native mobile device/application log entry."""
-        with self._lock:
-            self._app_logs.append(record)
-
-    def collect_device_logs(
-        self,
-        driver: Any = None,
-        *,
-        clear: bool = False,
-    ) -> list[AppLogRecord]:
-        """Collect native device logs from *driver* (or attached driver) into evidence."""
-        target = driver if driver is not None else self._driver
-        if target is None:
-            return []
-        device_logs_fn = getattr(target, "device_logs", None)
-        if not callable(device_logs_fn):
-            return []
-        try:
-            raw_logs = device_logs_fn(clear=clear)
-        except TypeError:
-            raw_logs = device_logs_fn()
-        collected: list[AppLogRecord] = []
-        for entry in raw_logs or ():
-            if isinstance(entry, AppLogRecord):
-                collected.append(entry)
-            else:
-                collected.append(AppLogRecord.model_validate(entry))
-        with self._lock:
-            self._app_logs.extend(collected)
-        return collected
-
     def record_oracle_violation(self, event: OracleGuardEvent) -> None:
         """Record a Zero-Trust AI Oracle Guard violation or warning event."""
         with self._lock:
@@ -1566,11 +1512,10 @@ class AssertionHarness:
             ignore_console_snap = list(self._ignore_console_patterns)
             web_vitals_snap = list(self._web_vitals)
             a11y_reports_snap = list(self._a11y_reports)
-            mobile_a11y_snap = list(self._mobile_a11y_reports)
             security_reports_snap = list(self._security_reports)
             visual_diffs_snap = list(self._visual_diffs)
             load_results_snap = list(self._load_results)
-            app_logs_snap = list(self._app_logs)
+            extensions_snap = copy.deepcopy(self._extensions)
             auth_matrix_snap = list(self._auth_matrix_reports)
             fuzz_reports_snap = list(self._fuzz_reports)
             idempotency_snap = list(self._idempotency_reports)
@@ -1588,7 +1533,6 @@ class AssertionHarness:
             token_usage=self._aggregated_token_usage(),
             web_vitals=web_vitals_snap,
             a11y_reports=a11y_reports_snap,
-            mobile_a11y_reports=mobile_a11y_snap,
             security_reports=security_reports_snap,
             auth_matrix_reports=auth_matrix_snap,
             fuzz_reports=fuzz_reports_snap,
@@ -1600,7 +1544,7 @@ class AssertionHarness:
             current_url=current_url,
             local_storage=local_storage,
             session_storage=session_storage,
-            app_logs=app_logs_snap,
+            extensions=extensions_snap,
             extra_invariant_violations=extra_probe_violations,
         )
         with self._lock:
@@ -1609,16 +1553,23 @@ class AssertionHarness:
 
     def evaluate(self) -> VerificationReport:
         """Deterministically evaluate all invariants, contracts, pillars, and assertions."""
+        from reinwright.plugins import collect_plugin_extensions
+
         probe_violations: list[InvariantViolation] = []
         with self._lock:
             invariants = self._invariants
             driver = self._driver
+            existing_ext = copy.deepcopy(self._extensions)
             should_auto_a11y = (
                 invariants.no_a11y_violations
                 and not self._a11y_reports
-                and not self._mobile_a11y_reports
                 and driver is not None
             )
+
+        collected_ext = collect_plugin_extensions(driver, existing_ext)
+        if collected_ext:
+            with self._lock:
+                self._extensions = collected_ext
 
         if should_auto_a11y:
             try:
@@ -1645,46 +1596,6 @@ class AssertionHarness:
         local_storage: dict[str, str] = {}
         session_storage: dict[str, str] = {}
         if driver is not None:
-            device_logs_fn = getattr(driver, "device_logs", None)
-            if callable(device_logs_fn):
-                try:
-                    try:
-                        drained_raw = device_logs_fn(clear=True)
-                    except TypeError:
-                        drained_raw = device_logs_fn()
-                    drained = [
-                        entry
-                        if isinstance(entry, AppLogRecord)
-                        else AppLogRecord.model_validate(entry)
-                        for entry in (drained_raw or ())
-                    ]
-                    if drained:
-                        batch_sig = tuple(item.model_dump_json() for item in drained)
-                        with self._lock:
-                            if batch_sig != self._last_drained_log_batch:
-                                self._last_drained_log_batch = batch_sig
-                                self._app_logs.extend(drained)
-                except Exception as exc:
-                    err_text = redact_inline_secrets(str(exc))
-                    for rule_name, active in (
-                        ("no_app_crashes", invariants.no_app_crashes),
-                        ("no_anr", invariants.no_anr),
-                    ):
-                        if active:
-                            probe_violations.append(
-                                InvariantViolation(
-                                    rule=rule_name,
-                                    message=(
-                                        f"Failed to inspect driver.device_logs() while {rule_name} "
-                                        f"is active: {type(exc).__name__}: {err_text}"
-                                    ),
-                                    details={
-                                        "source": "driver.device_logs",
-                                        "error_type": type(exc).__name__,
-                                        "error": err_text,
-                                    },
-                                )
-                            )
             try:
                 current_url = driver.current_url()
             except Exception as exc:
@@ -1795,7 +1706,6 @@ class AssertionHarness:
         failed_visuals = [v for v in report.visual_diffs if not v.passed]
         failed_sla = [s for s in report.sla_results if not s.sla_passed]
         failed_a11y_reports = [r for r in report.a11y_reports if not r.passed]
-        failed_mobile_a11y_reports = [r for r in report.mobile_a11y_reports if not r.passed]
         failed_sec_reports = [r for r in report.security_reports if not r.passed]
         failed_auth_matrix = [r for r in report.auth_matrix_reports if not r.passed]
         failed_fuzz = [r for r in report.fuzz_reports if not r.passed]
@@ -1810,7 +1720,7 @@ class AssertionHarness:
                 ("contracts", bool(contract_violations)),
                 ("visual", bool(failed_visuals)),
                 ("sla", bool(failed_sla)),
-                ("a11y", bool(failed_a11y_reports) or bool(failed_mobile_a11y_reports)),
+                ("a11y", bool(failed_a11y_reports)),
                 (
                     "security",
                     bool(failed_sec_reports) or bool(failed_auth_matrix) or bool(failed_fuzz),
@@ -1863,7 +1773,6 @@ class AssertionHarness:
             and all(v.rule == "no_a11y_violations" for v in report.invariant_violations)
         ):
             a11y_violations: list[Any] = [v for r in failed_a11y_reports for v in r.violations]
-            a11y_violations.extend(v for r in failed_mobile_a11y_reports for v in r.violations)
             raise AccessibilityViolationError(
                 message,
                 violations=a11y_violations,
@@ -1979,13 +1888,12 @@ class AssertionHarness:
                 visual_diffs=list(report.visual_diffs),
                 contract_violations=list(report.contract_violations),
                 a11y_reports=list(report.a11y_reports),
-                mobile_a11y_reports=list(report.mobile_a11y_reports),
                 security_reports=list(report.security_reports),
                 auth_matrix_reports=list(report.auth_matrix_reports),
                 fuzz_reports=list(report.fuzz_reports),
                 idempotency_reports=list(report.idempotency_reports),
-                app_logs=list(self._app_logs),
                 oracle_violations=list(self._oracle_violations),
+                extensions=copy.deepcopy(self._extensions),
             )
 
 

@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import pytest
-
-from reinwright.audits import (
+from reinwright_mobile.a11y import (
     ANDROID_MIN_TOUCH_TARGET_DP,
     CHECKED_MOBILE_A11Y_RULES,
     IOS_MIN_TOUCH_TARGET_PT,
@@ -14,7 +13,9 @@ from reinwright.audits import (
     MobileA11yAuditor,
     audit_mobile_xml,
 )
-from reinwright.types import A11yImpact, MobilePlatform
+from reinwright_mobile.types import MobilePlatform
+
+from reinwright.types import A11yImpact
 
 CLEAN_ANDROID_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <hierarchy rotation="0">

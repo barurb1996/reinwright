@@ -6,7 +6,7 @@ Verifies:
 2. Strict backward compatibility when validating v1.0–v1.6 JSON payloads that
    omit the new fields.
 3. Continued `extra="forbid"` enforcement on Pydantic foundation contracts.
-4. Protocol alignment for `BrowserDriver` and `MobileDriver`.
+4. Protocol alignment for `BrowserDriver`.
 """
 
 from __future__ import annotations
@@ -17,14 +17,12 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from reinwright.core.mobile.appium_driver import FakeMobileDriver
 from reinwright.protocols import (
     APIClientProtocol,
     BrowserDriver,
     EvidenceSink,
     HarnessHook,
     LLMProvider,
-    MobileDriver,
     RouteMockableDriver,
     TokenAwareProvider,
 )
@@ -93,8 +91,6 @@ class TestInvariantConfigV170:
                 "forbidden_url_patterns": [r"/admin"],
                 "ignore_aborted_requests": True,
                 "ignore_failure_patterns": ["ERR_ABORTED"],
-                "no_app_crashes": True,
-                "no_anr": True,
             }
         )
 
@@ -396,15 +392,7 @@ class TestLoadTestResultV170:
 class TestProtocolsAlignmentV170:
     """Verify foundation protocols remain aligned and backward-compatible."""
 
-    def test_mobile_driver_protocol_signatures_and_runtime_check(self) -> None:
-        fake_mobile = FakeMobileDriver()
-        assert isinstance(fake_mobile, BrowserDriver)
-        assert isinstance(fake_mobile, MobileDriver)
-
-        device_logs_sig = inspect.signature(MobileDriver.device_logs)
-        assert "clear" in device_logs_sig.parameters
-        assert device_logs_sig.parameters["clear"].default is False
-
+    def test_browser_driver_protocol_signatures(self) -> None:
         local_storage_sig = inspect.signature(BrowserDriver.local_storage)
         assert list(local_storage_sig.parameters) == ["self"]
 
@@ -412,7 +400,6 @@ class TestProtocolsAlignmentV170:
         for proto in (
             LLMProvider,
             BrowserDriver,
-            MobileDriver,
             HarnessHook,
             EvidenceSink,
             TokenAwareProvider,

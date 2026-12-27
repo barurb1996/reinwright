@@ -8,22 +8,24 @@ from typing import Any
 
 import httpx
 import pytest
+from reinwright_mobile import AppiumW3CDriver, FakeMobileDriver, parse_mobile_xml
+from reinwright_mobile.a11y import RULE_TOUCH_TARGET_SIZE, MobileA11yAuditor
+from reinwright_mobile.types import (
+    MobileDeviceConfig,
+    MobilePlatform,
+)
 
-from reinwright.audits.mobile_a11y import RULE_TOUCH_TARGET_SIZE, MobileA11yAuditor
+from conftest import make_png_bytes
 from reinwright.core.driver import DEVICE_PROFILES, resolve_device_profile
-from reinwright.core.mobile import AppiumW3CDriver, FakeMobileDriver, parse_mobile_xml
 from reinwright.core.providers.base import build_action_system_prompt
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.types import (
     ActionOutcome,
     ActionType,
     AgentAction,
-    MobileDeviceConfig,
-    MobilePlatform,
     PageSnapshot,
     StepRecord,
 )
-from tests.conftest import make_png_bytes
 
 
 class TestAndroidEditTextHintGroundingRegression:
@@ -203,9 +205,11 @@ class TestAppiumW3CDriverLiveRegressions:
             assert drv.viewport_size == {"width": 1080, "height": 2400}
 
             # Bug #3: display_density auto-probed (420dpi -> 2.625) and used by audit_mobile_a11y
+            from reinwright_mobile.plugin import audit_mobile_a11y
+
             assert drv.display_density == pytest.approx(2.625)
             harness = AssertionHarness(driver=drv, test_name="test_density")
-            report = harness.audit_mobile_a11y(fail_on_violation=False)
+            report = audit_mobile_a11y(harness, fail_on_violation=False)
             # 105px / 2.625 = 40.0dp < 48dp -> must flag touch-target-size!
             assert any(v.rule_id == RULE_TOUCH_TARGET_SIZE for v in report.violations)
             # Explicit density=1.0 still overrides auto-detected density
@@ -242,7 +246,7 @@ class TestMobileProfilePromptAndCoreRegressions:
         assert "Pixel 7" in DEVICE_PROFILES
         prof = resolve_device_profile("pixel 7")
         assert prof.name == "Pixel 7"
-        assert prof.platform == MobilePlatform.ANDROID
+        assert prof.platform == "web"
         assert prof.viewport_width == 412
         assert prof.viewport_height == 915
         assert prof.device_scale_factor == pytest.approx(2.625)

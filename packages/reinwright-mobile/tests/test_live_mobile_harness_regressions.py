@@ -5,10 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from reinwright_mobile.types import AppLogRecord, MobilePlatform
 
 from reinwright.harness.cli import _check_dotenv_status
 from reinwright.harness.dotenv import load_dotenv, parse_dotenv
-from reinwright.types import AppLogRecord, MobilePlatform
 
 
 class TestDotenvUtf8BomRegression:
@@ -37,8 +37,9 @@ class TestDotenvUtf8BomRegression:
 class TestMobileInvariantsAndReplayModeRegressions:
     def test_android_lmkd_cached_process_eviction_is_not_flagged_as_app_crash(self) -> None:
         """Bug #17: ActivityManager `has died: cch+5 CEM` is routine OS memory reclaim, not a crash."""
-        from reinwright.harness.invariants.mobile import check_mobile_invariants
-        from reinwright.reporter.sections.mobile import _classify_mobile_log
+        from reinwright_mobile.invariants import check_mobile_invariants
+        from reinwright_mobile.reporter import _classify_mobile_log
+
         from reinwright.types import InvariantConfig, InvariantViolation
 
         benign_logs = [
@@ -66,7 +67,7 @@ class TestMobileInvariantsAndReplayModeRegressions:
         ]
         violations: list[InvariantViolation] = []
         check_mobile_invariants(
-            invariants=InvariantConfig(no_app_crashes=True, no_anr=True),
+            invariants=InvariantConfig(plugin_options={"mobile": {"no_app_crashes": True, "no_anr": True}}),
             app_logs=benign_logs,
             violations=violations,
         )
@@ -83,7 +84,7 @@ class TestMobileInvariantsAndReplayModeRegressions:
         )
         real_violations: list[InvariantViolation] = []
         check_mobile_invariants(
-            invariants=InvariantConfig(no_app_crashes=True),
+            invariants=InvariantConfig(plugin_options={"mobile": {"no_app_crashes": True}}),
             app_logs=[real_crash],
             violations=real_violations,
         )
