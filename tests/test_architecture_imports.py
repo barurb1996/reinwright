@@ -825,3 +825,236 @@ def test_core_has_zero_mobile_or_xml_safe_references() -> None:
                         f"{py_file.relative_to(REPO_ROOT)}:{getattr(node, 'lineno', 0)} "
                         f"contains forbidden mobile/xml_safe identifier {ident!r}"
                     )
+
+
+# ---------------------------------------------------------------------------
+# v3.1+ Zero-Bloat LOC Ratchet, Async Parity Guard & Async Blocking Guard
+# ---------------------------------------------------------------------------
+
+_MAX_TOTAL_SRC_LOC = 66_960
+_MAX_ASSETS_LOC = 3_750
+_NEW_FILE_MAX_LOC = 600
+_MAX_COMPAT_LAZY_EXPORTS = 150
+
+# Ratchet ceilings for existing files > 600 LOC (must only decrease over time).
+_LEGACY_LARGE_FILE_CEILINGS: dict[str, int] = {
+    "core/driver.py": 3123,
+    "harness/async_harness.py": 2902,
+    "core/agent.py": 2286,
+    "core/compiler.py": 2278,
+    "core/async_driver.py": 2261,
+    "core/replay_cache.py": 2089,
+    "reporter/summary.py": 1975,
+    "core/async_agent.py": 1951,
+    "harness/assertions.py": 1910,
+    "harness/oracles.py": 1824,
+    "contracts/fuzzer.py": 1545,
+    "core/grounding.py": 1292,
+    "core/providers/base.py": 1241,
+    "api/security_probes.py": 1229,
+    "audits/security.py": 1194,
+    "types.py": 1112,
+    "reporter/trends.py": 1087,
+    "api/async_client.py": 1015,
+    "perf/journey_bridge.py": 942,
+    "core/extraction_recipes.py": 901,
+    "harness/mcp/tools_verify.py": 856,
+    "redaction.py": 830,
+    "api/explorer.py": 820,
+    "reporter/sections/common.py": 808,
+    "__init__.py": 787,
+    "harness/plugin/lifecycle.py": 762,
+    "harness/plugin/fixtures.py": 757,
+    "contracts/openapi_schema.py": 736,
+    "harness/async_playwright_bridge.py": 701,
+    "harness/plugin/options.py": 695,
+    "core/providers/gemini.py": 694,
+    "contracts/openapi.py": 685,
+    "harness/mcp/ssrf.py": 678,
+    "reporter/sarif.py": 671,
+    "api/client.py": 653,
+    "contracts/openapi_params.py": 652,
+    "core/providers/openai.py": 647,
+    "oracle_guard.py": 639,
+    "audits/a11y.py": 635,
+    "harness/evaluator.py": 626,
+}
+
+# Methods on AssertionHarness that AsyncAssertionHarness must mirror with
+# compatible parameter names and explicit typing (never `**kwargs: Any` only).
+_REQUIRED_HARNESS_PARITY_METHODS: frozenset[str] = frozenset(
+    {
+        "invariants",
+        "expect_network",
+        "expect_url",
+        "expect_title",
+        "expect_text",
+        "expect_cookie",
+        "expect_local_storage",
+        "expect_auth_matrix",
+        "expect_idempotent",
+        "expect_openapi_conformance",
+        "expect_schema_snapshot",
+        "expect_sql_row",
+        "expect_visual_match",
+        "audit_a11y",
+        "audit_security",
+        "collect_web_vitals",
+        "fuzz_openapi",
+        "mock_network",
+        "clear_network_mocks",
+        "mock_upstream",
+        "capture_webhooks",
+        "simulate_network",
+        "build_evidence",
+    }
+)
+
+# Temporary v3.1 allowlist for pre-existing v3.0.0 sync/async parity drift.
+# Must be drained to empty in Task 5 of the v3.1 stabilization plan.
+_KNOWN_HARNESS_PARITY_DRIFT: frozenset[str] = frozenset(
+    {
+        "audit_security",
+        "build_evidence",
+        "clear_network_mocks",
+        "expect_auth_matrix",
+        "expect_network",
+        "expect_openapi_conformance",
+        "expect_text",
+        "expect_title",
+        "expect_url",
+        "expect_visual_match",
+        "fuzz_openapi",
+        "invariants",
+        "mock_network",
+    }
+)
+
+
+def test_src_loc_budget_and_file_size_ratchet() -> None:
+    """Enforce a strict downward-only LOC ratchet across `src/reinwright/` and its assets."""
+    seen_files: set[str] = set()
+    total_src_loc = 0
+    for py_file in sorted(SRC_ROOT.rglob("*.py")):
+        rel = py_file.relative_to(SRC_ROOT).as_posix()
+        seen_files.add(rel)
+        loc = len(py_file.read_text(encoding="utf-8").splitlines())
+        total_src_loc += loc
+        ceiling = _LEGACY_LARGE_FILE_CEILINGS.get(rel, _NEW_FILE_MAX_LOC)
+        assert loc <= ceiling, (
+            f"LOC ratchet violated: src/reinwright/{rel} has {loc} LOC (ceiling={ceiling}). "
+            "Consolidate or split instead of growing monoliths."
+        )
+
+    stale_ceilings = sorted(set(_LEGACY_LARGE_FILE_CEILINGS) - seen_files)
+    assert not stale_ceilings, f"Stale entries in _LEGACY_LARGE_FILE_CEILINGS: {stale_ceilings}"
+
+    assert total_src_loc <= _MAX_TOTAL_SRC_LOC, (
+        f"Total src/reinwright LOC budget exceeded: {total_src_loc} > {_MAX_TOTAL_SRC_LOC}."
+    )
+
+    total_assets_loc = sum(
+        len(asset.read_text(encoding="utf-8").splitlines())
+        for asset in sorted(SRC_ROOT.rglob("*"))
+        if asset.is_file() and asset.suffix in {".js", ".css"}
+    )
+    assert total_assets_loc <= _MAX_ASSETS_LOC, (
+        f"Total JS/CSS asset LOC exceeded: {total_assets_loc} > {_MAX_ASSETS_LOC} "
+        "(do not hide Python bloat by moving it into assets)."
+    )
+
+
+def test_no_new_compat_lazy_exports() -> None:
+    """Freeze `_COMPAT_LAZY_EXPORTS` size so legacy top-level surface can only shrink."""
+    compat = getattr(reinwright, "_COMPAT_LAZY_EXPORTS", {})
+    assert len(compat) <= _MAX_COMPAT_LAZY_EXPORTS, (
+        f"_COMPAT_LAZY_EXPORTS grew to {len(compat)} > {_MAX_COMPAT_LAZY_EXPORTS}. "
+        "Keep new helpers in their canonical submodules."
+    )
+
+
+def test_sync_async_harness_api_parity() -> None:
+    """Guard method presence and typed parameter parity between sync and async harnesses."""
+    import inspect
+
+    from reinwright.harness.assertions import AssertionHarness
+    from reinwright.harness.async_harness import AsyncAssertionHarness
+
+    for method_name in sorted(_REQUIRED_HARNESS_PARITY_METHODS):
+        if method_name in _KNOWN_HARNESS_PARITY_DRIFT:
+            continue
+        sync_fn = getattr(AssertionHarness, method_name, None)
+        async_fn = getattr(AsyncAssertionHarness, method_name, None)
+        assert sync_fn is not None, f"AssertionHarness missing {method_name!r}"
+        assert async_fn is not None, f"AsyncAssertionHarness missing {method_name!r}"
+
+        sync_params = {
+            name: p
+            for name, p in inspect.signature(sync_fn).parameters.items()
+            if name != "self"
+        }
+        async_params = {
+            name: p
+            for name, p in inspect.signature(async_fn).parameters.items()
+            if name != "self"
+        }
+
+        # Async twin must not collapse typed sync parameters into untyped `**kwargs`
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sync_params.values()):
+            assert not (
+                len(async_params) <= 2
+                and any(p.kind == inspect.Parameter.VAR_KEYWORD for p in async_params.values())
+                and len(sync_params) > 3
+            ), f"AsyncAssertionHarness.{method_name} collapses typed parameters into **kwargs"
+
+        # Every sync parameter must exist by name on async (async may add `timeout_s`)
+        missing = sorted(set(sync_params) - set(async_params))
+        assert not missing, (
+            f"AsyncAssertionHarness.{method_name} missing sync parameter(s): {missing}"
+        )
+
+
+def test_no_blocking_calls_in_async_functions() -> None:
+    """Forbid obvious blocking sync calls directly inside `async def` functions."""
+    forbidden_attr_calls: dict[tuple[str, str], str] = {
+        ("time", "sleep"): "time.sleep",
+        ("subprocess", "run"): "subprocess.run",
+        ("subprocess", "Popen"): "subprocess.Popen",
+        ("socket", "getaddrinfo"): "socket.getaddrinfo",
+        ("httpx", "Client"): "httpx.Client",
+    }
+
+    violations: list[str] = []
+    for py_file in sorted(SRC_ROOT.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        direct_aliases: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                for alias in node.names:
+                    key = (node.module, alias.name)
+                    if key in forbidden_attr_calls:
+                        direct_aliases[alias.asname or alias.name] = forbidden_attr_calls[key]
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.AsyncFunctionDef):
+                continue
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                fn = sub.func
+                if (
+                    isinstance(fn, ast.Attribute)
+                    and isinstance(fn.value, ast.Name)
+                    and (fn.value.id, fn.attr) in forbidden_attr_calls
+                ):
+                    violations.append(
+                        f"{py_file.relative_to(REPO_ROOT)}:{sub.lineno} "
+                        f"in async def {node.name}(): {forbidden_attr_calls[(fn.value.id, fn.attr)]}"
+                    )
+                elif isinstance(fn, ast.Name) and fn.id in direct_aliases:
+                    violations.append(
+                        f"{py_file.relative_to(REPO_ROOT)}:{sub.lineno} "
+                        f"in async def {node.name}(): {direct_aliases[fn.id]}"
+                    )
+
+    assert not violations, "Blocking sync calls inside `async def`:\n" + "\n".join(violations)
