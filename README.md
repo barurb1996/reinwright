@@ -3,7 +3,7 @@
 **Zero-Trust AI Testing Platform for Python — *"AI Drives & Probes, Human Judges."***
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![Version 2.2.0](https://img.shields.io/badge/version-2.2.0-0A9EDC)](https://github.com/barurb1996/reinwright)
+[![Version 2.3.0](https://img.shields.io/badge/version-2.3.0-0A9EDC)](https://github.com/barurb1996/reinwright)
 [![Docs & Benchmarks](https://img.shields.io/badge/docs%20%26%20benchmarks-GitHub%20Pages-10B981)](https://barurb1996.github.io/reinwright/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml)
@@ -21,7 +21,7 @@ Automated testing is trapped between two bad options:
 1. **Traditional selector-driven tests (CSS / XPath / brittle locators)** break whenever a class name changes or a component wrapper shifts, forcing teams to maintain test plumbing instead of shipping features.
 2. **"AI-everything" tools (`aiAssert`, `aiVerify`, LLM-as-a-judge)** invite **silent false positives**: an LLM happily reports *"Checkout looks successful!"* while a `500 Internal Server Error` fired in the background, an uncaught `TypeError` crashed analytics, an API response broke its schema, or a secret key leaked into `localStorage`.
 
-**Reinwright v2.2.0 enforces a strict Zero-Trust separation of powers across 6 modular pillars — lightweight 2-dep core (`pydantic`, `httpx`) + optional extras, locator-first Playwright execution & Grounding v2, fail-closed zero-plaintext replay cache & unified redaction, native async + `--reinwright-zero-trust`, `reinwright eject`, `axe-core` WCAG, Draft 2020-12 `jsonschema` OpenAPI, official MCP SDK Verification Gate, and PEP 561 typing ([v1 → v2 Migration Guide](MIGRATION.md)):**
+**Reinwright v2.3.0 enforces a strict Zero-Trust separation of powers across 6 modular pillars — lightweight 2-dep core (`pydantic`, `httpx`) + optional extras, a stable `ReinwrightPlugin` extension API (with native Android/iOS extracted to standalone `reinwright-mobile`), MCP v2 (4 core tools + warm Chromium pool + `verify_flow` progress notifications), streaming `evidence.jsonl` & external `assets/` HTML5 reporting (`--single-file`), modular `harness/plugin/` and `harness/cli/`, locator-first Playwright execution & Grounding v2, fail-closed zero-plaintext replay cache & unified redaction, native async + `--reinwright-zero-trust`, `reinwright eject`, `axe-core` WCAG, Draft 2020-12 `jsonschema` OpenAPI, and PEP 561 typing ([v1 → v2 Migration Guide](MIGRATION.md)):**
 
 - **Untrusted AI Actuators & Probes (`ai`, `ai_api`)**:
   - `ai.achieve(goal)` drives the browser via Set-of-Mark visual + DOM grounding (Shadow DOM, iframes, Replay Cache, Self-Healing).
@@ -33,9 +33,10 @@ Automated testing is trapped between two bad options:
   - Observes browser and API runtime directly (HTTP traffic, GraphQL errors, WebSocket frames, `console.error`, uncaught `pageerror`, URL, cookies, `localStorage`, DOM text).
   - Enforces `jsonschema` (Draft 2020-12) OpenAPI 3.0/3.1 conformance, traffic schema snapshots & drift detection, pixel-level Visual Regression Diffs, Core Web Vitals, concurrent HTTP Load SLA budgets & k6 export (`records_to_k6_script()`), `axe-core` WCAG 2.0/2.1/2.2 accessibility audits (`reinwright[a11y]` / `reinwright[web]`), and Security/Secret-Leak hygiene.
   - Automatically runs Zero-Trust verification at `pytest` teardown so forgetting `harness.verify()` can never create a silent pass.
-- **Audit-Grade Offline Reporting v2**:
-  - Self-contained single-file **HTML5 v2 Evidence Report** with 7 dynamic tabs, inline SVG Network Waterfall & Latency Percentile charts, zero external CDNs, full XSS escaping, and redacted secret evidence.
-  - Native **JUnit XML**, **SARIF 2.1.0** (for GitHub Security / Code Scanning), and **`pytest-xdist`** parallel worker evidence merging.
+- **Audit-Grade Offline Reporting & Streaming Persistence**:
+  - Incremental per-test **`evidence.jsonl`** (and per-worker JSONL shards) flushed immediately on teardown to keep RAM flat on large suites, alongside full backward compatibility with `evidence.json`.
+  - **HTML5 v2 Evidence Report** with scalable external `assets/` directory mode (`.webp`/`.jpg`, auto-enabled for large suites, zero base64 duplication) plus **`--single-file`** for self-contained single-file output, 7 dynamic tabs, inline SVG Network Waterfall & Latency Percentile charts, zero external CDNs, full XSS escaping, and redacted secret evidence.
+  - Native **JUnit XML**, **SARIF 2.1.0** (for GitHub Security / Code Scanning), **`pytest-xdist`** parallel worker evidence merging, and plugin-contributed HTML/SARIF sections.
 
 ---
 
@@ -122,14 +123,16 @@ def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
 
 ---
 
-## Zero-Trust AI Oracle Guard & Zero-Bloat Mobile Support
+## Zero-Trust AI Oracle Guard, Core vs `reinwright-mobile` Plugin Architecture
 
 - **Active Zero-Trust AI Oracle Guard (`--reinwright-oracle-guard=strict|warn|off`, default `strict`):** Blocks pass/fail verdict prompts (EN & PL) and bare `bool` / verdict-boolean Pydantic fields in `ai.read()`, `ai.achieve()`, and `ai_api.explore()` before any snapshot, HTTP request, or LLM token is spent (`$0.00`), raising `AIOracleForbiddenError` and emitting `zero-trust/prohibited-ai-oracle` findings in SARIF 2.1.0 & HTML5 reports.
-- **Zero-Bloat Mobile Support (Android, iOS & Mobile Web Emulation — 2 core Python deps, zero Appium/Selenium SDK bloat):**
-  - **Mobile Web Emulation**: `PlaywrightDriver.launch(..., device="iPhone 15")` and `--reinwright-device="iPhone 15"|"Pixel 8"|"Galaxy S24"|"iPad Air"` (`DEVICE_PROFILES`) plus touch gestures (`TAP`, `LONG_PRESS`, `SWIPE`, `PINCH`, `PRESS_BACK`, `HIDE_KEYBOARD`, `DEEP_LINK`, `BACKGROUND_APP`).
-  - **Native Android & iOS via Appium W3C (`AppiumW3CDriver`, `mobile_driver`)**: Pure `httpx.Client` W3C WebDriver client (zero Appium/Selenium SDK bloat) with stdlib XML grounding (`MobileGrounding`), mobile replay cache fingerprinting, polymorphic `--reinwright-platform=web|android|ios` execution for `(ai, harness)`, and 100% offline `FakeMobileDriver`.
-  - **Deterministic Mobile Oracles & Audits**: Native Android/iOS Crash (`no_app_crashes`) and Android ANR (`no_anr`) logcat/syslog invariants, deterministic `MobileA11yAuditor` / `harness.audit_mobile_a11y()` (`mobile-a11y/missing-label`, `mobile-a11y/touch-target-size`, `mobile-a11y/duplicate-id`), and `expect_visual_match(..., mask_mobile_bars=True)` (`default_mobile_mask_regions`).
-  - **Mobile CLI & Reporting**: `reinwright init --template mobile`, optional non-blocking `adb` / `xcrun simctl` / Appium checks in `reinwright doctor`, and full SARIF 2.1.0 + XSS-safe, secret-redacted HTML5 reporting.
+- **Lightweight Core (`reinwright`) vs Standalone Optional Plugin (`reinwright-mobile`):**
+  - Core **`reinwright`** focuses strictly on Web, API, Contracts, Performance, Audits, Reporting, and MCP v2 — zero native mobile, Appium, or XML hierarchy code lives in `src/reinwright/`. **Mobile Web emulation** in Playwright (`DEVICE_PROFILES`, `PlaywrightDriver.launch(..., device="iPhone 15")`, `--reinwright-device`) stays in core.
+  - Native **Android & iOS testing via Appium W3C** ships in the standalone optional package **`reinwright-mobile`** (`packages/reinwright-mobile`), integrated strictly through the public **`reinwright.plugins`** entry point group and **`ReinwrightPlugin`** protocol.
+- **Extending Reinwright with `ReinwrightPlugin` (`reinwright.plugins`):**
+  - Register plugins via `[project.entry-points."reinwright.plugins"]` (or programmatically via `register_plugin()` / `discover_plugins()`).
+  - Extension points cover **platform drivers** (`get_driver_factories()` / `platforms`), **evidence extensions** (`collect_evidence_extensions()` stored under `TestEvidence.extensions`), **deterministic invariants** (`evaluate_invariants()`), **HTML report sections** (`render_html_sections()` via `PluginHTMLSection`), **SARIF 2.1.0 findings** (`map_sarif_results()` via `PluginSARIFEntry`), and **prompt addenda** (`prompt_addendum()`).
+  - `reinwright-mobile` plugs in `"android"` and `"ios"` Appium W3C drivers, crash/ANR & mobile A11y invariants, mobile HTML/SARIF sections, and mobile action prompt addenda without touching core.
 
 ---
 
@@ -148,7 +151,7 @@ def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
 ## New in v1.3.0 – v1.4.0: Agent-Native Zero-Trust, State Oracles, Chaos & Trends
 
 - **100% Self-Healing & Auto-JPEG Vision (`v1.2.1`):** Off-screen CTA grounding (`PageSnapshot.offscreen_summary`) resolved `RW-11` (`S3` jumped from `0/2` to **`2/2 PASS`**, `19/19 = 100.0%` overall accuracy), while `compress_vision_jpeg="auto"` reduced S1 prompt tokens by **8.6%** and USD cost by **7.6%** (`$0.03973 -> $0.03673`).
-- **Coding-Agent MCP Server (`reinwright mcp`):** Supports both the official Python `mcp` SDK (`reinwright[mcp]`) and a zero-dependency stdlib JSON-RPC 2.0 fallback transport with protocol negotiation (`2024-11-05` / `2025-03-26` / `2025-06-18`). Exposes 4 Coding-Agent Verification Gate tools (`verify_url`, `verify_flow`, `diff_api_contract`, `inspect_failure`) plus 4 compatibility tools (`probe_url_zero_trust`, `run_zero_trust_tests`, `inspect_evidence`, `summarize_evidence`) to Claude Code, Cursor, and Antigravity — see [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md).
+- **Coding-Agent MCP Server v2 (`reinwright mcp`):** Supports both the official Python `mcp` SDK (`reinwright[mcp]`) and a zero-dependency stdlib JSON-RPC 2.0 fallback transport with protocol negotiation (`2024-11-05` / `2025-03-26` / `2025-06-18`). Defaults to **4 Verification Gate tools** (`verify_url`, `verify_flow`, `diff_api_contract`, `inspect_failure`) with deprecated v1 tools behind **`--legacy-tools`**, a thread-safe **warm Chromium browser pool** with isolated per-request `BrowserContext` + crash recovery, and **`verify_flow` MCP `notifications/progress` streaming** — see [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md).
 - **Playwright Trace on Failure (`--reinwright-trace=on-failure`):** Automatically capture interactive `traces/<test>.zip` bundles on failing tests and surface direct links + `playwright show-trace` commands in the HTML5 Evidence Report.
 - **Deterministic Backend State Oracles:** Verify real database writes via `harness.expect_sql_row(...)` (`SQLOracle`) and outbound webhooks via `with harness.capture_webhooks() as wh:` (`WebhookCaptureServer`, with automatic secret-header redaction).
 - **Deterministic Network Chaos:** Inject seeded, reproducible network faults (`slow_3g`, `offline`, `flaky_503`, `jitter`) via `with harness.simulate_network(...)` without touching production code.
@@ -156,7 +159,7 @@ def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
 
 ---
 
-## The 6 Pillars of Reinwright v2.2.0
+## The 6 Pillars of Reinwright v2.3.0
 
 | Pillar | Package | Key Capabilities |
 | :--- | :--- | :--- |
@@ -164,8 +167,8 @@ def test_orders_api_zero_trust(harness: AssertionHarness, tmp_path):
 | **2. Zero-Trust API (Sync & Async), ASGI/WSGI & OWASP Probes** | `reinwright.api` | Browserless `(api, harness)` and `(async_api_client, async_harness)` fixtures (Playwright never installed/started in core), native **`AsyncReinwrightAPIClient`** (with SSE streaming), in-process **`from_asgi()` / `from_wsgi()`**, **`run_auth_matrix()` (OWASP API #1 BOLA/IDOR)**, **`run_idempotency_probe()` (concurrent race detector)**, auth redaction, fluent `APIResponse`, and bounded `AIAPIExplorer`. |
 | **3. Contract Testing, Fuzzing & Snapshot Gate** | `reinwright.contracts` | **`jsonschema` (Draft 2020-12) OpenAPI 3.0 / 3.1** validator (`[openapi]` / `[contracts]`, `reinwright verify-contract`), **Deterministic OpenAPI Fuzzer (`$0.00`, 0 LLM)** catching 5xx/stack traces/secret leaks, **Traffic Schema Snapshot Gate** (`--reinwright-update-contracts`, **`reinwright api-diff --fail-on-breaking`**), **Schema Drift**, and **WebSocket / SSE** validation. |
 | **4. Performance & SLA** | `reinwright.perf` | **Core Web Vitals** (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`, DOM nodes, JS heap, transfer KB), native `ThreadPoolExecutor` + `httpx` **LoadRunner** (`constant_vus`, `ramp_up`, `spike`, `fixed_iterations`, `p50/p90/p95/p99`, RPS, error rate), **`SLAGate`** (`SLABudgetError`), baseline comparison (`compare_perf_baselines` + `reinwright perf-compare`), and **AI-to-Load Journey Bridge** (`records_to_load_targets` + secret-redacted **Grafana k6** export via **`records_to_k6_script()`**). |
-| **5. Accessibility & Security** | `reinwright.audits` | Deterministic **`axe-core` WCAG 2.0/2.1/2.2** auditor via `axe-playwright-python` (`[a11y]` / `[web]`, 90+ rules), **Mobile A11y** (Android/iOS), Security Headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, CORS), Cookie flags (`Secure`, `HttpOnly`, `SameSite`), Mixed Content (`https_only`), and **Secret / Stack-Trace Leak Scanner** (`no_secret_leaks`, always masked in `redacted_evidence`). |
-| **6. Reporting v2, Async & Drop-In Harness, Oracles, Trends & MCP** | `reinwright.reporter`, `reinwright.harness` | Modular **HTML5 v2 Report** (`-91.3%` size) with inline SVG charts & **Playwright Trace on Failure** links, **JUnit XML**, **SARIF 2.1.0**, **`AsyncAssertionHarness`**, **Zero-Config `--reinwright-zero-trust`** drop-in mode (sync & async `page`), **Eventual-Consistency Polling Oracles** (`SQLOracle`, `WebhookCaptureServer`), **Stdlib `UpstreamMockServer`**, **Historical Trends** (`reinwright trends`), **MCP Server** (`[mcp]` official SDK + stdlib fallback, 8 tools), and **`pytest-xdist` shard merging**. |
+| **5. Accessibility & Security** | `reinwright.audits` | Deterministic **`axe-core` WCAG 2.0/2.1/2.2** auditor via `axe-playwright-python` (`[a11y]` / `[web]`, 90+ rules), Security Headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, CORS), Cookie flags (`Secure`, `HttpOnly`, `SameSite`), Mixed Content (`https_only`), and **Secret / Stack-Trace Leak Scanner** (`no_secret_leaks`, always masked in `redacted_evidence`). *(Native mobile A11y lives in `reinwright-mobile`.)* |
+| **6. Reporting v2, Streaming JSONL, Modular Harness & MCP v2** | `reinwright.reporter`, `reinwright.harness` | **Streaming `evidence.jsonl`** + external **`assets/`** HTML5 v2 (`.webp`/`.jpg`, `--single-file`), single-canonical-screenshot deduplication, inline SVG charts & **Playwright Trace on Failure** links, **JUnit XML**, **SARIF 2.1.0**, **`AsyncAssertionHarness`**, **Zero-Config `--reinwright-zero-trust`**, **Oracles** (`SQLOracle`, `WebhookCaptureServer`), **Stdlib `UpstreamMockServer`**, **Trends** (`reinwright trends`), **MCP v2** (`harness/mcp/` + warm Chromium pool + progress notifications), modular **`harness/plugin/`** & **`harness/cli/`**, and **`pytest-xdist` shard merging**. |
 
 ---
 
@@ -203,6 +206,7 @@ playwright install chromium
 | `reinwright[openapi]` / `reinwright[contracts]` | `jsonschema`, `pyyaml` | JSON Schema Draft 2020-12 OpenAPI 3.0/3.1 contract validation & YAML spec loading |
 | `reinwright[mcp]` | `mcp` | Official Python MCP SDK transport (stdlib JSON-RPC 2.0 fallback works without it) |
 | `reinwright[all]` | All 6 optional packages above | Complete 6-pillar platform |
+| `reinwright-mobile` *(separate pkg)* | `reinwright>=2.3.0,<3.0.0` | Standalone optional plugin for native Android & iOS via Appium W3C (`reinwright.plugins` entry point; lives in `packages/reinwright-mobile`) |
 
 > **Zero-Bloat Core Footprint:** Core `reinwright` declares strictly **2 direct Python dependencies** (`pydantic`, `httpx` — **11** transitive runtime dists on Python 3.11+ POSIX, **0 Node.js driver / 0 browser binaries**). All optional extras are imported lazily so browserless API runs never touch Playwright.
 
@@ -337,7 +341,7 @@ def test_api_only(api, ai_api, harness):
     ai_api.explore("Probe /api/orders edge cases", allowed_methods=["GET"], allowed_paths=["/api/orders*"], max_requests=5)
 ```
 
-### Coding-Agent MCP Server (`reinwright mcp`)
+### Coding-Agent MCP Server v2 (`reinwright mcp`)
 
 Connect Reinwright directly to **Claude Code**, **Cursor**, or **Antigravity** over stdio using the official Python `mcp` SDK (`pip install "reinwright[mcp]"`) or the built-in zero-dependency stdlib JSON-RPC 2.0 fallback transport (protocol negotiation across `2024-11-05`, `2025-03-26`, and `2025-06-18`):
 
@@ -352,7 +356,7 @@ Connect Reinwright directly to **Claude Code**, **Cursor**, or **Antigravity** o
 }
 ```
 
-Exposes **8 tools** — 4 Coding-Agent Verification Gate tools (`verify_url`, `verify_flow`, `diff_api_contract`, `inspect_failure`) plus 4 compatibility tools (`probe_url_zero_trust`, `run_zero_trust_tests`, `inspect_evidence`, `summarize_evidence`). See [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md) for schemas and client configurations.
+Exposes **4 core Verification Gate tools** by default (`verify_url`, `verify_flow`, `diff_api_contract`, `inspect_failure`), backed by a lazy **warm Chromium browser pool** (isolated `BrowserContext` per request, crash recovery, clean shutdown) and **`verify_flow` progress notifications**. Pass `--legacy-tools` to expose the 4 deprecated v1 compatibility tools (`probe_url_zero_trust`, `run_zero_trust_tests`, `inspect_evidence`, `summarize_evidence`). See [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md) for schemas and client configurations.
 
 ### Playwright Trace on Failure (`--reinwright-trace`)
 
@@ -425,14 +429,14 @@ See [`examples/`](examples/README.md) for runnable UI, Drop-In Playwright, API/C
 ### CLI v2 Commands
 
 ```bash
-# Scaffold starter UI, API, mobile, or full tests + .env.example
-reinwright init [--dir PATH] [--template ui|api|mobile|full] [--force]
+# Scaffold starter UI, API, or full tests + .env.example (native mobile: install `reinwright-mobile`)
+reinwright init [--dir PATH] [--template ui|api|full] [--force]
 
-# Render HTML5 v2, JUnit XML, and SARIF 2.1.0 from evidence.json or xdist workers/
-reinwright report [EVIDENCE_JSON_OR_DIR] [-o report.html] [--title "..."] [--junit out.xml] [--sarif out.sarif]
+# Render HTML5 v2 (external assets/ auto for large suites, or --single-file / --no-single-file), JUnit XML, and SARIF 2.1.0 from evidence.json(l) or xdist shards
+reinwright report [EVIDENCE_PATH_OR_DIR] [-o report.html] [--title "..."] [--single-file | --no-single-file] [--junit out.xml] [--sarif out.sarif]
 
 # Format a PR-ready Markdown, text, or JSON summary (e.g. for $GITHUB_STEP_SUMMARY)
-reinwright summary [EVIDENCE_JSON_OR_DIR] --format markdown [--output $GITHUB_STEP_SUMMARY]
+reinwright summary [EVIDENCE_PATH_OR_DIR] --format markdown [--output $GITHUB_STEP_SUMMARY]
 
 # Track multi-run flakiness, latency, Web Vitals, and LLM cost trends (+ CI gates)
 reinwright trends --history ci-history/ [--format markdown|json|html] [-o trends.html] [--fail-on-flaky] [--max-cost-increase-pct 25]
@@ -440,8 +444,8 @@ reinwright trends --history ci-history/ [--format markdown|json|html] [-o trends
 # Compile recorded replay caches or TestEvidence into standalone Playwright tests (sync or --async)
 reinwright eject <CACHE_OR_EVIDENCE> [-o test_ejected.py] [--async] [--no-harness] [--base-url URL] [--no-redact] [--check]
 
-# Start the stdio MCP server (official mcp SDK via reinwright[mcp] or stdlib JSON-RPC 2.0 fallback)
-reinwright mcp
+# Start the stdio MCP v2 server (4 core tools by default; --legacy-tools for deprecated v1 tools)
+reinwright mcp [--transport auto|sdk|stdlib] [--allow-private-network] [--legacy-tools]
 
 # Verify an OpenAPI 3.0/3.1 spec deterministically against a live API (0 LLM calls)
 reinwright verify-contract <OPENAPI_SPEC> --base-url https://api.example.com [--header "X-Env: ci"]
@@ -452,8 +456,8 @@ reinwright api-diff <BASELINE_SNAPSHOT> <CURRENT_SNAPSHOT_OR_EVIDENCE> [--fail-o
 # Compare baseline vs. current load test results against regression thresholds
 reinwright perf-compare baseline.json current.json --max-p95-pct 20 --max-rps-drop-pct 20
 
-# Inspect Python, core deps (exits non-zero if missing), Chromium binary, .env, env vars, and mobile tools
-reinwright doctor [--appium-url http://127.0.0.1:4723] [--no-dotenv]
+# Inspect Python, dependencies (exits non-zero if missing), Chromium binary, .env, and env vars
+reinwright doctor [--no-dotenv]
 ```
 
 ### Pytest Plugin Options
@@ -485,11 +489,8 @@ Reinwright registers automatically as a `pytest11` plugin. Both Playwright (`rei
 | `--reinwright-no-auto-verify` | `False` | Disable automatic `harness.verify()` at test teardown |
 | `--reinwright-no-dotenv` | `REINWRIGHT_NO_DOTENV=1` or `False` | Disable automatic loading of local `.env` file |
 | `--reinwright-oracle-guard` | `REINWRIGHT_ORACLE_GUARD` or `strict` | Zero-Trust AI Oracle Guard mode: `strict`, `warn`, or `off` |
-| `--reinwright-platform` | `REINWRIGHT_PLATFORM` or `web` | Execution platform: `web`, `android`, or `ios` (polymorphic `ai` + `harness`) |
-| `--reinwright-device` | `REINWRIGHT_DEVICE` or `None` | Device preset for mobile web emulation or mobile device name (e.g. `iPhone 15`, `Pixel 8`) |
-| `--reinwright-appium-url` | `REINWRIGHT_APPIUM_URL` or `http://127.0.0.1:4723` | Appium W3C server base URL for Android/iOS runs |
-| `--reinwright-app` | `REINWRIGHT_APP` or `None` | Path or URI to native mobile application (`.apk`, `.ipa`, `.app`) |
-| `--reinwright-udid` | `REINWRIGHT_UDID` or `None` | Target mobile device or emulator UDID / serial |
+| `--reinwright-platform` | `REINWRIGHT_PLATFORM` or `web` | Execution platform: `web` by default, or any platform registered by an installed `reinwright.plugins` plugin (e.g. `android`/`ios` via `reinwright-mobile`) |
+| `--reinwright-device` | `REINWRIGHT_DEVICE` or `None` | Device preset for Playwright mobile web emulation (e.g. `iPhone 15`, `Pixel 8`) |
 
 ---
 
@@ -499,16 +500,19 @@ Reinwright enforces a strict, acyclic dependency graph guarded by AST tests (`te
 
 ```text
 Foundation Layer (stdlib + pydantic ONLY):
-  types.py  |  protocols.py  |  exceptions.py  |  oracle_guard.py  |  redaction.py  |  xml_safe.py
+  types.py  |  protocols.py  |  exceptions.py  |  oracle_guard.py  |  redaction.py  |  plugins.py
        │
-       ├──► core/       (AIDriver, PlaywrightDriver, core/mobile/ AppiumW3CDriver, Compiler/eject, Grounding, Chaos, ReplayCache, Visual, Providers)
+       ├──► core/       (AIDriver, PlaywrightDriver, Compiler/eject, Grounding, Chaos, ReplayCache, Visual, Providers)
        ├──► api/        (ReinwrightAPIClient, AsyncReinwrightAPIClient, APIResponse, AIAPIExplorer, ASGI/WSGI Transports, OWASP Security Probes)
        ├──► contracts/  (OpenAPIValidator [jsonschema Draft 2020-12], Fuzzer, Traffic Snapshots, Schema Drift, Realtime WS/SSE)
        ├──► perf/       (Web Vitals, LoadRunner, SLAGate, Journey Bridge + k6 Export)
-       ├──► audits/     (axe-core WCAG 2.0/2.1/2.2 Auditor, Mobile A11y Auditor, Security Headers/CORS/Cookies/Secrets)
-       ├──► reporter/   (HTML5 v2 + Inline SVG, Trends, JUnit XML, SARIF 2.1.0, xdist merge)
+       ├──► audits/     (axe-core WCAG 2.0/2.1/2.2 Auditor, Security Headers/CORS/Cookies/Secrets)
+       ├──► reporter/   (Streaming evidence.jsonl, HTML5 v2 + external assets/ / --single-file, Inline SVG, Trends, JUnit XML, SARIF 2.1.0, xdist merge)
        │
-       └──► harness/    (Wiring Layer: AssertionHarness, AsyncAssertionHarness, Evaluator, Oracles, UpstreamMock, Dotenv, Sync/Async Bridge, xdist, MCP Server, pytest11, CLI)
+       └──► harness/    (Wiring Layer: AssertionHarness, AsyncAssertionHarness, Evaluator, Oracles, UpstreamMock, Dotenv, Sync/Async Bridge, xdist, mcp/, plugin/, cli/)
+
+Optional External Plugins (via `reinwright.plugins` entry points):
+  packages/reinwright-mobile  (Android/iOS Appium W3C driver, crash/ANR & mobile A11y invariants, HTML/SARIF sections, prompt addenda)
 ```
 
 None of the 6 independent pillars (`core/`, `api/`, `contracts/`, `perf/`, `audits/`, `reporter/`) ever import each other or `harness/`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete specification.
