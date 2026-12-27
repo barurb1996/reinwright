@@ -74,18 +74,21 @@ def test_self_healing_checkout(ai, harness):
     assert round(totals.subtotal + totals.tax, 2) == totals.total
     # AI Oracle Guard (strict by default) rejects LLM-as-Judge prompts like "verify checkout worked"!`,
 
-  mobile: `def test_native_android_checkout(ai, harness):
-    """Zero-Bloat W3C Appium (Android UIAutomator2 / iOS XCUITest) + Mobile A11y & Crash Invariants.
+  mobile: `# Requires standalone plugin package: pip install reinwright-mobile
+# Run with: pytest --reinwright-platform=android --reinwright-app=./app.apk
+from reinwright_mobile import audit_mobile_a11y
 
-    Run with: pytest --reinwright-platform=android --reinwright-app=./app.apk
-    """
-    # Auto-loads .env (APPIUM_URL, API keys) without overriding shell env vars!
-    harness.invariants(no_app_crashes=True, no_anr=True, no_secret_leaks=True)
+def test_native_android_checkout(ai, harness):
+    """W3C Appium 2 (Android UIAutomator2 / iOS XCUITest) via reinwright-mobile plugin."""
+    harness.invariants(
+        no_secret_leaks=True,
+        plugin_options={"no_app_crashes": True, "no_anr": True},
+    )
 
     ai.achieve("Tap Login, enter credentials, and open the Cart tab")
-    harness.audit_mobile_a11y(min_impact="moderate")   # XXE-hardened XML parser + touch target checks
-    harness.expect_visual_match("android_cart", mask_mobile_bars=True)
-    # Also supports Mobile Web emulation: pytest --reinwright-device="iPhone 15"`,
+    audit_mobile_a11y(harness, min_impact="moderate")
+    harness.expect_visual_match("android_cart")
+    # Also supports Mobile Web emulation in core: pytest --reinwright-device="iPhone 15"`,
 
   ollama: `from reinwright import OllamaProvider, ProviderConfig, ProviderName
 
@@ -117,7 +120,7 @@ reinwright trends --history reports/*/evidence.json --format html -o trends.html
 pytest --reinwright-sarif=results.sarif --reinwright-junit=junit.xml
 reinwright summary --format markdown --output "$GITHUB_STEP_SUMMARY"
 
-# 6. Start MCP Server (official mcp SDK via reinwright[mcp] or stdlib JSON-RPC 2.0 fallback; 8 tools)
+# 6. Start MCP Verification Gate Server (official mcp SDK via reinwright[mcp]; 4 tools)
 reinwright mcp`
 };
 
@@ -129,7 +132,7 @@ async function init() {
   renderDefectCards(data.api_defects);
   renderApiChart(data.api_contenders, "bugs");
   renderApiTable(data.api_contenders, data.api_defects);
-  renderWhenToPick(data.api_contenders);
+  renderWhenToPick(data.api_contenders, data.current_release || data.version);
   renderE2EChart(data.e2e_contenders, "gt");
   renderCode("backend");
 
@@ -299,14 +302,15 @@ function renderApiTable(contenders, defects) {
     .join("");
 }
 
-function renderWhenToPick(contenders) {
+function renderWhenToPick(contenders, currentRelease) {
   const el = document.getElementById("pick-cards");
+  const ver = currentRelease ? `v${currentRelease}` : "v3.0.0";
   const unique = contenders.filter((c) => c.id !== "reinwright_http");
   el.innerHTML = unique
     .map(
       (c) => `
       <div class="card ${c.highlight ? "featured" : ""}">
-        <h3>${escapeHtml(c.highlight ? "Reinwright v2.0.0 (ASGI + Live HTTP; S10 measured on v1.5.0)" : c.name)}</h3>
+        <h3>${escapeHtml(c.highlight ? `Reinwright ${ver} (ASGI + Live HTTP; S10 measured on v1.5.0)` : c.name)}</h3>
         <p>${escapeHtml(c.best_for)}</p>
       </div>`
     )

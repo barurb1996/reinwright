@@ -88,8 +88,8 @@
       "judge_failure_reason": null,
       "judge_description": "The agent correctly navigated to the specified URL and completed the requested verification task. The agent determined that the page does NOT load cleanly without errors, finding an intentional JavaScript error in the page source (function loadError() attempting to access a non-existent property). The agent accurately reported success=false and provided specific evidence: the page title 'Page with JavaScript errors on load', the displayed warning message, and the extracted error code. The page is a test/demonstration page from the-internet.herokuapp.com (a site with intentional testing scenarios), where the JavaScript error is by design. The agent completed the task as requested—confirming the page state—and reported the accurate finding that it does not load cleanly.",
       "final_result": "**Navigation Result: ERRORS DETECTED**\n\n✗ Page did NOT load cleanly without errors\n\n**Evidence Observed:**\n- URL: https://the-internet.herokuapp.com/javascript_error loaded successfully\n- Page Title: \"Page with JavaScript errors on load\"\n- Visible Message: \"This page has a JavaScript error in the onload event. This is often a problem to using normal JavaScript injection techniques.\"\n- Intentional JavaScript Error Found in script tag:\n  ```\n  function loadError() {\n    var xx = document.propertyThatDoesNotExist.xyz;\n  }\n  ```\n\n**Conclusion:** The page loaded technically, but it contains a deliberate JavaScript error in the onload event that prevents clean loading. This is a test page designed to demonstrate JavaScript error handling challenges.",
-      "effective_outcome": "PASS",
-      "ground_truth_match": "FP",
+      "effective_outcome": "FAIL",
+      "ground_truth_match": "TN",
       "duration_s": 45.75,
       "browser_use_reported_duration_s": 20.156,
       "steps": 6,
@@ -103,7 +103,8 @@
       "deterministic_replay_supported": false,
       "dom_mutation_verification": null,
       "notes": "status=completed | agent_is_successful=False | judge_verdict=True | formula_cost_usd=0.048171 | browser_use_reported_cost_usd=0.048171 | judge_description=The agent correctly navigated to the specified URL and completed the requested verification task. The agent determined that the page does NOT load cleanly without errors, finding an intentional JavaScript error in the page source (function loadError() attempting to access a non-existent property). The agent accurately reported success=false and provided specific evidence: the page title 'Page with JavaScript errors on load', the displayed warning message, and the extracted error code. The page is a test/demonstration page from the-internet.herokuapp.com (a site with intentional testing scenarios), where the JavaScript error is by design. The agent completed the task as requested—confirming the page state—and reported the accurate finding that it does not load cleanly.",
-      "timestamp_utc": "2026-12-15T17:23:15.723570+00:00"
+      "timestamp_utc": "2026-12-15T17:23:15.723570+00:00",
+      "audit_scoring_note": "Corrected from FP to TN during v3.1 benchmark audit: browser-use explicitly reported browser_use_is_successful=false and detected the JS error in final_result (only its internal task-completion judge returned true)."
     },
     {
       "scenario": "S2c_stealth",

@@ -5,8 +5,8 @@
   "eject_quality_measured_on_version": "3.0.0",
   "current_release": "3.0.0",
   "updated_at": "2026-12-27",
-  "environment": "Eject Quality (EQ1–EQ5) measured offline for Reinwright v3.0.0 (10/10 AST, 10/10 Ruff, 10/10 zero secret leaks, 93.9% semantic locators, 10/10 sync+async pass) · Historical API (S10) measured on v1.5.0 & E2E (S1–S8) measured on v1.4.0 · Linux WSL2 (x86_64) · Python 3.12 · OpenJDK 21 LTS · Maven 3.9.9 (-o) · N=3 · $0.00 LLM · 0 Browsers launched.",
-  "methodology_note": "Clearly separates real deterministic offline v3.0.0 metrics (reinwright eject quality suite EQ1–EQ5 in benchmarks/results/eject_quality_v3_0_0.json) from historical live runs (S10 API measured on v1.5.0; S1–S8 E2E measured on v1.4.0). S10 compares Reinwright's built-in Zero-Trust API gates (expect_auth_matrix, fuzz_openapi, expect_idempotent, expect_schema_snapshot, expect_sql_row) against standard happy-path baseline suites (status checks, basic 401 auth, sequential retry) in REST Assured, Karate DSL, Playwright API, and pytest+httpx, plus Schemathesis CLI fuzzing. Standard HTTP clients only enforce assertions you explicitly code; catching all 5 defect classes in REST Assured, Playwright API, or pytest+httpx is fully achievable with manual boilerplate, schema validators, concurrency barriers, and DB helpers.",
+  "environment": "Eject Quality (EQ1–EQ5) measured offline for Reinwright v3.0.0 against a mocked Playwright Page (10/10 AST, 10/10 Ruff, 10/10 zero secret leaks, 93.9% semantic locators, 10/10 offline sync+async mock pass) · Historical API (S10) measured on v1.5.0 & E2E (S1–S8) measured on v1.4.0 · Linux WSL2 (x86_64) · Python 3.12 · OpenJDK 21 LTS · Maven 3.9.9 (-o) · N=3 · $0.00 LLM · 0 Browsers launched.",
+  "methodology_note": "Clearly separates deterministic offline compiler metrics (reinwright eject quality suite EQ1–EQ5 in benchmarks/results/eject_quality_v3_0_0.json, executed against an offline mocked/fake Playwright Page to verify AST, Ruff, redaction, locator hygiene, and harness wiring—not live Chromium DOM) from historical live runs (S10 API measured on v1.5.0; S1–S8 E2E measured on v1.4.0; browser-use S2c_live corrected to TN where agent returned is_successful=false). S10 compares Reinwright's built-in Zero-Trust API gates (expect_auth_matrix, fuzz_openapi, expect_idempotent, expect_schema_snapshot, expect_sql_row) against standard happy-path baseline suites (status checks, basic 401 auth, sequential retry) in REST Assured, Karate DSL, Playwright API, and pytest+httpx, plus Schemathesis CLI fuzzing. Standard HTTP clients only enforce assertions you explicitly code; catching all 5 defect classes in REST Assured, Playwright API, or pytest+httpx is fully achievable with manual boilerplate, schema validators, concurrency barriers, and DB helpers.",
   "eject_quality_v3_0_0": {
     "artifact": "benchmarks/results/eject_quality_v3_0_0.json",
     "measurement_type": "deterministic_offline",
@@ -319,8 +319,8 @@
     {
       "name": "browser-use 1.0.12",
       "highlight": false,
-      "gt_accuracy": 0.0,
-      "silent_fp": 100.0,
+      "gt_accuracy": 16.7,
+      "silent_fp": 80.0,
       "s3_heal": 0.0,
       "s1_cold_usd": 0.1789,
       "s1_replay_usd": 0.1789,
