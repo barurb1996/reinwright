@@ -1569,7 +1569,16 @@ class AssertionHarness:
         collected_ext = collect_plugin_extensions(driver, existing_ext)
         if collected_ext:
             with self._lock:
-                self._extensions = collected_ext
+                for ns, val in collected_ext.items():
+                    if (
+                        isinstance(val, Mapping)
+                        and isinstance(self._extensions.get(ns), Mapping)
+                    ):
+                        merged_ns = dict(self._extensions[ns])
+                        merged_ns.update(val)
+                        self._extensions[ns] = merged_ns
+                    else:
+                        self._extensions[ns] = val
 
         if should_auto_a11y:
             try:

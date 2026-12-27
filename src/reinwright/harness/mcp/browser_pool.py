@@ -253,12 +253,25 @@ class MCPBrowserPool:
             self._closed = True
             executor = self._executor
             self._executor = None
+            pool_tid = self._thread_id
 
         if executor is not None:
+            timed_out = False
+            if pool_tid is not None and threading.get_ident() == pool_tid:
+                self._teardown_browser_on_thread()
+                executor.shutdown(wait=False, cancel_futures=True)
+                return
             try:
                 future = executor.submit(self._teardown_browser_on_thread)
                 future.result(timeout=_SHUTDOWN_TIMEOUT_S)
             except Exception as exc:
+                timed_out = True
                 _stderr_log(f"browser pool shutdown warning: {_redact_text(str(exc))}")
             finally:
-                executor.shutdown(wait=True, cancel_futures=True)
+                executor.shutdown(wait=not timed_out, cancel_futures=True)
+
+    def __enter__(self) -> MCPBrowserPool:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()

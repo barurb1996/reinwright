@@ -646,7 +646,7 @@ def _run_pytest_subprocess(
                     None,
                     f"{label} timed out after {timeout_s}s for target {safe_target!r}.",
                 )
-                raise RuntimeError(f"{label} timed out after {timeout_s}s for target {target!r}.")
+                raise RuntimeError(f"{label} timed out after {timeout_s}s for target {safe_target!r}.")
 
             wait_slice = min(remaining, heartbeat)
             try:
@@ -670,7 +670,8 @@ def _run_pytest_subprocess(
 
             if _is_pytest_progress_line(raw_line):
                 step += 1
-                _emit_progress_safe(progress_callback, step, None, raw_line.strip()[:240])
+                redacted_line = _redact_strict_text(raw_line.strip())
+                _emit_progress_safe(progress_callback, step, None, redacted_line[:240])
                 last_emit = time.monotonic()
 
         returncode = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
@@ -678,7 +679,7 @@ def _run_pytest_subprocess(
         _terminate_process_group(proc)
         t_out.join(timeout=1.0)
         t_err.join(timeout=1.0)
-        raise RuntimeError(f"{label} timed out after {timeout_s}s for target {target!r}.") from exc
+        raise RuntimeError(f"{label} timed out after {timeout_s}s for target {safe_target!r}.") from exc
 
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
@@ -804,16 +805,19 @@ def _extract_pytest_failure_lines(stdout: str, stderr: str) -> list[dict[str, An
 
 
 def _purge_stale_evidence_artifacts(resolved_report_dir: Path, workspace_root: Path) -> None:
-    """Remove stale ``evidence.json``, ``evidence.*.json``, and legacy ``workers/*.json`` shards."""
+    """Remove stale ``evidence.json[l]``, ``evidence.*.json[l]``, and legacy ``workers/*.json[l]`` shards."""
     if not resolved_report_dir.is_dir():
         return
     candidates: list[Path] = [
         resolved_report_dir / "evidence.json",
+        resolved_report_dir / "evidence.jsonl",
         *resolved_report_dir.glob("evidence.*.json"),
+        *resolved_report_dir.glob("evidence.*.jsonl"),
     ]
     workers_dir = resolved_report_dir / "workers"
     if workers_dir.is_dir():
         candidates.extend(workers_dir.glob("*.json"))
+        candidates.extend(workers_dir.glob("*.jsonl"))
     for candidate in candidates:
         with contextlib.suppress(OSError):
             if candidate.is_file() and candidate.resolve().is_relative_to(workspace_root):
@@ -872,7 +876,12 @@ def verify_flow(
 
         cache_doc, failures, cache_stats = _validate_replay_cache_file(cache_path)
         trace_paths = _discover_trace_paths(resolved_ev_dir)
-        evidence_path_str: str | None = str(resolved_ev_dir / "evidence.json") if (resolved_ev_dir / "evidence.json").is_file() else None
+        if (resolved_ev_dir / "evidence.jsonl").is_file():
+            evidence_path_str: str | None = str(resolved_ev_dir / "evidence.jsonl")
+        elif (resolved_ev_dir / "evidence.json").is_file():
+            evidence_path_str = str(resolved_ev_dir / "evidence.json")
+        else:
+            evidence_path_str = None
         schema_valid = not failures
 
         if schema_valid and replay_runner is not None:

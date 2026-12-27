@@ -440,6 +440,28 @@ class AsyncAssertionHarness:
                     )
                 )
 
+        import copy
+        from collections.abc import Mapping
+
+        from reinwright.plugins import collect_plugin_extensions
+
+        with self._sync._lock:
+            existing_ext = copy.deepcopy(self._sync._extensions)
+            driver = self._sync._driver
+        collected_ext = collect_plugin_extensions(driver, existing_ext)
+        if collected_ext:
+            with self._sync._lock:
+                for ns, val in collected_ext.items():
+                    if (
+                        isinstance(val, Mapping)
+                        and isinstance(self._sync._extensions.get(ns), Mapping)
+                    ):
+                        merged_ns = dict(self._sync._extensions[ns])
+                        merged_ns.update(val)
+                        self._sync._extensions[ns] = merged_ns
+                    else:
+                        self._sync._extensions[ns] = val
+
         report = self._sync._evaluate_with_browser_state(
             current_url=current_url,
             cookies=cookies,

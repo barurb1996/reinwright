@@ -116,7 +116,7 @@ def check_mobile_invariants(
                         "tag": _redact_mobile_log_text(log.tag),
                         "marker": matched_marker,
                         "message": _redact_mobile_log_text(log.message),
-                        "timestamp": log.timestamp,
+                        "timestamp": _redact_mobile_log_text(log.timestamp),
                     }
                 )
         if crash_hits:
@@ -153,7 +153,7 @@ def check_mobile_invariants(
                         "tag": _redact_mobile_log_text(log.tag),
                         "marker": matched_marker,
                         "message": _redact_mobile_log_text(log.message),
-                        "timestamp": log.timestamp,
+                        "timestamp": _redact_mobile_log_text(log.timestamp),
                     }
                 )
         if anr_hits:

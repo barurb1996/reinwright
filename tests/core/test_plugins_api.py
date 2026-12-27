@@ -278,3 +278,78 @@ def test_html_card_shows_generic_non_web_platform_chip() -> None:
     )
     html = render_html_report([ev])
     assert '<span class="chip mono">custom_os</span>' in html
+
+
+def test_plugin_errors_fail_closed_and_nested_typos_rejected() -> None:
+    class _BrokenPlugin(BaseReinwrightPlugin):
+        name = "broken-ext"
+
+        def collect_evidence_extensions(
+            self,
+            driver: Any,
+            existing_extensions: Mapping[str, Any],
+        ) -> dict[str, Any]:
+            raise RuntimeError("collector boom")
+
+        def evaluate_invariants(
+            self,
+            evidence: TestEvidence,
+            config: InvariantConfig,
+        ) -> list[InvariantViolation]:
+            raise RuntimeError("evaluator boom")
+
+    register_plugin(_BrokenPlugin())
+    collected = collect_plugin_extensions(object(), {})
+    assert "broken-ext" in collected["_plugin_errors"]
+
+    ev = TestEvidence(test_name="tests/test_fail_closed.py::t", extensions=collected)
+    viols = evaluate_plugin_invariants(ev, InvariantConfig())
+    assert len(viols) == 2
+    assert all(v.rule == "plugin_error:broken-ext" for v in viols)
+
+    # Nested typos must still be rejected by extra="forbid"
+    with pytest.raises(ValidationError):
+        TestEvidence.model_validate(
+            {"test_name": "t", "invariants": {"no_console_erors": False}}
+        )
+    with pytest.raises(ValidationError):
+        TestEvidence.model_validate(
+            {"test_name": "t", "verification": {"passed": True, "bogus_ver": []}}
+        )
+
+
+def test_plugin_tab_section_id_and_sarif_metadata_escaped_and_redacted() -> None:
+    class _UntrustedPlugin(BaseReinwrightPlugin):
+        name = "untrusted-ext"
+
+        def render_html_sections(self, evidence: TestEvidence) -> list[PluginHTMLSection]:
+            return [
+                PluginHTMLSection(
+                    section_id='x" onclick="alert(1)',
+                    title="Untrusted",
+                    html="<p>ok</p>",
+                    placement="tab",
+                )
+            ]
+
+        def map_sarif_results(self, evidence: TestEvidence) -> list[PluginSARIFEntry]:
+            return [
+                PluginSARIFEntry(
+                    rule_id="ext/sk-proj-1234567890abcdefghij",
+                    rule_name="rule sk-proj-1234567890abcdefghij",
+                    short_description="desc sk-proj-1234567890abcdefghij",
+                    message="msg",
+                    tags=["tag sk-proj-1234567890abcdefghij"],
+                )
+            ]
+
+    register_plugin(_UntrustedPlugin())
+    ev = TestEvidence(test_name="tests/test_sec.py::t")
+    html = render_html_report([ev])
+    assert 'onclick="alert(1)"' not in html
+    assert '&quot; onclick=&quot;' in html
+
+    import json
+
+    sarif_str = json.dumps(render_sarif_report([ev]))
+    assert "sk-proj-1234567890abcdefghij" not in sarif_str

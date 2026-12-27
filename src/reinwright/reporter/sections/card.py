@@ -318,14 +318,15 @@ def _render_test_card(
         active_cls = " active" if is_active else ""
         aria_sel = "true" if is_active else "false"
         hidden_attr = "" if is_active else ' hidden="hidden"'
+        safe_tab_id = esc(tab_id)
         tab_buttons.append(
             f'<button type="button" role="tab" aria-selected="{aria_sel}" '
-            f'class="card-tab-btn{active_cls}" data-tab-target="{tab_id}">'
+            f'class="card-tab-btn{active_cls}" data-tab-target="{safe_tab_id}">'
             f'{esc(tab_label)}<span class="tab-count">{esc(count_label)}</span></button>'
         )
         tab_panels.append(
             f'<div role="tabpanel" class="card-tab-panel{active_cls}" '
-            f'data-tab-panel="{tab_id}"{hidden_attr}>{panel_content}</div>'
+            f'data-tab-panel="{safe_tab_id}"{hidden_attr}>{panel_content}</div>'
         )
 
     tabs_html = (

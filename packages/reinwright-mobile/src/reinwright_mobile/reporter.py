@@ -2,19 +2,37 @@
 
 from __future__ import annotations
 
+import html
 import re
 from collections.abc import Sequence
+from typing import Any, TypeVar
 
-from reinwright.reporter.sections.common import (
-    _dedup_models,
-    _redact_inline_secrets,
-    esc,
-)
+from reinwright.redaction import redact_inline_secrets as _redact_inline_secrets
 from reinwright.types import TestEvidence
 from reinwright_mobile.types import (
     AppLogRecord,
     MobileA11yReport,
 )
+
+_T = TypeVar("_T")
+
+
+def esc(value: Any) -> str:
+    """HTML-escape untrusted values strictly with ``quote=True``."""
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _dedup_models(*groups: Sequence[_T]) -> list[_T]:
+    """Deduplicate Pydantic model lists while preserving first-seen order."""
+    seen: set[str] = set()
+    result: list[_T] = []
+    for group in groups:
+        for item in group:
+            key = item.model_dump_json() if hasattr(item, "model_dump_json") else repr(item)
+            if key not in seen:
+                seen.add(key)
+                result.append(item)
+    return result
 
 _MOBILE_CRASH_MARKERS_LOWER: tuple[str, ...] = (
     "fatal exception",

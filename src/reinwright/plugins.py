@@ -275,7 +275,11 @@ def collect_plugin_extensions(
     driver: Any,
     existing: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Invoke every active plugin's ``collect_evidence_extensions`` and return merged updates."""
+    """Invoke every active plugin's ``collect_evidence_extensions`` and return merged updates.
+
+    Collector exceptions are recorded under ``_plugin_errors`` so
+    :func:`evaluate_plugin_invariants` fails closed instead of silently passing.
+    """
     merged = dict(existing)
     for plugin in get_plugins():
         fn = getattr(plugin, "collect_evidence_extensions", None)
@@ -289,6 +293,9 @@ def collect_plugin_extensions(
                 plugin.name,
                 exc,
             )
+            err_map = dict(merged.get("_plugin_errors") or {}) if isinstance(merged.get("_plugin_errors"), Mapping) else {}
+            err_map[str(plugin.name)] = f"{type(exc).__name__}: {exc}"
+            merged["_plugin_errors"] = err_map
             continue
         if isinstance(updates, Mapping) and updates:
             merged = _merge_extension_dicts(merged, updates)
@@ -299,8 +306,18 @@ def evaluate_plugin_invariants(
     evidence: TestEvidence,
     config: InvariantConfig,
 ) -> list[InvariantViolation]:
-    """Run every active plugin's ``evaluate_invariants`` deterministically."""
+    """Run every active plugin's ``evaluate_invariants`` deterministically (fail-closed)."""
     violations: list[InvariantViolation] = []
+    raw_collector_errors = evidence.extensions.get("_plugin_errors")
+    if isinstance(raw_collector_errors, Mapping):
+        for plugin_name, err_text in raw_collector_errors.items():
+            violations.append(
+                InvariantViolation(
+                    rule=f"plugin_error:{plugin_name}",
+                    message=f"Plugin {plugin_name!r} failed during evidence collection: {err_text}",
+                    details={"plugin": str(plugin_name), "stage": "collect_evidence_extensions"},
+                )
+            )
     for plugin in get_plugins():
         fn = getattr(plugin, "evaluate_invariants", None)
         if not callable(fn):
@@ -309,6 +326,13 @@ def evaluate_plugin_invariants(
             items = fn(evidence, config)
         except Exception as exc:
             logger.warning("Plugin %r evaluate_invariants() failed: %s", plugin.name, exc)
+            violations.append(
+                InvariantViolation(
+                    rule=f"plugin_error:{plugin.name}",
+                    message=f"Plugin {plugin.name!r} evaluate_invariants() raised {type(exc).__name__}: {exc}",
+                    details={"plugin": str(plugin.name), "stage": "evaluate_invariants"},
+                )
+            )
             continue
         if items:
             violations.extend(items)

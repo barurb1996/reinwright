@@ -149,7 +149,12 @@ def pytest_configure(config: pytest.Config) -> None:
     elif _is_xdist_controller(config) and not _is_collect_only(config):
         from reinwright.harness.xdist_merge import cleanup_stale_shards
 
-        cleanup_stale_shards(_resolve_report_dir(config))
+        report_dir = _resolve_report_dir(config)
+        cleanup_stale_shards(report_dir)
+        stale_jsonl = report_dir / "evidence.jsonl"
+        with contextlib.suppress(OSError):
+            if stale_jsonl.is_file():
+                stale_jsonl.unlink()
 
 
 def pytest_collection_modifyitems(
@@ -598,10 +603,27 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     local_jsonl = report_dir / "evidence.jsonl"
     streamed_local: list[TestEvidence] = []
     if local_jsonl.is_file():
-        from reinwright.reporter.summary import load_evidence_jsonl
+        import json
+        import logging
 
-        with contextlib.suppress(Exception):
-            streamed_local = load_evidence_jsonl(local_jsonl)
+        _log = logging.getLogger(__name__)
+        try:
+            with local_jsonl.open("r", encoding="utf-8") as fh:
+                for line_no, raw_line in enumerate(fh, start=1):
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        streamed_local.append(TestEvidence.model_validate(json.loads(stripped)))
+                    except Exception as line_exc:
+                        _log.warning(
+                            "Skipping corrupted line %d in %s: %s",
+                            line_no,
+                            local_jsonl,
+                            line_exc,
+                        )
+        except OSError as exc:
+            _log.warning("Failed reading streamed evidence %s: %s", local_jsonl, exc)
 
     if streamed_local:
         streamed_keys = {(ev.test_name, ev.started_at) for ev in streamed_local}

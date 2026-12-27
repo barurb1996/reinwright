@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import threading
+import weakref
 from collections.abc import Callable, Collection, Mapping
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -93,6 +95,7 @@ def _sanitize_log_dump(entry: AppLogRecord) -> dict[str, Any]:
         update={
             "message": redact_inline_secrets(entry.message),
             "tag": redact_inline_secrets(entry.tag),
+            "timestamp": redact_inline_secrets(entry.timestamp) if entry.timestamp else entry.timestamp,
         }
     )
     return redacted.model_dump(mode="json")
@@ -300,7 +303,8 @@ class MobilePlugin(BaseReinwrightPlugin):
     }
 
     def __init__(self) -> None:
-        self._last_batch_sig: str | None = None
+        self._state_lock = threading.Lock()
+        self._last_batch_by_driver: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
 
     def collect_evidence_extensions(
         self,
@@ -337,11 +341,17 @@ class MobilePlugin(BaseReinwrightPlugin):
         if drained:
             sanitized = [_sanitize_log_dump(entry) for entry in drained]
             batch_sig = json.dumps(sanitized, sort_keys=True)
-            if batch_sig != self._last_batch_sig:
-                self._last_batch_sig = batch_sig
-                existing_logs = list(mobile_ext.get("app_logs") or ())
-                existing_logs.extend(sanitized)
-                mobile_ext["app_logs"] = existing_logs
+            with self._state_lock:
+                try:
+                    prev_sig = self._last_batch_by_driver.get(driver)
+                except TypeError:
+                    prev_sig = None
+                if batch_sig != prev_sig:
+                    with contextlib.suppress(TypeError):
+                        self._last_batch_by_driver[driver] = batch_sig
+                    existing_logs = list(mobile_ext.get("app_logs") or ())
+                    existing_logs.extend(sanitized)
+                    mobile_ext["app_logs"] = existing_logs
         return {MOBILE_EXTENSION_NAMESPACE: mobile_ext}
 
     def evaluate_invariants(
@@ -480,8 +490,8 @@ class MobilePlugin(BaseReinwrightPlugin):
                             "category": "mobile-accessibility",
                             "platform": mob_rep.platform.value,
                             "impact": mob_v.impact.value,
-                            "element_id": mob_v.element_id,
-                            "element_class": mob_v.element_class,
+                            "element_id": redact_inline_secrets(mob_v.element_id),
+                            "element_class": redact_inline_secrets(mob_v.element_class),
                             "bounds": list(mob_v.bounds) if mob_v.bounds is not None else None,
                             "suggestion": redact_inline_secrets(mob_v.suggestion),
                         },

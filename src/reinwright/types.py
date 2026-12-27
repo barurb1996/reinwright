@@ -1095,20 +1095,18 @@ class TestEvidence(BaseModel):
                     cleaned = dict(value)
                 cleaned.pop(key, None)
 
+        legacy_inv_keys = ("no_app_crashes", "no_anr")
         inv_val = value.get("invariants")
-        if isinstance(inv_val, dict):
-            allowed_inv = set(InvariantConfig.model_fields)
-            if any(k not in allowed_inv for k in inv_val):
-                if cleaned is None:
-                    cleaned = dict(value)
-                cleaned["invariants"] = {k: v for k, v in inv_val.items() if k in allowed_inv}
+        if isinstance(inv_val, dict) and any(k in legacy_inv_keys for k in inv_val):
+            if cleaned is None:
+                cleaned = dict(value)
+            cleaned["invariants"] = {k: v for k, v in inv_val.items() if k not in legacy_inv_keys}
 
+        legacy_ver_keys = ("mobile_a11y_reports",)
         ver_val = value.get("verification")
-        if isinstance(ver_val, dict):
-            allowed_ver = set(VerificationReport.model_fields)
-            if any(k not in allowed_ver for k in ver_val):
-                if cleaned is None:
-                    cleaned = dict(value)
-                cleaned["verification"] = {k: v for k, v in ver_val.items() if k in allowed_ver}
+        if isinstance(ver_val, dict) and any(k in legacy_ver_keys for k in ver_val):
+            if cleaned is None:
+                cleaned = dict(value)
+            cleaned["verification"] = {k: v for k, v in ver_val.items() if k not in legacy_ver_keys}
 
         return cleaned if cleaned is not None else value

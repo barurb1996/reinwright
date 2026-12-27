@@ -215,3 +215,54 @@ def test_mobile_plugin_fails_closed_when_device_logs_raises() -> None:
     assert {"no_app_crashes", "no_anr"} <= rules
     assert all("sk-test-99999999999999" not in v.message for v in report.invariant_violations)
     assert isinstance(InvariantConfig(), InvariantConfig)
+
+
+def test_mobile_plugin_singleton_detects_identical_crash_across_drivers() -> None:
+    from reinwright_mobile.invariants import check_mobile_invariants
+    from reinwright_mobile.plugin import _sanitize_log_dump
+
+    clear_registered_plugins()
+    singleton = MobilePlugin()
+    register_plugin(singleton)
+
+    crash = AppLogRecord(
+        level="FATAL",
+        tag="AndroidRuntime",
+        message="FATAL EXCEPTION: main - repeated crash",
+        timestamp="2026-01-01 api_key=MY_TOP_SECRET_12345",
+        platform=MobilePlatform.ANDROID,
+    )
+
+    class _StaticCrashDriver:
+        def device_logs(self, *, clear: bool = False) -> list[AppLogRecord]:
+            return [crash]
+
+        def current_url(self) -> str:
+            return "app://home"
+
+        def cookies(self) -> list[dict[str, object]]:
+            return []
+
+        def local_storage(self) -> dict[str, str]:
+            return {}
+
+        def attach_observer(self, **_kw: object) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    h1 = AssertionHarness(_StaticCrashDriver(), test_name="tests/m/test_1.py::t1")  # type: ignore[arg-type]
+    h2 = AssertionHarness(_StaticCrashDriver(), test_name="tests/m/test_2.py::t2")  # type: ignore[arg-type]
+
+    r1 = h1.evaluate()
+    r2 = h2.evaluate()
+    assert not r1.passed and "no_app_crashes" in {v.rule for v in r1.invariant_violations}
+    assert not r2.passed and "no_app_crashes" in {v.rule for v in r2.invariant_violations}
+
+    # Timestamp secret redaction in both _sanitize_log_dump and check_mobile_invariants
+    dumped = _sanitize_log_dump(crash)
+    assert "MY_TOP_SECRET_12345" not in dumped["timestamp"]
+    viols: list[object] = []
+    check_mobile_invariants(invariants=InvariantConfig(), app_logs=[crash], violations=viols)  # type: ignore[arg-type]
+    assert "MY_TOP_SECRET_12345" not in str(viols)

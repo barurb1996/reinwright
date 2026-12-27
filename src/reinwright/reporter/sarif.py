@@ -510,12 +510,17 @@ def render_sarif_report(
 
         # Plugin-contributed SARIF 2.1.0 entries
         for entry in collect_plugin_sarif_entries(ev):
+            safe_rule_id = _redact_inline_secrets(entry.rule_id)
+            safe_rule_name = _redact_inline_secrets(entry.rule_name)
+            safe_short_desc = _redact_inline_secrets(entry.short_description)
+            safe_tags = [_redact_inline_secrets(t) for t in entry.tags] if entry.tags else None
+            safe_level = entry.level if entry.level in ("error", "warning", "note") else "warning"
             r_idx = _ensure_rule(
-                entry.rule_id,
-                name=entry.rule_name,
-                short_desc=entry.short_description,
-                level=entry.level,
-                tags=list(entry.tags) if entry.tags else None,
+                safe_rule_id,
+                name=safe_rule_name,
+                short_desc=safe_short_desc,
+                level=safe_level,
+                tags=safe_tags,
             )
             raw_entry_uri = _redact_artifact_uri(entry.uri or ev.test_name)
             artifact_uri = _normalize_artifact_uri(
@@ -530,15 +535,15 @@ def render_sarif_report(
             safe_props.setdefault("test_name", safe_test_name)
             results.append(
                 {
-                    "ruleId": entry.rule_id,
+                    "ruleId": safe_rule_id,
                     "ruleIndex": r_idx,
-                    "level": entry.level,
+                    "level": safe_level,
                     "message": {"text": f"[{safe_test_name}] {safe_msg}"},
                     "locations": [
                         {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
                     ],
                     "partialFingerprints": _compute_partial_fingerprints(
-                        rule_id=entry.rule_id,
+                        rule_id=safe_rule_id,
                         artifact_uri=artifact_uri,
                         test_name=safe_test_name,
                         discriminator=f"{raw_entry_uri}|{safe_msg}",

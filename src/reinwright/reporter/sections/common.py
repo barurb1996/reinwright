@@ -107,10 +107,14 @@ def _webp_supported() -> bool:
         return False
 
 
+_ALLOWED_ASSET_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+
+
 def _sanitize_asset_rel_path(path: str | None) -> str | None:
     """Validate a safe relative asset path (e.g. ``assets/foo.webp``) for HTML ``src``.
 
-    Rejects URL schemes, absolute paths, backslashes, control characters, and ``..`` traversal.
+    Rejects URL schemes, absolute paths, backslashes, control characters, percent-encoding,
+    query/fragment/quote characters, ``..`` traversal, and non-image extensions.
     """
     if not path:
         return None
@@ -119,7 +123,7 @@ def _sanitize_asset_rel_path(path: str | None) -> str | None:
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         return None
-    if "\\" in cleaned or ":" in cleaned:
+    if any(ch in cleaned for ch in ("\\", ":", "%", "?", "#", '"', "'")):
         return None
     lowered = re.sub(r"\s+", "", cleaned).lower()
     if lowered.startswith(("javascript:", "data:", "vbscript:", "//", "/")):
@@ -128,6 +132,8 @@ def _sanitize_asset_rel_path(path: str | None) -> str | None:
     if posix.is_absolute():
         return None
     if any(part == ".." for part in posix.parts):
+        return None
+    if posix.suffix.lower() not in _ALLOWED_ASSET_EXTENSIONS:
         return None
     normalized = posix.as_posix()
     if not normalized or normalized == ".":
