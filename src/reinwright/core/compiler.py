@@ -1501,6 +1501,15 @@ def _normalize_mark_lookup(
     return lookup
 
 
+_POINTER_ACTION_SPECS: dict[str, tuple[str, str, str, str, str]] = {
+    ActionType.CLICK.value: (".click()", "page.mouse.click({x}, {y})", "click", "click", "click"),
+    ActionType.TAP.value: (".click()", "page.mouse.click({x}, {y})", "click", "click", "click"),
+    ActionType.DOUBLE_CLICK.value: (".dblclick()", "page.mouse.dblclick({x}, {y})", "double_click", "double-click", "double_click"),
+    ActionType.RIGHT_CLICK.value: ('.click(button="right")', 'page.mouse.click({x}, {y}, button="right")', "right_click", "right-click", "right_click"),
+    ActionType.HOVER.value: (".hover()", "page.mouse.move({x}, {y})", "hover", "hover", "hover"),
+}
+
+
 def _compile_single_test(
     test_input: _TestInput,
     *,
@@ -1514,7 +1523,6 @@ def _compile_single_test(
     warnings: list[str] = []
     body_lines: list[str] = []
 
-    # Determine initial URL across steps
     first_step = test_input.steps[0] if test_input.steps else None
     first_is_navigate = first_step is not None and first_step.action_name == ActionType.NAVIGATE.value
 
@@ -1542,22 +1550,55 @@ def _compile_single_test(
             return _extract_url_path_only(candidate_url) == _extract_url_path_only(last_asserted_url)
         return False
 
+    def _emit_url_expect(candidate_url: str, *, use_path_only: bool = False, force: bool = False) -> None:
+        nonlocal last_asserted_url, last_asserted_path_only
+        if not options.emit_expect_assertions or not candidate_url:
+            return
+        if not force and _already_asserted(candidate_url, use_path_only=use_path_only):
+            return
+        used_imports.add("expect")
+        body_lines.append(
+            _build_url_expect_stmt(
+                candidate_url,
+                await_prefix=await_prefix,
+                used_imports=used_imports,
+                path_only_regex=use_path_only,
+            )
+        )
+        last_asserted_url = candidate_url
+        if not force:
+            last_asserted_path_only = _extract_url_path_only(candidate_url) if use_path_only else ""
+
+    def _maybe_emit_step_url_transition(step: _NormalizedStep) -> None:
+        nonlocal current_url, current_url_from_cache_after
+        step_url_before = _rewrite_url(step.url_before, options.base_url) if step.url_before else current_url
+        step_url_after = _rewrite_url(step.url_after, options.base_url) if step.url_after else ""
+        cache_after_only = bool(step.from_cache and step.url_after)
+        same_as_before = (
+            _extract_url_path_only(step_url_after) == _extract_url_path_only(step_url_before)
+            if cache_after_only and step_url_before
+            else _urls_represent_same_location(step_url_after, step_url_before)
+        )
+        if step_url_after and not same_as_before:
+            current_url = step_url_after
+            current_url_from_cache_after = cache_after_only
+            _emit_url_expect(step_url_after, use_path_only=cache_after_only)
+        elif step_url_before and not current_url:
+            current_url = step_url_before
+
     # Emit initial navigation when recording didn't start with an explicit NAVIGATE step
     if initial_url and not first_is_navigate:
         if _is_full_http_url(initial_url):
             body_lines.append(f"{await_prefix}page.goto({_py_str(initial_url)})")
-            current_url = initial_url
         else:
             used_imports.add("os")
-            body_lines.append(
-                'base_url = os.environ.get("BASE_URL", "http://localhost:3000").rstrip("/")'
-            )
+            body_lines.append('base_url = os.environ.get("BASE_URL", "http://localhost:3000").rstrip("/")')
             rel = initial_url if initial_url.startswith("/") else f"/{initial_url}"
             body_lines.append(f"{await_prefix}page.goto(base_url + {_py_str(rel)})")
             warnings.append(
                 f"{func_name}: relative start path {initial_url!r} uses BASE_URL env var (pass --base-url to hardcode)"
             )
-            current_url = initial_url
+        current_url = initial_url
 
     last_goal = ""
     compiled_step_count = 0
@@ -1572,36 +1613,17 @@ def _compile_single_test(
         action = step.action
 
         # Detect URL transition observed between previous step and this step (e.g. ReplayCacheStore `path`)
-        if (
-            idx > 1
-            and step.url_before
-            and action_name not in (ActionType.NAVIGATE.value, ActionType.DONE.value)
-        ):
+        if idx > 1 and step.url_before and action_name not in (ActionType.NAVIGATE.value, ActionType.DONE.value):
             observed_before = _rewrite_url(step.url_before, options.base_url)
             if (
                 observed_before
                 and current_url
                 and not _urls_represent_same_location(observed_before, current_url)
-                and not (
-                    last_asserted_path_only
-                    and _extract_url_path_only(observed_before) == last_asserted_path_only
-                )
+                and not (last_asserted_path_only and _extract_url_path_only(observed_before) == last_asserted_path_only)
             ):
                 current_url = observed_before
                 current_url_from_cache_after = False
-                if options.emit_expect_assertions and not _already_asserted(
-                    observed_before, use_path_only=False
-                ):
-                    used_imports.add("expect")
-                    body_lines.append(
-                        _build_url_expect_stmt(
-                            observed_before,
-                            await_prefix=await_prefix,
-                            used_imports=used_imports,
-                        )
-                    )
-                    last_asserted_url = observed_before
-                    last_asserted_path_only = ""
+                _emit_url_expect(observed_before, use_path_only=False)
 
         if action_name == ActionType.NAVIGATE.value:
             raw_nav = (action.url if action is not None and action.url else "") or step.url_after or step.url_before
@@ -1616,12 +1638,7 @@ def _compile_single_test(
                         f'{await_prefix}page.goto(os.environ.get("BASE_URL", "http://localhost:3000").rstrip("/") + {_py_str(rel)})'
                     )
                 current_url = nav_url
-                if options.emit_expect_assertions:
-                    used_imports.add("expect")
-                    body_lines.append(
-                        _build_url_expect_stmt(nav_url, await_prefix=await_prefix, used_imports=used_imports)
-                    )
-                    last_asserted_url = nav_url
+                _emit_url_expect(nav_url, force=True)
             else:
                 warnings.append(f"{func_name} step {idx}: NAVIGATE action missing URL")
                 body_lines.append("# Skipped navigate: missing target URL")
@@ -1631,28 +1648,10 @@ def _compile_single_test(
             reason_note = _sanitize_comment(step.reason) if step.reason else "flow completed"
             body_lines.append(f"# Recorded completion: {reason_note}")
             done_from_cache_after = bool(step.from_cache and step.url_after)
-            done_url = _rewrite_url(step.url_after or step.url_before or current_url, options.base_url)
-            if done_url:
+            if done_url := _rewrite_url(step.url_after or step.url_before or current_url, options.base_url):
                 current_url = done_url
                 current_url_from_cache_after = done_from_cache_after
-            if (
-                options.emit_expect_assertions
-                and current_url
-                and not _already_asserted(current_url, use_path_only=done_from_cache_after)
-            ):
-                used_imports.add("expect")
-                body_lines.append(
-                    _build_url_expect_stmt(
-                        current_url,
-                        await_prefix=await_prefix,
-                        used_imports=used_imports,
-                        path_only_regex=done_from_cache_after,
-                    )
-                )
-                last_asserted_url = current_url
-                last_asserted_path_only = (
-                    _extract_url_path_only(current_url) if done_from_cache_after else ""
-                )
+            _emit_url_expect(current_url, use_path_only=done_from_cache_after)
             continue
 
         if action_name in (ActionType.FAIL.value, "abort"):
@@ -1664,14 +1663,7 @@ def _compile_single_test(
         if action_name == ActionType.SCROLL.value:
             direction = (action.direction if action is not None and action.direction else "down").strip().lower()
             amount = int(action.amount) if action is not None and action.amount is not None else 500
-            if direction == "up":
-                dx, dy = 0, -amount
-            elif direction == "left":
-                dx, dy = -amount, 0
-            elif direction == "right":
-                dx, dy = amount, 0
-            else:
-                dx, dy = 0, amount
+            dx, dy = {"up": (0, -amount), "left": (-amount, 0), "right": (amount, 0)}.get(direction, (0, amount))
             body_lines.append(f"{await_prefix}page.mouse.wheel({dx}, {dy})")
             continue
 
@@ -1684,8 +1676,7 @@ def _compile_single_test(
 
         if action_name == ActionType.DEEP_LINK.value:
             raw_link = (action.url if action is not None and action.url else "") or step.url_after
-            link_url = _rewrite_url(raw_link, options.base_url)
-            if link_url:
+            if link_url := _rewrite_url(raw_link, options.base_url):
                 body_lines.append(f"{await_prefix}page.goto({_py_str(link_url)})")
                 current_url = link_url
             else:
@@ -1696,145 +1687,69 @@ def _compile_single_test(
         if action_name == ActionType.HANDLE_DIALOG.value:
             dlg_action = (action.dialog_action if action is not None and action.dialog_action else "accept").strip().lower()
             prompt_text = action.dialog_prompt_text if action is not None else None
-            if dlg_action == "dismiss":
-                body_lines.append("# Recorded dialog handling: dismiss")
-                if options.async_mode:
-                    handler_name = f"_handle_dialog_{idx}"
-                    body_lines.append(f"async def {handler_name}(dialog):")
-                    body_lines.append("    await dialog.dismiss()")
-                    body_lines.append(f'page.once("dialog", {handler_name})')
-                else:
-                    body_lines.append('page.once("dialog", lambda dialog: dialog.dismiss())')
+            is_dismiss = dlg_action == "dismiss"
+            body_lines.append(f"# Recorded dialog handling: {'dismiss' if is_dismiss else 'accept'}")
+            call_expr = (
+                "dialog.dismiss()"
+                if is_dismiss
+                else (f"dialog.accept({_py_str(prompt_text)})" if prompt_text is not None else "dialog.accept()")
+            )
+            if options.async_mode:
+                handler_name = f"_handle_dialog_{idx}"
+                body_lines.extend(
+                    [f"async def {handler_name}(dialog):", f"    await {call_expr}", f'page.once("dialog", {handler_name})']
+                )
             else:
-                body_lines.append("# Recorded dialog handling: accept")
-                if options.async_mode:
-                    handler_name = f"_handle_dialog_{idx}"
-                    body_lines.append(f"async def {handler_name}(dialog):")
-                    if prompt_text is not None:
-                        body_lines.append(f"    await dialog.accept({_py_str(prompt_text)})")
-                    else:
-                        body_lines.append("    await dialog.accept()")
-                    body_lines.append(f'page.once("dialog", {handler_name})')
-                else:
-                    if prompt_text is not None:
-                        body_lines.append(
-                            f'page.once("dialog", lambda dialog: dialog.accept({_py_str(prompt_text)}))'
-                        )
-                    else:
-                        body_lines.append('page.once("dialog", lambda dialog: dialog.accept())')
+                body_lines.append(f'page.once("dialog", lambda dialog: {call_expr})')
             continue
 
         if action_name == ActionType.SWITCH_TAB.value:
             raw_tab_idx = action.tab_index if action is not None else None
             tab_idx = int(raw_tab_idx) if raw_tab_idx is not None else 0
             if raw_tab_idx is None:
-                warnings.append(
-                    f"{func_name} step {idx}: switch_tab missing tab_index, defaulted to 0"
-                )
-            if tab_idx >= 0:
-                min_pages = tab_idx + 1
-                cond = f"len(page.context.pages) > {tab_idx}"
-                assert_cond = f"len(_pages) > {tab_idx}"
-            else:
-                min_pages = abs(tab_idx)
-                cond = f"len(page.context.pages) >= {min_pages}"
-                assert_cond = f"len(_pages) >= {min_pages}"
-            body_lines.append("for _ in range(30):")
-            body_lines.append(f"    if {cond}:")
-            body_lines.append("        break")
-            body_lines.append(f"    {await_prefix}page.wait_for_timeout(50)")
-            body_lines.append("_pages = page.context.pages")
-            body_lines.append(
-                f'assert {assert_cond}, '
-                f'f"Expected at least {min_pages} open tabs, got {{len(_pages)}}"'
-            )
-            body_lines.append(f"page = _pages[{tab_idx}]")
-            body_lines.append(f"{await_prefix}page.bring_to_front()")
-            step_url_before = (
-                _rewrite_url(step.url_before, options.base_url) if step.url_before else current_url
-            )
-            step_url_after = _rewrite_url(step.url_after, options.base_url) if step.url_after else ""
-            cache_after_only = bool(step.from_cache and step.url_after)
-            same_as_before = (
-                _extract_url_path_only(step_url_after) == _extract_url_path_only(step_url_before)
-                if cache_after_only and step_url_before
-                else _urls_represent_same_location(step_url_after, step_url_before)
-            )
-            if step_url_after and not same_as_before:
-                current_url = step_url_after
-                current_url_from_cache_after = cache_after_only
-                if options.emit_expect_assertions and not _already_asserted(
-                    step_url_after, use_path_only=cache_after_only
-                ):
-                    used_imports.add("expect")
-                    body_lines.append(
-                        _build_url_expect_stmt(
-                            step_url_after,
-                            await_prefix=await_prefix,
-                            used_imports=used_imports,
-                            path_only_regex=cache_after_only,
-                        )
-                    )
-                    last_asserted_url = step_url_after
-                    last_asserted_path_only = (
-                        _extract_url_path_only(step_url_after) if cache_after_only else ""
-                    )
+                warnings.append(f"{func_name} step {idx}: switch_tab missing tab_index, defaulted to 0")
+            min_pages = tab_idx + 1 if tab_idx >= 0 else abs(tab_idx)
+            cmp_expr = f"> {tab_idx}" if tab_idx >= 0 else f">= {min_pages}"
+            body_lines.extend([
+                "for _ in range(30):",
+                f"    if len(page.context.pages) {cmp_expr}:",
+                "        break",
+                f"    {await_prefix}page.wait_for_timeout(50)",
+                "_pages = page.context.pages",
+                f'assert len(_pages) {cmp_expr}, f"Expected at least {min_pages} open tabs, got {{len(_pages)}}"',
+                f"page = _pages[{tab_idx}]",
+                f"{await_prefix}page.bring_to_front()",
+            ])
+            _maybe_emit_step_url_transition(step)
             continue
 
         # Target-based actions: resolve Playwright locator
         locator_expr, strategy = resolve_playwright_locator(
-            step.target_meta,
-            fallback_coords=step.target_coords,
-            nth=step.disambiguate_nth,
+            step.target_meta, fallback_coords=step.target_coords, nth=step.disambiguate_nth
         )
         if strategy != "none":
             locator_counts[strategy] += 1
 
-        if action_name in (ActionType.CLICK.value, ActionType.TAP.value):
+        if (ptr_spec := _POINTER_ACTION_SPECS.get(action_name)) is not None:
+            loc_suffix, mouse_tpl, skip_name, coord_label, warn_name = ptr_spec
             if strategy not in ("coordinate", "none"):
-                body_lines.append(f"{await_prefix}{locator_expr}.click()")
-            elif strategy == "coordinate" and step.target_coords is not None:
-                cx, cy = step.target_coords
-                body_lines.append("# TODO: replace coordinate fallback with semantic locator")
-                body_lines.append(f"{await_prefix}page.mouse.click({_format_coord(cx)}, {_format_coord(cy)})")
-                warnings.append(f"{func_name} step {idx}: fell back to coordinate click")
-            else:
-                body_lines.append("# Skipped click: missing target locator and coordinates")
-                warnings.append(f"{func_name} step {idx}: click missing target metadata")
-
-        elif action_name == ActionType.DOUBLE_CLICK.value:
-            if strategy not in ("coordinate", "none"):
-                body_lines.append(f"{await_prefix}{locator_expr}.dblclick()")
-            elif strategy == "coordinate" and step.target_coords is not None:
-                cx, cy = step.target_coords
-                body_lines.append("# TODO: replace coordinate fallback with semantic locator")
-                body_lines.append(f"{await_prefix}page.mouse.dblclick({_format_coord(cx)}, {_format_coord(cy)})")
-                warnings.append(f"{func_name} step {idx}: fell back to coordinate double-click")
-            else:
-                body_lines.append("# Skipped double_click: missing target locator")
-                warnings.append(f"{func_name} step {idx}: double_click missing target metadata")
-
-        elif action_name == ActionType.RIGHT_CLICK.value:
-            if strategy not in ("coordinate", "none"):
-                body_lines.append(f'{await_prefix}{locator_expr}.click(button="right")')
+                body_lines.append(f"{await_prefix}{locator_expr}{loc_suffix}")
             elif strategy == "coordinate" and step.target_coords is not None:
                 cx, cy = step.target_coords
                 body_lines.append("# TODO: replace coordinate fallback with semantic locator")
                 body_lines.append(
-                    f'{await_prefix}page.mouse.click({_format_coord(cx)}, {_format_coord(cy)}, button="right")'
+                    f"{await_prefix}{mouse_tpl.format(x=_format_coord(cx), y=_format_coord(cy))}"
                 )
-                warnings.append(f"{func_name} step {idx}: fell back to coordinate right-click")
+                warnings.append(f"{func_name} step {idx}: fell back to coordinate {coord_label}")
             else:
-                body_lines.append("# Skipped right_click: missing target locator")
-                warnings.append(f"{func_name} step {idx}: right_click missing target metadata")
+                extra = " and coordinates" if skip_name == "click" else ""
+                body_lines.append(f"# Skipped {skip_name}: missing target locator{extra}")
+                warnings.append(f"{func_name} step {idx}: {warn_name} missing target metadata")
 
         elif action_name in (ActionType.FILL.value, ActionType.TYPE.value):
             raw_val = action.text if action is not None and action.text is not None else ""
             is_sensitive = options.redact_sensitive_fills and _is_sensitive_fill(
-                raw_val,
-                step.target_meta,
-                target_description=step.target_description,
-                reason=step.reason,
+                raw_val, step.target_meta, target_description=step.target_description, reason=step.reason
             )
             if is_sensitive:
                 used_imports.add("os")
@@ -1845,8 +1760,7 @@ def _compile_single_test(
                     f"{func_name} step {idx}: redacted sensitive {action_name} value into env var {env_var}"
                 )
             else:
-                val_expr = _py_str(raw_val)
-                inline_note = ""
+                val_expr, inline_note = _py_str(raw_val), ""
 
             method = "fill" if action_name == ActionType.FILL.value else "press_sequentially"
             if strategy not in ("coordinate", "none"):
@@ -1867,10 +1781,8 @@ def _compile_single_test(
             key = (action.key if action is not None and action.key else "") or (
                 action.text if action is not None and action.text else "Enter"
             )
-            if strategy not in ("coordinate", "none"):
-                body_lines.append(f"{await_prefix}{locator_expr}.press({_py_str(key)})")
-            else:
-                body_lines.append(f"{await_prefix}page.keyboard.press({_py_str(key)})")
+            target = f"{locator_expr}.press" if strategy not in ("coordinate", "none") else "page.keyboard.press"
+            body_lines.append(f"{await_prefix}{target}({_py_str(key)})")
 
         elif action_name == ActionType.SELECT.value:
             option_val = action.text if action is not None and action.text is not None else ""
@@ -1880,22 +1792,9 @@ def _compile_single_test(
                 body_lines.append(f"# Skipped select ({_sanitize_comment(option_val)}): missing target locator")
                 warnings.append(f"{func_name} step {idx}: select missing target locator")
 
-        elif action_name == ActionType.HOVER.value:
-            if strategy not in ("coordinate", "none"):
-                body_lines.append(f"{await_prefix}{locator_expr}.hover()")
-            elif strategy == "coordinate" and step.target_coords is not None:
-                cx, cy = step.target_coords
-                body_lines.append("# TODO: replace coordinate fallback with semantic locator")
-                body_lines.append(f"{await_prefix}page.mouse.move({_format_coord(cx)}, {_format_coord(cy)})")
-                warnings.append(f"{func_name} step {idx}: fell back to coordinate hover")
-            else:
-                body_lines.append("# Skipped hover: missing target locator")
-                warnings.append(f"{func_name} step {idx}: hover missing target metadata")
-
         elif action_name == ActionType.DRAG_AND_DROP.value:
             dest_expr, dest_strategy = resolve_playwright_locator(
-                step.destination_meta,
-                fallback_coords=step.destination_coords,
+                step.destination_meta, fallback_coords=step.destination_coords
             )
             if dest_strategy != "none":
                 locator_counts[dest_strategy] += 1
@@ -1904,11 +1803,13 @@ def _compile_single_test(
             elif step.target_coords is not None and step.destination_coords is not None:
                 sx, sy = step.target_coords
                 dx_c, dy_c = step.destination_coords
-                body_lines.append("# TODO: replace coordinate fallback with semantic locator")
-                body_lines.append(f"{await_prefix}page.mouse.move({_format_coord(sx)}, {_format_coord(sy)})")
-                body_lines.append(f"{await_prefix}page.mouse.down()")
-                body_lines.append(f"{await_prefix}page.mouse.move({_format_coord(dx_c)}, {_format_coord(dy_c)})")
-                body_lines.append(f"{await_prefix}page.mouse.up()")
+                body_lines.extend([
+                    "# TODO: replace coordinate fallback with semantic locator",
+                    f"{await_prefix}page.mouse.move({_format_coord(sx)}, {_format_coord(sy)})",
+                    f"{await_prefix}page.mouse.down()",
+                    f"{await_prefix}page.mouse.move({_format_coord(dx_c)}, {_format_coord(dy_c)})",
+                    f"{await_prefix}page.mouse.up()",
+                ])
                 warnings.append(f"{func_name} step {idx}: fell back to coordinate drag_and_drop")
             else:
                 body_lines.append("# Skipped drag_and_drop: missing source or destination locator")
@@ -1927,130 +1828,57 @@ def _compile_single_test(
                 warnings.append(f"{func_name} step {idx}: upload_file missing locator or files")
 
         else:
-            body_lines.append(
-                f"# Unsupported/mobile action {_sanitize_comment(action_name)} — manual review required"
-            )
+            body_lines.append(f"# Unsupported/mobile action {_sanitize_comment(action_name)} — manual review required")
             warnings.append(f"{func_name} step {idx}: action {action_name!r} emitted as comment")
 
-        # Emit URL transition assertion when an action navigates to a new URL
-        step_url_before = _rewrite_url(step.url_before, options.base_url) if step.url_before else current_url
-        step_url_after = _rewrite_url(step.url_after, options.base_url) if step.url_after else ""
-        cache_after_only = bool(step.from_cache and step.url_after)
-        same_as_before = (
-            _extract_url_path_only(step_url_after) == _extract_url_path_only(step_url_before)
-            if cache_after_only and step_url_before
-            else _urls_represent_same_location(step_url_after, step_url_before)
-        )
-        if step_url_after and not same_as_before:
-            current_url = step_url_after
-            current_url_from_cache_after = cache_after_only
-            if options.emit_expect_assertions and not _already_asserted(
-                step_url_after, use_path_only=cache_after_only
-            ):
-                used_imports.add("expect")
-                body_lines.append(
-                    _build_url_expect_stmt(
-                        step_url_after,
-                        await_prefix=await_prefix,
-                        used_imports=used_imports,
-                        path_only_regex=cache_after_only,
-                    )
-                )
-                last_asserted_url = step_url_after
-                last_asserted_path_only = (
-                    _extract_url_path_only(step_url_after) if cache_after_only else ""
-                )
-        elif step_url_before and not current_url:
-            current_url = step_url_before
+        _maybe_emit_step_url_transition(step)
 
     # Final URL check if no explicit DONE step emitted it and URL changed from initial
     final_url = current_url or initial_url
-    if (
-        options.emit_expect_assertions
-        and final_url
-        and not _already_asserted(final_url, use_path_only=current_url_from_cache_after)
-        and not _urls_represent_same_location(final_url, initial_url)
-    ):
-        used_imports.add("expect")
-        body_lines.append(
-            _build_url_expect_stmt(
-                final_url,
-                await_prefix=await_prefix,
-                used_imports=used_imports,
-                path_only_regex=current_url_from_cache_after,
-            )
-        )
+    if final_url and not _urls_represent_same_location(final_url, initial_url):
+        _emit_url_expect(final_url, use_path_only=current_url_from_cache_after)
 
     # Assemble function definition
     def_kw = "async def" if options.async_mode else "def"
-    if options.include_harness:
-        if options.async_mode:
-            sig = f"{def_kw} {func_name}(page: Page, async_harness: AsyncAssertionHarness) -> None:"
-        else:
-            sig = f"{def_kw} {func_name}(page: Page, harness: AssertionHarness) -> None:"
-    else:
-        sig = f"{def_kw} {func_name}(page: Page) -> None:"
+    harness_param = (
+        (", async_harness: AsyncAssertionHarness" if options.async_mode else ", harness: AssertionHarness")
+        if options.include_harness
+        else ""
+    )
     func_lines: list[str] = []
     if options.async_mode:
         used_imports.add("pytest")
         func_lines.append("@pytest.mark.asyncio")
-    func_lines.extend(
-        [
-            sig,
-            f'    """Ejected Playwright test compiled from {_sanitize_docstring(test_input.original_name)}."""',
-        ]
-    )
+    func_lines.extend([
+        f"{def_kw} {func_name}(page: Page{harness_param}) -> None:",
+        f'    """Ejected Playwright test compiled from {_sanitize_docstring(test_input.original_name)}."""',
+    ])
 
     has_executable_stmt = any(line and not line.lstrip().startswith("#") for line in body_lines)
-
+    indent = "        " if options.include_harness else "    "
     if options.include_harness:
-        if options.async_mode:
-            func_lines.extend(
-                [
-                    "    async with attach_async_playwright_page(",
-                    "        page,",
-                    "        async_harness,",
-                    "        invariants={",
-                    '            "no_5xx": True,',
-                    '            "no_console_errors": True,',
-                    '            "no_page_errors": True,',
-                    "        },",
-                    "    ):",
-                ]
-            )
-        else:
-            func_lines.extend(
-                [
-                    "    with attach_playwright_page(",
-                    "        page,",
-                    "        harness,",
-                    "        invariants={",
-                    '            "no_5xx": True,',
-                    '            "no_console_errors": True,',
-                    '            "no_page_errors": True,',
-                    "        },",
-                    "    ):",
-                ]
-            )
-        if not has_executable_stmt:
-            for line in body_lines:
-                func_lines.append(f"        {line}")
-            func_lines.append("        pass")
-        else:
-            for line in body_lines:
-                func_lines.append(f"        {line}")
-        if options.async_mode:
-            func_lines.append("    await async_harness.afinalize()")
-        else:
-            func_lines.append("    harness.verify()")
-    else:
-        if not has_executable_stmt:
-            for line in body_lines:
-                func_lines.append(f"    {line}")
-            func_lines.append("    pass")
-        else:
-            for line in body_lines:
-                func_lines.append(f"    {line}")
+        ctx_open = (
+            "async with attach_async_playwright_page("
+            if options.async_mode
+            else "with attach_playwright_page("
+        )
+        h_var = "async_harness" if options.async_mode else "harness"
+        func_lines.extend([
+            f"    {ctx_open}",
+            "        page,",
+            f"        {h_var},",
+            "        invariants={",
+            '            "no_5xx": True,',
+            '            "no_console_errors": True,',
+            '            "no_page_errors": True,',
+            "        },",
+            "    ):",
+        ])
+    func_lines.extend(f"{indent}{line}" for line in body_lines)
+    if not has_executable_stmt:
+        func_lines.append(f"{indent}pass")
+    if options.include_harness:
+        func_lines.append("    await async_harness.afinalize()" if options.async_mode else "    harness.verify()")
 
     spec = CompiledTestSpec(
         test_name=func_name,

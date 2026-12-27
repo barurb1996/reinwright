@@ -1,33 +1,33 @@
-"""Native asynchronous HTTP transport base for Reinwright LLM providers.
-
-Built directly on ``httpx.AsyncClient`` with bounded exponential backoff,
-equal jitter via ``asyncio.sleep``, ``Retry-After`` header handling,
-wall-clock timeout budgets (``provider_timeout_budget``), and automatic
-secret redaction via ``reinwright.redaction``.
-"""
+"""Native asynchronous HTTP transport base and shared structured provider mixin."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Self
 
 import httpx
 
+from reinwright.core._sans_io import _run_async
 from reinwright.core.providers.base import (
-    _PROVIDER_TIMEOUT_BUDGET_S,
-    _TRANSIENT_HTTPX_ERRORS,
     DEFAULT_HTTP_BACKOFF_BASE_S,
     DEFAULT_HTTP_BACKOFF_MAX_S,
-    RETRYABLE_HTTP_STATUS_CODES,
-    _compute_backoff_delay,
-    _parse_retry_after_seconds,
+    EXTRACT_SYSTEM_PROMPT,
+    BaseHTTPProvider,
     _ProviderCore,
+    build_action_system_prompt,
+    build_action_user_prompt,
+    build_batch_action_user_prompt,
+    build_extract_user_prompt,
+    parse_agent_action,
+    parse_agent_actions,
+    parse_json_payload,
+    select_action_screenshot_b64,
+    select_extract_screenshot_b64,
 )
 from reinwright.exceptions import ProviderError
-from reinwright.types import ProviderConfig
+from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepRecord
 
 _PENDING_CLIENT_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
 
@@ -130,112 +130,29 @@ class AsyncBaseHTTPProvider(_ProviderCore):
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Asynchronously POST JSON with bounded equal-jitter retry and timeout budget."""
-        self._clear_last_usage()
-        retries = self._max_retries if max_retries is None else max(0, int(max_retries))
-        base_delay = (
-            self._backoff_base_s if backoff_base_s is None else max(0.0, float(backoff_base_s))
-        )
-        max_delay = (
-            self._backoff_max_s if backoff_max_s is None else max(0.0, float(backoff_max_s))
-        )
         sleeper = sleep_fn if sleep_fn is not None else self._async_sleep
 
-        active_budget = timeout_s if timeout_s is not None else _PROVIDER_TIMEOUT_BUDGET_S.get()
-        deadline: float | None = None
-        if active_budget is not None:
-            if active_budget <= 0.0:
-                raise ProviderError(
-                    f"{self.provider_name} request timed out: timeout budget exhausted",
-                    provider=self.provider_name,
-                    retryable=False,
+        async def _adispatch(op: tuple[Any, ...]) -> Any:
+            if op[0] == "post":
+                _, req_url, req_headers, req_payload, post_kwargs = op
+                return await self._get_async_client().post(
+                    req_url, headers=req_headers, json=req_payload, **post_kwargs
                 )
-            deadline = time.perf_counter() + float(active_budget)
+            await sleeper(op[1])
+            return None
 
-        client = self._get_async_client()
-        response: httpx.Response | None = None
-        for attempt in range(retries + 1):
-            post_kwargs: dict[str, Any] = {}
-            if deadline is not None:
-                remaining_s = deadline - time.perf_counter()
-                if remaining_s <= 0.0:
-                    raise ProviderError(
-                        f"{self.provider_name} request timed out: timeout budget exhausted",
-                        provider=self.provider_name,
-                        retryable=False,
-                    )
-                post_kwargs["timeout"] = min(float(self.config.timeout_s), remaining_s)
-            try:
-                response = await client.post(url, headers=headers, json=payload, **post_kwargs)
-            except httpx.HTTPError as exc:
-                is_retryable = isinstance(exc, _TRANSIENT_HTTPX_ERRORS)
-                if is_retryable and attempt < retries:
-                    delay = _compute_backoff_delay(
-                        attempt,
-                        base_delay_s=base_delay,
-                        max_delay_s=max_delay,
-                    )
-                    if deadline is not None:
-                        remaining_s = deadline - time.perf_counter()
-                        if remaining_s <= 0.0 or delay >= remaining_s:
-                            safe_msg = self._redact_error_text(str(exc))
-                            raise ProviderError(
-                                f"{self.provider_name} request failed: {safe_msg}",
-                                provider=self.provider_name,
-                                retryable=is_retryable,
-                            ) from None
-                    await sleeper(delay)
-                    continue
-                safe_msg = self._redact_error_text(str(exc))
-                raise ProviderError(
-                    f"{self.provider_name} request failed: {safe_msg}",
-                    provider=self.provider_name,
-                    retryable=is_retryable,
-                ) from None
-
-            if response.status_code >= 400:
-                is_retryable = response.status_code in RETRYABLE_HTTP_STATUS_CODES
-                if is_retryable and attempt < retries:
-                    retry_after = _parse_retry_after_seconds(
-                        response.headers,
-                        max_delay_s=max_delay,
-                    )
-                    delay = (
-                        retry_after
-                        if retry_after is not None
-                        else _compute_backoff_delay(
-                            attempt,
-                            base_delay_s=base_delay,
-                            max_delay_s=max_delay,
-                        )
-                    )
-                    if deadline is not None:
-                        remaining_s = deadline - time.perf_counter()
-                        if remaining_s <= 0.0 or delay >= remaining_s:
-                            body_preview = self._redact_error_text(response.text[:500])
-                            raise ProviderError(
-                                f"{self.provider_name} API returned HTTP {response.status_code}: {body_preview}",
-                                provider=self.provider_name,
-                                status_code=response.status_code,
-                                retryable=is_retryable,
-                            )
-                    await sleeper(delay)
-                    continue
-                body_preview = self._redact_error_text(response.text[:500])
-                raise ProviderError(
-                    f"{self.provider_name} API returned HTTP {response.status_code}: {body_preview}",
-                    provider=self.provider_name,
-                    status_code=response.status_code,
-                    retryable=is_retryable,
-                )
-            break
-
-        if response is None:  # pragma: no cover
-            raise ProviderError(
-                f"{self.provider_name} request did not produce an HTTP response.",
-                provider=self.provider_name,
-            )
-
-        return self._decode_json_response(response)
+        return await _run_async(
+            self._gen_post_json(
+                url,
+                headers=headers,
+                payload=payload,
+                max_retries=max_retries,
+                backoff_base_s=backoff_base_s,
+                backoff_max_s=backoff_max_s,
+                timeout_s=timeout_s,
+            ),
+            _adispatch,
+        )
 
     async def aclose(self) -> None:
         """Close the underlying ``httpx.AsyncClient`` (and sync client if present)."""
@@ -251,6 +168,236 @@ class AsyncBaseHTTPProvider(_ProviderCore):
 
     async def __aexit__(self, *_: object) -> None:
         await self.aclose()
+
+
+class _StructuredHTTPProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
+    """Shared sync/async `decide_action`, `decide_actions`, and `extract` orchestration."""
+
+    def _post_with_fallback(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        fallback_fn: Callable[[ProviderError], dict[str, Any] | None] | None,
+        parse_fn: Callable[[dict[str, Any]], Any],
+    ) -> Any:
+        try:
+            data = self._post_json(url, headers=headers, payload=payload)
+        except ProviderError as exc:
+            fallback = fallback_fn(exc) if fallback_fn is not None else None
+            if fallback is None:
+                raise
+            data = self._post_json(url, headers=headers, payload=fallback)
+        return parse_fn(data)
+
+    async def _apost_with_fallback(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        fallback_fn: Callable[[ProviderError], dict[str, Any] | None] | None,
+        parse_fn: Callable[[dict[str, Any]], Any],
+    ) -> Any:
+        try:
+            data = await self._apost_json(url, headers=headers, payload=payload)
+        except ProviderError as exc:
+            fallback = fallback_fn(exc) if fallback_fn is not None else None
+            if fallback is None:
+                raise
+            data = await self._apost_json(url, headers=headers, payload=fallback)
+        return parse_fn(data)
+
+    def _action_screenshot(self, snapshot: PageSnapshot) -> str | None:
+        return select_action_screenshot_b64(
+            snapshot,
+            compress_jpeg=self.config.compress_vision_jpeg,
+            max_width=self.config.vision_max_width,
+            quality=self.config.vision_jpeg_quality,
+        )
+
+    def _extract_screenshot(
+        self, snapshot: PageSnapshot, *, include_screenshot: bool
+    ) -> str | None:
+        return select_extract_screenshot_b64(
+            snapshot,
+            include_screenshot=include_screenshot,
+            compress_jpeg=self.config.compress_vision_jpeg,
+            max_width=self.config.vision_max_width,
+            quality=self.config.vision_jpeg_quality,
+        )
+
+    def _action_request_kwargs(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def _batch_request_kwargs(self, max_actions: int) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def _extract_request_kwargs(
+        self, json_schema: dict[str, Any]
+    ) -> tuple[dict[str, Any], Callable[[Any], Any] | None]:
+        raise NotImplementedError
+
+    def _structured_request(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        **kwargs: Any,
+    ) -> Any:
+        raise NotImplementedError
+
+    async def _astructured_request(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        **kwargs: Any,
+    ) -> Any:
+        raise NotImplementedError
+
+    def _finalize_extract(
+        self, raw: Any, postprocess: Callable[[Any], Any] | None
+    ) -> Any:
+        parsed = (
+            parse_json_payload(raw, provider=self.provider_name, secret=self._api_key or None)
+            if isinstance(raw, str)
+            else raw
+        )
+        return postprocess(parsed) if postprocess is not None else parsed
+
+    def decide_action(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+    ) -> AgentAction:
+        raw = self._structured_request(
+            system_prompt=build_action_system_prompt(snapshot, batch=False),
+            user_prompt=build_action_user_prompt(
+                goal=goal, snapshot=snapshot, history=history, context=context
+            ),
+            screenshot_b64=self._action_screenshot(snapshot),
+            **self._action_request_kwargs(),
+        )
+        return parse_agent_action(raw, provider=self.provider_name, secret=self._api_key or None)
+
+    async def adecide_action(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+    ) -> AgentAction:
+        raw = await self._astructured_request(
+            system_prompt=build_action_system_prompt(snapshot, batch=False),
+            user_prompt=build_action_user_prompt(
+                goal=goal, snapshot=snapshot, history=history, context=context
+            ),
+            screenshot_b64=self._action_screenshot(snapshot),
+            **self._action_request_kwargs(),
+        )
+        return parse_agent_action(raw, provider=self.provider_name, secret=self._api_key or None)
+
+    def decide_actions(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+        max_actions: int = 4,
+    ) -> list[AgentAction]:
+        raw = self._structured_request(
+            system_prompt=build_action_system_prompt(snapshot, batch=True),
+            user_prompt=build_batch_action_user_prompt(
+                goal=goal,
+                snapshot=snapshot,
+                history=history,
+                context=context,
+                max_actions=max_actions,
+            ),
+            screenshot_b64=self._action_screenshot(snapshot),
+            **self._batch_request_kwargs(max_actions),
+        )
+        return parse_agent_actions(
+            raw,
+            provider=self.provider_name,
+            secret=self._api_key or None,
+            max_actions=max_actions,
+        )
+
+    async def adecide_actions(
+        self,
+        *,
+        goal: str,
+        snapshot: PageSnapshot,
+        history: Sequence[StepRecord],
+        context: str | None = None,
+        max_actions: int = 4,
+    ) -> list[AgentAction]:
+        raw = await self._astructured_request(
+            system_prompt=build_action_system_prompt(snapshot, batch=True),
+            user_prompt=build_batch_action_user_prompt(
+                goal=goal,
+                snapshot=snapshot,
+                history=history,
+                context=context,
+                max_actions=max_actions,
+            ),
+            screenshot_b64=self._action_screenshot(snapshot),
+            **self._batch_request_kwargs(max_actions),
+        )
+        return parse_agent_actions(
+            raw,
+            provider=self.provider_name,
+            secret=self._api_key or None,
+            max_actions=max_actions,
+        )
+
+    def extract(
+        self,
+        *,
+        prompt: str,
+        json_schema: dict[str, Any],
+        snapshot: PageSnapshot,
+        include_screenshot: bool = True,
+    ) -> Any:
+        extra, postprocess = self._extract_request_kwargs(json_schema)
+        raw = self._structured_request(
+            system_prompt=EXTRACT_SYSTEM_PROMPT,
+            user_prompt=build_extract_user_prompt(
+                prompt=prompt, json_schema=json_schema, snapshot=snapshot
+            ),
+            screenshot_b64=self._extract_screenshot(snapshot, include_screenshot=include_screenshot),
+            **extra,
+        )
+        return self._finalize_extract(raw, postprocess)
+
+    async def aextract(
+        self,
+        *,
+        prompt: str,
+        json_schema: dict[str, Any],
+        snapshot: PageSnapshot,
+        include_screenshot: bool = True,
+    ) -> Any:
+        extra, postprocess = self._extract_request_kwargs(json_schema)
+        raw = await self._astructured_request(
+            system_prompt=EXTRACT_SYSTEM_PROMPT,
+            user_prompt=build_extract_user_prompt(
+                prompt=prompt, json_schema=json_schema, snapshot=snapshot
+            ),
+            screenshot_b64=self._extract_screenshot(snapshot, include_screenshot=include_screenshot),
+            **extra,
+        )
+        return self._finalize_extract(raw, postprocess)
 
 
 __all__ = ["AsyncBaseHTTPProvider"]

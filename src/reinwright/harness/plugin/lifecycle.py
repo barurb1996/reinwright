@@ -183,27 +183,13 @@ def _build_evidence_with_cached_report(
     error_message: str | None,
     metadata: dict[str, Any],
 ) -> TestEvidence:
-    """Build ``TestEvidence``, reusing *cached_report* to avoid redundant ``evaluate()`` calls."""
-    if cached_report is None:
-        return active_harness.build_evidence(
-            status=status,
-            error_message=error_message,
-            metadata=metadata,
-        )
-    had_instance_attr = "evaluate" in active_harness.__dict__
-    prev_attr = active_harness.__dict__.get("evaluate")
-    active_harness.evaluate = lambda: cached_report  # type: ignore[method-assign]
-    try:
-        return active_harness.build_evidence(
-            status=status,
-            error_message=error_message,
-            metadata=metadata,
-        )
-    finally:
-        if had_instance_attr:
-            active_harness.__dict__["evaluate"] = prev_attr
-        else:
-            active_harness.__dict__.pop("evaluate", None)
+    """Build ``TestEvidence``, reusing *cached_report* directly without monkey-patching."""
+    return active_harness.build_evidence(
+        status=status,
+        error_message=error_message,
+        metadata=metadata,
+        report=cached_report,
+    )
 
 
 def _finalize_item_evidence(

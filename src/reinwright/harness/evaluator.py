@@ -251,7 +251,7 @@ class ZeroTrustEvaluator:
             check_network_invariants,
         )
         from reinwright.harness.invariants._common import _is_ignored, _merge_patterns
-        from reinwright.plugins import evaluate_plugin_invariants
+        from reinwright.plugins import evaluate_plugin_invariants, get_plugins
 
         violations: list[InvariantViolation] = []
         redact_secrets = bool(invariants.no_secret_leaks)
@@ -342,22 +342,24 @@ class ZeroTrustEvaluator:
                 violations=violations,
             )
 
-        # 14. Plugin-contributed deterministic invariants
-        evidence_view = TestEvidence(
-            test_name="evaluator_view",
-            network=[rec.without_raw_snapshot() for rec in network_records],
-            console_errors=list(console_errors),
-            page_errors=list(page_errors),
-            steps=list(steps),
-            invariants=invariants,
-            token_usage=token_usage,
-            web_vitals=list(web_vitals),
-            a11y_reports=list(a11y_reports),
-            security_reports=list(security_reports),
-            extensions=dict(extensions) if extensions is not None else {},
-            metadata={"current_url": current_url} if current_url else {},
-        )
-        violations.extend(evaluate_plugin_invariants(evidence_view, invariants))
+        # 14. Plugin-contributed deterministic invariants (skip synthetic view if no plugins/errors)
+        has_plugin_errors = isinstance(extensions, Mapping) and bool(extensions.get("_plugin_errors"))
+        if get_plugins() or has_plugin_errors:
+            evidence_view = TestEvidence(
+                test_name="evaluator_view",
+                network=[rec.without_raw_snapshot() for rec in network_records],
+                console_errors=list(console_errors),
+                page_errors=list(page_errors),
+                steps=list(steps),
+                invariants=invariants,
+                token_usage=token_usage,
+                web_vitals=list(web_vitals),
+                a11y_reports=list(a11y_reports),
+                security_reports=list(security_reports),
+                extensions=dict(extensions) if extensions is not None else {},
+                metadata={"current_url": current_url} if current_url else {},
+            )
+            violations.extend(evaluate_plugin_invariants(evidence_view, invariants))
 
         return violations
 
@@ -398,72 +400,9 @@ class ZeroTrustEvaluator:
             cookies=cookies,
             current_url=current_url,
             local_storage=local_storage,
+            session_storage=session_storage,
             violations=violations,
         )
-
-        if invariants.no_secret_leaks and session_storage:
-            from reinwright.audits.security import run_security_audit as _run_sec_audit
-
-            ss_rep = _run_sec_audit(
-                session_storage=session_storage,
-                check_headers=False,
-                check_cookies=False,
-                check_secrets=True,
-                check_https=False,
-            )
-            if ss_rep.findings:
-                new_items = [
-                    {
-                        "rule_id": f.rule_id,
-                        "location": _redact_inline_secrets(f.location),
-                        "redacted_evidence": _redact_inline_secrets(f.redacted_evidence),
-                    }
-                    for f in ss_rep.findings
-                ]
-                existing_idx = next(
-                    (idx for idx, v in enumerate(violations) if v.rule == "no_secret_leaks"),
-                    None,
-                )
-                if existing_idx is not None:
-                    existing_v = violations[existing_idx]
-                    merged_items = list(existing_v.details.get("findings", ()))
-                    seen = {
-                        (item.get("rule_id"), item.get("location"), item.get("redacted_evidence"))
-                        for item in merged_items
-                        if isinstance(item, Mapping)
-                    }
-                    for item in new_items:
-                        key = (item["rule_id"], item["location"], item["redacted_evidence"])
-                        if key not in seen:
-                            seen.add(key)
-                            merged_items.append(item)
-                    summary = ", ".join(
-                        f"{item.get('rule_id', '')} ({item.get('location') or 'unknown'})"
-                        for item in merged_items[:3]
-                    )
-                    violations[existing_idx] = InvariantViolation(
-                        rule="no_secret_leaks",
-                        message=(
-                            f"Detected {len(merged_items)} potential secret/stack leak(s): "
-                            f"{summary}"
-                        ),
-                        details={"count": len(merged_items), "findings": merged_items},
-                    )
-                else:
-                    summary = ", ".join(
-                        f"{item['rule_id']} ({item['location'] or 'unknown'})"
-                        for item in new_items[:3]
-                    )
-                    violations.append(
-                        InvariantViolation(
-                            rule="no_secret_leaks",
-                            message=(
-                                f"Detected {len(new_items)} potential secret/stack leak(s): "
-                                f"{summary}"
-                            ),
-                            details={"count": len(new_items), "findings": new_items},
-                        )
-                    )
 
     def _evaluate_network_rule(
         self,

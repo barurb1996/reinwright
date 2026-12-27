@@ -273,7 +273,8 @@ def test_p0_k6_journey_bridge_always_redacts_json_and_raw_bodies() -> None:
         ):
             assert leaked not in script
         assert "alice@example.test" in script
-        assert "[REDACTED]" in script
+        assert "[REDACTED]" not in script
+        assert "__ENV.API_TOKEN" in script
 
 
 def test_p0_replay_cache_legacy_migration_and_heal_stale_cleanup(tmp_path: Any) -> None:

@@ -128,6 +128,7 @@ def _check_secret_leaks(
     page_errors: Sequence[str],
     current_url: str,
     local_storage: Mapping[str, str] | None,
+    session_storage: Mapping[str, str] | None = None,
     violations: list[InvariantViolation],
 ) -> None:
     secret_findings = [
@@ -140,6 +141,7 @@ def _check_secret_leaks(
         url=current_url,
         network_records=checked_network,
         local_storage=local_storage or {},
+        session_storage=session_storage or {},
         console_errors=console_errors,
         page_errors=page_errors,
         check_headers=False,
@@ -287,6 +289,7 @@ def check_security_invariants(
     cookies: Sequence[Mapping[str, Any]],
     current_url: str,
     local_storage: Mapping[str, str] | None = None,
+    session_storage: Mapping[str, str] | None = None,
     violations: list[InvariantViolation],
 ) -> None:
     """Evaluate security header, secret leak, HTTPS-only, and cookie invariants."""
@@ -310,6 +313,7 @@ def check_security_invariants(
             page_errors=page_errors,
             current_url=current_url,
             local_storage=local_storage,
+            session_storage=session_storage,
             violations=violations,
         )
 

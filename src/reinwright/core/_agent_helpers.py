@@ -8,12 +8,21 @@ import json
 import re
 import sys
 from collections import deque
-from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import Any
 from urllib.parse import urlparse
 
 from reinwright.core._driver_security import validate_navigate_url, validate_upload_paths
+from reinwright.core._sans_io import (
+    _maybe_await as _maybe_await,
+)
+from reinwright.core._sans_io import (
+    _run_async as _run_async,
+)
+from reinwright.core._sans_io import (
+    _run_sync as _run_sync,
+)
 from reinwright.core.grounding import draw_action_marker, encode_compressed_screenshot
 from reinwright.core.replay_cache import ReplayCacheStore
 from reinwright.redaction import redact_inline_secrets
@@ -28,8 +37,6 @@ from reinwright.types import (
     StepRecord,
     TokenUsage,
 )
-
-R = TypeVar("R")
 
 _BATCHABLE_ACTIONS: frozenset[ActionType] = frozenset({
     ActionType.FILL,
@@ -46,40 +53,6 @@ _RAF_SETTLE_JS = (
     "() => new Promise(resolve => requestAnimationFrame("
     "() => requestAnimationFrame(() => resolve(true))))"
 )
-
-
-def _run_sync(gen: Generator[Any, Any, R], dispatch: Callable[[Any], Any]) -> R:
-    """Drive a Sans-I/O effect generator synchronously via *dispatch*."""
-    try:
-        op = next(gen)
-        while True:
-            try:
-                res = dispatch(op)
-            except BaseException as exc:
-                op = gen.throw(exc)
-            else:
-                op = gen.send(res)
-    except StopIteration as stop:
-        return stop.value
-
-
-async def _run_async(gen: Generator[Any, Any, R], adispatch: Callable[[Any], Awaitable[Any]]) -> R:
-    """Drive a Sans-I/O effect generator asynchronously via *adispatch*."""
-    try:
-        op = next(gen)
-        while True:
-            try:
-                res = await adispatch(op)
-            except BaseException as exc:
-                op = gen.throw(exc)
-            else:
-                op = gen.send(res)
-    except StopIteration as stop:
-        return stop.value
-
-
-async def _maybe_await(value: Any) -> Any:
-    return (await value) if inspect.isawaitable(value) else value
 
 
 def _url_matches(url: str, pattern: str) -> bool:

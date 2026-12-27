@@ -14,7 +14,7 @@ import random
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import ValidationError
 
+from reinwright.core._sans_io import _run_sync
 from reinwright.core.grounding import compress_vision_screenshot_b64, format_marks_for_prompt
 from reinwright.exceptions import ProviderError
 from reinwright.redaction import redact_inline_secrets, redact_secret
@@ -1073,77 +1074,31 @@ class _ProviderCore:
             )
         return usage
 
-
-class BaseHTTPProvider(_ProviderCore):
-    """Base helper managing `httpx.Client` lifecycle, error handling, and key redaction."""
-
-    provider_name: str = "base"
-
-    def __init__(
-        self,
-        config: ProviderConfig,
-        *,
-        api_key: str,
-        model: str,
-        base_url: str,
-        transport: httpx.BaseTransport | None = None,
-        max_retries: int | None = None,
-        backoff_base_s: float = DEFAULT_HTTP_BACKOFF_BASE_S,
-        backoff_max_s: float = DEFAULT_HTTP_BACKOFF_MAX_S,
-        sleep_fn: Callable[[float], None] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(
-            config,
-            api_key=api_key,
-            model=model,
-            base_url=base_url,
-            max_retries=max_retries,
-            backoff_base_s=backoff_base_s,
-            backoff_max_s=backoff_max_s,
-            **kwargs,
-        )
-        self._client = httpx.Client(
-            timeout=config.timeout_s,
-            transport=transport,
-        )
-        self._sleep: Callable[[float], None] = sleep_fn if sleep_fn is not None else time.sleep
-
-    def _post_json(
-        self,
-        url: str,
-        *,
-        headers: dict[str, str],
-        payload: dict[str, Any],
-        max_retries: int | None = None,
-        backoff_base_s: float | None = None,
-        backoff_max_s: float | None = None,
-        sleep_fn: Callable[[float], None] | None = None,
-        timeout_s: float | None = None,
-    ) -> dict[str, Any]:
-        """POST JSON to an LLM REST endpoint with bounded retry on transient failures."""
+    def _gen_post_json(
+        self, url: str, *, headers: dict[str, str], payload: dict[str, Any],
+        max_retries: int | None = None, backoff_base_s: float | None = None,
+        backoff_max_s: float | None = None, timeout_s: float | None = None,
+    ) -> Generator[tuple[Any, ...], Any, dict[str, Any]]:
+        """Sans-I/O JSON POST state machine shared by sync and async HTTP providers."""
         self._clear_last_usage()
-        retries = (
-            self._max_retries if max_retries is None else max(0, int(max_retries))
-        )
-        base_delay = (
-            self._backoff_base_s if backoff_base_s is None else max(0.0, float(backoff_base_s))
-        )
-        max_delay = (
-            self._backoff_max_s if backoff_max_s is None else max(0.0, float(backoff_max_s))
-        )
-        sleeper = sleep_fn if sleep_fn is not None else self._sleep
-
+        retries = self._max_retries if max_retries is None else max(0, int(max_retries))
+        base_delay = self._backoff_base_s if backoff_base_s is None else max(0.0, float(backoff_base_s))
+        max_delay = self._backoff_max_s if backoff_max_s is None else max(0.0, float(backoff_max_s))
         active_budget = timeout_s if timeout_s is not None else _PROVIDER_TIMEOUT_BUDGET_S.get()
         deadline: float | None = None
         if active_budget is not None:
             if active_budget <= 0.0:
                 raise ProviderError(
                     f"{self.provider_name} request timed out: timeout budget exhausted",
-                    provider=self.provider_name,
-                    retryable=False,
+                    provider=self.provider_name, retryable=False,
                 )
             deadline = time.perf_counter() + float(active_budget)
+
+        def _within_deadline(delay: float) -> bool:
+            if deadline is None:
+                return True
+            remaining = deadline - time.perf_counter()
+            return remaining > 0.0 and delay < remaining
 
         response: httpx.Response | None = None
         for attempt in range(retries + 1):
@@ -1153,72 +1108,39 @@ class BaseHTTPProvider(_ProviderCore):
                 if remaining_s <= 0.0:
                     raise ProviderError(
                         f"{self.provider_name} request timed out: timeout budget exhausted",
-                        provider=self.provider_name,
-                        retryable=False,
+                        provider=self.provider_name, retryable=False,
                     )
                 post_kwargs["timeout"] = min(float(self.config.timeout_s), remaining_s)
             try:
-                response = self._client.post(url, headers=headers, json=payload, **post_kwargs)
+                response = yield ("post", url, headers, payload, post_kwargs)
             except httpx.HTTPError as exc:
                 is_retryable = isinstance(exc, _TRANSIENT_HTTPX_ERRORS)
                 if is_retryable and attempt < retries:
-                    delay = _compute_backoff_delay(
-                        attempt,
-                        base_delay_s=base_delay,
-                        max_delay_s=max_delay,
-                    )
-                    if deadline is not None:
-                        remaining_s = deadline - time.perf_counter()
-                        if remaining_s <= 0.0 or delay >= remaining_s:
-                            safe_msg = self._redact_error_text(str(exc))
-                            raise ProviderError(
-                                f"{self.provider_name} request failed: {safe_msg}",
-                                provider=self.provider_name,
-                                retryable=is_retryable,
-                            ) from None
-                    sleeper(delay)
-                    continue
-                safe_msg = self._redact_error_text(str(exc))
+                    delay = _compute_backoff_delay(attempt, base_delay_s=base_delay, max_delay_s=max_delay)
+                    if _within_deadline(delay):
+                        yield ("sleep", delay)
+                        continue
                 raise ProviderError(
-                    f"{self.provider_name} request failed: {safe_msg}",
-                    provider=self.provider_name,
-                    retryable=is_retryable,
+                    f"{self.provider_name} request failed: {self._redact_error_text(str(exc))}",
+                    provider=self.provider_name, retryable=is_retryable,
                 ) from None
 
-            if response.status_code >= 400:
+            if response is not None and response.status_code >= 400:
                 is_retryable = response.status_code in RETRYABLE_HTTP_STATUS_CODES
                 if is_retryable and attempt < retries:
-                    retry_after = _parse_retry_after_seconds(
-                        response.headers,
-                        max_delay_s=max_delay,
-                    )
+                    retry_after = _parse_retry_after_seconds(response.headers, max_delay_s=max_delay)
                     delay = (
                         retry_after
                         if retry_after is not None
-                        else _compute_backoff_delay(
-                            attempt,
-                            base_delay_s=base_delay,
-                            max_delay_s=max_delay,
-                        )
+                        else _compute_backoff_delay(attempt, base_delay_s=base_delay, max_delay_s=max_delay)
                     )
-                    if deadline is not None:
-                        remaining_s = deadline - time.perf_counter()
-                        if remaining_s <= 0.0 or delay >= remaining_s:
-                            body_preview = self._redact_error_text(response.text[:500])
-                            raise ProviderError(
-                                f"{self.provider_name} API returned HTTP {response.status_code}: {body_preview}",
-                                provider=self.provider_name,
-                                status_code=response.status_code,
-                                retryable=is_retryable,
-                            )
-                    sleeper(delay)
-                    continue
+                    if _within_deadline(delay):
+                        yield ("sleep", delay)
+                        continue
                 body_preview = self._redact_error_text(response.text[:500])
                 raise ProviderError(
                     f"{self.provider_name} API returned HTTP {response.status_code}: {body_preview}",
-                    provider=self.provider_name,
-                    status_code=response.status_code,
-                    retryable=is_retryable,
+                    provider=self.provider_name, status_code=response.status_code, retryable=is_retryable,
                 )
             break
 
@@ -1227,8 +1149,51 @@ class BaseHTTPProvider(_ProviderCore):
                 f"{self.provider_name} request did not produce an HTTP response.",
                 provider=self.provider_name,
             )
-
         return self._decode_json_response(response)
+
+
+class BaseHTTPProvider(_ProviderCore):
+    """Base helper managing `httpx.Client` lifecycle, error handling, and key redaction."""
+
+    provider_name: str = "base"
+
+    def __init__(
+        self, config: ProviderConfig, *, api_key: str, model: str, base_url: str,
+        transport: httpx.BaseTransport | None = None, max_retries: int | None = None,
+        backoff_base_s: float = DEFAULT_HTTP_BACKOFF_BASE_S,
+        backoff_max_s: float = DEFAULT_HTTP_BACKOFF_MAX_S,
+        sleep_fn: Callable[[float], None] | None = None, **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            config, api_key=api_key, model=model, base_url=base_url,
+            max_retries=max_retries, backoff_base_s=backoff_base_s, backoff_max_s=backoff_max_s, **kwargs,
+        )
+        self._client = httpx.Client(timeout=config.timeout_s, transport=transport)
+        self._sleep: Callable[[float], None] = sleep_fn if sleep_fn is not None else time.sleep
+
+    def _post_json(
+        self, url: str, *, headers: dict[str, str], payload: dict[str, Any],
+        max_retries: int | None = None, backoff_base_s: float | None = None,
+        backoff_max_s: float | None = None, sleep_fn: Callable[[float], None] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """POST JSON to an LLM REST endpoint with bounded retry on transient failures."""
+        sleeper = sleep_fn if sleep_fn is not None else self._sleep
+
+        def _dispatch(op: tuple[Any, ...]) -> Any:
+            if op[0] == "post":
+                _, req_url, req_headers, req_payload, post_kwargs = op
+                return self._client.post(req_url, headers=req_headers, json=req_payload, **post_kwargs)
+            sleeper(op[1])
+            return None
+
+        return _run_sync(
+            self._gen_post_json(
+                url, headers=headers, payload=payload, max_retries=max_retries,
+                backoff_base_s=backoff_base_s, backoff_max_s=backoff_max_s, timeout_s=timeout_s,
+            ),
+            _dispatch,
+        )
 
     def close(self) -> None:
         """Close the underlying `httpx.Client`."""

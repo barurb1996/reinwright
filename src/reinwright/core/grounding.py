@@ -10,16 +10,16 @@ import base64
 import contextlib
 import functools
 import importlib.resources
-import inspect
 import io
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from PIL import ImageFont
 
+from reinwright.core._sans_io import _maybe_await, _run_async, _run_sync
 from reinwright.types import BoundingBox, ElementMark, PageSnapshot
 
 
@@ -578,127 +578,116 @@ def _get_sibling_frames(
     return []
 
 
-def _frame_segment_selector(
-    cur: Any,
-    parent: Any,
-    main_frame: Any,
-    fallback_idx: int,
-    all_frames: Sequence[Any] | None,
-) -> str:
-    """Compute a single stable frame_path segment for *cur* within *parent*."""
+def _gen_frame_segment_selector(
+    cur: Any, parent: Any, main_frame: Any, fallback_idx: int, all_frames: Sequence[Any] | None
+) -> Generator[Any, Any, str]:
     siblings = _get_sibling_frames(parent, main_frame, all_frames)
 
-    # 1. Unique non-empty frame.name among direct siblings (highest priority, backwards-compatible).
-    try:
+    name = ""
+    with contextlib.suppress(Exception):
         name = str(getattr(cur, "name", "") or "").strip()
-    except Exception:
-        name = ""
-    if name:
-        if not siblings:
-            return name
-        same_name_count = 0
-        for sib in siblings:
-            sib_name = ""
-            with contextlib.suppress(Exception):
-                sib_name = str(getattr(sib, "name", "") or "").strip()
-            if sib_name == name:
-                same_name_count += 1
-        if same_name_count <= 1:
-            return name
+    if name and (
+        not siblings
+        or sum(1 for sib in siblings if str(getattr(sib, "name", "") or "").strip() == name) <= 1
+    ):
+        return name
 
-    # 2. Stable data-testid / data-test-id / data-test / id on frame_element().
     frame_el: Any = None
-    frame_el_fn = getattr(cur, "frame_element", None)
-    if callable(frame_el_fn):
+    if callable(frame_el_fn := getattr(cur, "frame_element", None)):
         with contextlib.suppress(Exception):
-            frame_el = frame_el_fn()
+            frame_el = yield ("call", frame_el_fn, ())
 
-    if frame_el is not None:
-        get_attr = getattr(frame_el, "get_attribute", None)
-        if callable(get_attr):
-            for attr in ("data-testid", "data-test-id", "data-test"):
-                attr_val = ""
-                with contextlib.suppress(Exception):
-                    attr_val = str(get_attr(attr) or "").strip()
-                if attr_val:
-                    return f'iframe[{attr}="{_escape_css_attr_value(attr_val)}"]'
-            el_id = ""
+    if frame_el is not None and callable(get_attr := getattr(frame_el, "get_attribute", None)):
+        for attr in ("data-testid", "data-test-id", "data-test"):
+            attr_val = ""
             with contextlib.suppress(Exception):
-                el_id = str(get_attr("id") or "").strip()
-            if el_id and not _is_ephemeral_dom_id(el_id):
-                if _SIMPLE_CSS_IDENT_RE.fullmatch(el_id):
-                    return f"iframe#{el_id}"
-                return f'iframe[id="{_escape_css_attr_value(el_id)}"]'
+                attr_val = str((yield ("call", get_attr, (attr,))) or "").strip()
+            if attr_val:
+                return f'iframe[{attr}="{_escape_css_attr_value(attr_val)}"]'
+        el_id = ""
+        with contextlib.suppress(Exception):
+            el_id = str((yield ("call", get_attr, ("id",))) or "").strip()
+        if el_id and not _is_ephemeral_dom_id(el_id):
+            if _SIMPLE_CSS_IDENT_RE.fullmatch(el_id):
+                return f"iframe#{el_id}"
+            return f'iframe[id="{_escape_css_attr_value(el_id)}"]'
 
-    # 3. Unique non-about: URL among direct siblings.
-    try:
+    url = ""
+    with contextlib.suppress(Exception):
         url = str(getattr(cur, "url", "") or "").strip()
-    except Exception:
-        url = ""
-    if url and not url.lower().startswith("about:"):
-        if not siblings:
-            return url
-        same_url_count = 0
-        for sib in siblings:
-            sib_url = ""
-            with contextlib.suppress(Exception):
-                sib_url = str(getattr(sib, "url", "") or "").strip()
-            if sib_url == url:
-                same_url_count += 1
-        if same_url_count <= 1:
-            return url
+    if (
+        url
+        and not url.lower().startswith("about:")
+        and (
+            not siblings
+            or sum(1 for sib in siblings if str(getattr(sib, "url", "") or "").strip() == url) <= 1
+        )
+    ):
+        return url
 
-    # 4. Per-parent 0-based sibling index (`iframe >> nth=<k>`), preferring live DOM order.
-    if parent is not None and frame_el is not None:
-        parent_eval = getattr(parent, "evaluate", None)
-        if callable(parent_eval):
-            with contextlib.suppress(Exception):
-                dom_idx = parent_eval(_DOM_IFRAME_INDEX_JS, frame_el)
-                if isinstance(dom_idx, int) and not isinstance(dom_idx, bool) and dom_idx >= 0:
-                    return f"iframe >> nth={dom_idx}"
+    if parent is not None and frame_el is not None and callable(parent_eval := getattr(parent, "evaluate", None)):
+        with contextlib.suppress(Exception):
+            dom_idx = yield ("call", parent_eval, (_DOM_IFRAME_INDEX_JS, frame_el))
+            if isinstance(dom_idx, int) and not isinstance(dom_idx, bool) and dom_idx >= 0:
+                return f"iframe >> nth={dom_idx}"
 
     for sib_idx, sib in enumerate(siblings):
         if sib is cur:
             return f"iframe >> nth={sib_idx}"
-
     return f"iframe >> nth={max(0, fallback_idx - 1)}"
 
 
-def _compute_frame_path(
-    frame: Any,
-    main_frame: Any,
-    fallback_idx: int = 0,
-    *,
-    all_frames: Sequence[Any] | None = None,
-) -> list[str]:
-    """Build an ordered frame path from root down to `frame`."""
+def _gen_compute_frame_path(
+    frame: Any, main_frame: Any, fallback_idx: int = 0, *, all_frames: Sequence[Any] | None = None
+) -> Generator[Any, Any, list[str]]:
     segments: list[str] = []
     cur = frame
-    guard = 0
-    while cur is not None and cur is not main_frame and guard < 16:
-        try:
+    for _ in range(16):
+        if cur is None or cur is main_frame:
+            break
+        parent = None
+        with contextlib.suppress(Exception):
             parent = getattr(cur, "parent_frame", None)
-        except Exception:
-            parent = None
-        segments.append(
-            _frame_segment_selector(cur, parent, main_frame, fallback_idx, all_frames)
-        )
+        segments.append((yield from _gen_frame_segment_selector(cur, parent, main_frame, fallback_idx, all_frames)))
         cur = parent
-        guard += 1
     segments.reverse()
     return segments
 
 
+def _grounding_sync_dispatch(effect: tuple[Any, ...]) -> Any:
+    return effect[1](*effect[2], **(effect[3] if len(effect) > 3 else {}))
+
+
+async def _grounding_async_dispatch(effect: tuple[Any, ...]) -> Any:
+    return await _maybe_await(effect[1](*effect[2], **(effect[3] if len(effect) > 3 else {})))
+
+
+def _frame_segment_selector(
+    cur: Any, parent: Any, main_frame: Any, fallback_idx: int, all_frames: Sequence[Any] | None
+) -> str:
+    return _run_sync(_gen_frame_segment_selector(cur, parent, main_frame, fallback_idx, all_frames), _grounding_sync_dispatch)
+
+
+def _compute_frame_path(
+    frame: Any, main_frame: Any, fallback_idx: int = 0, *, all_frames: Sequence[Any] | None = None
+) -> list[str]:
+    return _run_sync(_gen_compute_frame_path(frame, main_frame, fallback_idx, all_frames=all_frames), _grounding_sync_dispatch)
+
+
+async def _frame_segment_selector_async(
+    cur: Any, parent: Any, main_frame: Any, fallback_idx: int, all_frames: Sequence[Any] | None
+) -> str:
+    return await _run_async(_gen_frame_segment_selector(cur, parent, main_frame, fallback_idx, all_frames), _grounding_async_dispatch)
+
+
+async def _compute_frame_path_async(
+    frame: Any, main_frame: Any, fallback_idx: int = 0, *, all_frames: Sequence[Any] | None = None
+) -> list[str]:
+    return await _run_async(_gen_compute_frame_path(frame, main_frame, fallback_idx, all_frames=all_frames), _grounding_async_dispatch)
+
+
 def _normalize_dedupe_text(text: str) -> str:
-    """Normalize whitespace for iframe text deduplication checks."""
     return " ".join(text.split())
-
-
-async def _maybe_await(value: Any) -> Any:
-    """Await *value* if it is awaitable, otherwise return it directly."""
-    if inspect.isawaitable(value):
-        return await value
-    return value
 
 
 def _collect_child_frames(
@@ -872,421 +861,136 @@ def _encode_snapshot_screenshots(
     return screenshot_b64, annotated_b64
 
 
-async def _frame_segment_selector_async(
-    cur: Any,
-    parent: Any,
-    main_frame: Any,
-    fallback_idx: int,
-    all_frames: Sequence[Any] | None,
-) -> str:
-    """Async counterpart to `_frame_segment_selector` for `playwright.async_api` frames."""
-    siblings = _get_sibling_frames(parent, main_frame, all_frames)
-
-    # 1. Unique non-empty frame.name among direct siblings.
-    try:
-        name = str(getattr(cur, "name", "") or "").strip()
-    except Exception:
-        name = ""
-    if name:
-        if not siblings:
-            return name
-        same_name_count = 0
-        for sib in siblings:
-            sib_name = ""
-            with contextlib.suppress(Exception):
-                sib_name = str(getattr(sib, "name", "") or "").strip()
-            if sib_name == name:
-                same_name_count += 1
-        if same_name_count <= 1:
-            return name
-
-    # 2. Stable data-testid / data-test-id / data-test / id on await frame_element().
-    frame_el: Any = None
-    frame_el_fn = getattr(cur, "frame_element", None)
-    if callable(frame_el_fn):
-        with contextlib.suppress(Exception):
-            frame_el = await _maybe_await(frame_el_fn())
-
-    if frame_el is not None:
-        get_attr = getattr(frame_el, "get_attribute", None)
-        if callable(get_attr):
-            for attr in ("data-testid", "data-test-id", "data-test"):
-                attr_val = ""
-                with contextlib.suppress(Exception):
-                    attr_val = str((await _maybe_await(get_attr(attr))) or "").strip()
-                if attr_val:
-                    return f'iframe[{attr}="{_escape_css_attr_value(attr_val)}"]'
-            el_id = ""
-            with contextlib.suppress(Exception):
-                el_id = str((await _maybe_await(get_attr("id"))) or "").strip()
-            if el_id and not _is_ephemeral_dom_id(el_id):
-                if _SIMPLE_CSS_IDENT_RE.fullmatch(el_id):
-                    return f"iframe#{el_id}"
-                return f'iframe[id="{_escape_css_attr_value(el_id)}"]'
-
-    # 3. Unique non-about: URL among direct siblings.
-    try:
-        url = str(getattr(cur, "url", "") or "").strip()
-    except Exception:
-        url = ""
-    if url and not url.lower().startswith("about:"):
-        if not siblings:
-            return url
-        same_url_count = 0
-        for sib in siblings:
-            sib_url = ""
-            with contextlib.suppress(Exception):
-                sib_url = str(getattr(sib, "url", "") or "").strip()
-            if sib_url == url:
-                same_url_count += 1
-        if same_url_count <= 1:
-            return url
-
-    # 4. Per-parent 0-based sibling index (`iframe >> nth=<k>`), preferring live DOM order.
-    if parent is not None and frame_el is not None:
-        parent_eval = getattr(parent, "evaluate", None)
-        if callable(parent_eval):
-            with contextlib.suppress(Exception):
-                dom_idx = await _maybe_await(parent_eval(_DOM_IFRAME_INDEX_JS, frame_el))
-                if isinstance(dom_idx, int) and not isinstance(dom_idx, bool) and dom_idx >= 0:
-                    return f"iframe >> nth={dom_idx}"
-
-    for sib_idx, sib in enumerate(siblings):
-        if sib is cur:
-            return f"iframe >> nth={sib_idx}"
-
-    return f"iframe >> nth={max(0, fallback_idx - 1)}"
-
-
-async def _compute_frame_path_async(
-    frame: Any,
-    main_frame: Any,
-    fallback_idx: int = 0,
+def _gen_extract_page_snapshot(
+    page: Any,
     *,
-    all_frames: Sequence[Any] | None = None,
-) -> list[str]:
-    """Async counterpart to `_compute_frame_path` for `playwright.async_api` frames."""
-    segments: list[str] = []
-    cur = frame
-    guard = 0
-    while cur is not None and cur is not main_frame and guard < 16:
+    annotate_som: bool = True,
+    max_elements: int = 120,
+    include_screenshot: bool = True,
+    pierce_shadow_dom: bool = True,
+    pierce_iframes: bool = True,
+    container_hints: Sequence[str] | None = None,
+    screenshot_format: str = "png",
+    screenshot_quality: int = 72,
+    screenshot_max_width: int | None = None,
+) -> Generator[Any, Any, PageSnapshot]:
+    raw_url = ""
+    with contextlib.suppress(Exception):
+        raw_url = str(page.url or "")
+    raw_title = ""
+    if callable(title_fn := getattr(page, "title", None)):
+        with contextlib.suppress(Exception):
+            raw_title = str((yield ("call", title_fn, ())) or "")
+
+    frames, main_frame, child_frames = _collect_child_frames(page, pierce_iframes=pierce_iframes)
+    eval_arg, normalized_hints = _build_dom_eval_arg(
+        max_elements=max_elements, pierce_shadow_dom=pierce_shadow_dom,
+        container_hints=container_hints, has_child_frames=bool(child_frames),
+    )
+
+    dom_data: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        evaluated = yield ("call", page.evaluate, (_DOM_EXTRACT_JS, eval_arg))
+        if isinstance(evaluated, dict):
+            dom_data = evaluated
+
+    viewport_width, viewport_height, text_excerpt, offscreen_summary, marks = _extract_dom_metadata(
+        dom_data, max_elements=max_elements
+    )
+
+    iframe_text_sections: list[str] = []
+    norm_main_text = _normalize_dedupe_text(text_excerpt)
+    seen_iframe_norm_texts: set[str] = set()
+    for idx, frame in child_frames:
+        remaining_marks = max(0, max_elements - len(marks))
+        offset_x = offset_y = 0.0
+        if remaining_marks > 0:
+            with contextlib.suppress(Exception):
+                frame_el = yield ("call", frame.frame_element, ())
+                if frame_el is not None:
+                    fbox = yield ("call", frame_el.bounding_box, ())
+                    if isinstance(fbox, dict):
+                        offset_x = float(fbox.get("x", 0.0) or 0.0)
+                        offset_y = float(fbox.get("y", 0.0) or 0.0)
+
+        frame_eval_arg: dict[str, Any] = {
+            "maxElements": remaining_marks, "pierceShadowDom": pierce_shadow_dom, "includeIframeText": False,
+        }
+        if normalized_hints:
+            frame_eval_arg["containerHints"] = normalized_hints
+        frame_dom: dict[str, Any] = {}
         try:
-            parent = getattr(cur, "parent_frame", None)
-        except Exception:
-            parent = None
-        segments.append(
-            await _frame_segment_selector_async(cur, parent, main_frame, fallback_idx, all_frames)
+            frame_res = yield ("call", frame.evaluate, (_DOM_EXTRACT_JS, frame_eval_arg))
+            if isinstance(frame_res, dict):
+                frame_dom = frame_res
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Skipping inaccessible child frame #%d during grounding: %s", idx, exc)
+            continue
+
+        frame_path = yield from _gen_compute_frame_path(frame, main_frame, idx, all_frames=frames)
+        if remaining_marks > 0:
+            _append_dom_elements(
+                marks, frame_dom.get("elements") or [], max_elements=max_elements,
+                offset_x=offset_x, offset_y=offset_y, frame_path=frame_path,
+            )
+        _append_iframe_text_if_new(
+            iframe_text_sections, frame_dom, frame_path,
+            norm_main_text=norm_main_text, seen_iframe_norm_texts=seen_iframe_norm_texts,
         )
-        cur = parent
-        guard += 1
-    segments.reverse()
-    return segments
+
+    text_excerpt = _merge_iframe_text_sections(text_excerpt, iframe_text_sections)
+
+    raw_png: bytes | None = None
+    if include_screenshot:
+        with contextlib.suppress(Exception):
+            captured = yield ("call", page.screenshot, (), {"type": "png"})
+            if isinstance(captured, (bytes, bytearray)):
+                raw_png = bytes(captured)
+
+    screenshot_b64, annotated_b64 = _encode_snapshot_screenshots(
+        raw_png, marks, viewport_width=viewport_width, viewport_height=viewport_height,
+        annotate_som=annotate_som, screenshot_format=screenshot_format,
+        screenshot_quality=screenshot_quality, screenshot_max_width=screenshot_max_width,
+    )
+
+    with contextlib.suppress(Exception):
+        if (latest_url := str(page.url or "")):
+            raw_url = latest_url
+    if callable(title_fn := getattr(page, "title", None)):
+        with contextlib.suppress(Exception):
+            if (latest_title := str((yield ("call", title_fn, ())) or "")):
+                raw_title = latest_title
+
+    return PageSnapshot(
+        url=raw_url, title=raw_title, viewport_width=viewport_width, viewport_height=viewport_height,
+        marks=marks, offscreen_summary=offscreen_summary, text_excerpt=text_excerpt,
+        screenshot_b64=screenshot_b64, annotated_screenshot_b64=annotated_b64,
+    )
 
 
 def extract_page_snapshot(
-    page: Any,
-    *,
-    annotate_som: bool = True,
-    max_elements: int = 120,
-    include_screenshot: bool = True,
-    pierce_shadow_dom: bool = True,
-    pierce_iframes: bool = True,
-    container_hints: Sequence[str] | None = None,
-    screenshot_format: str = "png",
-    screenshot_quality: int = 72,
-    screenshot_max_width: int | None = None,
+    page: Any, *, annotate_som: bool = True, max_elements: int = 120, include_screenshot: bool = True,
+    pierce_shadow_dom: bool = True, pierce_iframes: bool = True, container_hints: Sequence[str] | None = None,
+    screenshot_format: str = "png", screenshot_quality: int = 72, screenshot_max_width: int | None = None,
 ) -> PageSnapshot:
     """Extract interactive DOM/ARIA elements, visible text, and optional SoM screenshots."""
-    raw_url = ""
-    try:
-        raw_url = str(page.url or "")
-    except Exception:
-        raw_url = ""
-
-    raw_title = ""
-    try:
-        raw_title = str(page.title() or "")
-    except Exception:
-        raw_title = ""
-
-    frames, main_frame, child_frames = _collect_child_frames(
-        page, pierce_iframes=pierce_iframes
+    gen = _gen_extract_page_snapshot(
+        page, annotate_som=annotate_som, max_elements=max_elements, include_screenshot=include_screenshot,
+        pierce_shadow_dom=pierce_shadow_dom, pierce_iframes=pierce_iframes, container_hints=container_hints,
+        screenshot_format=screenshot_format, screenshot_quality=screenshot_quality, screenshot_max_width=screenshot_max_width,
     )
-    eval_arg, normalized_hints = _build_dom_eval_arg(
-        max_elements=max_elements,
-        pierce_shadow_dom=pierce_shadow_dom,
-        container_hints=container_hints,
-        has_child_frames=bool(child_frames),
-    )
-
-    dom_data: dict[str, Any] = {}
-    try:
-        evaluated = page.evaluate(_DOM_EXTRACT_JS, eval_arg)
-        if isinstance(evaluated, dict):
-            dom_data = evaluated
-    except Exception:
-        dom_data = {}
-
-    viewport_width, viewport_height, text_excerpt, offscreen_summary, marks = _extract_dom_metadata(
-        dom_data, max_elements=max_elements
-    )
-
-    iframe_text_sections: list[str] = []
-    norm_main_text = _normalize_dedupe_text(text_excerpt)
-    seen_iframe_norm_texts: set[str] = set()
-    if child_frames:
-        for idx, frame in child_frames:
-            remaining_marks = max(0, max_elements - len(marks))
-            offset_x = 0.0
-            offset_y = 0.0
-            if remaining_marks > 0:
-                with contextlib.suppress(Exception):
-                    frame_el = frame.frame_element()
-                    if frame_el is not None:
-                        fbox = frame_el.bounding_box()
-                        if isinstance(fbox, dict):
-                            offset_x = float(fbox.get("x", 0.0) or 0.0)
-                            offset_y = float(fbox.get("y", 0.0) or 0.0)
-
-            frame_eval_arg: dict[str, Any] = {
-                "maxElements": remaining_marks,
-                "pierceShadowDom": pierce_shadow_dom,
-                "includeIframeText": False,
-            }
-            if normalized_hints:
-                frame_eval_arg["containerHints"] = normalized_hints
-            frame_dom: dict[str, Any] = {}
-            try:
-                frame_res = frame.evaluate(_DOM_EXTRACT_JS, frame_eval_arg)
-                if isinstance(frame_res, dict):
-                    frame_dom = frame_res
-            except Exception as exc:
-                logging.getLogger(__name__).debug(
-                    "Skipping inaccessible child frame #%d during grounding: %s", idx, exc
-                )
-                continue
-
-            frame_path = _compute_frame_path(frame, main_frame, idx, all_frames=frames)
-            if remaining_marks > 0:
-                _append_dom_elements(
-                    marks,
-                    frame_dom.get("elements") or [],
-                    max_elements=max_elements,
-                    offset_x=offset_x,
-                    offset_y=offset_y,
-                    frame_path=frame_path,
-                )
-
-            _append_iframe_text_if_new(
-                iframe_text_sections,
-                frame_dom,
-                frame_path,
-                norm_main_text=norm_main_text,
-                seen_iframe_norm_texts=seen_iframe_norm_texts,
-            )
-
-    text_excerpt = _merge_iframe_text_sections(text_excerpt, iframe_text_sections)
-
-    raw_png: bytes | None = None
-    if include_screenshot:
-        try:
-            captured = page.screenshot(type="png")
-            if isinstance(captured, (bytes, bytearray)):
-                raw_png = bytes(captured)
-        except Exception:
-            raw_png = None
-
-    screenshot_b64, annotated_b64 = _encode_snapshot_screenshots(
-        raw_png,
-        marks,
-        viewport_width=viewport_width,
-        viewport_height=viewport_height,
-        annotate_som=annotate_som,
-        screenshot_format=screenshot_format,
-        screenshot_quality=screenshot_quality,
-        screenshot_max_width=screenshot_max_width,
-    )
-
-    # Refresh URL/title after DOM evaluation & screenshot so an in-flight navigation
-    # (e.g. slow HTTP 302 form submit redirect) never produces a torn snapshot with
-    # post-navigation DOM marks paired with a stale pre-navigation URL.
-    try:
-        latest_url = str(page.url or "")
-        if latest_url:
-            raw_url = latest_url
-    except Exception:
-        pass
-    try:
-        latest_title = str(page.title() or "")
-        if latest_title:
-            raw_title = latest_title
-    except Exception:
-        pass
-
-    return PageSnapshot(
-        url=raw_url,
-        title=raw_title,
-        viewport_width=viewport_width,
-        viewport_height=viewport_height,
-        marks=marks,
-        offscreen_summary=offscreen_summary,
-        text_excerpt=text_excerpt,
-        screenshot_b64=screenshot_b64,
-        annotated_screenshot_b64=annotated_b64,
-    )
+    return _run_sync(gen, _grounding_sync_dispatch)
 
 
 async def extract_page_snapshot_async(
-    page: Any,
-    *,
-    annotate_som: bool = True,
-    max_elements: int = 120,
-    include_screenshot: bool = True,
-    pierce_shadow_dom: bool = True,
-    pierce_iframes: bool = True,
-    container_hints: Sequence[str] | None = None,
-    screenshot_format: str = "png",
-    screenshot_quality: int = 72,
-    screenshot_max_width: int | None = None,
+    page: Any, *, annotate_som: bool = True, max_elements: int = 120, include_screenshot: bool = True,
+    pierce_shadow_dom: bool = True, pierce_iframes: bool = True, container_hints: Sequence[str] | None = None,
+    screenshot_format: str = "png", screenshot_quality: int = 72, screenshot_max_width: int | None = None,
 ) -> PageSnapshot:
     """Async counterpart to `extract_page_snapshot` sharing all JS scripts and SoM logic."""
-    raw_url = ""
-    try:
-        raw_url = str(page.url or "")
-    except Exception:
-        raw_url = ""
-
-    raw_title = ""
-    try:
-        title_fn = getattr(page, "title", None)
-        if callable(title_fn):
-            raw_title = str((await _maybe_await(title_fn())) or "")
-    except Exception:
-        raw_title = ""
-
-    frames, main_frame, child_frames = _collect_child_frames(
-        page, pierce_iframes=pierce_iframes
+    gen = _gen_extract_page_snapshot(
+        page, annotate_som=annotate_som, max_elements=max_elements, include_screenshot=include_screenshot,
+        pierce_shadow_dom=pierce_shadow_dom, pierce_iframes=pierce_iframes, container_hints=container_hints,
+        screenshot_format=screenshot_format, screenshot_quality=screenshot_quality, screenshot_max_width=screenshot_max_width,
     )
-    eval_arg, normalized_hints = _build_dom_eval_arg(
-        max_elements=max_elements,
-        pierce_shadow_dom=pierce_shadow_dom,
-        container_hints=container_hints,
-        has_child_frames=bool(child_frames),
-    )
-
-    dom_data: dict[str, Any] = {}
-    try:
-        evaluated = await _maybe_await(page.evaluate(_DOM_EXTRACT_JS, eval_arg))
-        if isinstance(evaluated, dict):
-            dom_data = evaluated
-    except Exception:
-        dom_data = {}
-
-    viewport_width, viewport_height, text_excerpt, offscreen_summary, marks = _extract_dom_metadata(
-        dom_data, max_elements=max_elements
-    )
-
-    iframe_text_sections: list[str] = []
-    norm_main_text = _normalize_dedupe_text(text_excerpt)
-    seen_iframe_norm_texts: set[str] = set()
-    if child_frames:
-        for idx, frame in child_frames:
-            remaining_marks = max(0, max_elements - len(marks))
-            offset_x = 0.0
-            offset_y = 0.0
-            if remaining_marks > 0:
-                with contextlib.suppress(Exception):
-                    frame_el = await _maybe_await(frame.frame_element())
-                    if frame_el is not None:
-                        fbox = await _maybe_await(frame_el.bounding_box())
-                        if isinstance(fbox, dict):
-                            offset_x = float(fbox.get("x", 0.0) or 0.0)
-                            offset_y = float(fbox.get("y", 0.0) or 0.0)
-
-            frame_eval_arg: dict[str, Any] = {
-                "maxElements": remaining_marks,
-                "pierceShadowDom": pierce_shadow_dom,
-                "includeIframeText": False,
-            }
-            if normalized_hints:
-                frame_eval_arg["containerHints"] = normalized_hints
-            frame_dom: dict[str, Any] = {}
-            try:
-                frame_res = await _maybe_await(frame.evaluate(_DOM_EXTRACT_JS, frame_eval_arg))
-                if isinstance(frame_res, dict):
-                    frame_dom = frame_res
-            except Exception as exc:
-                logging.getLogger(__name__).debug(
-                    "Skipping inaccessible child frame #%d during async grounding: %s", idx, exc
-                )
-                continue
-
-            frame_path = await _compute_frame_path_async(
-                frame, main_frame, idx, all_frames=frames
-            )
-            if remaining_marks > 0:
-                _append_dom_elements(
-                    marks,
-                    frame_dom.get("elements") or [],
-                    max_elements=max_elements,
-                    offset_x=offset_x,
-                    offset_y=offset_y,
-                    frame_path=frame_path,
-                )
-
-            _append_iframe_text_if_new(
-                iframe_text_sections,
-                frame_dom,
-                frame_path,
-                norm_main_text=norm_main_text,
-                seen_iframe_norm_texts=seen_iframe_norm_texts,
-            )
-
-    text_excerpt = _merge_iframe_text_sections(text_excerpt, iframe_text_sections)
-
-    raw_png: bytes | None = None
-    if include_screenshot:
-        try:
-            captured = await _maybe_await(page.screenshot(type="png"))
-            if isinstance(captured, (bytes, bytearray)):
-                raw_png = bytes(captured)
-        except Exception:
-            raw_png = None
-
-    screenshot_b64, annotated_b64 = _encode_snapshot_screenshots(
-        raw_png,
-        marks,
-        viewport_width=viewport_width,
-        viewport_height=viewport_height,
-        annotate_som=annotate_som,
-        screenshot_format=screenshot_format,
-        screenshot_quality=screenshot_quality,
-        screenshot_max_width=screenshot_max_width,
-    )
-
-    try:
-        latest_url = str(page.url or "")
-        if latest_url:
-            raw_url = latest_url
-    except Exception:
-        pass
-    try:
-        title_fn = getattr(page, "title", None)
-        if callable(title_fn):
-            latest_title = str((await _maybe_await(title_fn())) or "")
-            if latest_title:
-                raw_title = latest_title
-    except Exception:
-        pass
-
-    return PageSnapshot(
-        url=raw_url,
-        title=raw_title,
-        viewport_width=viewport_width,
-        viewport_height=viewport_height,
-        marks=marks,
-        offscreen_summary=offscreen_summary,
-        text_excerpt=text_excerpt,
-        screenshot_b64=screenshot_b64,
-        annotated_screenshot_b64=annotated_b64,
-    )
+    return await _run_async(gen, _grounding_async_dispatch)

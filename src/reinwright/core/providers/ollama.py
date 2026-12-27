@@ -4,27 +4,14 @@ from __future__ import annotations
 
 import copy
 import os
-from collections.abc import Sequence
+from collections.abc import Callable
 from typing import Any
 
 import httpx
 
-from reinwright.core.providers.async_base import AsyncBaseHTTPProvider
-from reinwright.core.providers.base import (
-    EXTRACT_SYSTEM_PROMPT,
-    BaseHTTPProvider,
-    build_action_system_prompt,
-    build_action_user_prompt,
-    build_batch_action_user_prompt,
-    build_extract_user_prompt,
-    parse_agent_action,
-    parse_agent_actions,
-    parse_json_payload,
-    select_action_screenshot_b64,
-    select_extract_screenshot_b64,
-)
+from reinwright.core.providers.async_base import _StructuredHTTPProvider
 from reinwright.exceptions import ProviderError
-from reinwright.types import AgentAction, PageSnapshot, ProviderConfig, StepRecord
+from reinwright.types import AgentAction, ProviderConfig
 
 DEFAULT_OLLAMA_MODEL = "llama3.2-vision"
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
@@ -52,7 +39,7 @@ def _build_batch_action_schema(max_actions: int) -> dict[str, Any]:
     return schema
 
 
-class OllamaProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
+class OllamaProvider(_StructuredHTTPProvider):
     """Local Ollama REST adapter implementing `LLMProvider` and `AsyncLLMProvider`."""
 
     provider_name = "ollama"
@@ -154,6 +141,16 @@ class OllamaProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
             provider=self.provider_name,
         )
 
+    @staticmethod
+    def _schema_fallback(
+        payload: dict[str, Any], format_schema: dict[str, Any] | str, exc: ProviderError
+    ) -> dict[str, Any] | None:
+        if exc.status_code == 400 and isinstance(format_schema, dict):
+            fallback = dict(payload)
+            fallback["format"] = "json"
+            return fallback
+        return None
+
     def _chat_json(
         self,
         *,
@@ -168,24 +165,13 @@ class OllamaProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
             screenshot_b64=screenshot_b64,
             format_schema=format_schema,
         )
-        try:
-            data = self._post_json(
-                url,
-                headers=headers,
-                payload=payload,
-            )
-        except ProviderError as exc:
-            if exc.status_code == 400 and isinstance(format_schema, dict):
-                fallback_payload = dict(payload)
-                fallback_payload["format"] = "json"
-                data = self._post_json(
-                    url,
-                    headers=headers,
-                    payload=fallback_payload,
-                )
-            else:
-                raise
-        return self._parse_chat_response(data)
+        return self._post_with_fallback(
+            url,
+            headers=headers,
+            payload=payload,
+            fallback_fn=lambda exc: self._schema_fallback(payload, format_schema, exc),
+            parse_fn=self._parse_chat_response,
+        )
 
     async def _achat_json(
         self,
@@ -201,199 +187,51 @@ class OllamaProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
             screenshot_b64=screenshot_b64,
             format_schema=format_schema,
         )
-        try:
-            data = await self._apost_json(
-                url,
-                headers=headers,
-                payload=payload,
-            )
-        except ProviderError as exc:
-            if exc.status_code == 400 and isinstance(format_schema, dict):
-                fallback_payload = dict(payload)
-                fallback_payload["format"] = "json"
-                data = await self._apost_json(
-                    url,
-                    headers=headers,
-                    payload=fallback_payload,
-                )
-            else:
-                raise
-        return self._parse_chat_response(data)
-
-    def decide_action(
-        self,
-        *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-    ) -> AgentAction:
-        user_prompt = build_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-        )
-        raw = self._chat_json(
-            system_prompt=build_action_system_prompt(snapshot, batch=False),
-            user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            format_schema=AgentAction.model_json_schema(),
-        )
-        return parse_agent_action(raw, provider=self.provider_name)
-
-    async def adecide_action(
-        self,
-        *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-    ) -> AgentAction:
-        user_prompt = build_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-        )
-        raw = await self._achat_json(
-            system_prompt=build_action_system_prompt(snapshot, batch=False),
-            user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            format_schema=AgentAction.model_json_schema(),
-        )
-        return parse_agent_action(raw, provider=self.provider_name)
-
-    def decide_actions(
-        self,
-        *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-        max_actions: int = 4,
-    ) -> list[AgentAction]:
-        user_prompt = build_batch_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-            max_actions=max_actions,
-        )
-        raw = self._chat_json(
-            system_prompt=build_action_system_prompt(snapshot, batch=True),
-            user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            format_schema=_build_batch_action_schema(max_actions),
-        )
-        return parse_agent_actions(
-            raw,
-            provider=self.provider_name,
-            max_actions=max_actions,
+        return await self._apost_with_fallback(
+            url,
+            headers=headers,
+            payload=payload,
+            fallback_fn=lambda exc: self._schema_fallback(payload, format_schema, exc),
+            parse_fn=self._parse_chat_response,
         )
 
-    async def adecide_actions(
+    def _structured_request(
         self,
         *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-        max_actions: int = 4,
-    ) -> list[AgentAction]:
-        user_prompt = build_batch_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-            max_actions=max_actions,
-        )
-        raw = await self._achat_json(
-            system_prompt=build_action_system_prompt(snapshot, batch=True),
-            user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            format_schema=_build_batch_action_schema(max_actions),
-        )
-        return parse_agent_actions(
-            raw,
-            provider=self.provider_name,
-            max_actions=max_actions,
-        )
-
-    def extract(
-        self,
-        *,
-        prompt: str,
-        json_schema: dict[str, Any],
-        snapshot: PageSnapshot,
-        include_screenshot: bool = True,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        **kwargs: Any,
     ) -> Any:
-        user_prompt = build_extract_user_prompt(
-            prompt=prompt,
-            json_schema=json_schema,
-            snapshot=snapshot,
-        )
-        raw = self._chat_json(
-            system_prompt=EXTRACT_SYSTEM_PROMPT,
+        return self._chat_json(
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
-            screenshot_b64=select_extract_screenshot_b64(
-                snapshot,
-                include_screenshot=include_screenshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            format_schema=json_schema,
+            screenshot_b64=screenshot_b64,
+            **kwargs,
         )
-        if isinstance(raw, str):
-            return parse_json_payload(raw, provider=self.provider_name)
-        return raw
 
-    async def aextract(
+    async def _astructured_request(
         self,
         *,
-        prompt: str,
-        json_schema: dict[str, Any],
-        snapshot: PageSnapshot,
-        include_screenshot: bool = True,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        **kwargs: Any,
     ) -> Any:
-        user_prompt = build_extract_user_prompt(
-            prompt=prompt,
-            json_schema=json_schema,
-            snapshot=snapshot,
-        )
-        raw = await self._achat_json(
-            system_prompt=EXTRACT_SYSTEM_PROMPT,
+        return await self._achat_json(
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
-            screenshot_b64=select_extract_screenshot_b64(
-                snapshot,
-                include_screenshot=include_screenshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            format_schema=json_schema,
+            screenshot_b64=screenshot_b64,
+            **kwargs,
         )
-        if isinstance(raw, str):
-            return parse_json_payload(raw, provider=self.provider_name)
-        return raw
+
+    def _action_request_kwargs(self) -> dict[str, Any]:
+        return {"format_schema": AgentAction.model_json_schema()}
+
+    def _batch_request_kwargs(self, max_actions: int) -> dict[str, Any]:
+        return {"format_schema": _build_batch_action_schema(max_actions)}
+
+    def _extract_request_kwargs(
+        self, json_schema: dict[str, Any]
+    ) -> tuple[dict[str, Any], Callable[[Any], Any] | None]:
+        return {"format_schema": json_schema}, None

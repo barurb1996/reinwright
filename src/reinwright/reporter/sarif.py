@@ -281,93 +281,104 @@ def render_sarif_report(
         rules.append(descriptor)
         return idx
 
+    def _append_result(
+        *,
+        rule_id: str,
+        rule_name: str,
+        short_desc: str,
+        level: str,
+        message: str,
+        artifact_uri: str,
+        test_name: str,
+        discriminator: str,
+        properties: dict[str, Any],
+        rule_level: str | None = None,
+        help_uri: str = "",
+        tags: list[str] | None = None,
+        logical_locations: list[dict[str, Any]] | None = None,
+    ) -> None:
+        r_idx = _ensure_rule(
+            rule_id,
+            name=rule_name,
+            short_desc=short_desc,
+            level=rule_level or level,
+            help_uri=help_uri,
+            tags=tags,
+        )
+        loc: dict[str, Any] = {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
+        if logical_locations:
+            loc["logicalLocations"] = logical_locations
+        results.append(
+            {
+                "ruleId": rule_id,
+                "ruleIndex": r_idx,
+                "level": level,
+                "message": {"text": message},
+                "locations": [loc],
+                "partialFingerprints": _compute_partial_fingerprints(
+                    rule_id=rule_id,
+                    artifact_uri=artifact_uri,
+                    test_name=test_name,
+                    discriminator=discriminator,
+                ),
+                "properties": properties,
+            }
+        )
+
     for ev in items:
         safe_test_name = _redact_inline_secrets(ev.test_name)
         test_file_uri = _extract_test_file_uri(ev, repo_root=resolved_root)
         default_test_uri = test_file_uri or _normalize_artifact_uri(
-            ev.test_name,
-            repo_root=resolved_root,
+            ev.test_name, repo_root=resolved_root
         )
+        ver = ev.verification
 
         a11y_reports: list[A11yReport] = _dedup_models(
-            ev.a11y_reports,
-            ev.verification.a11y_reports if ev.verification is not None else (),
+            ev.a11y_reports, ver.a11y_reports if ver is not None else ()
         )
         for rep in a11y_reports:
             for v in rep.violations:
-                sarif_rule_id = f"a11y/{v.rule_id}"
-                level = _a11y_level(v.impact)
-                r_idx = _ensure_rule(
-                    sarif_rule_id,
-                    name=v.rule_id,
-                    short_desc=f"WCAG {v.wcag} accessibility rule: {v.rule_id}",
-                    level=level,
-                    help_uri=v.help_url,
-                    tags=["accessibility", f"wcag-{v.wcag}"],
-                )
                 raw_target = _redact_artifact_uri(rep.url or ev.test_name)
                 artifact_uri = _normalize_artifact_uri(
-                    rep.url or ev.test_name,
-                    fallback_file=test_file_uri,
-                    repo_root=resolved_root,
+                    rep.url or ev.test_name, fallback_file=test_file_uri, repo_root=resolved_root
                 )
                 safe_selector = _redact_inline_secrets(v.selector)
                 safe_msg = _redact_inline_secrets(v.message)
-                loc: dict[str, Any] = {
-                    "physicalLocation": {"artifactLocation": {"uri": artifact_uri}}
-                }
-                if safe_selector:
-                    loc["logicalLocations"] = [{"name": safe_selector, "kind": "element"}]
-                results.append(
-                    {
-                        "ruleId": sarif_rule_id,
-                        "ruleIndex": r_idx,
-                        "level": level,
-                        "message": {"text": f"[{safe_test_name}] {safe_msg}"},
-                        "locations": [loc],
-                        "partialFingerprints": _compute_partial_fingerprints(
-                            rule_id=sarif_rule_id,
-                            artifact_uri=artifact_uri,
-                            test_name=safe_test_name,
-                            discriminator=f"{raw_target}|{safe_selector or safe_msg}",
-                        ),
-                        "properties": {
-                            "category": "accessibility",
-                            "wcag": v.wcag,
-                            "impact": v.impact.value,
-                            "selector": safe_selector,
-                            "target_uri": raw_target,
-                            "test_name": safe_test_name,
-                        },
-                    }
+                _append_result(
+                    rule_id=f"a11y/{v.rule_id}",
+                    rule_name=v.rule_id,
+                    short_desc=f"WCAG {v.wcag} accessibility rule: {v.rule_id}",
+                    level=_a11y_level(v.impact),
+                    help_uri=v.help_url,
+                    tags=["accessibility", f"wcag-{v.wcag}"],
+                    message=f"[{safe_test_name}] {safe_msg}",
+                    artifact_uri=artifact_uri,
+                    test_name=safe_test_name,
+                    discriminator=f"{raw_target}|{safe_selector or safe_msg}",
+                    logical_locations=[{"name": safe_selector, "kind": "element"}] if safe_selector else None,
+                    properties={
+                        "category": "accessibility",
+                        "wcag": v.wcag,
+                        "impact": v.impact.value,
+                        "selector": safe_selector,
+                        "target_uri": raw_target,
+                        "test_name": safe_test_name,
+                    },
                 )
 
         sec_reports: list[SecurityReport] = _dedup_models(
-            ev.security_reports,
-            ev.verification.security_reports if ev.verification is not None else (),
+            ev.security_reports, ver.security_reports if ver is not None else ()
         )
         covered_sec_categories: set[str] = set()
         for sec_rep in sec_reports:
             for f in sec_rep.findings:
                 if f.category == "headers" or f.rule_id.startswith("missing-header-"):
                     covered_sec_categories.add("headers")
-                if f.category == "transport" or f.rule_id in (
-                    "insecure-http-page",
-                    "mixed-content",
-                ):
+                if f.category == "transport" or f.rule_id in ("insecure-http-page", "mixed-content"):
                     covered_sec_categories.add("transport")
                 if f.category == "cookies" or f.rule_id.startswith("cookie-missing-"):
                     covered_sec_categories.add("cookies")
 
-                sarif_rule_id = f"security/{f.rule_id}"
-                level = _security_level(f.severity)
-                r_idx = _ensure_rule(
-                    sarif_rule_id,
-                    name=f.rule_id,
-                    short_desc=f"Security audit rule: {f.rule_id}",
-                    level=level,
-                    tags=["security", f.category],
-                )
                 raw_location = _redact_artifact_uri(f.location or sec_rep.url or ev.test_name)
                 artifact_uri = _normalize_artifact_uri(
                     f.location or sec_rep.url or ev.test_name,
@@ -376,96 +387,61 @@ def render_sarif_report(
                 )
                 safe_msg = _redact_inline_secrets(f.message)
                 safe_evidence = _redact_inline_secrets(f.redacted_evidence)
-                msg_text = f"[{safe_test_name}] {safe_msg}"
-                if safe_evidence:
-                    msg_text = f"{msg_text} (evidence: {safe_evidence})"
-                results.append(
-                    {
-                        "ruleId": sarif_rule_id,
-                        "ruleIndex": r_idx,
-                        "level": level,
-                        "message": {"text": msg_text},
-                        "locations": [
-                            {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
-                        ],
-                        "partialFingerprints": _compute_partial_fingerprints(
-                            rule_id=sarif_rule_id,
-                            artifact_uri=artifact_uri,
-                            test_name=safe_test_name,
-                            discriminator=f"{raw_location}|{safe_evidence or safe_msg}",
-                        ),
-                        "properties": {
-                            "category": "security",
-                            "security_category": f.category,
-                            "severity": f.severity.value,
-                            "location": raw_location,
-                            "redacted_evidence": safe_evidence,
-                            "test_name": safe_test_name,
-                        },
-                    }
+                msg_text = f"[{safe_test_name}] {safe_msg}" + (
+                    f" (evidence: {safe_evidence})" if safe_evidence else ""
+                )
+                _append_result(
+                    rule_id=f"security/{f.rule_id}",
+                    rule_name=f.rule_id,
+                    short_desc=f"Security audit rule: {f.rule_id}",
+                    level=_security_level(f.severity),
+                    tags=["security", f.category],
+                    message=msg_text,
+                    artifact_uri=artifact_uri,
+                    test_name=safe_test_name,
+                    discriminator=f"{raw_location}|{safe_evidence or safe_msg}",
+                    properties={
+                        "category": "security",
+                        "security_category": f.category,
+                        "severity": f.severity.value,
+                        "location": raw_location,
+                        "redacted_evidence": safe_evidence,
+                        "test_name": safe_test_name,
+                    },
                 )
 
         contracts: list[ContractViolation] = _dedup_models(
-            ev.contract_violations,
-            ev.verification.contract_violations if ev.verification is not None else (),
+            ev.contract_violations, ver.contract_violations if ver is not None else ()
         )
         for cv in contracts:
-            sarif_rule_id = f"contract/{cv.kind}"
-            level = _contract_level(cv.severity)
-            r_idx = _ensure_rule(
-                sarif_rule_id,
-                name=cv.kind,
-                short_desc=f"API/Realtime contract rule: {cv.kind}",
-                level=level,
-                tags=["contracts", cv.kind],
-            )
             safe_endpoint = _redact_artifact_uri(cv.endpoint) if cv.endpoint else ""
             safe_path = _redact_inline_secrets(cv.path)
             safe_msg = _redact_inline_secrets(cv.message)
-            artifact_uri = _normalize_artifact_uri(
-                cv.endpoint or cv.path or ev.test_name,
-                fallback_file=test_file_uri,
-                repo_root=resolved_root,
-            )
-            results.append(
-                {
-                    "ruleId": sarif_rule_id,
-                    "ruleIndex": r_idx,
-                    "level": level,
-                    "message": {"text": f"[{safe_test_name}] {safe_msg}"},
-                    "locations": [
-                        {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
-                    ],
-                    "partialFingerprints": _compute_partial_fingerprints(
-                        rule_id=sarif_rule_id,
-                        artifact_uri=artifact_uri,
-                        test_name=safe_test_name,
-                        discriminator=f"{cv.method}|{safe_endpoint}|{safe_path}",
-                    ),
-                    "properties": {
-                        "category": "contract",
-                        "kind": cv.kind,
-                        "method": cv.method,
-                        "endpoint": safe_endpoint,
-                        "path": safe_path,
-                        "test_name": safe_test_name,
-                    },
-                }
+            _append_result(
+                rule_id=f"contract/{cv.kind}",
+                rule_name=cv.kind,
+                short_desc=f"API/Realtime contract rule: {cv.kind}",
+                level=_contract_level(cv.severity),
+                tags=["contracts", cv.kind],
+                message=f"[{safe_test_name}] {safe_msg}",
+                artifact_uri=_normalize_artifact_uri(
+                    cv.endpoint or cv.path or ev.test_name,
+                    fallback_file=test_file_uri,
+                    repo_root=resolved_root,
+                ),
+                test_name=safe_test_name,
+                discriminator=f"{cv.method}|{safe_endpoint}|{safe_path}",
+                properties={
+                    "category": "contract",
+                    "kind": cv.kind,
+                    "method": cv.method,
+                    "endpoint": safe_endpoint,
+                    "path": safe_path,
+                    "test_name": safe_test_name,
+                },
             )
 
-        # Zero-Trust AI Oracle Guard violations / warnings
         for event in ev.oracle_violations:
-            sarif_rule_id = "zero-trust/prohibited-ai-oracle"
-            level = "error" if event.mode == "strict" else "warning"
-            r_idx = _ensure_rule(
-                sarif_rule_id,
-                name="prohibited-ai-oracle",
-                short_desc=(
-                    "Zero-Trust Oracle Guard: AI entrypoints must not be used as pass/fail test oracles."
-                ),
-                level="error",
-                tags=["zero-trust", "oracle-guard"],
-            )
             redacted_excerpt = _redact_inline_secrets(event.prompt_excerpt)
             safe_suggestion = _redact_inline_secrets(event.suggestion)
             msg_parts = [
@@ -476,128 +452,79 @@ def render_sarif_report(
                 msg_parts.append(f"prompt={redacted_excerpt!r}")
             if safe_suggestion:
                 msg_parts.append(f"suggestion={safe_suggestion}")
-            results.append(
-                {
-                    "ruleId": sarif_rule_id,
-                    "ruleIndex": r_idx,
-                    "level": level,
-                    "message": {"text": " | ".join(msg_parts)},
-                    "locations": [
-                        {
-                            "physicalLocation": {"artifactLocation": {"uri": default_test_uri}},
-                            "logicalLocations": [
-                                {"name": event.entrypoint, "kind": "function"},
-                            ],
-                        }
-                    ],
-                    "partialFingerprints": _compute_partial_fingerprints(
-                        rule_id=sarif_rule_id,
-                        artifact_uri=default_test_uri,
-                        test_name=safe_test_name,
-                        discriminator=f"{event.entrypoint}|{event.matched_rule}|{event.mode}",
-                    ),
-                    "properties": {
-                        "category": "zero-trust",
-                        "entrypoint": event.entrypoint,
-                        "matched_rule": event.matched_rule,
-                        "mode": event.mode,
-                        "prompt_excerpt": redacted_excerpt,
-                        "suggestion": safe_suggestion,
-                        "test_name": safe_test_name,
-                    },
-                }
+            _append_result(
+                rule_id="zero-trust/prohibited-ai-oracle",
+                rule_name="prohibited-ai-oracle",
+                short_desc="Zero-Trust Oracle Guard: AI entrypoints must not be used as pass/fail test oracles.",
+                level="error" if event.mode == "strict" else "warning",
+                rule_level="error",
+                tags=["zero-trust", "oracle-guard"],
+                message=" | ".join(msg_parts),
+                artifact_uri=default_test_uri,
+                test_name=safe_test_name,
+                discriminator=f"{event.entrypoint}|{event.matched_rule}|{event.mode}",
+                logical_locations=[{"name": event.entrypoint, "kind": "function"}],
+                properties={
+                    "category": "zero-trust",
+                    "entrypoint": event.entrypoint,
+                    "matched_rule": event.matched_rule,
+                    "mode": event.mode,
+                    "prompt_excerpt": redacted_excerpt,
+                    "suggestion": safe_suggestion,
+                    "test_name": safe_test_name,
+                },
             )
 
-        # Plugin-contributed SARIF 2.1.0 entries
         for entry in collect_plugin_sarif_entries(ev):
             safe_rule_id = _redact_inline_secrets(entry.rule_id)
-            safe_rule_name = _redact_inline_secrets(entry.rule_name)
-            safe_short_desc = _redact_inline_secrets(entry.short_description)
-            safe_tags = [_redact_inline_secrets(t) for t in entry.tags] if entry.tags else None
             safe_level = entry.level if entry.level in ("error", "warning", "note") else "warning"
-            r_idx = _ensure_rule(
-                safe_rule_id,
-                name=safe_rule_name,
-                short_desc=safe_short_desc,
-                level=safe_level,
-                tags=safe_tags,
-            )
             raw_entry_uri = _redact_artifact_uri(entry.uri or ev.test_name)
-            artifact_uri = _normalize_artifact_uri(
-                entry.uri or ev.test_name,
-                fallback_file=test_file_uri,
-                repo_root=resolved_root,
-            )
             safe_msg = _redact_inline_secrets(entry.message)
             safe_props = _redact_body(dict(entry.properties)) if entry.properties else {}
             if not isinstance(safe_props, dict):
                 safe_props = {}
             safe_props.setdefault("test_name", safe_test_name)
-            results.append(
-                {
-                    "ruleId": safe_rule_id,
-                    "ruleIndex": r_idx,
-                    "level": safe_level,
-                    "message": {"text": f"[{safe_test_name}] {safe_msg}"},
-                    "locations": [
-                        {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
-                    ],
-                    "partialFingerprints": _compute_partial_fingerprints(
-                        rule_id=safe_rule_id,
-                        artifact_uri=artifact_uri,
-                        test_name=safe_test_name,
-                        discriminator=f"{raw_entry_uri}|{safe_msg}",
-                    ),
-                    "properties": safe_props,
-                }
+            _append_result(
+                rule_id=safe_rule_id,
+                rule_name=_redact_inline_secrets(entry.rule_name),
+                short_desc=_redact_inline_secrets(entry.short_description),
+                level=safe_level,
+                tags=[_redact_inline_secrets(t) for t in entry.tags] if entry.tags else None,
+                message=f"[{safe_test_name}] {safe_msg}",
+                artifact_uri=_normalize_artifact_uri(
+                    entry.uri or ev.test_name, fallback_file=test_file_uri, repo_root=resolved_root
+                ),
+                test_name=safe_test_name,
+                discriminator=f"{raw_entry_uri}|{safe_msg}",
+                properties=safe_props,
             )
 
-        # Security invariant violations
-        if ev.verification is not None:
-            for inv in ev.verification.invariant_violations:
-                if inv.rule in _SECURITY_INVARIANT_META:
-                    sarif_rule_id, short_desc, level, sec_cat, tags = _SECURITY_INVARIANT_META[
-                        inv.rule
-                    ]
-                    if inv.rule != "no_secret_leaks" and sec_cat in covered_sec_categories:
-                        continue
-                    r_idx = _ensure_rule(
-                        sarif_rule_id,
-                        name=inv.rule,
-                        short_desc=short_desc,
-                        level=level,
-                        tags=list(tags),
-                    )
-                    safe_inv_msg = _redact_inline_secrets(inv.message)
-                    redacted_details = _redact_body(inv.details) if inv.details else {}
-                    results.append(
-                        {
-                            "ruleId": sarif_rule_id,
-                            "ruleIndex": r_idx,
-                            "level": level,
-                            "message": {"text": f"[{safe_test_name}] {safe_inv_msg}"},
-                            "locations": [
-                                {
-                                    "physicalLocation": {
-                                        "artifactLocation": {"uri": default_test_uri}
-                                    }
-                                }
-                            ],
-                            "partialFingerprints": _compute_partial_fingerprints(
-                                rule_id=sarif_rule_id,
-                                artifact_uri=default_test_uri,
-                                test_name=safe_test_name,
-                                discriminator=f"{inv.rule}|{safe_inv_msg}",
-                            ),
-                            "properties": {
-                                "category": "security",
-                                "security_category": sec_cat,
-                                "invariant": inv.rule,
-                                "details": redacted_details,
-                                "test_name": safe_test_name,
-                            },
-                        }
-                    )
+        if ver is not None:
+            for inv in ver.invariant_violations:
+                if inv.rule not in _SECURITY_INVARIANT_META:
+                    continue
+                sarif_rule_id, short_desc, level, sec_cat, tags = _SECURITY_INVARIANT_META[inv.rule]
+                if inv.rule != "no_secret_leaks" and sec_cat in covered_sec_categories:
+                    continue
+                safe_inv_msg = _redact_inline_secrets(inv.message)
+                _append_result(
+                    rule_id=sarif_rule_id,
+                    rule_name=inv.rule,
+                    short_desc=short_desc,
+                    level=level,
+                    tags=list(tags),
+                    message=f"[{safe_test_name}] {safe_inv_msg}",
+                    artifact_uri=default_test_uri,
+                    test_name=safe_test_name,
+                    discriminator=f"{inv.rule}|{safe_inv_msg}",
+                    properties={
+                        "category": "security",
+                        "security_category": sec_cat,
+                        "invariant": inv.rule,
+                        "details": _redact_body(inv.details) if inv.details else {},
+                        "test_name": safe_test_name,
+                    },
+                )
 
     return {
         "$schema": SARIF_SCHEMA_URI,

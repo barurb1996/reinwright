@@ -127,7 +127,7 @@ class TestRecordsToLocustFile:
         assert "self.client.post(" in script
         assert "json={'sku': 'WIDGET-1', 'qty': 2}" in script
         assert "if response.status_code != 201:" in script
-        assert "data={'username': 'ada', 'password': '[REDACTED]'}" in script
+        assert 'data={\'username\': \'ada\', \'password\': os.environ.get("LOCUST_AUTH_TOKEN", "")}' in script
         assert "SuperSecretLoginPass99!" not in script
         assert "self.client.put(" in script
         assert "data='plain note payload'" in script

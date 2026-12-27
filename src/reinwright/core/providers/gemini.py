@@ -4,28 +4,15 @@ from __future__ import annotations
 
 import copy
 import os
-from collections.abc import Sequence
+from collections.abc import Callable
 from typing import Any
 
 import httpx
 
-from reinwright.core.providers.async_base import AsyncBaseHTTPProvider
-from reinwright.core.providers.base import (
-    EXTRACT_SYSTEM_PROMPT,
-    BaseHTTPProvider,
-    build_action_system_prompt,
-    build_action_user_prompt,
-    build_batch_action_user_prompt,
-    build_extract_user_prompt,
-    detect_image_media_type,
-    parse_agent_action,
-    parse_agent_actions,
-    parse_json_payload,
-    select_action_screenshot_b64,
-    select_extract_screenshot_b64,
-)
+from reinwright.core.providers.async_base import _StructuredHTTPProvider
+from reinwright.core.providers.base import detect_image_media_type
 from reinwright.exceptions import ProviderError
-from reinwright.types import ActionType, AgentAction, PageSnapshot, ProviderConfig, StepRecord
+from reinwright.types import ActionType, AgentAction, ProviderConfig
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -296,7 +283,7 @@ def _is_response_schema_error(exc: ProviderError) -> bool:
     return any(marker in msg for marker in _GEMINI_SCHEMA_ERROR_MARKERS)
 
 
-class GeminiProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
+class GeminiProvider(_StructuredHTTPProvider):
     """Native Google Gemini REST adapter implementing `LLMProvider` and `AsyncLLMProvider`."""
 
     provider_name = "gemini"
@@ -455,6 +442,22 @@ class GeminiProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
             )
         return combined
 
+    @staticmethod
+    def _schema_fallback(
+        payload: dict[str, Any], generation_config: dict[str, Any], exc: ProviderError
+    ) -> dict[str, Any] | None:
+        if (
+            exc.status_code in (400, 422)
+            and "responseSchema" in generation_config
+            and _is_response_schema_error(exc)
+        ):
+            fallback_gen = dict(generation_config)
+            fallback_gen.pop("responseSchema", None)
+            fallback_payload = dict(payload)
+            fallback_payload["generationConfig"] = fallback_gen
+            return fallback_payload
+        return None
+
     def _generate_json(
         self,
         *,
@@ -469,22 +472,15 @@ class GeminiProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
             screenshot_b64=screenshot_b64,
             response_schema=response_schema,
         )
-        try:
-            data = self._post_json(url, headers=headers, payload=payload)
-        except ProviderError as exc:
-            if (
-                exc.status_code in (400, 422)
-                and "responseSchema" in generation_config
-                and _is_response_schema_error(exc)
-            ):
-                fallback_gen = dict(generation_config)
-                fallback_gen.pop("responseSchema", None)
-                fallback_payload = dict(payload)
-                fallback_payload["generationConfig"] = fallback_gen
-                data = self._post_json(url, headers=headers, payload=fallback_payload)
-            else:
-                raise
-        return self._parse_generate_response(data)
+        return str(
+            self._post_with_fallback(
+                url,
+                headers=headers,
+                payload=payload,
+                fallback_fn=lambda exc: self._schema_fallback(payload, generation_config, exc),
+                parse_fn=self._parse_generate_response,
+            )
+        )
 
     async def _agenerate_json(
         self,
@@ -500,195 +496,54 @@ class GeminiProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
             screenshot_b64=screenshot_b64,
             response_schema=response_schema,
         )
-        try:
-            data = await self._apost_json(url, headers=headers, payload=payload)
-        except ProviderError as exc:
-            if (
-                exc.status_code in (400, 422)
-                and "responseSchema" in generation_config
-                and _is_response_schema_error(exc)
-            ):
-                fallback_gen = dict(generation_config)
-                fallback_gen.pop("responseSchema", None)
-                fallback_payload = dict(payload)
-                fallback_payload["generationConfig"] = fallback_gen
-                data = await self._apost_json(url, headers=headers, payload=fallback_payload)
-            else:
-                raise
-        return self._parse_generate_response(data)
-
-    def decide_action(
-        self,
-        *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-    ) -> AgentAction:
-        user_prompt = build_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-        )
-        raw_text = self._generate_json(
-            system_prompt=build_action_system_prompt(snapshot, batch=False),
-            user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            response_schema=_GEMINI_ACTION_SCHEMA,
-        )
-        return parse_agent_action(raw_text, provider=self.provider_name, secret=self._api_key)
-
-    async def adecide_action(
-        self,
-        *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-    ) -> AgentAction:
-        user_prompt = build_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-        )
-        raw_text = await self._agenerate_json(
-            system_prompt=build_action_system_prompt(snapshot, batch=False),
-            user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            response_schema=_GEMINI_ACTION_SCHEMA,
-        )
-        return parse_agent_action(raw_text, provider=self.provider_name, secret=self._api_key)
-
-    def decide_actions(
-        self,
-        *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-        max_actions: int = 4,
-    ) -> list[AgentAction]:
-        user_prompt = build_batch_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-            max_actions=max_actions,
-        )
-        raw_text = self._generate_json(
-            system_prompt=build_action_system_prompt(snapshot, batch=True),
-            user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            response_schema=_GEMINI_BATCH_ACTION_SCHEMA,
-        )
-        return parse_agent_actions(
-            raw_text,
-            provider=self.provider_name,
-            secret=self._api_key,
-            max_actions=max_actions,
+        return str(
+            await self._apost_with_fallback(
+                url,
+                headers=headers,
+                payload=payload,
+                fallback_fn=lambda exc: self._schema_fallback(payload, generation_config, exc),
+                parse_fn=self._parse_generate_response,
+            )
         )
 
-    async def adecide_actions(
+    def _structured_request(
         self,
         *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-        max_actions: int = 4,
-    ) -> list[AgentAction]:
-        user_prompt = build_batch_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-            max_actions=max_actions,
-        )
-        raw_text = await self._agenerate_json(
-            system_prompt=build_action_system_prompt(snapshot, batch=True),
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        **kwargs: Any,
+    ) -> str:
+        return self._generate_json(
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            response_schema=_GEMINI_BATCH_ACTION_SCHEMA,
-        )
-        return parse_agent_actions(
-            raw_text,
-            provider=self.provider_name,
-            secret=self._api_key,
-            max_actions=max_actions,
+            screenshot_b64=screenshot_b64,
+            **kwargs,
         )
 
-    def extract(
+    async def _astructured_request(
         self,
         *,
-        prompt: str,
-        json_schema: dict[str, Any],
-        snapshot: PageSnapshot,
-        include_screenshot: bool = True,
-    ) -> Any:
-        user_prompt = build_extract_user_prompt(
-            prompt=prompt,
-            json_schema=json_schema,
-            snapshot=snapshot,
-        )
-        raw_text = self._generate_json(
-            system_prompt=EXTRACT_SYSTEM_PROMPT,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        **kwargs: Any,
+    ) -> str:
+        return await self._agenerate_json(
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
-            screenshot_b64=select_extract_screenshot_b64(
-                snapshot,
-                include_screenshot=include_screenshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            response_schema=to_gemini_response_schema(json_schema),
+            screenshot_b64=screenshot_b64,
+            **kwargs,
         )
-        return parse_json_payload(raw_text, provider=self.provider_name, secret=self._api_key)
 
-    async def aextract(
-        self,
-        *,
-        prompt: str,
-        json_schema: dict[str, Any],
-        snapshot: PageSnapshot,
-        include_screenshot: bool = True,
-    ) -> Any:
-        user_prompt = build_extract_user_prompt(
-            prompt=prompt,
-            json_schema=json_schema,
-            snapshot=snapshot,
-        )
-        raw_text = await self._agenerate_json(
-            system_prompt=EXTRACT_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            screenshot_b64=select_extract_screenshot_b64(
-                snapshot,
-                include_screenshot=include_screenshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            response_schema=to_gemini_response_schema(json_schema),
-        )
-        return parse_json_payload(raw_text, provider=self.provider_name, secret=self._api_key)
+    def _action_request_kwargs(self) -> dict[str, Any]:
+        return {"response_schema": _GEMINI_ACTION_SCHEMA}
+
+    def _batch_request_kwargs(self, max_actions: int) -> dict[str, Any]:
+        del max_actions
+        return {"response_schema": _GEMINI_BATCH_ACTION_SCHEMA}
+
+    def _extract_request_kwargs(
+        self, json_schema: dict[str, Any]
+    ) -> tuple[dict[str, Any], Callable[[Any], Any] | None]:
+        return {"response_schema": to_gemini_response_schema(json_schema)}, None

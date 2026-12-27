@@ -4,28 +4,15 @@ from __future__ import annotations
 
 import copy
 import os
-from collections.abc import Sequence
+from collections.abc import Callable
 from typing import Any
 
 import httpx
 
-from reinwright.core.providers.async_base import AsyncBaseHTTPProvider
-from reinwright.core.providers.base import (
-    EXTRACT_SYSTEM_PROMPT,
-    BaseHTTPProvider,
-    build_action_system_prompt,
-    build_action_user_prompt,
-    build_batch_action_user_prompt,
-    build_extract_user_prompt,
-    detect_image_media_type,
-    parse_agent_action,
-    parse_agent_actions,
-    parse_json_payload,
-    select_action_screenshot_b64,
-    select_extract_screenshot_b64,
-)
+from reinwright.core.providers.async_base import _StructuredHTTPProvider
+from reinwright.core.providers.base import detect_image_media_type
 from reinwright.exceptions import ProviderError
-from reinwright.types import ActionType, AgentAction, PageSnapshot, ProviderConfig, StepRecord
+from reinwright.types import ActionType, AgentAction, ProviderConfig
 
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6"
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
@@ -96,7 +83,7 @@ def _normalize_tool_schema(json_schema: dict[str, Any]) -> tuple[dict[str, Any],
     return wrapper, True
 
 
-class AnthropicProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
+class AnthropicProvider(_StructuredHTTPProvider):
     """Native Anthropic Messages REST adapter implementing `LLMProvider` and `AsyncLLMProvider`."""
 
     provider_name = "anthropic"
@@ -265,236 +252,70 @@ class AnthropicProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
         data = await self._apost_json(url, headers=headers, payload=payload)
         return self._parse_messages_response(data)
 
-    def decide_action(
+    def _structured_request(
         self,
         *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-    ) -> AgentAction:
-        user_prompt = build_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-        )
-        raw = self._messages_request(
-            system_prompt=build_action_system_prompt(snapshot, batch=False),
-            user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            tools=[
-                {
-                    "name": "reinwright_action",
-                    "description": "Propose the next single browser UI action toward the goal.",
-                    "input_schema": _ACTION_TOOL_SCHEMA,
-                }
-            ],
-            tool_choice={"type": "tool", "name": "reinwright_action"},
-        )
-        return parse_agent_action(raw, provider=self.provider_name, secret=self._api_key)
-
-    async def adecide_action(
-        self,
-        *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-    ) -> AgentAction:
-        user_prompt = build_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-        )
-        raw = await self._amessages_request(
-            system_prompt=build_action_system_prompt(snapshot, batch=False),
-            user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            tools=[
-                {
-                    "name": "reinwright_action",
-                    "description": "Propose the next single browser UI action toward the goal.",
-                    "input_schema": _ACTION_TOOL_SCHEMA,
-                }
-            ],
-            tool_choice={"type": "tool", "name": "reinwright_action"},
-        )
-        return parse_agent_action(raw, provider=self.provider_name, secret=self._api_key)
-
-    def decide_actions(
-        self,
-        *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-        max_actions: int = 4,
-    ) -> list[AgentAction]:
-        user_prompt = build_batch_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-            max_actions=max_actions,
-        )
-        raw = self._messages_request(
-            system_prompt=build_action_system_prompt(snapshot, batch=True),
-            user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            tools=[
-                {
-                    "name": "reinwright_actions",
-                    "description": "Propose a sequence of same-page browser UI actions.",
-                    "input_schema": _BATCH_ACTION_TOOL_SCHEMA,
-                }
-            ],
-            tool_choice={"type": "tool", "name": "reinwright_actions"},
-        )
-        return parse_agent_actions(
-            raw,
-            provider=self.provider_name,
-            secret=self._api_key,
-            max_actions=max_actions,
-        )
-
-    async def adecide_actions(
-        self,
-        *,
-        goal: str,
-        snapshot: PageSnapshot,
-        history: Sequence[StepRecord],
-        context: str | None = None,
-        max_actions: int = 4,
-    ) -> list[AgentAction]:
-        user_prompt = build_batch_action_user_prompt(
-            goal=goal,
-            snapshot=snapshot,
-            history=history,
-            context=context,
-            max_actions=max_actions,
-        )
-        raw = await self._amessages_request(
-            system_prompt=build_action_system_prompt(snapshot, batch=True),
-            user_prompt=user_prompt,
-            screenshot_b64=select_action_screenshot_b64(
-                snapshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            tools=[
-                {
-                    "name": "reinwright_actions",
-                    "description": "Propose a sequence of same-page browser UI actions.",
-                    "input_schema": _BATCH_ACTION_TOOL_SCHEMA,
-                }
-            ],
-            tool_choice={"type": "tool", "name": "reinwright_actions"},
-        )
-        return parse_agent_actions(
-            raw,
-            provider=self.provider_name,
-            secret=self._api_key,
-            max_actions=max_actions,
-        )
-
-    def extract(
-        self,
-        *,
-        prompt: str,
-        json_schema: dict[str, Any],
-        snapshot: PageSnapshot,
-        include_screenshot: bool = True,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        **kwargs: Any,
     ) -> Any:
-        user_prompt = build_extract_user_prompt(
-            prompt=prompt,
-            json_schema=json_schema,
-            snapshot=snapshot,
-        )
-        tool_schema, wrapped = _normalize_tool_schema(json_schema)
-        raw = self._messages_request(
-            system_prompt=EXTRACT_SYSTEM_PROMPT,
+        return self._messages_request(
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
-            screenshot_b64=select_extract_screenshot_b64(
-                snapshot,
-                include_screenshot=include_screenshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            tools=[
-                {
-                    "name": "reinwright_extract",
-                    "description": "Return structured data extracted from the current page.",
-                    "input_schema": tool_schema,
-                }
-            ],
-            tool_choice={"type": "tool", "name": "reinwright_extract"},
+            screenshot_b64=screenshot_b64,
+            **kwargs,
         )
-        parsed = (
-            parse_json_payload(raw, provider=self.provider_name, secret=self._api_key)
-            if isinstance(raw, str)
-            else raw
-        )
-        if wrapped and isinstance(parsed, dict) and "value" in parsed:
-            return parsed["value"]
-        return parsed
 
-    async def aextract(
+    async def _astructured_request(
         self,
         *,
-        prompt: str,
-        json_schema: dict[str, Any],
-        snapshot: PageSnapshot,
-        include_screenshot: bool = True,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str | None,
+        **kwargs: Any,
     ) -> Any:
-        user_prompt = build_extract_user_prompt(
-            prompt=prompt,
-            json_schema=json_schema,
-            snapshot=snapshot,
-        )
-        tool_schema, wrapped = _normalize_tool_schema(json_schema)
-        raw = await self._amessages_request(
-            system_prompt=EXTRACT_SYSTEM_PROMPT,
+        return await self._amessages_request(
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
-            screenshot_b64=select_extract_screenshot_b64(
-                snapshot,
-                include_screenshot=include_screenshot,
-                compress_jpeg=self.config.compress_vision_jpeg,
-                max_width=self.config.vision_max_width,
-                quality=self.config.vision_jpeg_quality,
-            ),
-            tools=[
-                {
-                    "name": "reinwright_extract",
-                    "description": "Return structured data extracted from the current page.",
-                    "input_schema": tool_schema,
-                }
-            ],
-            tool_choice={"type": "tool", "name": "reinwright_extract"},
+            screenshot_b64=screenshot_b64,
+            **kwargs,
         )
-        parsed = (
-            parse_json_payload(raw, provider=self.provider_name, secret=self._api_key)
-            if isinstance(raw, str)
-            else raw
+
+    @staticmethod
+    def _tool_kwargs(name: str, description: str, schema: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "tools": [{"name": name, "description": description, "input_schema": schema}],
+            "tool_choice": {"type": "tool", "name": name},
+        }
+
+    def _action_request_kwargs(self) -> dict[str, Any]:
+        return self._tool_kwargs(
+            "reinwright_action",
+            "Propose the next single browser UI action toward the goal.",
+            _ACTION_TOOL_SCHEMA,
         )
-        if wrapped and isinstance(parsed, dict) and "value" in parsed:
-            return parsed["value"]
-        return parsed
+
+    def _batch_request_kwargs(self, max_actions: int) -> dict[str, Any]:
+        del max_actions
+        return self._tool_kwargs(
+            "reinwright_actions",
+            "Propose a sequence of same-page browser UI actions.",
+            _BATCH_ACTION_TOOL_SCHEMA,
+        )
+
+    def _extract_request_kwargs(
+        self, json_schema: dict[str, Any]
+    ) -> tuple[dict[str, Any], Callable[[Any], Any] | None]:
+        tool_schema, wrapped = _normalize_tool_schema(json_schema)
+        kwargs = self._tool_kwargs(
+            "reinwright_extract",
+            "Return structured data extracted from the current page.",
+            tool_schema,
+        )
+        post = (
+            (lambda parsed: parsed["value"] if isinstance(parsed, dict) and "value" in parsed else parsed)
+            if wrapped
+            else None
+        )
+        return kwargs, post
