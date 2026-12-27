@@ -1,13 +1,15 @@
-"""Convert recorded browser/API journey traffic into LoadRunner targets."""
+"""Convert recorded browser/API journey traffic into LoadRunner targets, k6 scripts, and Locust files."""
 
 from __future__ import annotations
 
 import json
+import keyword
 import re
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import PurePosixPath
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from reinwright.redaction import (
     is_sensitive_header_name,
@@ -68,6 +70,20 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "accept-encoding",
     }
 )
+
+_LOCUST_CLIENT_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
+
+
+@dataclass(frozen=True, slots=True)
+class _JourneyStep:
+    method: str
+    safe_url: str
+    raw_headers: dict[str, str]
+    unredacted_headers: dict[str, str]
+    json_body: Any
+    raw_body: str | None
+    step_name: str
+    status: int | None
 
 
 def _matches_url_filter(url: str, url_filter: str) -> bool:
@@ -154,6 +170,127 @@ def _merge_auth_headers(
         merged[k] = str(v)
         lower_to_key[k.lower()] = k
     return merged
+
+
+def _extract_journey_steps(
+    records: Sequence[NetworkRecord],
+    *,
+    include_methods: Sequence[str],
+    exclude_static: bool,
+    url_filter: str | None,
+    skip_failed: bool,
+    skip_error_statuses: bool,
+    same_origin_only: bool,
+    origin: str | None,
+    auth_headers: Mapping[str, str] | Callable[[NetworkRecord], Mapping[str, str]] | None,
+    redact_auth_headers: bool,
+    deduplicate: bool,
+    inject_json_content_type: bool,
+) -> tuple[list[_JourneyStep], tuple[str, str] | None]:
+    """Filter, deduplicate, and redact captured HTTP records into exportable journey steps."""
+    allowed_methods = {m.upper() for m in include_methods}
+    seen_keys: set[tuple[str, str, str]] = set()
+    target_origin: tuple[str, str] | None = None
+    if same_origin_only:
+        if origin is not None:
+            target_origin = _extract_origin(origin)
+        else:
+            target_origin = _infer_primary_origin(
+                records,
+                skip_failed=skip_failed,
+                skip_error_statuses=skip_error_statuses,
+                url_filter=url_filter,
+            )
+
+    steps: list[_JourneyStep] = []
+    for record in records:
+        if skip_failed and record.failed:
+            continue
+        if skip_error_statuses and record.status is not None and record.status >= 400:
+            continue
+
+        method = record.method.upper()
+        if method not in allowed_methods:
+            continue
+
+        parsed = urlsplit(record.url)
+        if same_origin_only and target_origin is not None:
+            rec_origin = _extract_origin(record.url)
+            if rec_origin != target_origin:
+                continue
+
+        if exclude_static:
+            if record.resource_type.lower() in _STATIC_RESOURCE_TYPES:
+                continue
+            ext = PurePosixPath(parsed.path.lower()).suffix
+            if ext in _STATIC_EXTENSIONS:
+                continue
+
+        if url_filter is not None and not _matches_url_filter(record.url, url_filter):
+            continue
+
+        if isinstance(record.request_body, (dict, list)):
+            json_body: Any = redact_body(record.request_body)
+            raw_body: str | None = None
+            body_key = json.dumps(json_body, sort_keys=True, default=str)
+        elif record.request_body is not None:
+            json_body = None
+            redacted_raw = redact_body(str(record.request_body))
+            raw_body = (
+                redacted_raw
+                if isinstance(redacted_raw, str)
+                else redact_inline_secrets(str(redacted_raw))
+            )
+            body_key = raw_body
+        else:
+            json_body = None
+            raw_body = None
+            body_key = ""
+
+        if deduplicate:
+            dedup_key = (method, record.url, body_key)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+        raw_headers = {
+            k: v
+            for k, v in record.request_headers.items()
+            if k.lower() not in _HOP_BY_HOP_HEADERS
+        }
+        if auth_headers is not None:
+            extra = auth_headers(record) if callable(auth_headers) else auth_headers
+            raw_headers = _merge_auth_headers(raw_headers, extra)
+
+        unredacted_headers = {
+            k.lower(): v
+            for k, v in record.unredacted_record().request_headers.items()
+            if k.lower() not in _HOP_BY_HOP_HEADERS
+        }
+
+        if (
+            inject_json_content_type
+            and json_body is not None
+            and not any(k.lower() == "content-type" for k in raw_headers)
+        ):
+            raw_headers["Content-Type"] = "application/json"
+
+        safe_url = redact_url(record.url) if redact_auth_headers else record.url
+        step_name = f"{method} {parsed.path or '/'}"
+        steps.append(
+            _JourneyStep(
+                method=method,
+                safe_url=safe_url,
+                raw_headers=raw_headers,
+                unredacted_headers=unredacted_headers,
+                json_body=json_body,
+                raw_body=raw_body,
+                step_name=step_name,
+                status=record.status,
+            )
+        )
+
+    return steps, target_origin
 
 
 def records_to_load_targets(
@@ -284,6 +421,35 @@ def _js_env_expr(env_var: str) -> str:
     return f"__ENV[{json.dumps(env_var)}]"
 
 
+def _resolve_basic_auth_env_var(
+    *,
+    auth_env_var: str | None,
+    basic_auth_env_var: str | None,
+    default_auth_env_var: str,
+    default_basic_env_var: str,
+) -> str | None:
+    if basic_auth_env_var is not None:
+        return basic_auth_env_var
+    if auth_env_var == default_auth_env_var:
+        return default_basic_env_var
+    return auth_env_var
+
+
+def _is_basic_auth_scheme(
+    raw_value: str,
+    *,
+    is_redacted_placeholder: bool,
+    unredacted_value: str | None,
+) -> bool:
+    scheme_probe = (
+        unredacted_value
+        if is_redacted_placeholder and unredacted_value is not None
+        else raw_value
+    )
+    probe_lower = scheme_probe.strip().lower()
+    return probe_lower.startswith("basic ") or probe_lower == "basic"
+
+
 def _format_k6_header_value(
     header_name: str,
     raw_value: str,
@@ -302,21 +468,17 @@ def _format_k6_header_value(
         if not redact_auth_headers and not is_redacted_placeholder:
             return json.dumps(raw_value)
         if lower == "authorization":
-            scheme_probe = (
-                unredacted_value
-                if is_redacted_placeholder and unredacted_value is not None
-                else raw_value
-            )
-            probe_lower = scheme_probe.strip().lower()
-            is_basic = probe_lower.startswith("basic ") or probe_lower == "basic"
-            if is_basic:
-                resolved_env: str | None
-                if basic_auth_env_var is not None:
-                    resolved_env = basic_auth_env_var
-                elif auth_env_var == "API_TOKEN":
-                    resolved_env = "API_BASIC_AUTH"
-                else:
-                    resolved_env = auth_env_var
+            if _is_basic_auth_scheme(
+                raw_value,
+                is_redacted_placeholder=is_redacted_placeholder,
+                unredacted_value=unredacted_value,
+            ):
+                resolved_env = _resolve_basic_auth_env_var(
+                    auth_env_var=auth_env_var,
+                    basic_auth_env_var=basic_auth_env_var,
+                    default_auth_env_var="API_TOKEN",
+                    default_basic_env_var="API_BASIC_AUTH",
+                )
                 if not resolved_env:
                     return None
                 return f"`Basic ${{{_js_env_expr(resolved_env)} || ''}}`"
@@ -356,6 +518,14 @@ def _format_k6_http_call(
     return f"http.request({json.dumps(upper)}, {url_literal}, {body_arg}, {params_expr})"
 
 
+def _write_optional_output(script: str, output_path: str | Path | None) -> str:
+    if output_path is not None:
+        dest = Path(output_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(script, encoding="utf-8")
+    return script
+
+
 def records_to_k6_script(
     records: Sequence[NetworkRecord],
     *,
@@ -375,6 +545,7 @@ def records_to_k6_script(
     basic_auth_env_var: str | None = None,
     redact_auth_headers: bool = True,
     deduplicate: bool = True,
+    output_path: str | Path | None = None,
 ) -> str:
     """Export captured `NetworkRecord` journey traffic into a runnable k6 JavaScript script.
 
@@ -382,112 +553,28 @@ def records_to_k6_script(
     using the same rules as :func:`records_to_load_targets`, substitutes sensitive auth
     headers with ``__ENV.<auth_env_var>`` (or ``__ENV.API_BASIC_AUTH`` for ``Basic``
     auth by default) when ``redact_auth_headers=True``, and emits per-request
-    ``check(...)`` status assertions.
+    ``check(...)`` status assertions. When ``output_path`` is provided, writes the
+    generated script to disk as UTF-8.
     """
     if vus < 1:
         raise ValueError("vus must be >= 1")
     if sleep_s < 0:
         raise ValueError("sleep_s must be >= 0")
 
-    allowed_methods = {m.upper() for m in include_methods}
-    seen_keys: set[tuple[str, str, str]] = set()
-    target_origin: tuple[str, str] | None = None
-    if same_origin_only:
-        if origin is not None:
-            target_origin = _extract_origin(origin)
-        else:
-            target_origin = _infer_primary_origin(
-                records,
-                skip_failed=skip_failed,
-                skip_error_statuses=skip_error_statuses,
-                url_filter=url_filter,
-            )
-
-    steps: list[
-        tuple[str, str, dict[str, str], dict[str, str], Any, str | None, str, int | None]
-    ] = []
-    for record in records:
-        if skip_failed and record.failed:
-            continue
-        if skip_error_statuses and record.status is not None and record.status >= 400:
-            continue
-
-        method = record.method.upper()
-        if method not in allowed_methods:
-            continue
-
-        parsed = urlsplit(record.url)
-        if same_origin_only and target_origin is not None:
-            rec_origin = _extract_origin(record.url)
-            if rec_origin != target_origin:
-                continue
-
-        if exclude_static:
-            if record.resource_type.lower() in _STATIC_RESOURCE_TYPES:
-                continue
-            ext = PurePosixPath(parsed.path.lower()).suffix
-            if ext in _STATIC_EXTENSIONS:
-                continue
-
-        if url_filter is not None and not _matches_url_filter(record.url, url_filter):
-            continue
-
-        if isinstance(record.request_body, (dict, list)):
-            json_body: Any = redact_body(record.request_body)
-            raw_body: str | None = None
-            body_key = json.dumps(json_body, sort_keys=True, default=str)
-        elif record.request_body is not None:
-            json_body = None
-            redacted_raw = redact_body(str(record.request_body))
-            raw_body = (
-                redacted_raw
-                if isinstance(redacted_raw, str)
-                else redact_inline_secrets(str(redacted_raw))
-            )
-            body_key = raw_body
-        else:
-            json_body = None
-            raw_body = None
-            body_key = ""
-
-        if deduplicate:
-            dedup_key = (method, record.url, body_key)
-            if dedup_key in seen_keys:
-                continue
-            seen_keys.add(dedup_key)
-
-        raw_headers = {
-            k: v
-            for k, v in record.request_headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS
-        }
-        if auth_headers is not None:
-            extra = auth_headers(record) if callable(auth_headers) else auth_headers
-            raw_headers = _merge_auth_headers(raw_headers, extra)
-
-        unredacted_headers = {
-            k.lower(): v
-            for k, v in record.unredacted_record().request_headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS
-        }
-
-        if json_body is not None and not any(k.lower() == "content-type" for k in raw_headers):
-            raw_headers["Content-Type"] = "application/json"
-
-        safe_url = redact_url(record.url) if redact_auth_headers else record.url
-        step_name = f"{method} {parsed.path or '/'}"
-        steps.append(
-            (
-                method,
-                safe_url,
-                raw_headers,
-                unredacted_headers,
-                json_body,
-                raw_body,
-                step_name,
-                record.status,
-            )
-        )
+    steps, _ = _extract_journey_steps(
+        records,
+        include_methods=include_methods,
+        exclude_static=exclude_static,
+        url_filter=url_filter,
+        skip_failed=skip_failed,
+        skip_error_statuses=skip_error_statuses,
+        same_origin_only=same_origin_only,
+        origin=origin,
+        auth_headers=auth_headers,
+        redact_auth_headers=redact_auth_headers,
+        deduplicate=deduplicate,
+        inject_json_content_type=True,
+    )
 
     resolved_thresholds: dict[str, list[str]]
     if thresholds is None:
@@ -514,25 +601,16 @@ def records_to_k6_script(
     if not steps:
         lines.append("  // No matching HTTP requests captured.")
     else:
-        for idx, (
-            method,
-            safe_url,
-            raw_headers,
-            unredacted_headers,
-            json_body,
-            raw_body,
-            step_name,
-            status,
-        ) in enumerate(steps, start=1):
+        for idx, step in enumerate(steps, start=1):
             js_header_entries: list[str] = []
-            for h_key, h_val in raw_headers.items():
+            for h_key, h_val in step.raw_headers.items():
                 formatted = _format_k6_header_value(
                     h_key,
                     h_val,
                     redact_auth_headers=redact_auth_headers,
                     auth_env_var=auth_env_var,
                     basic_auth_env_var=basic_auth_env_var,
-                    unredacted_value=unredacted_headers.get(h_key.lower()),
+                    unredacted_value=step.unredacted_headers.get(h_key.lower()),
                 )
                 if formatted is not None:
                     js_header_entries.append(f"      {json.dumps(h_key)}: {formatted},")
@@ -541,29 +619,29 @@ def records_to_k6_script(
             if js_header_entries:
                 headers_block = "    headers: {\n" + "\n".join(js_header_entries) + "\n    },"
                 param_parts.append(headers_block)
-            param_parts.append(f"    tags: {{ name: {json.dumps(step_name)} }},")
+            param_parts.append(f"    tags: {{ name: {json.dumps(step.step_name)} }},")
             params_expr = "{\n" + "\n".join(param_parts) + "\n  }"
 
             payload_expr: str | None = None
-            if json_body is not None:
-                payload_expr = f"JSON.stringify({json.dumps(json_body, ensure_ascii=False)})"
-            elif raw_body is not None:
-                payload_expr = json.dumps(raw_body, ensure_ascii=False)
+            if step.json_body is not None:
+                payload_expr = f"JSON.stringify({json.dumps(step.json_body, ensure_ascii=False)})"
+            elif step.raw_body is not None:
+                payload_expr = json.dumps(step.raw_body, ensure_ascii=False)
 
             call_expr = _format_k6_http_call(
-                method,
-                json.dumps(safe_url),
+                step.method,
+                json.dumps(step.safe_url),
                 payload_expr,
                 params_expr,
             )
             res_var = f"res{idx}"
             lines.append(f"  const {res_var} = {call_expr};")
 
-            if status is not None and 100 <= status < 600:
-                check_label = f"{step_name} status is {status}"
-                check_expr = f"(r) => r.status === {status}"
+            if step.status is not None and 100 <= step.status < 600:
+                check_label = f"{step.step_name} status is {step.status}"
+                check_expr = f"(r) => r.status === {step.status}"
             else:
-                check_label = f"{step_name} status is 2xx"
+                check_label = f"{step.step_name} status is 2xx"
                 check_expr = "(r) => r.status >= 200 && r.status < 300"
 
             lines.append(f"  check({res_var}, {{")
@@ -579,10 +657,273 @@ def records_to_k6_script(
 
     lines.append("}")
     lines.append("")
-    return "\n".join(lines)
+    return _write_optional_output("\n".join(lines), output_path)
+
+
+def _format_locust_header_value(
+    header_name: str,
+    raw_value: str,
+    *,
+    redact_auth_headers: bool,
+    auth_env_var: str | None,
+    basic_auth_env_var: str | None = None,
+    unredacted_value: str | None = None,
+) -> tuple[str | None, bool]:
+    """Return ``(python_expr, uses_os)`` for a Locust request header value, or ``(None, False)``."""
+    lower = header_name.lower()
+    is_sensitive = is_sensitive_header_name(header_name)
+    is_redacted_placeholder = "[REDACTED" in raw_value
+
+    if is_sensitive or is_redacted_placeholder:
+        if not redact_auth_headers and not is_redacted_placeholder:
+            return repr(raw_value), False
+        if lower == "authorization":
+            if _is_basic_auth_scheme(
+                raw_value,
+                is_redacted_placeholder=is_redacted_placeholder,
+                unredacted_value=unredacted_value,
+            ):
+                resolved_env = _resolve_basic_auth_env_var(
+                    auth_env_var=auth_env_var,
+                    basic_auth_env_var=basic_auth_env_var,
+                    default_auth_env_var="LOCUST_AUTH_TOKEN",
+                    default_basic_env_var="LOCUST_BASIC_AUTH",
+                )
+                if not resolved_env:
+                    return None, False
+                return f'"Basic " + os.environ.get({json.dumps(resolved_env)}, "")', True
+            if not auth_env_var:
+                return None, False
+            return f'"Bearer " + os.environ.get({json.dumps(auth_env_var)}, "")', True
+        if not auth_env_var:
+            return None, False
+        if lower in _TOKEN_ENV_HEADERS:
+            return f'os.environ.get({json.dumps(auth_env_var)}, "")', True
+        return None, False
+
+    safe_val = redact_inline_secrets(raw_value) if redact_auth_headers else raw_value
+    return repr(safe_val), False
+
+
+def _format_number_literal(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else str(value)
+
+
+def _is_form_urlencoded_content_type(headers: Mapping[str, str]) -> bool:
+    for k, v in headers.items():
+        if k.lower() == "content-type" and "application/x-www-form-urlencoded" in v.lower():
+            return True
+    return False
+
+
+def _format_locust_data_arg(raw_body: str, headers: Mapping[str, str]) -> str:
+    """Format a redacted raw or form-urlencoded payload as a valid Python literal."""
+    if _is_form_urlencoded_content_type(headers) and "=" in raw_body and "\n" not in raw_body:
+        pairs = parse_qsl(raw_body, keep_blank_values=True)
+        if pairs:
+            redacted_pairs = redact_body(pairs)
+            keys = [k for k, _ in redacted_pairs]
+            if len(keys) == len(set(keys)):
+                return repr(dict(redacted_pairs))
+            return repr(redacted_pairs)
+    return repr(raw_body)
+
+
+def _normalize_json_literal(value: Any) -> Any:
+    """Coerce redacted JSON-like data into pure AST-safe Python literals."""
+    return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+
+
+def records_to_locust_file(
+    records: Sequence[NetworkRecord],
+    *,
+    class_name: str = "ReinwrightJourneyUser",
+    host: str | None = None,
+    wait_min_s: float = 1.0,
+    wait_max_s: float = 3.0,
+    include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
+    exclude_static: bool = True,
+    url_filter: str | None = None,
+    skip_failed: bool = True,
+    skip_error_statuses: bool = True,
+    same_origin_only: bool = True,
+    origin: str | None = None,
+    auth_headers: Mapping[str, str] | Callable[[NetworkRecord], Mapping[str, str]] | None = None,
+    auth_env_var: str | None = "LOCUST_AUTH_TOKEN",
+    basic_auth_env_var: str | None = None,
+    redact_auth_headers: bool = True,
+    deduplicate: bool = True,
+    output_path: str | Path | None = None,
+) -> str:
+    """Export captured `NetworkRecord` journey traffic into a runnable Locust Python file.
+
+    Applies the exact same filtering, deduplication, same-origin inference, and strict
+    secret redaction rules as :func:`records_to_k6_script`. Sensitive headers are never
+    emitted in plaintext: ``Authorization`` and API-key headers are replaced with
+    ``os.environ.get(...)`` placeholders (``LOCUST_AUTH_TOKEN`` / ``LOCUST_BASIC_AUTH``
+    by default), cookies/signatures are omitted, and query-string/body secrets are
+    scrubbed via ``reinwright.redaction``. Each request uses ``catch_response=True`` to
+    assert expected HTTP status codes. When ``output_path`` is provided, writes the
+    generated file to disk as UTF-8.
+    """
+    if not class_name or not class_name.isidentifier() or keyword.iskeyword(class_name):
+        raise ValueError(f"class_name must be a valid Python identifier, got {class_name!r}")
+    if wait_min_s < 0 or wait_max_s < 0:
+        raise ValueError("wait_min_s and wait_max_s must be >= 0")
+    if wait_max_s < wait_min_s:
+        raise ValueError("wait_max_s must be >= wait_min_s")
+
+    steps, target_origin = _extract_journey_steps(
+        records,
+        include_methods=include_methods,
+        exclude_static=exclude_static,
+        url_filter=url_filter,
+        skip_failed=skip_failed,
+        skip_error_statuses=skip_error_statuses,
+        same_origin_only=same_origin_only,
+        origin=origin,
+        auth_headers=auth_headers,
+        redact_auth_headers=redact_auth_headers,
+        deduplicate=deduplicate,
+        inject_json_content_type=False,
+    )
+
+    resolved_host: str | None = None
+    if host is not None and host.strip():
+        cleaned_host = redact_url(host.strip()) if redact_auth_headers else host.strip()
+        host_origin = _extract_origin(cleaned_host)
+        resolved_host = (
+            f"{host_origin[0]}://{host_origin[1]}"
+            if host_origin is not None
+            else cleaned_host.rstrip("/")
+        )
+    elif target_origin is not None:
+        resolved_host = f"{target_origin[0]}://{target_origin[1]}"
+    elif steps:
+        first_origin = _extract_origin(steps[0].safe_url)
+        if first_origin is not None:
+            resolved_host = f"{first_origin[0]}://{first_origin[1]}"
+
+    resolved_host_origin = _extract_origin(resolved_host) if resolved_host is not None else None
+    uses_os = False
+    rendered_step_blocks: list[list[str]] = []
+
+    for step in steps:
+        py_header_entries: list[str] = []
+        for h_key, h_val in step.raw_headers.items():
+            formatted_expr, header_uses_os = _format_locust_header_value(
+                h_key,
+                h_val,
+                redact_auth_headers=redact_auth_headers,
+                auth_env_var=auth_env_var,
+                basic_auth_env_var=basic_auth_env_var,
+                unredacted_value=step.unredacted_headers.get(h_key.lower()),
+            )
+            if formatted_expr is not None:
+                uses_os = uses_os or header_uses_os
+                py_header_entries.append(f"                {h_key!r}: {formatted_expr},")
+
+        parsed = urlsplit(step.safe_url)
+        if (
+            resolved_host_origin is not None
+            and _extract_origin(step.safe_url) == resolved_host_origin
+        ):
+            req_url = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        else:
+            req_url = step.safe_url
+
+        method_lower = step.method.lower()
+        call_args: list[str] = []
+        if method_lower in _LOCUST_CLIENT_METHODS:
+            call_target = f"self.client.{method_lower}"
+            call_args.append(f"            {req_url!r},")
+        else:
+            call_target = "self.client.request"
+            call_args.append(f"            {step.method!r},")
+            call_args.append(f"            {req_url!r},")
+
+        if py_header_entries:
+            call_args.append("            headers={")
+            call_args.extend(py_header_entries)
+            call_args.append("            },")
+
+        if step.json_body is not None:
+            safe_json = _normalize_json_literal(step.json_body)
+            call_args.append(f"            json={safe_json!r},")
+        elif step.raw_body is not None:
+            data_expr = _format_locust_data_arg(step.raw_body, step.raw_headers)
+            call_args.append(f"            data={data_expr},")
+
+        call_args.append(f"            name={step.step_name!r},")
+        call_args.append("            catch_response=True,")
+
+        block: list[str] = [
+            f"        with {call_target}(",
+            *call_args,
+            "        ) as response:",
+        ]
+        if step.status is not None and 100 <= step.status < 600:
+            block.append(f"            if response.status_code != {step.status}:")
+            block.append(
+                f'                response.failure(f"Expected status {step.status}, got {{response.status_code}}")'
+            )
+        else:
+            block.append("            if not (200 <= response.status_code < 300):")
+            block.append(
+                '                response.failure(f"Expected 2xx status, got {response.status_code}")'
+            )
+        rendered_step_blocks.append(block)
+
+    has_wait_time = not (wait_min_s == 0 and wait_max_s == 0)
+    locust_imports = "HttpUser, between, task" if has_wait_time else "HttpUser, task"
+
+    lines: list[str] = [
+        '"""Locust load test generated by Reinwright from recorded journey traffic.',
+        "",
+        "Run with:",
+        "    locust -f locustfile.py --headless -u 50 -r 5 -t 2m",
+        '"""',
+        "",
+        "from __future__ import annotations",
+        "",
+    ]
+    if uses_os:
+        lines.append("import os")
+        lines.append("")
+    lines.append(f"from locust import {locust_imports}")
+    lines.append("")
+    if resolved_host is not None:
+        lines.append(f"# Target host: {resolved_host}")
+        lines.append("")
+    lines.append("")
+    lines.append(f"class {class_name}(HttpUser):")
+    lines.append('    """Simulated user replaying the recorded Reinwright journey."""')
+    lines.append("")
+    if resolved_host is not None:
+        lines.append(f"    host = {resolved_host!r}")
+    if has_wait_time:
+        min_lit = _format_number_literal(wait_min_s)
+        max_lit = _format_number_literal(wait_max_s)
+        lines.append(f"    wait_time = between({min_lit}, {max_lit})")
+    if resolved_host is not None or has_wait_time:
+        lines.append("")
+    lines.append("    @task")
+    lines.append("    def journey(self) -> None:")
+    if not rendered_step_blocks:
+        lines.append("        # No matching HTTP requests captured.")
+        lines.append("        return None")
+    else:
+        for idx, block in enumerate(rendered_step_blocks):
+            lines.extend(block)
+            if idx + 1 < len(rendered_step_blocks):
+                lines.append("")
+
+    lines.append("")
+    return _write_optional_output("\n".join(lines), output_path)
 
 
 __all__ = [
     "records_to_k6_script",
     "records_to_load_targets",
+    "records_to_locust_file",
 ]

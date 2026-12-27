@@ -1,10 +1,10 @@
-"""Comprehensive unit & integration tests for Reinwright v2.0 MCP Verification Gate.
+"""Comprehensive unit & integration tests for Reinwright v3 MCP Verification Gate.
 
 Covers:
 - Official `mcp` SDK server (`build_mcp_sdk_server`, `run_mcp_sdk_stdio`) round-trips
   over in-memory `ClientSession` streams.
-- Graceful fallback to built-in stdlib JSON-RPC 2.0 transport when `mcp` is unavailable.
-- MCP protocol version negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`, fallback).
+- Core-only-install compatibility: clear `ImportError` when `mcp` is unavailable while
+  in-process `ReinwrightMCPServer` remains usable without `mcp`.
 - 4 Coding-Agent Verification Gate tools:
   1. `verify_url` (PASS/FAIL, 4xx/5xx, console/page errors, axe-core A11y,
      security headers, Web Vitals budgets, SSRF protection, strict redaction).
@@ -37,15 +37,12 @@ import pytest
 from reinwright.contracts.snapshot import save_traffic_schema_snapshot
 from reinwright.harness import mcp_server
 from reinwright.harness.mcp_server import (
-    MCP_PROTOCOL_VERSION,
-    SUPPORTED_MCP_PROTOCOL_VERSIONS,
     ReinwrightMCPServer,
     build_mcp_parser,
     build_mcp_sdk_server,
     diff_api_contract,
     inspect_failure,
     is_mcp_sdk_available,
-    negotiate_protocol_version,
     run_mcp_sdk_stdio,
     run_stdio_server,
     serve_stdio,
@@ -525,7 +522,7 @@ class TestOfficialMcpSdkAndFallback:
 
         assert out["unknown"].is_error is True
 
-    def test_clean_fallback_to_stdlib_when_mcp_sdk_unavailable(
+    def test_missing_mcp_sdk_raises_clear_install_error_while_core_stays_usable(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         real_import = builtins.__import__
@@ -539,45 +536,36 @@ class TestOfficialMcpSdkAndFallback:
 
         assert is_mcp_sdk_available() is False
 
-        with pytest.raises(ImportError, match="reinwright\\[mcp\\]"):
+        # In-process server works cleanly without `mcp` installed
+        rw = ReinwrightMCPServer()
+        try:
+            assert len(rw.list_tools()) == 4
+        finally:
+            rw.close()
+
+        expected = r'pip install "reinwright\[mcp\]"'
+        with pytest.raises(ImportError, match=expected):
             build_mcp_sdk_server()
 
-        with pytest.raises(ImportError, match="reinwright\\[mcp\\]"):
+        with pytest.raises(ImportError, match=expected):
             run_mcp_sdk_stdio()
 
-        with pytest.raises(ImportError, match="reinwright\\[mcp\\]"):
-            run_stdio_server(transport="sdk")
+        with pytest.raises(ImportError, match=expected):
+            run_stdio_server()
 
-        # `transport="auto"` falls back cleanly to stdlib JSON-RPC 2.0 on real stdio
-        req_stream = io.StringIO(
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {"protocolVersion": "2025-06-18"},
-                }
-            )
-            + "\n"
-            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"})
-            + "\n"
-        )
-        resp_stream = io.StringIO()
-        monkeypatch.setattr(sys, "stdin", req_stream)
-        monkeypatch.setattr(sys, "stdout", resp_stream)
-
-        serve_stdio(transport="auto")
-
-        lines = [ln for ln in resp_stream.getvalue().splitlines() if ln.strip()]
-        assert len(lines) == 2
-        assert json.loads(lines[0])["result"]["protocolVersion"] == "2025-06-18"
-        assert json.loads(lines[1]) == {"jsonrpc": "2.0", "id": 2, "result": {}}
+        with pytest.raises(ImportError, match=expected):
+            serve_stdio()
 
     def test_transport_selection_and_cli_parser(self, monkeypatch: pytest.MonkeyPatch) -> None:
         parser = build_mcp_parser()
-        assert parser.parse_args([]).transport == "auto"
+        assert parser.parse_args([]).transport == "sdk"
         assert parser.parse_args(["--transport", "sdk"]).transport == "sdk"
-        assert parser.parse_args(["--transport", "stdlib"]).transport == "stdlib"
+
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--transport", "stdlib"])
+
+        with pytest.raises(ValueError, match="removed in v3.0.0"):
+            run_stdio_server(transport="stdlib")  # type: ignore[arg-type]
 
         with pytest.raises(ValueError, match="transport must be one of"):
             run_stdio_server(transport="bogus")  # type: ignore[arg-type]
@@ -589,59 +577,12 @@ class TestOfficialMcpSdkAndFallback:
             return 0
 
         monkeypatch.setattr(mcp_server, "run_mcp_sdk_stdio", _fake_sdk_stdio)
-        monkeypatch.setattr(mcp_server, "is_mcp_sdk_available", lambda: True)
 
-        # Real stdio + transport=auto dispatches to official SDK when available
-        run_stdio_server(transport="auto")
+        run_stdio_server()
         assert called == ["sdk"]
 
-        # Custom streams + transport=auto uses stdlib loop cleanly
-        stdin = io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}) + "\n")
-        stdout = io.StringIO()
-        run_stdio_server(stdin=stdin, stdout=stdout, transport="auto")
-        assert json.loads(stdout.getvalue().strip()) == {"jsonrpc": "2.0", "id": 7, "result": {}}
-        assert called == ["sdk"]  # SDK not called for programmatic StringIO streams
-
-
-class TestProtocolVersionNegotiation:
-    @pytest.mark.parametrize("version", SUPPORTED_MCP_PROTOCOL_VERSIONS)
-    def test_negotiates_exact_supported_protocol_version(self, version: str) -> None:
-        assert negotiate_protocol_version(version) == version
-        server = ReinwrightMCPServer()
-        resp = server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {"protocolVersion": version},
-            }
-        )
-        assert resp is not None
-        assert resp["result"]["protocolVersion"] == version
-        assert server.protocol_version == version
-
-    def test_omitted_and_unsupported_protocol_versions_fallback_cleanly(self) -> None:
-        # Omitted -> backward-compatible default MCP_PROTOCOL_VERSION (2024-11-05)
-        server_default = ReinwrightMCPServer()
-        resp_default = server_default.handle_message(
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-        )
-        assert resp_default is not None
-        assert resp_default["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION
-
-        # Unsupported -> server's latest supported version
-        server_fallback = ReinwrightMCPServer()
-        resp_fallback = server_fallback.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "initialize",
-                "params": {"protocolVersion": "1999-01-01"},
-            }
-        )
-        assert resp_fallback is not None
-        assert resp_fallback["result"]["protocolVersion"] == SUPPORTED_MCP_PROTOCOL_VERSIONS[0]
-        assert resp_fallback["result"]["protocolVersion"] in SUPPORTED_MCP_PROTOCOL_VERSIONS
+        serve_stdio(transport="sdk")
+        assert called == ["sdk", "sdk"]
 
 
 # ---------------------------------------------------------------------------
@@ -833,24 +774,18 @@ class TestVerifyUrlTool:
 
         # Over MCP server without --allow-private-network, client CANNOT escalate allow_private_hosts
         server = ReinwrightMCPServer(allow_private_network=False)
-        server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        resp = server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "verify_url",
-                    "arguments": {
-                        "url": "http://192.168.1.50/admin",
-                        "allow_private_hosts": True,
-                    },
+        try:
+            resp = server.call_tool(
+                "verify_url",
+                {
+                    "url": "http://192.168.1.50/admin",
+                    "allow_private_hosts": True,
                 },
-            }
-        )
-        assert resp is not None
-        assert resp["result"]["isError"] is True
-        assert "--allow-private-network" in resp["result"]["content"][0]["text"]
+            )
+            assert resp["isError"] is True
+            assert "--allow-private-network" in resp["content"][0]["text"]
+        finally:
+            server.close()
 
         # When server IS started with allow_private_network=True, private host works
         class _FakePrivatePool:
@@ -864,23 +799,15 @@ class TestVerifyUrlTool:
             allow_private_network=True,
             browser_pool=_FakePrivatePool(),  # type: ignore[arg-type]
         )
-        server_optin.handle_message(
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-        )
-        resp_ok = server_optin.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "verify_url",
-                    "arguments": {"url": "http://192.168.1.50/health"},
-                },
-            }
-        )
-        assert resp_ok is not None
-        assert resp_ok["result"]["isError"] is False
-        assert json.loads(resp_ok["result"]["content"][0]["text"])["gate_status"] == "PASS"
+        try:
+            resp_ok = server_optin.call_tool(
+                "verify_url",
+                {"url": "http://192.168.1.50/health"},
+            )
+            assert resp_ok["isError"] is False
+            assert json.loads(resp_ok["content"][0]["text"])["gate_status"] == "PASS"
+        finally:
+            server_optin.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1672,10 +1599,6 @@ class TestP0SdkAsyncAndToolFixes:
         else:
             assert vres["web_vitals"]["passed"] is False
             assert "vitals boom" in vres["web_vitals"]["error"]
-
-        pres = mcp_server.probe_url_zero_trust("https://app.example.com/home")
-        assert pres["passed"] is False
-        assert any(v["rule"] == "audit_error" for v in pres["invariant_violations"])
 
     def test_verify_url_network_failure_not_classified_as_http_4xx(
         self, monkeypatch: pytest.MonkeyPatch

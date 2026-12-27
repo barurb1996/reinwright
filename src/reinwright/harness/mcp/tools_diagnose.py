@@ -1,4 +1,4 @@
-"""MCP evidence inspection, summarization, and failure diagnosis tools."""
+"""MCP failure diagnosis tool (`inspect_failure`) and remediation helpers."""
 
 from __future__ import annotations
 
@@ -9,16 +9,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from reinwright.harness.mcp.ssrf import (
-    _ALLOWED_SUMMARY_FORMATS,
     _discover_trace_paths,
     _ensure_within_workspace,
     _get_workspace_root,
-    _redact_header_map,
-    _redact_nested,
     _redact_strict_nested,
     _redact_strict_text,
     _redact_strict_url,
-    _redact_text,
     _validate_evidence_path,
 )
 
@@ -97,17 +93,6 @@ def _effective_status(ev: TestEvidence) -> tuple[str, bool]:
     return ("zero_trust_failed", True) if zt_failed else (ev.status.value, False)
 
 
-def _iter_unique_models(items: Sequence[Any]) -> list[Any]:
-    seen: set[str] = set()
-    unique: list[Any] = []
-    for item in items:
-        key = item.model_dump_json()
-        if key not in seen:
-            seen.add(key)
-            unique.append(item)
-    return unique
-
-
 def _discover_screenshot_paths(evidence_dir: Path, ev: TestEvidence) -> list[str]:
     workspace_root = _get_workspace_root()
     discovered: list[str] = []
@@ -152,156 +137,6 @@ def _discover_screenshot_paths(evidence_dir: Path, ev: TestEvidence) -> list[str
                         seen.add(key)
                         discovered.append(key)
     return discovered
-
-
-def _load_summary_deps() -> tuple[Any, Any, Any, Any]:
-    """Import summary helpers from ``reinwright.reporter.summary``."""
-    from reinwright.reporter.summary import (
-        _collect_test_violations,
-        _load_summary_evidences,
-        build_summary_payload,
-        format_markdown_summary,
-    )
-
-    return _collect_test_violations, _load_summary_evidences, build_summary_payload, format_markdown_summary
-
-
-def _inspect_single_evidence(ev: TestEvidence) -> dict[str, Any]:
-    """Build an anonymized, redacted diagnostic view of one ``TestEvidence`` record."""
-    _collect_test_violations, _, _, _ = _load_summary_deps()
-    from reinwright.reporter.summary import _dedup_items, _ev_token_usage
-
-    effective_status, zt_failed = _effective_status(ev)
-    violations = [
-        {"category": item["category"], "rule": item["rule"], "message": _redact_text(item["message"])}
-        for item in _collect_test_violations(ev)
-    ]
-
-    failed_requests = [
-        {
-            "method": rec.method,
-            "url": _redact_text(rec.url),
-            "status": rec.status,
-            "failed": rec.failed,
-            "failure_text": _redact_text(rec.failure_text or "") if rec.failure_text else None,
-            "duration_ms": round(rec.duration_ms, 2),
-            "resource_type": rec.resource_type,
-            "request_headers": {k: _redact_text(v) for k, v in _redact_header_map(rec.request_headers).items()},
-            "response_headers": {k: _redact_text(v) for k, v in _redact_header_map(rec.response_headers).items()},
-        }
-        for rec in ev.network
-        if rec.failed or (rec.status is not None and rec.status >= 400)
-    ]
-
-    ver = ev.verification
-    a11y_violations = [
-        {
-            "rule_id": v.rule_id, "wcag": v.wcag, "impact": v.impact.value,
-            "selector": v.selector, "message": _redact_text(v.message), "help_url": v.help_url,
-        }
-        for v in _iter_unique_models(
-            [v for r in _dedup_items(ev.a11y_reports, ver.a11y_reports if ver else ()) for v in r.violations]
-        )
-    ]
-    security_findings = [
-        {
-            "rule_id": f.rule_id, "category": f.category, "severity": f.severity.value,
-            "location": _redact_text(f.location), "message": _redact_text(f.message),
-            "redacted_evidence": f.redacted_evidence,
-        }
-        for f in _iter_unique_models(
-            [f for r in _dedup_items(ev.security_reports, ver.security_reports if ver else ()) for f in r.findings]
-        )
-    ]
-
-    tu = _ev_token_usage(ev)
-    healed_steps = [
-        {
-            "step_index": s.step_index,
-            "action": f"{s.action.action.value} (mark #{s.action.mark_id})" if s.action.mark_id is not None else s.action.action.value,
-            "url": _redact_text(s.url_after or s.url_before),
-            "reason": _redact_text(s.action.reason),
-        }
-        for s in ev.steps
-        if s.healed
-    ]
-
-    trace_path = ev.metadata.get("trace_path") if isinstance(ev.metadata, Mapping) else None
-    entry: dict[str, Any] = {
-        "test_name": ev.test_name,
-        "status": effective_status,
-        "zero_trust_violation": zt_failed,
-        "duration_ms": round(ev.duration_ms, 2),
-        "steps_count": len(ev.steps),
-        "cache_hits": sum(1 for s in ev.steps if s.from_cache),
-        "healed_steps": healed_steps,
-        "token_usage": {
-            "prompt_tokens": tu.prompt_tokens,
-            "completion_tokens": tu.completion_tokens,
-            "total_tokens": tu.total_tokens,
-            "cost_usd": round(tu.cost_usd, 6),
-            "model": tu.model,
-            "provider": tu.provider,
-            "cache_creation_tokens": tu.cache_creation_tokens,
-            "cache_read_tokens": tu.cache_read_tokens,
-        },
-        "violations": violations,
-        "failed_requests": failed_requests,
-        "console_errors": [_redact_text(e) for e in ev.console_errors],
-        "page_errors": [_redact_text(e) for e in ev.page_errors],
-        "a11y_violations": a11y_violations,
-        "security_findings": security_findings,
-        "error_message": _redact_text(ev.error_message) if ev.error_message else None,
-    }
-    if isinstance(trace_path, str) and trace_path.strip():
-        entry["trace_path"] = trace_path
-    return entry
-
-
-def inspect_evidence(
-    path: str = ".reinwright-report/evidence.json",
-    only_failed: bool = False,
-) -> dict[str, Any]:
-    """Inspect anonymized/redacted Reinwright ``evidence.json`` records."""
-    _, _load_summary_evidences, build_summary_payload, _ = _load_summary_deps()
-    from reinwright.reporter.summary import _is_zero_trust_violation
-    from reinwright.types import TestStatus
-
-    target = _validate_evidence_path(path)
-    evidences = _load_summary_evidences(target)
-    summary_payload = _redact_nested(build_summary_payload(evidences))
-    inspected_tests = [
-        _inspect_single_evidence(ev)
-        for ev in evidences
-        if not only_failed or ev.status in (TestStatus.FAILED, TestStatus.ERROR) or _is_zero_trust_violation(ev)
-    ]
-    return {
-        "path": str(target),
-        "status": summary_payload["status"],
-        "only_failed": bool(only_failed),
-        "total_tests": len(evidences),
-        "returned_tests": len(inspected_tests),
-        "summary": summary_payload["summary"],
-        "tests": inspected_tests,
-    }
-
-
-def summarize_evidence(
-    path: str = ".reinwright-report/evidence.json",
-    format: str = "markdown",
-) -> dict[str, Any] | str:
-    """Render a PR-ready Markdown, JSON, or text summary from Reinwright evidence."""
-    _, _load_summary_evidences, build_summary_payload, format_markdown_summary = _load_summary_deps()
-    from reinwright.reporter.summary import format_terminal_summary
-
-    if not isinstance(format, str) or format not in _ALLOWED_SUMMARY_FORMATS:
-        raise ValueError(f"format must be one of {sorted(_ALLOWED_SUMMARY_FORMATS)}, got {format!r}")
-    evidences = _load_summary_evidences(_validate_evidence_path(path))
-    if format == "markdown":
-        return _redact_text(format_markdown_summary(evidences))
-    if format == "json":
-        return _redact_nested(build_summary_payload(evidences))
-    return _redact_text(format_terminal_summary(evidences))
 
 
 def _is_url_ignored(rec: NetworkRecord, ignore_http_urls: list[str]) -> bool:
@@ -631,8 +466,7 @@ def inspect_failure(
     test_name: str | None = None,
 ) -> dict[str, Any]:
     """Produce compact, coding-agent-ready failure diagnostics with actionable fixes."""
-    _, _load_summary_evidences, _, _ = _load_summary_deps()
-    from reinwright.reporter.summary import _is_zero_trust_violation
+    from reinwright.reporter.summary import _is_zero_trust_violation, _load_summary_evidences
     from reinwright.types import TestStatus
 
     target = _validate_evidence_path(evidence_path)

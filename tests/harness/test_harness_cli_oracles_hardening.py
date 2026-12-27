@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import importlib.util
-import io
 import json
 import socket
 import sqlite3
@@ -20,7 +19,7 @@ import pytest
 
 from reinwright.api.client import ReinwrightAPIClient
 from reinwright.harness import cli as cli_mod
-from reinwright.harness import mcp_server, plugin
+from reinwright.harness import plugin
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.harness.cli import main as cli_main
 from reinwright.harness.dotenv import (
@@ -31,7 +30,6 @@ from reinwright.harness.dotenv import (
 )
 from reinwright.harness.evaluator import ZeroTrustEvaluator
 from reinwright.harness.mcp_server import (
-    JSONRPC_INVALID_REQUEST,
     ReinwrightMCPServer,
     run_stdio_server,
 )
@@ -737,56 +735,29 @@ class TestPluginXdistAndMCPHardening:
         assert merged[0].test_name == "tests/test_flaky.py::test_retry"
         assert merged[0].status == TestStatus.PASSED
 
-    def test_mcp_binary_content_length_utf8_crlf_mirroring_and_jsonrpc_enforcement(self) -> None:
-        # 1. Binary stream with multi-byte UTF-8, Windows \r\n, and Content-Type before Content-Length
-        msg1 = json.dumps({"jsonrpc": "2.0", "id": "żółć-✅-日本語", "method": "ping"}, ensure_ascii=False)
-        msg1_bytes = msg1.encode("utf-8")
-        frame1 = (
-            b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
-            + f"Content-Length: {len(msg1_bytes)}\r\n\r\n".encode("ascii")
-            + msg1_bytes
-        )
-        msg2 = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode("utf-8")
-        frame2 = f"Content-Length: {len(msg2)}\r\n\r\n".encode("ascii") + msg2
+    def test_mcp_v3_sdk_only_transport_and_tool_validation_enforcement(self) -> None:
+        # 1. Removed stdlib transport fails closed with explicit v3 migration error
+        with pytest.raises(ValueError, match="removed in v3.0.0"):
+            run_stdio_server(transport="stdlib")  # type: ignore[arg-type]
 
-        bin_in = io.BytesIO(frame1 + frame2)
-        bin_out = io.BytesIO()
-        run_stdio_server(stdin=bin_in, stdout=bin_out)
-
-        # Response mirrors Content-Length with exact UTF-8 byte lengths
-        out_bytes = bin_out.getvalue()
-        assert out_bytes.startswith(b"Content-Length:")
-        reader = io.BytesIO(out_bytes)
-        decoded: list[dict[str, Any]] = []
-        while True:
-            payload = mcp_server._read_next_message(reader)
-            if payload is None:
-                break
-            decoded.append(json.loads(payload))
-        assert decoded == [
-            {"jsonrpc": "2.0", "id": "żółć-✅-日本語", "result": {}},
-            {"jsonrpc": "2.0", "id": 2, "result": {}},
-        ]
-
-        # 2. NDJSON input mirrors NDJSON output on binary streams
-        ndjson_in = io.BytesIO(b'{"jsonrpc":"2.0","id":7,"method":"ping"}\n')
-        ndjson_out = io.BytesIO()
-        run_stdio_server(stdin=ndjson_in, stdout=ndjson_out)
-        assert not ndjson_out.getvalue().startswith(b"Content-Length:")
-        assert json.loads(ndjson_out.getvalue().decode("utf-8")) == {
-            "jsonrpc": "2.0",
-            "id": 7,
-            "result": {},
-        }
-
-        # 3. Missing "jsonrpc" or wrong version is strictly rejected with -32600
+        # 2. In-process server enforces strict argument validation and 4-tool surface
         srv = ReinwrightMCPServer()
-        missing_ver = srv.handle_message({"id": 1, "method": "ping"})
-        assert missing_ver is not None
-        assert missing_ver["error"]["code"] == JSONRPC_INVALID_REQUEST
-        wrong_ver = srv.handle_message({"jsonrpc": "1.0", "id": 2, "method": "ping"})
-        assert wrong_ver is not None
-        assert wrong_ver["error"]["code"] == JSONRPC_INVALID_REQUEST
+        try:
+            assert [t["name"] for t in srv.list_tools()] == [
+                "verify_url",
+                "verify_flow",
+                "diff_api_contract",
+                "inspect_failure",
+            ]
+            bad_call = srv.call_tool("verify_url", {"url": "https://example.com", "unknown": 1})
+            assert bad_call["isError"] is True
+            assert "Unexpected argument" in bad_call["content"][0]["text"]
+
+            legacy_call = srv.call_tool("probe_url_zero_trust", {"url": "https://example.com"})
+            assert legacy_call["isError"] is True
+            assert "verify_url" in legacy_call["content"][0]["text"]
+        finally:
+            srv.close()
 
 
 # ---------------------------------------------------------------------------

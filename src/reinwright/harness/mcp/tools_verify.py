@@ -25,7 +25,6 @@ from reinwright.harness.mcp.ssrf import (
     _ensure_within_workspace,
     _get_workspace_root,
     _install_ssrf_route_guard,
-    _redact_nested,
     _redact_strict_nested,
     _redact_strict_text,
     _redact_strict_url,
@@ -48,7 +47,6 @@ if TYPE_CHECKING:
 
 _MAX_STDOUT_TAIL_LINES = 40
 _MAX_STDERR_TAIL_LINES = 20
-_PYTEST_TIMEOUT_SECONDS = 300
 _DEFAULT_PROGRESS_HEARTBEAT_S = 2.0
 _A11Y_MISSING_EXTRA_MSG = (
     "Accessibility audit requires axe-core ('axe-playwright-python'). "
@@ -68,15 +66,14 @@ _PYTEST_PROGRESS_TOKENS = (
 )
 
 
-def _load_summary_deps() -> tuple[Any, Any, Any]:
+def _load_summary_deps() -> tuple[Any, Any]:
     """Import summary helpers from ``reinwright.reporter.summary``."""
     from reinwright.reporter.summary import (
         _collect_test_violations,
         _load_summary_evidences,
-        build_summary_payload,
     )
 
-    return _collect_test_violations, _load_summary_evidences, build_summary_payload
+    return _collect_test_violations, _load_summary_evidences
 
 
 @dataclass(slots=True)
@@ -112,42 +109,33 @@ def _run_probe_with_driver(
     driver: Any,
     tool_label: str,
     normalized_url: str,
-    wait_until: str | None,
+    wait_until: str,
     check_a11y: bool,
     check_security: bool,
     check_vitals: bool,
     no_4xx: bool,
     max_lcp_ms: float | None,
     max_cls: float | None,
-    use_verify_a11y_format: bool,
-    strict_redact: bool,
     allow_private_network: bool,
 ) -> _BrowserProbeOutcome:
     from reinwright.harness.assertions import AssertionHarness
 
-    redact_fn = _redact_strict_text if strict_redact else _redact_text
-    redact_url_fn = _redact_strict_url if strict_redact else _redact_text
-    redact_nested_fn = _redact_strict_nested if strict_redact else _redact_nested
-
     try:
-        test_url = _redact_strict_url(normalized_url, redact_emails=False) if strict_redact else _redact_text(normalized_url)
+        test_url = _redact_strict_url(normalized_url, redact_emails=False)
         harness = AssertionHarness(driver, test_name=f"mcp_{tool_label}:{test_url}")
         harness.invariants(no_console_errors=True, no_page_errors=True, no_5xx=True, no_4xx=no_4xx)
         _install_ssrf_route_guard(driver, allow_private_network=allow_private_network)
 
-        if wait_until is not None:
-            try:
-                driver.goto(normalized_url, wait_until=wait_until)
-            except TypeError:
-                driver.goto(normalized_url)
-        else:
+        try:
+            driver.goto(normalized_url, wait_until=wait_until)
+        except TypeError:
             driver.goto(normalized_url)
 
         raw_final_url = driver.current_url() or normalized_url
         if raw_final_url and not raw_final_url.lower().startswith("about:"):
             _validate_http_url(raw_final_url, allow_private_network=allow_private_network)
-        final_url = redact_url_fn(raw_final_url)
-        title = redact_fn(driver.title() or "")
+        final_url = _redact_strict_url(raw_final_url)
+        title = _redact_strict_text(driver.title() or "")
 
         audit_errors: list[tuple[str, str]] = []
         web_vitals_payload: dict[str, Any] | None = None
@@ -155,110 +143,109 @@ def _run_probe_with_driver(
         if check_vitals:
             try:
                 vitals = harness.collect_web_vitals()
-                web_vitals_payload = redact_nested_fn(vitals.model_dump(mode="json"))
+                web_vitals_payload = _redact_strict_nested(vitals.model_dump(mode="json"))
                 if max_lcp_ms is not None and vitals.lcp_ms is not None and vitals.lcp_ms > max_lcp_ms:
                     vitals_budget_violations.append(
                         {
-                            "metric": "lcp_ms", "actual": round(vitals.lcp_ms, 2), "threshold": max_lcp_ms,
+                            "metric": "lcp_ms",
+                            "actual": round(vitals.lcp_ms, 2),
+                            "threshold": max_lcp_ms,
                             "message": f"LCP {vitals.lcp_ms:.1f}ms exceeded budget max_lcp_ms={max_lcp_ms:.1f}ms.",
                         }
                     )
                 if max_cls is not None and vitals.cls is not None and vitals.cls > max_cls:
                     vitals_budget_violations.append(
                         {
-                            "metric": "cls", "actual": round(vitals.cls, 4), "threshold": max_cls,
+                            "metric": "cls",
+                            "actual": round(vitals.cls, 4),
+                            "threshold": max_cls,
                             "message": f"CLS {vitals.cls:.4f} exceeded budget max_cls={max_cls:.4f}.",
                         }
                     )
                 if web_vitals_payload is not None and vitals_budget_violations:
                     web_vitals_payload["budget_violations"] = vitals_budget_violations
             except Exception as exc:
-                err_msg = redact_fn(f"Web Vitals collection failed: {exc}")
+                err_msg = _redact_strict_text(f"Web Vitals collection failed: {exc}")
                 _stderr_log(f"web_vitals collection failed for {final_url}: {exc}")
                 web_vitals_payload = {"passed": False, "error": err_msg}
                 audit_errors.append(("web_vitals", err_msg))
 
         a11y_payload: dict[str, Any] | None = None
         if check_a11y:
+            from reinwright.audits.a11y import run_a11y_audit
+
             a11y_report: Any = None
             last_exc: Exception | None = None
             a11y_missing_extra = False
-            if use_verify_a11y_format:
-                from reinwright.audits.a11y import run_a11y_audit
-
-                try:
-                    a11y_report = run_a11y_audit(driver)
-                except ImportError as exc:
-                    a11y_missing_extra = True
-                    last_exc = exc
-                except Exception as exc:
-                    last_exc = exc
-            else:
-                try:
-                    a11y_report = harness.audit_a11y()
-                except ImportError as exc:
-                    a11y_missing_extra = True
-                    last_exc = exc
-                except Exception as exc:
-                    last_exc = exc
+            try:
+                a11y_report = run_a11y_audit(driver)
+            except ImportError as exc:
+                a11y_missing_extra = True
+                last_exc = exc
+            except Exception as exc:
+                last_exc = exc
 
             if a11y_report is None:
                 err_msg = (
                     _A11Y_MISSING_EXTRA_MSG
                     if a11y_missing_extra
-                    else redact_fn(f"Accessibility audit failed: {last_exc or 'unknown error'}")
+                    else _redact_strict_text(f"Accessibility audit failed: {last_exc or 'unknown error'}")
                 )
                 _stderr_log(f"a11y audit failed for {final_url}: {last_exc}")
                 audit_errors.append(("a11y", err_msg))
-                a11y_payload = (
-                    {"passed": False, "engine": "axe", "violation_count": 0, "items": [], "error": err_msg}
-                    if use_verify_a11y_format
-                    else {"passed": False, "violation_count": 0, "violations": [], "error": err_msg}
-                )
+                a11y_payload = {
+                    "passed": False,
+                    "engine": "axe",
+                    "violation_count": 0,
+                    "items": [],
+                    "error": err_msg,
+                }
             else:
-                if use_verify_a11y_format:
-                    with harness._lock:
-                        harness._a11y_reports.append(a11y_report)
+                with harness._lock:
+                    harness._a11y_reports.append(a11y_report)
                 items = [
                     {
-                        "rule_id": v.rule_id, "wcag": v.wcag, "impact": v.impact.value,
-                        "selector": redact_fn(v.selector) if strict_redact else v.selector,
-                        "message": redact_fn(v.message), "help_url": v.help_url,
+                        "rule_id": v.rule_id,
+                        "wcag": v.wcag,
+                        "impact": v.impact.value,
+                        "selector": _redact_strict_text(v.selector),
+                        "message": _redact_strict_text(v.message),
+                        "help_url": v.help_url,
                     }
                     for v in a11y_report.violations
                 ]
-                a11y_payload = (
-                    {
-                        "passed": a11y_report.passed, "engine": "axe",
-                        "min_impact": a11y_report.min_impact.value, "violation_count": len(items), "items": items,
-                    }
-                    if use_verify_a11y_format
-                    else {
-                        "passed": a11y_report.passed, "min_impact": a11y_report.min_impact.value,
-                        "violation_count": len(items), "checked_rules": list(a11y_report.checked_rules),
-                        "violations": items,
-                    }
-                )
+                a11y_payload = {
+                    "passed": a11y_report.passed,
+                    "engine": "axe",
+                    "min_impact": a11y_report.min_impact.value,
+                    "violation_count": len(items),
+                    "items": items,
+                }
 
         security_payload: dict[str, Any] | None = None
         if check_security:
             try:
                 sec = harness.audit_security()
                 security_payload = {
-                    "passed": sec.passed, "finding_count": len(sec.findings),
+                    "passed": sec.passed,
+                    "finding_count": len(sec.findings),
                     "headers_checked": dict(sec.headers_checked),
-                    "cookies_checked": sec.cookies_checked, "secrets_scanned": sec.secrets_scanned,
+                    "cookies_checked": sec.cookies_checked,
+                    "secrets_scanned": sec.secrets_scanned,
                     "findings": [
                         {
-                            "rule_id": f.rule_id, "category": f.category, "severity": f.severity.value,
-                            "location": redact_fn(f.location), "message": redact_fn(f.message),
-                            "redacted_evidence": redact_fn(f.redacted_evidence) if strict_redact else f.redacted_evidence,
+                            "rule_id": f.rule_id,
+                            "category": f.category,
+                            "severity": f.severity.value,
+                            "location": _redact_strict_text(f.location),
+                            "message": _redact_strict_text(f.message),
+                            "redacted_evidence": _redact_strict_text(f.redacted_evidence),
                         }
                         for f in sec.findings
                     ],
                 }
             except Exception as exc:
-                err_msg = redact_fn(f"Security audit failed: {exc}")
+                err_msg = _redact_strict_text(f"Security audit failed: {exc}")
                 _stderr_log(f"security audit failed for {final_url}: {exc}")
                 security_payload = {"passed": False, "finding_count": 0, "findings": [], "error": err_msg}
                 audit_errors.append(("security", err_msg))
@@ -269,8 +256,8 @@ def _run_probe_with_driver(
             title=title,
             report=harness.evaluate(),
             network_records=list(harness.network_records),
-            console_errors=[redact_fn(e) for e in harness.console_errors],
-            page_errors=[redact_fn(e) for e in harness.page_errors],
+            console_errors=[_redact_strict_text(e) for e in harness.console_errors],
+            page_errors=[_redact_strict_text(e) for e in harness.page_errors],
             web_vitals=web_vitals_payload,
             vitals_budget_violations=vitals_budget_violations,
             a11y=a11y_payload,
@@ -287,15 +274,13 @@ def _execute_browser_probe(
     tool_label: str,
     url: str,
     timeout_ms: int,
-    wait_until: str | None,
+    wait_until: str,
     check_a11y: bool,
     check_security: bool,
     check_vitals: bool,
     no_4xx: bool,
     max_lcp_ms: float | None,
     max_cls: float | None,
-    use_verify_a11y_format: bool,
-    strict_redact: bool,
     allow_private_network: bool,
     browser_pool: MCPBrowserPool | None = None,
 ) -> _BrowserProbeOutcome:
@@ -313,8 +298,6 @@ def _execute_browser_probe(
             no_4xx=no_4xx,
             max_lcp_ms=max_lcp_ms,
             max_cls=max_cls,
-            use_verify_a11y_format=use_verify_a11y_format,
-            strict_redact=strict_redact,
             allow_private_network=allow_private_network,
         )
 
@@ -342,75 +325,6 @@ def _execute_browser_probe(
         ) from exc
 
     return _run(driver)
-
-
-def probe_url_zero_trust(
-    url: str,
-    check_a11y: bool = True,
-    check_security: bool = True,
-    check_web_vitals: bool = True,
-    timeout_ms: int = 15000,
-    allow_private_hosts: bool | None = None,
-    *,
-    allow_private_network: bool | None = None,
-    browser_pool: MCPBrowserPool | None = None,
-) -> dict[str, Any]:
-    """Run a live headless Zero-Trust probe against *url* with 0 LLM calls ($0.00)."""
-    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
-        raise ValueError("timeout_ms must be a positive integer.")
-    out = _execute_browser_probe(
-        tool_label="Zero-Trust probing",
-        url=url,
-        timeout_ms=timeout_ms,
-        wait_until=None,
-        check_a11y=check_a11y,
-        check_security=check_security,
-        check_vitals=check_web_vitals,
-        no_4xx=False,
-        max_lcp_ms=None,
-        max_cls=None,
-        use_verify_a11y_format=False,
-        strict_redact=False,
-        allow_private_network=_resolve_allow_private_network(
-            allow_private_hosts=allow_private_hosts, allow_private_network=allow_private_network
-        ),
-        browser_pool=browser_pool,
-    )
-
-    http_5xx, http_4xx, failed_requests = [], [], []
-    for rec in out.network_records:
-        safe_url = _redact_text(rec.url)
-        if rec.status is not None and rec.status >= 500:
-            http_5xx.append({"method": rec.method, "url": safe_url, "status": rec.status, "duration_ms": round(rec.duration_ms, 2), "resource_type": rec.resource_type})
-        elif rec.status is not None and 400 <= rec.status < 500:
-            http_4xx.append({"method": rec.method, "url": safe_url, "status": rec.status, "duration_ms": round(rec.duration_ms, 2), "resource_type": rec.resource_type})
-        if rec.failed or rec.status == 0:
-            failed_requests.append({"method": rec.method, "url": safe_url, "failure_text": _redact_text(rec.failure_text or ""), "resource_type": rec.resource_type})
-
-    invariant_violations = [
-        {"rule": v.rule, "message": _redact_text(v.message), "details": _redact_nested(v.details)}
-        for v in out.report.invariant_violations
-    ] + [
-        {"rule": "audit_error", "message": msg, "details": {"audit": name}}
-        for name, msg in out.audit_errors
-    ]
-    return {
-        "url": _redact_text(out.normalized_url),
-        "final_url": out.final_url,
-        "title": out.title,
-        "passed": bool(out.report.passed and not out.audit_errors),
-        "cost_usd": 0.0,
-        "llm_calls": 0,
-        "http_5xx": http_5xx,
-        "http_4xx": http_4xx,
-        "failed_requests": failed_requests,
-        "console_errors": out.console_errors,
-        "page_errors": out.page_errors,
-        "web_vitals": out.web_vitals,
-        "a11y": out.a11y,
-        "security": out.security,
-        "invariant_violations": invariant_violations,
-    }
 
 
 def verify_url(
@@ -450,8 +364,6 @@ def verify_url(
         no_4xx=bool(check_4xx),
         max_lcp_ms=lcp_limit,
         max_cls=cls_limit,
-        use_verify_a11y_format=True,
-        strict_redact=True,
         allow_private_network=effective_allow_private,
         browser_pool=browser_pool,
     )
@@ -694,53 +606,6 @@ def _run_pytest_subprocess(
     )
 
 
-def run_zero_trust_tests(
-    target: str,
-    cache_mode: str = "replay",
-    report_dir: str = ".reinwright-report",
-    extra_args: list[str] | None = None,
-    *,
-    allow_private_network: bool = False,
-) -> dict[str, Any]:
-    """Execute a Reinwright pytest target safely with strict argument validation."""
-    _, _load_summary_evidences, build_summary_payload = _load_summary_deps()
-
-    workspace_root = _get_workspace_root()
-    safe_target = _validate_target(target)
-    if not isinstance(cache_mode, str) or cache_mode not in _ALLOWED_CACHE_MODES:
-        raise ValueError(f"cache_mode must be one of {sorted(_ALLOWED_CACHE_MODES)}, got {cache_mode!r}")
-    safe_report_dir = _validate_report_dir(report_dir)
-    safe_extra_args = _validate_extra_args(extra_args, allow_private_network=allow_private_network)
-
-    raw_report_path = Path(safe_report_dir)
-    report_path = raw_report_path if raw_report_path.is_absolute() else workspace_root / raw_report_path
-    _purge_stale_evidence_artifacts(report_path.resolve(), workspace_root)
-
-    cmd = [sys.executable, "-m", "pytest", safe_target, f"--reinwright-cache={cache_mode}", f"--reinwright-report-dir={safe_report_dir}", *safe_extra_args]
-    proc = _run_pytest_subprocess(cmd, cwd=workspace_root, timeout_s=_PYTEST_TIMEOUT_SECONDS, label="pytest execution", target=safe_target)
-
-    evidence_path = report_path / "evidence.json"
-
-    summary_payload: dict[str, Any] | None = None
-    if evidence_path.is_file():
-        try:
-            summary_payload = _redact_nested(build_summary_payload(_load_summary_evidences(evidence_path)))
-        except Exception as exc:
-            _stderr_log(f"failed to parse summary from {evidence_path}: {exc}")
-
-    return {
-        "exit_code": int(proc.returncode),
-        "passed": proc.returncode == 0,
-        "command": [_redact_text(arg) for arg in cmd],
-        "report_dir": safe_report_dir,
-        "evidence_path": str(evidence_path),
-        "report_html_path": str(report_path / "report.html"),
-        "summary": summary_payload,
-        "stdout_tail": _tail_lines(proc.stdout or "", _MAX_STDOUT_TAIL_LINES),
-        "stderr_tail": _tail_lines(proc.stderr or "", _MAX_STDERR_TAIL_LINES),
-    }
-
-
 def _validate_replay_cache_file(cache_path: Path) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     from reinwright.types import AgentAction
 
@@ -848,7 +713,7 @@ def verify_flow(
     progress_callback: Callable[[int, int | None, str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute a pytest flow target OR validate/replay a ``.reinwright-cache/*.json`` file."""
-    _collect_test_violations, _load_summary_evidences, _ = _load_summary_deps()
+    _collect_test_violations, _load_summary_evidences = _load_summary_deps()
     from reinwright.reporter.summary import _is_zero_trust_violation
     from reinwright.types import TestEvidence, TestStatus
 

@@ -11,7 +11,6 @@ from reinwright.harness.mcp_server import (
     ReinwrightMCPServer,
     _install_ssrf_route_guard,
     _validate_http_url,
-    probe_url_zero_trust,
     verify_url,
 )
 from tests.fakes import FakeDriverWrapper, FakePage, FakeResponse, FakeRoute
@@ -244,25 +243,15 @@ def test_p0_ssrf_allow_private_hosts_false_overrides_allow_private_network_fail_
         verify_url("http://192.168.1.50/admin", allow_private_hosts=False, allow_private_network=True)
     with pytest.raises(ValueError, match="SSRF|Blocked"):
         verify_url("http://192.168.1.50/admin", allow_private_hosts=True, allow_private_network=False)
-    with pytest.raises(ValueError, match="SSRF|Blocked"):
-        probe_url_zero_trust(
-            "http://192.168.1.50/admin", allow_private_hosts=False, allow_private_network=True
-        )
 
     # MCP server started with allow_private_network=True, caller explicitly sets allow_private_hosts=False
     srv = ReinwrightMCPServer(allow_private_network=True)
-    srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    resp = srv.handle_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "verify_url",
-                "arguments": {"url": "http://192.168.1.50/admin", "allow_private_hosts": False},
-            },
-        }
-    )
-    assert resp is not None
-    assert resp["result"]["isError"] is True
-    assert "SSRF" in resp["result"]["content"][0]["text"] or "Blocked" in resp["result"]["content"][0]["text"]
+    try:
+        resp = srv.call_tool(
+            "verify_url",
+            {"url": "http://192.168.1.50/admin", "allow_private_hosts": False},
+        )
+        assert resp["isError"] is True
+        assert "SSRF" in resp["content"][0]["text"] or "Blocked" in resp["content"][0]["text"]
+    finally:
+        srv.close()

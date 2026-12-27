@@ -1,11 +1,10 @@
-"""Tests for Reinwright MCP v2.3.0: 4 core tools + --legacy-tools, MCPBrowserPool, and verify_flow progress."""
+"""Tests for Reinwright MCP v3.0.0: 4 core tools, MCPBrowserPool, and verify_flow progress."""
 
 from __future__ import annotations
 
 import asyncio
 import atexit
 import http.server
-import io
 import json
 import sys
 import threading
@@ -15,13 +14,10 @@ from typing import Any
 
 import pytest
 
-from reinwright.harness import mcp_server
+from reinwright.harness import mcp, mcp_server
 from reinwright.harness.mcp.browser_pool import MCPBrowserPool
 from reinwright.harness.mcp.framing import (
-    ALL_TOOL_DEFINITIONS,
     CORE_TOOL_DEFINITIONS,
-    JSONRPC_INVALID_PARAMS,
-    LEGACY_TOOL_DEFINITIONS,
     TOOL_DEFINITIONS,
 )
 from reinwright.harness.mcp.server import (
@@ -171,114 +167,129 @@ class _FakePlaywrightManager:
 
 
 # ---------------------------------------------------------------------------
-# 1. Core 4 Tools + --legacy-tools Consolidation
+# 1. Core 4 Tools Only (v3.0.0 Legacy Tool Removal)
 # ---------------------------------------------------------------------------
 
 
-class TestMCPv2ToolConsolidation:
-    def test_tool_definition_tuples_and_deprecation_prefixes(self) -> None:
+class TestMCPv3ToolPruning:
+    def test_only_4_core_tools_remain_and_legacy_exports_removed(self) -> None:
         core_names = [t["name"] for t in CORE_TOOL_DEFINITIONS]
-        legacy_names = [t["name"] for t in LEGACY_TOOL_DEFINITIONS]
-
         assert core_names == [
             "verify_url",
             "verify_flow",
             "diff_api_contract",
             "inspect_failure",
         ]
-        assert legacy_names == [
+        assert TOOL_DEFINITIONS == CORE_TOOL_DEFINITIONS
+
+        for removed in (
+            "LEGACY_TOOL_DEFINITIONS",
+            "ALL_TOOL_DEFINITIONS",
             "probe_url_zero_trust",
             "run_zero_trust_tests",
             "inspect_evidence",
             "summarize_evidence",
-        ]
-        assert TOOL_DEFINITIONS == CORE_TOOL_DEFINITIONS
-        assert (*CORE_TOOL_DEFINITIONS, *LEGACY_TOOL_DEFINITIONS) == ALL_TOOL_DEFINITIONS
+            "negotiate_protocol_version",
+            "MCP_PROTOCOL_VERSION",
+            "SUPPORTED_MCP_PROTOCOL_VERSIONS",
+            "JSONRPC_INVALID_PARAMS",
+        ):
+            assert not hasattr(mcp, removed), f"{removed} should be removed from harness.mcp"
+            assert not hasattr(mcp_server, removed), (
+                f"{removed} should be removed from harness.mcp_server"
+            )
 
+    def test_removed_legacy_tools_return_migration_error_in_process_and_via_sdk(self) -> None:
         expected_replacements = {
             "probe_url_zero_trust": "verify_url",
             "run_zero_trust_tests": "verify_flow",
             "inspect_evidence": "inspect_failure",
             "summarize_evidence": "inspect_failure",
         }
-        for tool in LEGACY_TOOL_DEFINITIONS:
-            repl = expected_replacements[tool["name"]]
-            assert tool["description"].startswith(f"[DEPRECATED: use {repl} instead] ")
-
-    def test_default_server_exposes_only_4_core_tools_and_blocks_legacy_calls(self) -> None:
         server = ReinwrightMCPServer()
         try:
-            server.handle_message({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
             names = [t["name"] for t in server.list_tools()]
             assert names == ["verify_url", "verify_flow", "diff_api_contract", "inspect_failure"]
 
-            for legacy_name in (
-                "probe_url_zero_trust",
-                "run_zero_trust_tests",
-                "inspect_evidence",
-                "summarize_evidence",
+            for legacy_name, replacement in expected_replacements.items():
+                resp = server.call_tool(legacy_name, {})
+                assert resp["isError"] is True
+                err_msg = json.loads(resp["content"][0]["text"])["error"]
+                assert "removed in v3.0.0" in err_msg
+                assert replacement in err_msg
+        finally:
+            server.close()
+
+        # Also verify official MCP SDK surfaces the same clean migration error
+        import anyio
+        from mcp import ClientSession
+        from mcp.shared.memory import create_client_server_memory_streams
+
+        sdk_server = build_mcp_sdk_server()
+
+        async def _call_legacy_via_sdk() -> dict[str, Any]:
+            async with (
+                create_client_server_memory_streams() as (client_streams, server_streams),
+                anyio.create_task_group() as tg,
             ):
-                resp = server.handle_message(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 10,
-                        "method": "tools/call",
-                        "params": {"name": legacy_name, "arguments": {}},
-                    }
+                tg.start_soon(
+                    sdk_server.run,
+                    server_streams[0],
+                    server_streams[1],
+                    sdk_server.create_initialization_options(),
                 )
-                assert resp is not None
-                assert resp["error"]["code"] == JSONRPC_INVALID_PARAMS
-                assert "--legacy-tools" in resp["error"]["message"]
-        finally:
-            server.close()
+                results: dict[str, Any] = {}
+                async with ClientSession(client_streams[0], client_streams[1]) as session:
+                    await session.initialize()
+                    listed = await session.list_tools()
+                    results["tool_names"] = [t.name for t in listed.tools]
+                    for legacy_name in expected_replacements:
+                        results[legacy_name] = await session.call_tool(legacy_name, {})
+                tg.cancel_scope.cancel()
+                return results
 
-    def test_include_legacy_tools_exposes_all_8_tools_across_parser_and_transports(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        parser = build_mcp_parser()
-        assert parser.parse_args([]).legacy_tools is False
-        assert parser.parse_args(["--legacy-tools"]).legacy_tools is True
-
-        server = ReinwrightMCPServer(include_legacy_tools=True)
         try:
-            names = [t["name"] for t in server.list_tools()]
-            assert len(names) == 8
-            assert "probe_url_zero_trust" in names
-            assert "verify_url" in names
-        finally:
-            server.close()
-
-        sdk_server = build_mcp_sdk_server(include_legacy_tools=True)
-        try:
-            assert len(sdk_server._reinwright_server.list_tools()) == 8
+            sdk_out = asyncio.run(_call_legacy_via_sdk())
         finally:
             sdk_server._reinwright_server.close()
 
-        # Verify main() forwards --legacy-tools to run_stdio_server
+        assert sdk_out["tool_names"] == [
+            "verify_url",
+            "verify_flow",
+            "diff_api_contract",
+            "inspect_failure",
+        ]
+        for legacy_name, replacement in expected_replacements.items():
+            res = sdk_out[legacy_name]
+            assert res.is_error is True
+            assert "removed in v3.0.0" in res.content[0].text
+            assert replacement in res.content[0].text
+
+    def test_parser_and_stdio_runners_use_sdk_only_without_legacy_flags(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        parser = build_mcp_parser()
+        assert parser.parse_args([]).transport == "sdk"
+        assert parser.parse_args(["--transport", "sdk"]).transport == "sdk"
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--legacy-tools"])
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--transport", "stdlib"])
+
+        # Verify main() forwards clean args to run_stdio_server
         captured: dict[str, Any] = {}
 
         def _fake_run_stdio(**kwargs: Any) -> None:
             captured.update(kwargs)
 
         monkeypatch.setattr(mcp_server, "run_stdio_server", _fake_run_stdio)
-        assert mcp_server.main(["--legacy-tools", "--transport", "stdlib"]) == 0
-        assert captured["include_legacy_tools"] is True
-        assert captured["transport"] == "stdlib"
+        assert mcp_server.main(["--allow-private-network", "--transport", "sdk"]) == 0
+        assert captured == {"allow_private_network": True, "transport": "sdk"}
 
-        # Verify serve_stdio forwards include_legacy_tools
-        captured.clear()
-        stdin = io.StringIO(
-            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
-        )
-        stdout = io.StringIO()
-        serve_stdio(stdin=stdin, stdout=stdout, include_legacy_tools=True, transport="stdlib")
-        listed = json.loads(stdout.getvalue().strip())["result"]["tools"]
-        assert len(listed) == 8
-
-        # Verify run_mcp_sdk_stdio forwards include_legacy_tools
+        # Verify run_mcp_sdk_stdio & serve_stdio dispatch cleanly via SDK
         import mcp.server.stdio as sdk_stdio_mod
 
-        seen_sdk: dict[str, Any] = {}
+        seen_sdk: list[bool] = []
 
         class _FakeStdioCtx:
             async def __aenter__(self) -> tuple[Any, Any]:
@@ -290,7 +301,7 @@ class TestMCPv2ToolConsolidation:
         orig_build = mcp_server.build_mcp_sdk_server
 
         def _spy_build(srv: Any = None, **kw: Any) -> Any:
-            seen_sdk.update(kw)
+            seen_sdk.append(bool(srv.allow_private_network if srv is not None else kw.get("allow_private_network", False)))
             built = orig_build(srv, **kw)
 
             async def _noop_run(*_a: Any, **_k: Any) -> None:
@@ -301,8 +312,9 @@ class TestMCPv2ToolConsolidation:
 
         monkeypatch.setattr(sdk_stdio_mod, "stdio_server", lambda: _FakeStdioCtx())
         monkeypatch.setattr("reinwright.harness.mcp.server.build_mcp_sdk_server", _spy_build)
-        assert run_mcp_sdk_stdio(include_legacy_tools=True) == 0
-        assert seen_sdk["include_legacy_tools"] is True
+        assert run_mcp_sdk_stdio(allow_private_network=True) == 0
+        serve_stdio(allow_private_network=False)
+        assert seen_sdk == [True, False]
 
 
 # ---------------------------------------------------------------------------
@@ -428,13 +440,11 @@ class TestMCPBrowserPoolUnit:
         pool = _SpyPool()
         srv = ReinwrightMCPServer(browser_pool=pool)
         run_stdio_server(
-            stdin=io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n"),
-            stdout=io.StringIO(),
             server=srv,
-            transport="stdlib",
+            _sdk_runner=lambda _s: 0,
         )
         assert closed_flags == [True]
-        assert srv.close in unregistered
+        assert srv._atexit_close in unregistered
 
 
 # ---------------------------------------------------------------------------
@@ -490,9 +500,8 @@ class TestVerifyFlowProgressNotifications:
         assert elapsed < 5.0
         assert any("timed out" in m for _, _, m in events)
 
-    @pytest.mark.parametrize("framing", ["ndjson", "content-length"])
-    def test_stdlib_transport_emits_progress_notifications_matching_framing(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, framing: str
+    def test_in_process_server_call_tool_forwards_progress_callback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
         cache_dir = tmp_path / ".reinwright-cache"
@@ -502,55 +511,21 @@ class TestVerifyFlowProgressNotifications:
             encoding="utf-8",
         )
 
-        msgs = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "verify_flow",
-                    "arguments": {"target": ".reinwright-cache/flow.json"},
-                    "_meta": {"progressToken": "tok-abc-123"},
-                },
-            },
-        ]
+        events: list[tuple[int, int | None, str]] = []
+        server = ReinwrightMCPServer()
+        try:
+            res = server.call_tool(
+                "verify_flow",
+                {"target": ".reinwright-cache/flow.json"},
+                progress_callback=lambda p, t, m: events.append((p, t, m)),
+            )
+        finally:
+            server.close()
 
-        if framing == "ndjson":
-            raw_in = "\n".join(json.dumps(m) for m in msgs) + "\n"
-            stdin: Any = io.StringIO(raw_in)
-            stdout: Any = io.StringIO()
-        else:
-            chunks = []
-            for m in msgs:
-                body = json.dumps(m, separators=(",", ":")).encode("utf-8")
-                chunks.append(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
-            stdin = io.BytesIO(b"".join(chunks))
-            stdout = io.BytesIO()
-
-        run_stdio_server(stdin=stdin, stdout=stdout, transport="stdlib")
-
-        # Parse all outgoing JSON-RPC messages matching the framing style
-        parsed: list[dict[str, Any]] = []
-        if framing == "ndjson":
-            for line in stdout.getvalue().splitlines():
-                if line.strip():
-                    parsed.append(json.loads(line))
-        else:
-            buf = stdout.getvalue()
-            while buf:
-                hdr, rest = buf.split(b"\r\n\r\n", 1)
-                length = int(hdr.decode("ascii").split(":", 1)[1].strip())
-                parsed.append(json.loads(rest[:length].decode("utf-8")))
-                buf = rest[length:]
-
-        progress_notes = [m for m in parsed if m.get("method") == "notifications/progress"]
-        assert len(progress_notes) >= 2
-        assert all(n["params"]["progressToken"] == "tok-abc-123" for n in progress_notes)
-        # Progress notifications arrive strictly before the id=2 tool result
-        final_idx = next(i for i, m in enumerate(parsed) if m.get("id") == 2)
-        note_indices = [i for i, m in enumerate(parsed) if m.get("method") == "notifications/progress"]
-        assert all(idx < final_idx for idx in note_indices)
+        assert res["isError"] is False
+        assert len(events) >= 2
+        assert "Starting verification" in events[0][2]
+        assert "Finished" in events[-1][2]
 
     def test_official_mcp_sdk_forwards_progress_notifications(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

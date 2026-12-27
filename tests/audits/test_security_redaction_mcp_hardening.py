@@ -4,7 +4,6 @@ MCP server hardening, Expat-based xml_safe parsing, and CI workflow command inje
 
 from __future__ import annotations
 
-import io
 import json
 import socket
 from datetime import UTC, datetime, timedelta
@@ -16,16 +15,11 @@ import yaml
 
 from reinwright.harness import mcp_server
 from reinwright.harness.mcp_server import (
-    JSONRPC_INVALID_REQUEST,
-    JSONRPC_SERVER_NOT_INITIALIZED,
-    MAX_CONTENT_LENGTH_BYTES,
     ReinwrightMCPServer,
     _install_ssrf_route_guard,
-    _read_next_message,
     _validate_http_url,
     build_mcp_parser,
-    probe_url_zero_trust,
-    run_stdio_server,
+    verify_url,
 )
 from reinwright.redaction import (
     is_sensitive_field,
@@ -656,7 +650,7 @@ class TestMCPServerHardening:
         with pytest.raises(ValueError, match="SSRF|Blocked"):
             _validate_http_url(private_url)
         with pytest.raises(ValueError, match="SSRF|Blocked"):
-            probe_url_zero_trust(private_url)
+            verify_url(private_url)
 
         # Opt-in allow_private_network=True permits RFC 1918 / 0.0.0.0/8 / fc00::/7
         assert _validate_http_url(private_url, allow_private_network=True) == private_url
@@ -766,99 +760,24 @@ class TestMCPServerHardening:
         assert r_meta.aborted is True
         assert r_meta.abort_reason == "blockedbyclient"
 
-    def test_content_length_hard_limit_10mib_rejects_oversized_frames(self) -> None:
-        assert MAX_CONTENT_LENGTH_BYTES == 10 * 1024 * 1024
-        oversized = MAX_CONTENT_LENGTH_BYTES + 1
-
-        # Binary stream
-        bin_in = io.BytesIO(f"Content-Length: {oversized}\r\n\r\n{{}}".encode("ascii"))
-        with pytest.raises(ValueError, match="Content-Length.*exceeds"):
-            _read_next_message(bin_in)
-
-        # Text stream
-        txt_in = io.StringIO(f"Content-Length: {oversized}\r\n\r\n{{}}")
-        with pytest.raises(ValueError, match="Content-Length.*exceeds"):
-            _read_next_message(txt_in)
-
-        # run_stdio_server emits JSON-RPC error response cleanly and stops without OOM
-        stdio_in = io.BytesIO(f"Content-Length: {oversized}\r\n\r\n".encode("ascii"))
-        stdio_out = io.BytesIO()
-        run_stdio_server(stdin=stdio_in, stdout=stdio_out)
-
-        raw_resp = stdio_out.getvalue()
-        assert raw_resp.startswith(b"Content-Length:")
-        body = _read_next_message(io.BytesIO(raw_resp))
-        assert body is not None
-        parsed = json.loads(body)
-        assert parsed["error"]["code"] == JSONRPC_INVALID_REQUEST
-        assert "exceeds" in parsed["error"]["message"]
-
-    def test_tools_call_rejected_before_initialize_and_allowed_after(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
-        ev_file = tmp_path / "evidence.json"
-        save_evidence(TestEvidence(test_name="test_init_gate"), ev_file)
-
-        server = ReinwrightMCPServer()
-        # Before initialize -> JSON-RPC error
-        uninit_resp = server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "inspect_failure", "arguments": {"evidence_path": str(ev_file)}},
-            }
-        )
-        assert uninit_resp is not None
-        assert "error" in uninit_resp
-        assert uninit_resp["error"]["code"] == JSONRPC_SERVER_NOT_INITIALIZED
-        assert "not initialized" in uninit_resp["error"]["message"].lower()
-
-        # Initialize handshake
-        init_resp = server.handle_message(
-            {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}}
-        )
-        assert init_resp is not None
-        assert "result" in init_resp
-
-        # After initialize -> tools/call succeeds
-        ok_resp = server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {"name": "inspect_failure", "arguments": {"evidence_path": str(ev_file)}},
-            }
-        )
-        assert ok_resp is not None
-        assert ok_resp["result"]["isError"] is False
-
     def test_stdout_redirected_to_stderr_during_tool_execution(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         server = ReinwrightMCPServer()
-        server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        try:
+            def _noisy_tool(**_kwargs: Any) -> dict[str, Any]:
+                print("STRAY_TOOL_STDOUT_NOISE")
+                return {"ok": True}
 
-        def _noisy_tool(**_kwargs: Any) -> dict[str, Any]:
-            print("STRAY_TOOL_STDOUT_NOISE")
-            return {"ok": True}
+            server._tool_handlers["inspect_failure"] = _noisy_tool
 
-        server._tool_handlers["inspect_failure"] = _noisy_tool
-
-        resp = server.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": "inspect_failure", "arguments": {}},
-            }
-        )
-        captured = capsys.readouterr()
-        assert resp is not None
-        assert resp["result"]["isError"] is False
-        assert "STRAY_TOOL_STDOUT_NOISE" not in captured.out
-        assert "STRAY_TOOL_STDOUT_NOISE" in captured.err
+            resp = server.call_tool("inspect_failure", {})
+            captured = capsys.readouterr()
+            assert resp["isError"] is False
+            assert "STRAY_TOOL_STDOUT_NOISE" not in captured.out
+            assert "STRAY_TOOL_STDOUT_NOISE" in captured.err
+        finally:
+            server.close()
 
 
 # ---------------------------------------------------------------------------

@@ -18,13 +18,26 @@ from reinwright.harness.cli.cmd_report import _cmd_report, _cmd_summary
 from reinwright.harness.cli.cmd_trends import _cmd_trends
 
 
+def _parse_mcp_transport(value: str) -> str:
+    if value == "stdlib":
+        raise argparse.ArgumentTypeError(
+            "The built-in 'stdlib' MCP transport was removed in v3.0.0. "
+            "Reinwright now uses the official 'mcp' SDK exclusively (--transport sdk). "
+            'Install it with: pip install "reinwright[mcp]"'
+        )
+    if value != "sdk":
+        raise argparse.ArgumentTypeError(
+            f"invalid transport {value!r}: only 'sdk' is supported in v3.0.0."
+        )
+    return value
+
+
 def _cmd_mcp(args: argparse.Namespace) -> int:
     from reinwright.harness.mcp_server import run_stdio_server
 
     run_stdio_server(
         allow_private_network=bool(getattr(args, "allow_private_network", False)),
-        transport=getattr(args, "transport", "auto") or "auto",
-        include_legacy_tools=bool(getattr(args, "legacy_tools", False)),
+        transport=getattr(args, "transport", "sdk") or "sdk",
     )
     return 0
 
@@ -279,7 +292,7 @@ def build_parser() -> argparse.ArgumentParser:
     # reinwright mcp
     mcp_parser = subparsers.add_parser(
         "mcp",
-        help="Start Reinwright's MCP server over stdio (JSON-RPC 2.0).",
+        help='Start Reinwright\'s MCP Verification Gate server over stdio (requires pip install "reinwright[mcp]").',
     )
     mcp_parser.add_argument(
         "--allow-private-network",
@@ -293,15 +306,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mcp_parser.add_argument(
         "--transport",
-        choices=["auto", "sdk", "stdlib"],
-        default="auto",
-        help="MCP stdio transport backend: auto, sdk, or stdlib (default: auto).",
-    )
-    mcp_parser.add_argument(
-        "--legacy-tools",
-        action="store_true",
-        default=False,
-        help="Expose deprecated v1 compatibility MCP tools alongside the 4 core v2 tools.",
+        type=_parse_mcp_transport,
+        default="sdk",
+        help="MCP stdio transport backend: 'sdk' (official mcp SDK, default).",
     )
     mcp_parser.set_defaults(handler=_cmd_mcp)
 
