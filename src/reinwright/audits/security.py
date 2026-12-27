@@ -153,7 +153,9 @@ _STACK_TRACE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:^|(?<=[^\w.$]))[\w.$]{1,120}(?:Exception|Error)(?::[^\r\n]{0,300})?\r?\n\s+at\s+[\w.$]{1,120}\([^)\r\n]{0,200}:\d+\)"
     ),
 )
-_MAX_SCAN_CHARS = 512_000
+_MAX_SCAN_CHARS = 2_000_000
+_SCAN_CHUNK_CHARS = 256_000
+_SCAN_CHUNK_OVERLAP = 1_024
 
 
 def _is_auth_request(rec: NetworkRecord) -> bool:
@@ -215,162 +217,115 @@ def _mask_snippet(text: str) -> str:
     return out
 
 
-def scan_secrets(text: str, *, location: str = "") -> list[SecurityFinding]:
-    """Scan *text* for leaked API keys, tokens, URL credentials, passwords, and stack traces.
-
-    Every finding masks matched secret material via :func:`mask_secret_match`.
-    """
+def scan_secrets(
+    text: str,
+    *,
+    location: str = "",
+    max_scan_chars: int = _MAX_SCAN_CHARS,
+) -> list[SecurityFinding]:
+    """Scan *text* in overlapping chunks for leaked secrets and stack traces (fail-closed on truncation)."""
     if not text:
         return []
-    if len(text) > _MAX_SCAN_CHARS:
-        text = text[:_MAX_SCAN_CHARS]
+    safe_location = _mask_snippet(location) if location else ""
+    truncated = len(text) > max_scan_chars
+    effective_text = text[:max_scan_chars] if truncated else text
+    if len(effective_text) <= _SCAN_CHUNK_CHARS:
+        findings = _scan_secrets_chunk(effective_text, safe_location=safe_location)
+    else:
+        findings = []
+        seen: set[tuple[str, str, str]] = set()
+        step = max(1, _SCAN_CHUNK_CHARS - _SCAN_CHUNK_OVERLAP)
+        for offset in range(0, len(effective_text), step):
+            chunk = effective_text[offset : offset + _SCAN_CHUNK_CHARS]
+            for f in _scan_secrets_chunk(chunk, safe_location=safe_location):
+                key = (f.rule_id, f.location, f.redacted_evidence)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(f)
+            if offset + _SCAN_CHUNK_CHARS >= len(effective_text):
+                break
+    if truncated:
+        findings.append(
+            SecurityFinding(
+                rule_id="secret-scan-truncated",
+                category="secret",
+                severity=SecuritySeverity.MEDIUM,
+                location=safe_location,
+                message=(
+                    f"Payload length ({len(text)} chars) exceeded secret scan cap "
+                    f"({max_scan_chars} chars); tail was not scanned (fail-closed)."
+                ),
+                redacted_evidence=f"truncated:{len(text)}>{max_scan_chars}",
+            )
+        )
+    return findings
 
+
+def _scan_secrets_chunk(text: str, *, safe_location: str) -> list[SecurityFinding]:
+    """Scan a single bounded text chunk for leaked credentials and stack traces."""
     findings: list[SecurityFinding] = []
     anthropic_spans: list[tuple[int, int]] = []
     covered_token_spans: list[tuple[int, int]] = []
     query_secret_spans: list[tuple[int, int]] = []
     pem_spans: list[tuple[int, int]] = []
-    safe_location = _mask_snippet(location) if location else ""
+
+    def _emit(rule_id: str, severity: SecuritySeverity, message: str, evidence: str) -> None:
+        findings.append(
+            SecurityFinding(
+                rule_id=rule_id, category="secret", severity=severity,
+                location=safe_location, message=message, redacted_evidence=evidence,
+            )
+        )
 
     for match in _AWS_KEY_RE.finditer(text):
         covered_token_spans.append(match.span(1))
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-aws-key",
-                category="secret",
-                severity=SecuritySeverity.CRITICAL,
-                location=safe_location,
-                message="Potential AWS access key ID exposed.",
-                redacted_evidence=mask_secret_match(match.group(1)),
-            )
-        )
+        _emit("secret-aws-key", SecuritySeverity.CRITICAL, "Potential AWS access key ID exposed.", mask_secret_match(match.group(1)))
 
     for match in _ANTHROPIC_KEY_RE.finditer(text):
         anthropic_spans.append(match.span(1))
         covered_token_spans.append(match.span(1))
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-anthropic-key",
-                category="secret",
-                severity=SecuritySeverity.CRITICAL,
-                location=safe_location,
-                message="Potential Anthropic API key exposed.",
-                redacted_evidence=mask_secret_match(match.group(1)),
-            )
-        )
+        _emit("secret-anthropic-key", SecuritySeverity.CRITICAL, "Potential Anthropic API key exposed.", mask_secret_match(match.group(1)))
 
     for match in _OPENAI_KEY_RE.finditer(text):
         start, end = match.span(1)
         if any(a_start <= start and end <= a_end for a_start, a_end in anthropic_spans):
             continue
         covered_token_spans.append((start, end))
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-openai-key",
-                category="secret",
-                severity=SecuritySeverity.CRITICAL,
-                location=safe_location,
-                message="Potential OpenAI API key exposed.",
-                redacted_evidence=mask_secret_match(match.group(1)),
-            )
-        )
+        _emit("secret-openai-key", SecuritySeverity.CRITICAL, "Potential OpenAI API key exposed.", mask_secret_match(match.group(1)))
 
     for match in _GITHUB_TOKEN_RE.finditer(text):
         covered_token_spans.append(match.span(1))
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-github-token",
-                category="secret",
-                severity=SecuritySeverity.CRITICAL,
-                location=safe_location,
-                message="Potential GitHub personal/app token exposed.",
-                redacted_evidence=mask_secret_match(match.group(1)),
-            )
-        )
+        _emit("secret-github-token", SecuritySeverity.CRITICAL, "Potential GitHub personal/app token exposed.", mask_secret_match(match.group(1)))
 
     for match in _STRIPE_KEY_RE.finditer(text):
         token_val = match.group(1)
         if token_val.startswith("pk_"):
             continue
         covered_token_spans.append(match.span(1))
-        severity = (
-            SecuritySeverity.CRITICAL
-            if token_val.startswith(("sk_live_", "rk_live_"))
-            else SecuritySeverity.HIGH
-        )
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-stripe-key",
-                category="secret",
-                severity=severity,
-                location=safe_location,
-                message="Potential Stripe secret/restricted API key exposed.",
-                redacted_evidence=mask_secret_match(token_val),
-            )
-        )
+        severity = SecuritySeverity.CRITICAL if token_val.startswith(("sk_live_", "rk_live_")) else SecuritySeverity.HIGH
+        _emit("secret-stripe-key", severity, "Potential Stripe secret/restricted API key exposed.", mask_secret_match(token_val))
 
     for match in _GOOGLE_API_KEY_RE.finditer(text):
         covered_token_spans.append(match.span(1))
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-google-api-key",
-                category="secret",
-                severity=SecuritySeverity.HIGH,
-                location=safe_location,
-                message="Potential Google API key exposed.",
-                redacted_evidence=mask_secret_match(match.group(1)),
-            )
-        )
+        _emit("secret-google-api-key", SecuritySeverity.HIGH, "Potential Google API key exposed.", mask_secret_match(match.group(1)))
 
     for match in _SLACK_TOKEN_RE.finditer(text):
         covered_token_spans.append(match.span(1))
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-slack-token",
-                category="secret",
-                severity=SecuritySeverity.CRITICAL,
-                location=safe_location,
-                message="Potential Slack API token exposed.",
-                redacted_evidence=mask_secret_match(match.group(1)),
-            )
-        )
+        _emit("secret-slack-token", SecuritySeverity.CRITICAL, "Potential Slack API token exposed.", mask_secret_match(match.group(1)))
 
     for match in _JWT_RE.finditer(text):
         covered_token_spans.append(match.span(1))
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-jwt",
-                category="secret",
-                severity=SecuritySeverity.HIGH,
-                location=safe_location,
-                message="Potential JSON Web Token (JWT) exposed.",
-                redacted_evidence=mask_secret_match(match.group(1)),
-            )
-        )
+        _emit("secret-jwt", SecuritySeverity.HIGH, "Potential JSON Web Token (JWT) exposed.", mask_secret_match(match.group(1)))
 
     for match in _BEARER_BASIC_RE.finditer(text):
-        scheme = match.group(1)
-        token_val = match.group(2)
-        if (
-            not token_val
-            or _is_placeholder_value(token_val)
-            or _is_plain_english_basic_word(scheme, token_val)
-        ):
+        scheme, token_val = match.group(1), match.group(2)
+        if not token_val or _is_placeholder_value(token_val) or _is_plain_english_basic_word(scheme, token_val):
             continue
         start, end = match.span(2)
         if any(c_start <= start and end <= c_end for c_start, c_end in covered_token_spans):
             continue
         rule_id = "secret-basic-auth" if scheme.lower() == "basic" else "secret-bearer-token"
-        findings.append(
-            SecurityFinding(
-                rule_id=rule_id,
-                category="secret",
-                severity=SecuritySeverity.HIGH,
-                location=safe_location,
-                message=f"Potential HTTP {scheme} authorization credential exposed.",
-                redacted_evidence=f"{scheme} {mask_secret_match(token_val)}",
-            )
-        )
+        _emit(rule_id, SecuritySeverity.HIGH, f"Potential HTTP {scheme} authorization credential exposed.", f"{scheme} {mask_secret_match(token_val)}")
 
     for match in _URL_USERINFO_RE.finditer(text):
         scheme_prefix = match.group(1)

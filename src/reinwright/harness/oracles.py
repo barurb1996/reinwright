@@ -739,19 +739,25 @@ class SQLOracle:
 
         # 5. psycopg v3 AsyncConnection or sync DB-API connection (.cursor())
         if callable(getattr(connection_or_path, "cursor", None)):
-            if _is_async_handle(connection_or_path):
+            cursor_fn = getattr(connection_or_path, "cursor", None)
+            mod_name = getattr(type(connection_or_path), "__module__", "") or ""
+            is_known_async_db = (
+                _is_async_handle(connection_or_path)
+                or inspect.iscoroutinefunction(cursor_fn)
+                or mod_name.startswith(("aiosqlite", "aiomysql", "asyncmy"))
+            )
+            if is_known_async_db:
                 cur = connection_or_path.cursor()
                 return await _aquery_async_cursor_obj(cur, query, params)
-            # Probe cursor in case a lightweight fake async connection only defines cursor()
-            cur = connection_or_path.cursor()
-            if (
-                inspect.isawaitable(cur)
-                or hasattr(cur, "__aenter__")
-                or inspect.iscoroutinefunction(getattr(cur, "execute", None))
-            ):
-                return await _aquery_async_cursor_obj(cur, query, params)
 
-            def _exec_sync_cursor() -> list[dict[str, Any]]:
+            def _exec_sync_conn() -> list[dict[str, Any]] | Any:
+                cur = connection_or_path.cursor()
+                if (
+                    inspect.isawaitable(cur)
+                    or hasattr(cur, "__aenter__")
+                    or inspect.iscoroutinefunction(getattr(cur, "execute", None))
+                ):
+                    return ("__async_cursor__", cur)
                 try:
                     if _is_empty_params(params):
                         cur.execute(query)
@@ -768,7 +774,10 @@ class SQLOracle:
                     if callable(close_cursor):
                         close_cursor()
 
-            return await _run_sync_with_thread_fallback(_exec_sync_cursor)
+            outcome = await _run_sync_with_thread_fallback(_exec_sync_conn)
+            if isinstance(outcome, tuple) and len(outcome) == 2 and outcome[0] == "__async_cursor__":
+                return await _aquery_async_cursor_obj(outcome[1], query, params)
+            return outcome
 
         # 6. SQLAlchemy AsyncConnection / AsyncSession or sync Connection / Session
         if callable(getattr(connection_or_path, "exec_driver_sql", None)) or callable(
@@ -1063,6 +1072,32 @@ class SQLOracle:
         )
         return result
 
+    @staticmethod
+    def _prepare_expectation(
+        query: str,
+        *,
+        expected: Mapping[str, Any] | None,
+        min_rows: int,
+        max_rows: int | None,
+        name: str | None,
+        timeout_s: float,
+        poll_interval_ms: int,
+    ) -> tuple[str, dict[str, Any]]:
+        if min_rows < 0:
+            raise ValueError("min_rows must be >= 0.")
+        if max_rows is not None and max_rows < 0:
+            raise ValueError("max_rows must be >= 0.")
+        _validate_polling_options(timeout_s, poll_interval_ms)
+        compact = redact_inline_secrets(" ".join(query.split()) if isinstance(query, str) else str(query))
+        preview = compact if len(compact) <= 80 else f"{compact[:77]}..."
+        label = redact_inline_secrets(name) if name is not None else f"sql:{preview}"
+        summary: dict[str, Any] = {"min_rows": min_rows}
+        if max_rows is not None:
+            summary["max_rows"] = max_rows
+        if expected is not None:
+            summary["expected"] = redact_body(dict(expected))
+        return label, summary
+
     @classmethod
     def expect_row(
         cls,
@@ -1077,36 +1112,19 @@ class SQLOracle:
         name: str | None = None,
         timeout_s: float = 0.0,
         poll_interval_ms: int = 50,
-        rollback_on_retry: bool | None = None,
+        rollback_on_retry: bool | None = False,
     ) -> AssertionResult:
         """Execute *query* and deterministically assert row content, counts, and predicates.
 
-        When *timeout_s* is greater than ``0.0``, polls at *poll_interval_ms* intervals
-        until the expectation passes or the deadline expires, retrying transient SQL
-        errors (such as missing database files, missing tables, or lock contention).
-
-        When *rollback_on_retry* is ``None`` (default), automatically rolls back
-        non-``sqlite3`` DB-API connections between polling attempts so Postgres/MySQL
-        ``REPEATABLE READ`` snapshots observe newly committed rows, while skipping
-        rollback on ``sqlite3.Connection`` instances unless explicitly enabled.
+        When *timeout_s* > ``0.0``, polls at *poll_interval_ms* intervals until the expectation
+        passes or expires. *rollback_on_retry* defaults to ``False`` (safe opt-in) so caller
+        transactions/savepoints are never rolled back implicitly; pass ``True`` to refresh
+        ``REPEATABLE READ`` snapshots between retries.
         """
-        if min_rows < 0:
-            raise ValueError("min_rows must be >= 0.")
-        if max_rows is not None and max_rows < 0:
-            raise ValueError("max_rows must be >= 0.")
-        _validate_polling_options(timeout_s, poll_interval_ms)
-
-        compact_query = redact_inline_secrets(
-            " ".join(query.split()) if isinstance(query, str) else str(query)
+        label, expected_summary = cls._prepare_expectation(
+            query, expected=expected, min_rows=min_rows, max_rows=max_rows,
+            name=name, timeout_s=timeout_s, poll_interval_ms=poll_interval_ms,
         )
-        preview_query = compact_query if len(compact_query) <= 80 else f"{compact_query[:77]}..."
-        label = redact_inline_secrets(name) if name is not None else f"sql:{preview_query}"
-
-        expected_summary: dict[str, Any] = {"min_rows": min_rows}
-        if max_rows is not None:
-            expected_summary["max_rows"] = max_rows
-        if expected is not None:
-            expected_summary["expected"] = redact_body(dict(expected))
 
         if timeout_s == 0.0:
             return cls._evaluate_expect_row(
@@ -1126,11 +1144,7 @@ class SQLOracle:
         interval_s = poll_interval_ms / 1000.0
         attempts = 0
         has_live_connection = not isinstance(connection_or_path, (str, Path))
-        should_rollback = (
-            not isinstance(connection_or_path, sqlite3.Connection)
-            if rollback_on_retry is None
-            else bool(rollback_on_retry)
-        )
+        should_rollback = bool(rollback_on_retry)
 
         while True:
             attempts += 1
@@ -1184,32 +1198,18 @@ class SQLOracle:
         name: str | None = None,
         timeout_s: float = 0.0,
         poll_interval_ms: int = 50,
-        rollback_on_retry: bool | None = None,
+        rollback_on_retry: bool | None = False,
     ) -> AssertionResult:
         """Asynchronously execute *query* and deterministically assert row content and predicates.
 
         Supports all sync and async SQL handles handled by :meth:`aquery_rows` with
-        non-blocking ``asyncio.sleep`` eventual-consistency polling, fail-fast on
-        non-transient SQL errors, optional async/sync ``rollback_on_retry``, and strict
-        secret redaction on errors and row previews.
+        non-blocking ``asyncio.sleep`` polling, fail-fast on non-transient SQL errors,
+        opt-in ``rollback_on_retry=False``, and strict secret redaction on errors/previews.
         """
-        if min_rows < 0:
-            raise ValueError("min_rows must be >= 0.")
-        if max_rows is not None and max_rows < 0:
-            raise ValueError("max_rows must be >= 0.")
-        _validate_polling_options(timeout_s, poll_interval_ms)
-
-        compact_query = redact_inline_secrets(
-            " ".join(query.split()) if isinstance(query, str) else str(query)
+        label, expected_summary = cls._prepare_expectation(
+            query, expected=expected, min_rows=min_rows, max_rows=max_rows,
+            name=name, timeout_s=timeout_s, poll_interval_ms=poll_interval_ms,
         )
-        preview_query = compact_query if len(compact_query) <= 80 else f"{compact_query[:77]}..."
-        label = redact_inline_secrets(name) if name is not None else f"sql:{preview_query}"
-
-        expected_summary: dict[str, Any] = {"min_rows": min_rows}
-        if max_rows is not None:
-            expected_summary["max_rows"] = max_rows
-        if expected is not None:
-            expected_summary["expected"] = redact_body(dict(expected))
 
         if timeout_s == 0.0:
             result, _ = await cls._aevaluate_expect_row_attempt(
@@ -1230,11 +1230,7 @@ class SQLOracle:
         interval_s = poll_interval_ms / 1000.0
         attempts = 0
         has_live_connection = not isinstance(connection_or_path, (str, Path))
-        should_rollback = (
-            not isinstance(connection_or_path, sqlite3.Connection)
-            if rollback_on_retry is None
-            else bool(rollback_on_retry)
-        )
+        should_rollback = bool(rollback_on_retry)
 
         while True:
             attempts += 1
@@ -1292,7 +1288,7 @@ def expect_sql_row(
     name: str | None = None,
     timeout_s: float = 0.0,
     poll_interval_ms: int = 50,
-    rollback_on_retry: bool | None = None,
+    rollback_on_retry: bool | None = False,
 ) -> AssertionResult:
     """Convenience wrapper delegating to :meth:`SQLOracle.expect_row`."""
     return SQLOracle.expect_row(
@@ -1322,7 +1318,7 @@ async def aexpect_sql_row(
     name: str | None = None,
     timeout_s: float = 0.0,
     poll_interval_ms: int = 50,
-    rollback_on_retry: bool | None = None,
+    rollback_on_retry: bool | None = False,
 ) -> AssertionResult:
     """Async convenience wrapper delegating to :meth:`SQLOracle.aexpect_row`."""
     return await SQLOracle.aexpect_row(

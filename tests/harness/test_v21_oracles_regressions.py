@@ -153,30 +153,30 @@ class TestSQLOracleRollbackOnRetryAutoDefault:
             def rollback(self) -> None:
                 self.rollbacks += 1
 
-        # Default rollback_on_retry=None auto-enables rollback -> sees fresh snapshot and passes
-        pg_auto = _PostgresLikeConn()
-        res_auto = SQLOracle.expect_row(
-            pg_auto,
-            "SELECT status FROM orders WHERE id = 1",
-            expected={"status": "committed"},
-            timeout_s=0.5,
-            poll_interval_ms=10,
-        )
-        assert res_auto.passed is True
-        assert pg_auto.rollbacks >= 1
-
-        # Explicit rollback_on_retry=False preserves opt-out -> stays on stale snapshot and times out
-        pg_no_rb = _PostgresLikeConn()
-        res_no_rb = expect_sql_row(
-            pg_no_rb,
+        # Default rollback_on_retry=False preserves caller transactions (no implicit rollback)
+        pg_default = _PostgresLikeConn()
+        res_default = expect_sql_row(
+            pg_default,
             "SELECT status FROM orders WHERE id = 1",
             expected={"status": "committed"},
             timeout_s=0.06,
             poll_interval_ms=10,
-            rollback_on_retry=False,
         )
-        assert res_no_rb.passed is False
-        assert pg_no_rb.rollbacks == 0
+        assert res_default.passed is False
+        assert pg_default.rollbacks == 0
+
+        # Explicit rollback_on_retry=True refreshes REPEATABLE READ snapshots and passes
+        pg_opt_in = _PostgresLikeConn()
+        res_opt_in = SQLOracle.expect_row(
+            pg_opt_in,
+            "SELECT status FROM orders WHERE id = 1",
+            expected={"status": "committed"},
+            timeout_s=0.5,
+            poll_interval_ms=10,
+            rollback_on_retry=True,
+        )
+        assert res_opt_in.passed is True
+        assert pg_opt_in.rollbacks >= 1
 
     def test_defaults_to_no_rollback_for_sqlite3_and_honors_explicit_true(self) -> None:
         class _TrackingSQLiteConn(sqlite3.Connection):

@@ -19,10 +19,18 @@ inputs:
     description: "Comma-separated Reinwright optional extras to install (e.g. web, all, openapi, a11y, mcp, or empty for 2-dep core)."
     required: false
     default: "web"
-  install-playwright:
-    description: "Install Playwright Chromium browser binary with OS dependencies ('true' or 'false')."
+  reinwright-version:
+    description: "Optional version constraint for Reinwright (e.g. '==3.1.0' or '>=3.0.0,<4.0.0'). Empty installs latest."
     required: false
-    default: "true"
+    default: ""
+  install-command:
+    description: "Optional shell command run before pytest to install your project and test dependencies (e.g. 'pip install -e .')."
+    required: false
+    default: ""
+  install-playwright:
+    description: "Install Playwright Chromium binary: 'auto' (installs when extras includes web/all), 'true', or 'false'."
+    required: false
+    default: "auto"
   zero-trust:
     description: "Enable --reinwright-zero-trust automatic Playwright invariant attachment ('true' or 'false')."
     required: false
@@ -85,6 +93,8 @@ runs:
       shell: bash
       env:
         RW_EXTRAS: ${{ inputs.extras }}
+        RW_VERSION: ${{ inputs.reinwright-version }}
+        RW_INSTALL_COMMAND: ${{ inputs.install-command }}
         RW_INSTALL_PLAYWRIGHT: ${{ inputs.install-playwright }}
       run: |
         set -euo pipefail
@@ -96,20 +106,34 @@ runs:
         import sys
 
         extras = os.environ.get("RW_EXTRAS", "").strip()
+        version_spec = os.environ.get("RW_VERSION", "").strip()
+        if version_spec and not re.fullmatch(r"[A-Za-z0-9_.<>=!~,*+-]+", version_spec):
+            raise SystemExit(f"Invalid reinwright-version specifier: {version_spec!r}")
+        extra_parts: list[str] = []
         if extras and extras.lower() != "none":
             if not re.fullmatch(r"[A-Za-z0-9_,\s-]+", extras):
                 raise SystemExit(
                     f"Invalid Reinwright extras specification: {extras!r}. "
                     "Only comma-separated extra names (e.g. 'web', 'web,openapi,mcp', 'all', 'none') are allowed."
                 )
-            cleaned_extras = ",".join(part.strip() for part in extras.split(",") if part.strip())
-            pkg = f"reinwright[{cleaned_extras}]" if cleaned_extras else "reinwright"
+            extra_parts = [part.strip() for part in extras.split(",") if part.strip()]
+            cleaned_extras = ",".join(extra_parts)
+            pkg = f"reinwright[{cleaned_extras}]{version_spec}" if cleaned_extras else f"reinwright{version_spec}"
         else:
-            pkg = "reinwright"
+            pkg = f"reinwright{version_spec}"
         subprocess.run([sys.executable, "-m", "pip", "install", pkg, "pytest"], check=True)
+
+        install_pw = os.environ.get("RW_INSTALL_PLAYWRIGHT", "auto").strip().lower()
+        if install_pw not in {"auto", "true", "false"}:
+            raise SystemExit(f"Invalid install-playwright value: {install_pw!r}; expected auto, true, or false.")
+        needs_pw = install_pw == "true" or (
+            install_pw == "auto" and any(p.lower() in {"web", "all"} for p in extra_parts)
+        )
+        if needs_pw:
+            subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"], check=True)
         PY
-        if [ "${RW_INSTALL_PLAYWRIGHT}" = "true" ]; then
-          python -m playwright install --with-deps chromium
+        if [ -n "${RW_INSTALL_COMMAND}" ]; then
+          bash -euo pipefail -c "${RW_INSTALL_COMMAND}"
         fi
 
     - name: Run pytest with Reinwright Zero-Trust
@@ -205,8 +229,9 @@ runs:
             or any(report_dir.glob("evidence.*.json*"))
         )
 
+        report_exit_code = 0
         if has_evidence:
-            subprocess.run(
+            report_proc = subprocess.run(
                 [
                     sys.executable,
                     "-m",
@@ -221,7 +246,12 @@ runs:
                 ],
                 check=False,
             )
-            subprocess.run(
+            if report_proc.returncode != 0:
+                print(
+                    f"::error::Reinwright report generation failed with exit code {report_proc.returncode}.",
+                    file=sys.stderr,
+                )
+            summary_proc = subprocess.run(
                 [
                     sys.executable,
                     "-m",
@@ -237,11 +267,18 @@ runs:
                 ],
                 check=False,
             )
+            if summary_proc.returncode != 0:
+                print(
+                    f"::error::Reinwright summary generation failed with exit code {summary_proc.returncode}.",
+                    file=sys.stderr,
+                )
             step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
             if step_summary and summary_path.is_file():
                 with open(step_summary, "a", encoding="utf-8") as dst:
                     dst.write(summary_path.read_text(encoding="utf-8"))
                     dst.write("\n")
+            if report_proc.returncode != 0 or summary_proc.returncode != 0:
+                report_exit_code = report_proc.returncode or summary_proc.returncode
 
         delim = f"RW_EOF_{secrets.token_hex(12)}"
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
@@ -254,6 +291,8 @@ runs:
                 ("summary-exists", "true" if summary_path.is_file() else "false"),
             ):
                 fh.write(f"{k}<<{delim}\n{v}\n{delim}\n")
+        if report_exit_code != 0:
+            raise SystemExit(report_exit_code)
         PY
 
     - name: Post or update PR summary comment
@@ -280,13 +319,13 @@ runs:
           const { owner, repo } = context.repo;
           const issue_number = context.issue.number;
 
-          const comments = await github.rest.issues.listComments({
+          const comments = await github.paginate(github.rest.issues.listComments, {
             owner,
             repo,
             issue_number,
             per_page: 100,
           });
-          const existing = comments.data.find((c) => c.body && c.body.includes(marker));
+          const existing = comments.find((c) => c.body && c.body.includes(marker));
           if (existing) {
             await github.rest.issues.updateComment({
               owner,

@@ -16,27 +16,18 @@ modules.
 from __future__ import annotations
 
 import ast
+import collections.abc as _abc
 import dataclasses
 import re
 import types
+import typing
 import warnings
-from collections.abc import (
-    Callable,
-    Collection,
-    Iterable,
-    Mapping,
-    MutableSequence,
-    MutableSet,
-    Sequence,
-)
-from collections.abc import Set as AbstractSet
+from collections.abc import Callable, Mapping, Sequence
 from typing import (
     Annotated,
     Any,
     ForwardRef,
     Literal,
-    NotRequired,
-    Required,
     Union,
     get_args,
     get_origin,
@@ -116,18 +107,29 @@ _UI_LINK_VERIFY_ACCOUNT_RE = re.compile(
     r"(?:account|email(?:\s+address)?|phone(?:\s+number)?|identity|address|number|code|profile|registration|membership)\b",
     re.IGNORECASE,
 )
+_UI_VERIFY_2FA_RE = re.compile(
+    r"\bverif(?:y|ying)\s+(?:(?:the|your|my|this|that)\s+)?"
+    r"(?:2fa|mfa|otp|sms|email|phone|identity|account|security|verification)\b(?:\s+(?:code|token|pin|step|link|number|address))?",
+    re.IGNORECASE,
+)
+_UI_CONDITIONAL_DISMISS_RE = re.compile(
+    r"\b(?:check(?:ing|s)?\s+(?:if|whether)|confirm(?:ing|s)?\s+that)\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}"
+    r"(?:modal|dialog|popup|popover|banner|toast|cookie|overlay|alert|notice|drawer|prompt|tooltip)\b[^.!?\n]{0,40}\b"
+    r"(?:and\s+(?:close|dismiss|click|accept|reject|decline|skip|hide|cancel)|before\s+(?:click(?:ing)?|press(?:ing)?|tap(?:ping)?|continu(?:e|ing)|submit(?:ting)?|open(?:ing)?|fill(?:ing)?))\b",
+    re.IGNORECASE,
+)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _URL_PATH_RE = re.compile(
     r"(?<!\w)/[A-Za-z0-9._~%-]+(?:/[A-Za-z0-9._~%-]*)*(?:\?[^\s)'\"]*)?(?:#[^\s)'\"]*)?"
 )
 
 _BOOL_CONTAINERS: frozenset[Any] = frozenset(
-    {list, set, frozenset, Sequence, MutableSequence, Collection, Iterable, AbstractSet, MutableSet}
+    {list, set, frozenset, Sequence, _abc.MutableSequence, _abc.Collection, _abc.Iterable, _abc.Set, _abc.MutableSet}
 )
 _AST_BOOL_CONTAINERS: frozenset[str] = frozenset(
     {"list", "List", "set", "Set", "frozenset", "FrozenSet", "Sequence", "MutableSequence", "Collection", "Iterable"}
 )
-_WRAPPER_ORIGINS: frozenset[Any] = frozenset({Annotated, Required, NotRequired})
+_WRAPPER_ORIGINS: frozenset[Any] = frozenset({Annotated, typing.Required, typing.NotRequired})
 _AST_WRAPPERS: frozenset[str] = frozenset({"Optional", "Required", "NotRequired", "Annotated", "RootModel"})
 
 _PROMPT_VERDICT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -160,12 +162,31 @@ _PROMPT_VERDICT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("prompt_verdict_phrase:czy_test_przeszedl", re.compile(r"\bczy\s+test\s+przeszed[łl]\b", re.IGNORECASE)),
 )
 
-_EXPLICIT_VERDICT_BOOL_FIELDS: frozenset[str] = frozenset(
-    {"test_passed", "test_failed", "test_ok", "assertion_passed", "assertion_ok", "verdict", "check_passed", "checks_passed"}
+_EXPLICIT_VERDICT_BOOL_FIELDS: frozenset[str] = frozenset({
+    "is_passing", "test_passed", "test_failed", "test_ok",
+    "assertion_passed", "assertion_ok", "verdict", "check_passed", "checks_passed",
+})
+_CONTEXTUAL_VERDICT_BOOLS: frozenset[str] = frozenset({
+    "passed", "is_passed", "ok", "is_ok", "success", "succeeded", "valid", "is_valid",
+})
+_VERDICT_AUX_FIELDS: frozenset[str] = frozenset({
+    "reason", "explanation", "message", "details", "detail", "error", "errors",
+    "confidence", "notes", "summary", "evidence", "rationale", "comment",
+})
+_ALL_VERDICT_BOOLS: frozenset[str] = _EXPLICIT_VERDICT_BOOL_FIELDS | _CONTEXTUAL_VERDICT_BOOLS
+_VERDICT_LITERAL_PAIRS: tuple[frozenset[str], ...] = (
+    frozenset({"pass", "fail"}), frozenset({"passed", "failed"}),
+    frozenset({"yes", "no"}), frozenset({"true", "false"}),
+    frozenset({"ok", "fail"}), frozenset({"ok", "error"}),
 )
-_SINGLE_FIELD_VERDICT_BOOLS: frozenset[str] = _EXPLICIT_VERDICT_BOOL_FIELDS | frozenset(
-    {"passed", "is_passed", "is_passing"}
-)
+
+
+def _verdict_field_names(names: Sequence[str]) -> frozenset[str]:
+    """Return blocked verdict field names; contextual fields only trigger if no real domain fields exist."""
+    if len(names) <= 1:
+        return _ALL_VERDICT_BOOLS
+    non_verdict = [_normalize_field_name(n) for n in names if _normalize_field_name(n) not in _ALL_VERDICT_BOOLS]
+    return _ALL_VERDICT_BOOLS if all(n in _VERDICT_AUX_FIELDS for n in non_verdict) else _EXPLICIT_VERDICT_BOOL_FIELDS
 
 _PROMPT_SUGGESTION = (
     "Keep AI prompts strictly observational or navigational (e.g. 'Complete checkout' or "
@@ -186,16 +207,20 @@ def _strip_short(m: re.Match[str], template: str) -> str:
 def _sanitize_prompt(prompt: str) -> str:
     """Strip short UI-label quotes/phrases, consent-safe UI controls, URLs, and paths."""
     cleaned = prompt
-    for pat in _UI_PREFIX_QUOTED_RES:
-        cleaned = pat.sub(lambda m: _strip_short(m, "{prefix} "), cleaned)
-    for pat in _UI_SUFFIX_QUOTED_RES:
-        cleaned = pat.sub(lambda m: _strip_short(m, " {suffix}"), cleaned)
-    cleaned = _UNQUOTED_UI_LABEL_RE.sub(lambda m: _strip_short(m, "{prefix} {suffix}"), cleaned)
-    cleaned = _UNQUOTED_SELECT_FROM_UI_RE.sub(lambda m: _strip_short(m, "{prefix} {suffix}"), cleaned)
-    cleaned = _DIRECT_UI_CLICK_RE.sub(lambda m: _strip_short(m, "{prefix}"), cleaned)
-    cleaned = _UI_LINK_VERIFY_ACCOUNT_RE.sub(" ", cleaned)
-    cleaned = _URL_RE.sub(" ", cleaned)
-    return _URL_PATH_RE.sub(" ", cleaned)
+    def _apply(template: str) -> Callable[[re.Match[str]], str]:
+        return lambda m: _strip_short(m, template)
+
+    for pat, tmpl in (
+        *[(p, "{prefix} ") for p in _UI_PREFIX_QUOTED_RES],
+        *[(p, " {suffix}") for p in _UI_SUFFIX_QUOTED_RES],
+        (_UNQUOTED_UI_LABEL_RE, "{prefix} {suffix}"),
+        (_UNQUOTED_SELECT_FROM_UI_RE, "{prefix} {suffix}"),
+        (_DIRECT_UI_CLICK_RE, "{prefix}"),
+    ):
+        cleaned = pat.sub(_apply(tmpl), cleaned)
+    for pat in (_UI_LINK_VERIFY_ACCOUNT_RE, _UI_VERIFY_2FA_RE, _UI_CONDITIONAL_DISMISS_RE, _URL_RE, _URL_PATH_RE):
+        cleaned = pat.sub(" ", cleaned)
+    return cleaned
 
 
 def _make_prompt_excerpt(prompt: str, max_len: int = 120) -> str:
@@ -211,8 +236,7 @@ def _match_prompt_verdict(text: str) -> str | None:
 
 
 def _normalize_field_name(name: str) -> str:
-    s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
-    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)).lower()
 
 
 def _is_namedtuple_type(tp: Any) -> bool:
@@ -221,12 +245,16 @@ def _is_namedtuple_type(tp: Any) -> bool:
 
 def _is_typeddict(tp: Any) -> bool:
     return is_typeddict(tp) or (
-        isinstance(tp, type)
-        and issubclass(tp, dict)
+        isinstance(tp, type) and issubclass(tp, dict)
         and isinstance(getattr(tp, "__required_keys__", None), frozenset)
         and isinstance(getattr(tp, "__optional_keys__", None), frozenset)
         and isinstance(getattr(tp, "__total__", None), bool)
     )
+
+
+def _ast_subscript(node: ast.Subscript) -> tuple[str, list[ast.AST]]:
+    base = node.value.id if isinstance(node.value, ast.Name) else (node.value.attr if isinstance(node.value, ast.Attribute) else "")
+    return base, (list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice])
 
 
 def _ast_non_none_union(node: ast.AST) -> list[ast.AST] | None:
@@ -244,16 +272,10 @@ def _ast_non_none_union(node: ast.AST) -> list[ast.AST] | None:
                 parts.append(cur)
         return parts
     if isinstance(node, ast.Subscript):
-        base = node.value.id if isinstance(node.value, ast.Name) else (node.value.attr if isinstance(node.value, ast.Attribute) else "")
+        base, elts = _ast_subscript(node)
         if base == "Union":
-            elts = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
             return [e for e in elts if not _is_none(e)]
     return None
-
-
-def _ast_subscript(node: ast.Subscript) -> tuple[str, list[ast.AST]]:
-    base = node.value.id if isinstance(node.value, ast.Name) else (node.value.attr if isinstance(node.value, ast.Attribute) else "")
-    return base, (list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice])
 
 
 def _ast_is_scalar(node: ast.AST, target: str) -> bool:
@@ -305,69 +327,60 @@ def _eval_ast_str(ann: str, fn: Callable[[ast.AST], bool]) -> bool:
         return False
 
 
+def _unwrap_root_model(tp: Any, visited: set[int] | None) -> tuple[Any, set[int]] | None:
+    if isinstance(tp, type) and issubclass(tp, RootModel) and tp is not RootModel:
+        seen = visited if visited is not None else set()
+        if id(tp) in seen:
+            return None
+        seen.add(id(tp))
+        rf = tp.model_fields.get("root")
+        return (rf.annotation, seen) if rf is not None else None
+    return None
+
+
 def _is_scalar(tp: Any, target: type[Any], visited: set[int] | None = None) -> bool:
-    if isinstance(tp, ForwardRef):
-        tp = tp.__forward_arg__
+    tp = tp.__forward_arg__ if isinstance(tp, ForwardRef) else tp
     if tp is target:
         return True
     if isinstance(tp, str):
         return _eval_ast_str(tp, lambda n: _ast_is_scalar(n, target.__name__))
-    if isinstance(tp, type) and issubclass(tp, RootModel) and tp is not RootModel:
-        seen = visited if visited is not None else set()
-        if id(tp) in seen:
-            return False
-        seen.add(id(tp))
-        rf = tp.model_fields.get("root")
-        return rf is not None and _is_scalar(rf.annotation, target, seen)
-    origin = get_origin(tp)
+    if (root := _unwrap_root_model(tp, visited)) is not None:
+        return _is_scalar(root[0], target, root[1])
+    origin, args = get_origin(tp), get_args(tp)
     if origin in _WRAPPER_ORIGINS:
-        args = get_args(tp)
         return bool(args) and _is_scalar(args[0], target, visited)
     if origin in (Union, types.UnionType):
-        non_none = [a for a in get_args(tp) if a is not type(None)]
+        non_none = [a for a in args if a is not type(None)]
         return bool(non_none) and all(_is_scalar(a, target, visited) for a in non_none)
-    if target is bool and origin is Literal:
-        args = get_args(tp)
-        return bool(args) and all(isinstance(a, bool) for a in args)
-    return False
+    return target is bool and origin is Literal and bool(args) and all(isinstance(a, bool) for a in args)
 
 
 def _is_top_level_bool_oracle(tp: Any, visited: set[int] | None = None) -> bool:
     if _is_scalar(tp, bool):
         return True
-    if isinstance(tp, ForwardRef):
-        tp = tp.__forward_arg__
+    tp = tp.__forward_arg__ if isinstance(tp, ForwardRef) else tp
     if isinstance(tp, str):
         return _eval_ast_str(tp, _ast_is_top_bool)
-    if isinstance(tp, type) and issubclass(tp, RootModel) and tp is not RootModel:
-        seen = visited if visited is not None else set()
-        if id(tp) in seen:
-            return False
-        seen.add(id(tp))
-        rf = tp.model_fields.get("root")
-        return rf is not None and _is_top_level_bool_oracle(rf.annotation, seen)
-    origin = get_origin(tp)
+    if (root := _unwrap_root_model(tp, visited)) is not None:
+        return _is_top_level_bool_oracle(root[0], root[1])
+    origin, args = get_origin(tp), get_args(tp)
     if origin in _WRAPPER_ORIGINS:
-        args = get_args(tp)
         return bool(args) and _is_top_level_bool_oracle(args[0], visited)
     if origin in (Union, types.UnionType):
-        non_none = [a for a in get_args(tp) if a is not type(None)]
+        non_none = [a for a in args if a is not type(None)]
         return bool(non_none) and all(_is_top_level_bool_oracle(a, visited) for a in non_none)
     if origin is tuple:
-        raw = get_args(tp)
-        if not raw:
-            return False
-        non_ell = [a for a in raw if a is not Ellipsis]
+        non_ell = [a for a in args if a is not Ellipsis]
         if not non_ell:
             return False
         if all(_is_scalar(a, bool) for a in non_ell):
             return True
-        return Ellipsis not in raw and len(raw) == 2 and (
-            (_is_scalar(raw[0], str) and _is_scalar(raw[1], bool))
-            or (_is_scalar(raw[0], bool) and _is_scalar(raw[1], str))
+        return Ellipsis not in args and len(args) == 2 and (
+            (_is_scalar(args[0], str) and _is_scalar(args[1], bool))
+            or (_is_scalar(args[0], bool) and _is_scalar(args[1], str))
         )
     if origin in _BOOL_CONTAINERS:
-        container_args = [a for a in get_args(tp) if a is not Ellipsis]
+        container_args = [a for a in args if a is not Ellipsis]
         return bool(container_args) and all(_is_scalar(a, bool) for a in container_args)
     return False
 
@@ -381,27 +394,30 @@ def _inspect_extra(extra: Any, visited: set[int]) -> str | None:
     if not isinstance(extra, Mapping) or id(extra) in visited:
         return None
     visited.add(id(extra))
-    for key in ("description", "title"):
-        if (found := _inspect_meta_text(extra.get(key), key)) is not None:
-            return found
-    for val in extra.values():
-        if isinstance(val, Mapping) and (found := _inspect_extra(val, visited)) is not None:
-            return found
+    return (
+        _inspect_meta_text(extra.get("description"), "description")
+        or _inspect_meta_text(extra.get("title"), "title")
+        or next((f for v in extra.values() if isinstance(v, Mapping) and (f := _inspect_extra(v, visited))), None)
+    )
+
+
+def _inspect_meta_item(meta: Any, visited: set[int]) -> str | None:
+    if isinstance(meta, FieldInfo):
+        return _inspect_field_info(meta, visited)
+    if isinstance(meta, str):
+        return _inspect_meta_text(meta, "description")
+    if isinstance(meta, Mapping):
+        return _inspect_extra(meta, visited)
     return None
 
 
 def _inspect_field_info(fi: FieldInfo, visited: set[int]) -> str | None:
-    for text, kind in ((fi.description, "description"), (fi.title, "title")):
-        if (found := _inspect_meta_text(text, kind)) is not None:
-            return found
-    if (found := _inspect_extra(fi.json_schema_extra, visited)) is not None:
-        return found
-    for meta in getattr(fi, "metadata", ()) or ():
-        if isinstance(meta, FieldInfo) and (found := _inspect_field_info(meta, visited)) is not None:
-            return found
-        if isinstance(meta, str) and (found := _inspect_meta_text(meta, "description")) is not None:
-            return found
-    return None
+    return (
+        _inspect_meta_text(fi.description, "description")
+        or _inspect_meta_text(fi.title, "title")
+        or _inspect_extra(fi.json_schema_extra, visited)
+        or next((f for m in (getattr(fi, "metadata", ()) or ()) if (f := _inspect_meta_item(m, visited))), None)
+    )
 
 
 def _json_is_scalar(sub: Mapping[str, Any], target: str) -> bool:
@@ -438,6 +454,27 @@ def _json_is_bool_tuple(items: list[Any]) -> bool:
     )
 
 
+def _is_verdict_literal_values(values: Sequence[Any]) -> bool:
+    str_vals = {str(v).strip().lower() for v in values if isinstance(v, str)}
+    return bool(str_vals) and any(str_vals == pair for pair in _VERDICT_LITERAL_PAIRS)
+
+
+def _is_verdict_value_type(tp: Any) -> bool:
+    if _is_scalar(tp, bool):
+        return True
+    origin, args = get_origin(tp), get_args(tp)
+    if origin in _WRAPPER_ORIGINS:
+        return bool(args) and _is_verdict_value_type(args[0])
+    if origin in (Union, types.UnionType):
+        non_none = [a for a in args if a is not type(None)]
+        return bool(non_none) and all(_is_verdict_value_type(a) for a in non_none)
+    return origin is Literal and _is_verdict_literal_values(args)
+
+
+def _json_is_verdict_value(sub: Mapping[str, Any]) -> bool:
+    return _json_is_scalar(sub, "boolean") or (isinstance(sub.get("enum"), list) and _is_verdict_literal_values(sub["enum"]))
+
+
 def _inspect_json_schema(schema: Mapping[str, Any], visited: set[int], *, is_top_level: bool = False) -> str | None:
     if id(schema) in visited:
         return None
@@ -445,20 +482,16 @@ def _inspect_json_schema(schema: Mapping[str, Any], visited: set[int], *, is_top
     for key in ("description", "title"):
         if (found := _inspect_meta_text(schema.get(key), key)) is not None:
             return found
-    if is_top_level and _json_is_scalar(schema, "boolean"):
+    if is_top_level and _json_is_verdict_value(schema):
         return "schema_bare_bool"
-
-    raw_props = schema.get("properties")
-    if isinstance(raw_props, Mapping):
-        verdict_names = _SINGLE_FIELD_VERDICT_BOOLS if len(raw_props) == 1 else _EXPLICIT_VERDICT_BOOL_FIELDS
+    if isinstance((raw_props := schema.get("properties")), Mapping):
+        verdict_names = _verdict_field_names([k for k in raw_props if isinstance(k, str)])
         for name, prop in raw_props.items():
-            if not isinstance(prop, Mapping):
-                continue
-            if isinstance(name, str) and _normalize_field_name(name) in verdict_names and _json_is_scalar(prop, "boolean"):
-                return f"schema_verdict_field:{name}"
-            if (found := _inspect_json_schema(prop, visited)) is not None:
-                return found
-
+            if isinstance(prop, Mapping):
+                if isinstance(name, str) and _normalize_field_name(name) in verdict_names and _json_is_verdict_value(prop):
+                    return f"schema_verdict_field:{name}"
+                if (found := _inspect_json_schema(prop, visited)) is not None:
+                    return found
     for list_key in ("prefixItems", "items"):
         val = schema.get(list_key)
         if isinstance(val, list):
@@ -472,25 +505,16 @@ def _inspect_json_schema(schema: Mapping[str, Any], visited: set[int], *, is_top
                 return "schema_bare_bool"
             if (found := _inspect_json_schema(val, visited)) is not None:
                 return found
-
-    add_props = schema.get("additionalProperties")
-    if isinstance(add_props, Mapping) and (found := _inspect_json_schema(add_props, visited)) is not None:
+    if isinstance((add_props := schema.get("additionalProperties")), Mapping) and (found := _inspect_json_schema(add_props, visited)) is not None:
         return found
-
     for combiner in ("anyOf", "oneOf", "allOf"):
-        branches = schema.get(combiner)
-        if isinstance(branches, list):
+        if isinstance((branches := schema.get(combiner)), list):
             non_null = [b for b in branches if isinstance(b, Mapping) and b.get("type") != "null"]
-            for branch in non_null:
-                if (found := _inspect_json_schema(branch, visited, is_top_level=is_top_level and len(non_null) == 1)) is not None:
-                    return found
-
+            if found := next((r for b in non_null if (r := _inspect_json_schema(b, visited, is_top_level=is_top_level and len(non_null) == 1))), None):
+                return found
     for defs_key in ("$defs", "definitions"):
-        defs = schema.get(defs_key)
-        if isinstance(defs, Mapping):
-            for sub in defs.values():
-                if isinstance(sub, Mapping) and (found := _inspect_json_schema(sub, visited)) is not None:
-                    return found
+        if isinstance((defs := schema.get(defs_key)), Mapping) and (found := next((r for s in defs.values() if isinstance(s, Mapping) and (r := _inspect_json_schema(s, visited))), None)):
+            return found
     return None
 
 
@@ -505,13 +529,13 @@ def _safe_type_hints(cls: type[Any]) -> dict[str, Any]:
 def _inspect_fields(
     fields: Sequence[tuple[str, Any, Mapping[str, Any] | None]], visited: set[int], *, has_annotations: bool = True
 ) -> str | None:
-    verdict_names = _SINGLE_FIELD_VERDICT_BOOLS if len(fields) == 1 else _EXPLICIT_VERDICT_BOOL_FIELDS
+    verdict_names = _verdict_field_names([name for name, _, _ in fields])
     for name, ann, meta in fields:
         if isinstance(meta, Mapping):
             for key in ("description", "title"):
                 if (found := _inspect_meta_text(meta.get(key), key)) is not None:
                     return found
-        if _normalize_field_name(name) in verdict_names and (not has_annotations or _is_scalar(ann, bool)):
+        if _normalize_field_name(name) in verdict_names and (not has_annotations or _is_verdict_value_type(ann)):
             return f"schema_verdict_field:{name}"
         if (nested := _inspect_schema(ann, visited)) is not None:
             return nested
@@ -523,11 +547,9 @@ def _inspect_schema(tp: Any, visited: set[int], *, is_top_level: bool = False) -
         return None
     if isinstance(tp, Mapping):
         return _inspect_json_schema(tp, visited, is_top_level=is_top_level)
-    if is_top_level and _is_top_level_bool_oracle(tp):
+    if is_top_level and (_is_top_level_bool_oracle(tp) or _is_verdict_value_type(tp)):
         return "schema_bare_bool"
-    if isinstance(tp, ForwardRef):
-        tp = tp.__forward_arg__
-    if isinstance(tp, str):
+    if isinstance(tp, (str, ForwardRef)):
         return None
 
     if isinstance(tp, type) and issubclass(tp, BaseModel):
@@ -535,28 +557,24 @@ def _inspect_schema(tp: Any, visited: set[int], *, is_top_level: bool = False) -
             return None
         visited.add(id(tp))
         cfg = getattr(tp, "model_config", None)
-        if isinstance(cfg, Mapping):
-            if (found := _inspect_meta_text(cfg.get("title"), "title")) is not None:
-                return found
-            if (found := _inspect_extra(cfg.get("json_schema_extra"), visited)) is not None:
-                return found
-        if (found := _inspect_meta_text(tp.__dict__.get("__doc__"), "description")) is not None:
+        if isinstance(cfg, Mapping) and (
+            found := _inspect_meta_text(cfg.get("title"), "title") or _inspect_extra(cfg.get("json_schema_extra"), visited)
+        ):
+            return found
+        if found := _inspect_meta_text(tp.__dict__.get("__doc__"), "description"):
             return found
         if issubclass(tp, RootModel) and tp is not RootModel:
             rf = tp.model_fields.get("root")
-            if rf is None:
-                return None
-            return _inspect_field_info(rf, visited) or _inspect_schema(rf.annotation, visited, is_top_level=is_top_level)
-
-        verdict_names = _SINGLE_FIELD_VERDICT_BOOLS if len(tp.model_fields) == 1 else _EXPLICIT_VERDICT_BOOL_FIELDS
+            return None if rf is None else (_inspect_field_info(rf, visited) or _inspect_schema(rf.annotation, visited, is_top_level=is_top_level))
+        verdict_names = _verdict_field_names(list(tp.model_fields.keys()))
         for fname, fi in tp.model_fields.items():
-            if (found := _inspect_field_info(fi, visited)) is not None:
+            if found := _inspect_field_info(fi, visited):
                 return found
-            names = [fname, fi.alias] if isinstance(fi.alias, str) and fi.alias else [fname]
+            names = (fname, fi.alias) if isinstance(fi.alias, str) and fi.alias else (fname,)
             for cand in names:
-                if _normalize_field_name(cand) in verdict_names and _is_scalar(fi.annotation, bool):
+                if _normalize_field_name(cand) in verdict_names and _is_verdict_value_type(fi.annotation):
                     return f"schema_verdict_field:{cand}"
-            if (nested := _inspect_schema(fi.annotation, visited)) is not None:
+            if nested := _inspect_schema(fi.annotation, visited):
                 return nested
         return None
 
@@ -566,36 +584,22 @@ def _inspect_schema(tp: Any, visited: set[int], *, is_top_level: bool = False) -
         visited.add(id(tp))
         hints = _safe_type_hints(tp)
         if dataclasses.is_dataclass(tp):
-            dc_fields = [(f.name, hints.get(f.name, f.type), f.metadata) for f in dataclasses.fields(tp)]
-            return _inspect_fields(dc_fields, visited, has_annotations=True)
+            return _inspect_fields([(f.name, hints.get(f.name, f.type), f.metadata) for f in dataclasses.fields(tp)], visited, has_annotations=True)
         if _is_namedtuple_type(tp):
             return _inspect_fields([(n, hints.get(n), None) for n in tp._fields], visited, has_annotations=bool(hints))
         return _inspect_fields([(n, ann, None) for n, ann in hints.items()], visited, has_annotations=bool(hints))
 
-    origin = get_origin(tp)
+    origin, args = get_origin(tp), get_args(tp)
     if origin is None:
         return None
-    args = get_args(tp)
     if origin in _WRAPPER_ORIGINS:
-        if origin is Annotated:
-            for meta in args[1:]:
-                if isinstance(meta, FieldInfo) and (found := _inspect_field_info(meta, visited)) is not None:
-                    return found
-                if isinstance(meta, str) and (found := _inspect_meta_text(meta, "description")) is not None:
-                    return found
-                if isinstance(meta, Mapping) and (found := _inspect_extra(meta, visited)) is not None:
-                    return found
+        if origin is Annotated and (found := next((r for m in args[1:] if (r := _inspect_meta_item(m, visited))), None)):
+            return found
         return _inspect_schema(args[0], visited, is_top_level=is_top_level) if args else None
     if origin in (Union, types.UnionType):
         non_none = [a for a in args if a is not type(None)]
-        for arg in non_none:
-            if (nested := _inspect_schema(arg, visited, is_top_level=is_top_level and len(non_none) == 1)) is not None:
-                return nested
-        return None
-    for arg in args:
-        if arg is not Ellipsis and (nested := _inspect_schema(arg, visited)) is not None:
-            return nested
-    return None
+        return next((r for a in non_none if (r := _inspect_schema(a, visited, is_top_level=is_top_level and len(non_none) == 1))), None)
+    return next((r for a in args if a is not Ellipsis and (r := _inspect_schema(a, visited))), None)
 
 
 def validate_no_ai_oracle(
@@ -620,11 +624,8 @@ def validate_no_ai_oracle(
 
     excerpt = _make_prompt_excerpt(safe_prompt)
     event = OracleGuardEvent(
-        entrypoint=entrypoint,
-        matched_rule=rule,
-        prompt_excerpt=excerpt,
-        suggestion=suggestion,
-        mode="warn" if mode == "warn" else "strict",
+        entrypoint=entrypoint, matched_rule=rule, prompt_excerpt=excerpt,
+        suggestion=suggestion, mode="warn" if mode == "warn" else "strict",
     )
     if on_violation is not None:
         on_violation(event)
@@ -634,6 +635,4 @@ def validate_no_ai_oracle(
             msg += f" Prompt excerpt: {excerpt!r}."
         warnings.warn(f"{msg} Suggestion: {suggestion}", UserWarning, stacklevel=3)
         return event
-    raise AIOracleForbiddenError(
-        entrypoint=entrypoint, matched_rule=rule, prompt_excerpt=excerpt, suggestion=suggestion
-    )
+    raise AIOracleForbiddenError(entrypoint=entrypoint, matched_rule=rule, prompt_excerpt=excerpt, suggestion=suggestion)

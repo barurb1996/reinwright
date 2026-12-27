@@ -525,8 +525,7 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
                             hop_kwargs["headers"] = {
                                 k: v
                                 for k, v in base_headers.items()
-                                if k.lower()
-                                not in {"authorization", "proxy-authorization", "cookie"}
+                                if not is_sensitive_header_name(k)
                             }
                         if drop_body_on_hop:
                             hop_kwargs["post_data"] = ""
@@ -538,6 +537,17 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
                     )
                     _abort_route(route, "failed")
                     return
+                server_addr_fn = getattr(resp, "server_addr", None)
+                if callable(server_addr_fn):
+                    with contextlib.suppress(Exception):
+                        addr_info = server_addr_fn()
+                        raw_ip = addr_info.get("ipAddress") if isinstance(addr_info, Mapping) else getattr(addr_info, "ipAddress", None)
+                        peer_ip = _parse_ip_address(raw_ip) if isinstance(raw_ip, str) and raw_ip.strip() else None
+                        if peer_ip is not None and _is_blocked_ssrf_ip(peer_ip, allow_private_network=allow_private_network):
+                            blocked_urls.append(_redact_text(current_url))
+                            _stderr_log(f"SSRF post-connect blocked peer IP {peer_ip} for {_redact_text(current_url)}")
+                            _abort_route(route)
+                            return
                 status = int(getattr(resp, "status", 0) or 0)
                 if status not in _REDIRECT_STATUSES:
                     fulfill_fn(response=resp)
@@ -593,11 +603,8 @@ def _validate_flag_value(flag: str, value: str, *, allow_private_network: bool =
         raise ValueError(f"Path traversal ('..') is forbidden in value for {flag!r}: {cleaned!r}")
     if flag == "--reinwright-platform":
         allowed_platforms = _allowed_platforms()
-        candidate = cleaned.lower()
-        if candidate not in allowed_platforms:
-            raise ValueError(
-                f"Flag {flag!r} must be one of {sorted(allowed_platforms)}, got {cleaned!r}"
-            )
+        if (candidate := cleaned.lower()) not in allowed_platforms:
+            raise ValueError(f"Flag {flag!r} must be one of {sorted(allowed_platforms)}, got {cleaned!r}")
         return candidate
     if flag in _ENUM_PYTEST_FLAGS:
         allowed, normalize_lower = _ENUM_PYTEST_FLAGS[flag]
@@ -605,32 +612,28 @@ def _validate_flag_value(flag: str, value: str, *, allow_private_network: bool =
         if candidate not in allowed:
             raise ValueError(f"Flag {flag!r} must be one of {sorted(allowed)}, got {cleaned!r}")
         return candidate
-    if flag in {"-k", "-m"}:
-        if not _SAFE_EXPR_RE.match(cleaned):
-            raise ValueError(f"Unsafe expression for {flag!r}: {cleaned!r}")
-        return cleaned
     if flag == "-n":
-        low = cleaned.lower()
-        if low in _ALLOWED_XDIST_KEYWORDS:
+        if (low := cleaned.lower()) in _ALLOWED_XDIST_KEYWORDS:
             return low
         if _POSITIVE_INT_RE.match(cleaned):
             return cleaned
         raise ValueError(f"Flag '-n' requires a positive integer or one of {sorted(_ALLOWED_XDIST_KEYWORDS)}, got {cleaned!r}")
-    if flag in {"--maxfail", "--reinwright-max-steps"}:
-        if not _POSITIVE_INT_RE.match(cleaned):
-            raise ValueError(f"Flag {flag!r} requires a positive integer, got {cleaned!r}")
-        return cleaned
     if flag == "--reinwright-timeout":
         if not _POSITIVE_FLOAT_RE.match(cleaned) or float(cleaned) <= 0:
             raise ValueError(f"Flag {flag!r} requires a positive number, got {cleaned!r}")
         return cleaned
-    if flag == "--reinwright-device":
-        if not _SAFE_DEVICE_RE.match(cleaned):
-            raise ValueError(f"Unsafe value for '--reinwright-device': {cleaned!r}")
-        return cleaned
-    if flag == "--reinwright-model":
-        if not _SAFE_MODEL_RE.match(cleaned):
-            raise ValueError(f"Unsafe value for '--reinwright-model': {cleaned!r}")
+    regex_rules: dict[str, tuple[re.Pattern[str], str]] = {
+        "-k": (_SAFE_EXPR_RE, f"Unsafe expression for {flag!r}: {cleaned!r}"),
+        "-m": (_SAFE_EXPR_RE, f"Unsafe expression for {flag!r}: {cleaned!r}"),
+        "--maxfail": (_POSITIVE_INT_RE, f"Flag {flag!r} requires a positive integer, got {cleaned!r}"),
+        "--reinwright-max-steps": (_POSITIVE_INT_RE, f"Flag {flag!r} requires a positive integer, got {cleaned!r}"),
+        "--reinwright-device": (_SAFE_DEVICE_RE, f"Unsafe value for '--reinwright-device': {cleaned!r}"),
+        "--reinwright-model": (_SAFE_MODEL_RE, f"Unsafe value for '--reinwright-model': {cleaned!r}"),
+    }
+    if flag in regex_rules:
+        pat, err_msg = regex_rules[flag]
+        if not pat.match(cleaned):
+            raise ValueError(err_msg)
         return cleaned
     raise ValueError(f"Unsupported pytest flag: {flag!r}")
 
@@ -641,10 +644,8 @@ def _validate_extra_args(extra_args: Sequence[str] | None, *, allow_private_netw
         return []
     if isinstance(extra_args, (str, bytes)) or not isinstance(extra_args, Sequence):
         raise ValueError("extra_args must be a list of strings.")
-
     validated: list[str] = []
-    idx = 0
-    items = list(extra_args)
+    idx, items = 0, list(extra_args)
     while idx < len(items):
         raw = items[idx]
         if not isinstance(raw, str) or not raw.strip():
@@ -655,24 +656,21 @@ def _validate_extra_args(extra_args: Sequence[str] | None, *, allow_private_netw
         if token in _STANDALONE_PYTEST_FLAGS:
             validated.append(token)
             idx += 1
-            continue
-        if "=" in token:
+        elif "=" in token:
             flag, val = token.split("=", 1)
             if flag not in _VALUE_PYTEST_FLAGS:
                 raise ValueError(f"Disallowed pytest flag in extra_args: {flag!r}")
             safe_val = _validate_flag_value(flag, val, allow_private_network=allow_private_network)
             validated.extend([flag, safe_val] if flag in {"-k", "-m", "-n"} else [f"{flag}={safe_val}"])
             idx += 1
-            continue
-        if token in _VALUE_PYTEST_FLAGS:
+        elif token in _VALUE_PYTEST_FLAGS:
             if idx + 1 >= len(items):
                 raise ValueError(f"Pytest flag {token!r} is missing its value.")
-            raw_val = items[idx + 1]
-            if not isinstance(raw_val, str):
+            if not isinstance(items[idx + 1], str):
                 raise ValueError(f"Value for pytest flag {token!r} must be a string.")
-            safe_val = _validate_flag_value(token, raw_val, allow_private_network=allow_private_network)
+            safe_val = _validate_flag_value(token, items[idx + 1], allow_private_network=allow_private_network)
             validated.extend([token, safe_val] if token in {"-k", "-m", "-n"} else [f"{token}={safe_val}"])
             idx += 2
-            continue
-        raise ValueError(f"Disallowed pytest argument in extra_args: {token!r}")
+        else:
+            raise ValueError(f"Disallowed pytest argument in extra_args: {token!r}")
     return validated

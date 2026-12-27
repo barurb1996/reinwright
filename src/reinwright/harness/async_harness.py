@@ -1403,7 +1403,7 @@ class AsyncAssertionHarness:
         name: str | None = None,
         timeout_s: float = 0.0,
         poll_interval_ms: int = 50,
-        rollback_on_retry: bool | None = None,
+        rollback_on_retry: bool | None = False,
     ) -> AssertionResult:
         """Execute a deterministic async/sync SQL backend oracle, record verdict, and raise on failure."""
         from reinwright.harness.oracles import SQLOracle

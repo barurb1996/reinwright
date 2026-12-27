@@ -373,7 +373,7 @@ def test_async_sqlalchemy_engine_connection_and_session_with_polling_rollback() 
         assert rows == [{"id": 2, "tier": "enterprise"}]
         assert conn.closed is False
 
-        # 3. AsyncSession polling invokes `await session.rollback()` between attempts
+        # 3. AsyncSession polling invokes `await session.rollback()` when rollback_on_retry=True
         session = _FakeSAAsyncSession(
             snapshots=[
                 [{"id": 3, "status": "pending"}],
@@ -388,6 +388,7 @@ def test_async_sqlalchemy_engine_connection_and_session_with_polling_rollback() 
             expected={"status": "paid"},
             timeout_s=1.0,
             poll_interval_ms=10,
+            rollback_on_retry=True,
         )
         assert polled.passed is True
         assert session.rollbacks == 2
@@ -453,6 +454,7 @@ def test_psycopg_v3_async_connection_and_polling_rollback() -> None:
             predicate=_async_pred,
             timeout_s=1.0,
             poll_interval_ms=10,
+            rollback_on_retry=True,
         )
         assert res.passed is True
         assert conn.rollbacks == 1

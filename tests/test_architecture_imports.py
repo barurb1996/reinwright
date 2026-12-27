@@ -831,7 +831,7 @@ def test_core_has_zero_mobile_or_xml_safe_references() -> None:
 # v3.1+ Zero-Bloat LOC Ratchet, Async Parity Guard & Async Blocking Guard
 # ---------------------------------------------------------------------------
 
-_MAX_TOTAL_SRC_LOC = 66_960
+_MAX_TOTAL_SRC_LOC = 66_830
 _MAX_ASSETS_LOC = 3_750
 _NEW_FILE_MAX_LOC = 600
 _MAX_COMPAT_LAZY_EXPORTS = 150
@@ -847,19 +847,19 @@ _LEGACY_LARGE_FILE_CEILINGS: dict[str, int] = {
     "reporter/summary.py": 1975,
     "core/async_agent.py": 1951,
     "harness/assertions.py": 1910,
-    "harness/oracles.py": 1824,
+    "harness/oracles.py": 1820,
     "contracts/fuzzer.py": 1545,
     "core/grounding.py": 1292,
     "core/providers/base.py": 1241,
     "api/security_probes.py": 1229,
-    "audits/security.py": 1194,
+    "audits/security.py": 1149,
     "types.py": 1112,
     "reporter/trends.py": 1087,
     "api/async_client.py": 1015,
     "perf/journey_bridge.py": 942,
     "core/extraction_recipes.py": 901,
     "harness/mcp/tools_verify.py": 856,
-    "redaction.py": 830,
+    "redaction.py": 755,
     "api/explorer.py": 820,
     "reporter/sections/common.py": 808,
     "__init__.py": 787,
@@ -870,12 +870,12 @@ _LEGACY_LARGE_FILE_CEILINGS: dict[str, int] = {
     "harness/plugin/options.py": 695,
     "core/providers/gemini.py": 694,
     "contracts/openapi.py": 685,
-    "harness/mcp/ssrf.py": 678,
+    "harness/mcp/ssrf.py": 676,
     "reporter/sarif.py": 671,
     "api/client.py": 653,
     "contracts/openapi_params.py": 652,
     "core/providers/openai.py": 647,
-    "oracle_guard.py": 639,
+    "oracle_guard.py": 638,
     "audits/a11y.py": 635,
     "harness/evaluator.py": 626,
 }

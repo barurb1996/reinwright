@@ -184,11 +184,11 @@ def test_async_harness_evidence_preserves_aevaluate_violations() -> None:
 def test_redaction_no_double_masking_and_token_auth_scheme() -> None:
     url = "https://api.example.com/v1?api_key=1234567890123456789012345"
     masked_url = mask_inline_secrets(url)
-    assert "1234***2345" in masked_url
+    assert "12***45" in masked_url
     assert "[REDACTED]" not in masked_url
 
     masked_json = mask_inline_secrets('{"api_key": "sk-proj-1234567890123456789012345"}')
-    assert "sk-p***2345" in masked_json
+    assert "sk***45" in masked_json
 
     auth_token = redact_inline_secrets("Authorization: Token supersecretvalue123")
     assert "supersecretvalue123" not in auth_token

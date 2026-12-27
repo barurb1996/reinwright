@@ -598,32 +598,32 @@ class TestSQLOracleAndWebhookHmacHardening:
             def rollback(self) -> None:
                 self.rollbacks += 1
 
-        # Default rollback_on_retry=None auto-enables rollback for non-sqlite3 connections
-        conn_auto = _TxConn()
-        res_auto = SQLOracle.expect_row(
-            conn_auto,
+        # Default rollback_on_retry=False preserves caller transactions (zero implicit rollbacks)
+        conn_default = _TxConn()
+        res_default = SQLOracle.expect_row(
+            conn_default,
             "SELECT status FROM jobs",
             expected={"status": "ready"},
             timeout_s=1.0,
             poll_interval_ms=10,
         )
-        assert res_auto.passed is True
-        assert conn_auto.attempts >= 2
-        assert conn_auto.rollbacks >= 1
+        assert res_default.passed is True
+        assert conn_default.attempts >= 2
+        assert conn_default.rollbacks == 0
 
-        # Explicit rollback_on_retry=False disables rollback for external DB-API connections
-        conn_opt_out = _TxConn()
-        res_opt_out = SQLOracle.expect_row(
-            conn_opt_out,
+        # Explicit rollback_on_retry=True enables rollback for external DB-API connections
+        conn_opt_in = _TxConn()
+        res_opt_in = SQLOracle.expect_row(
+            conn_opt_in,
             "SELECT status FROM jobs",
             expected={"status": "ready"},
             timeout_s=1.0,
             poll_interval_ms=10,
-            rollback_on_retry=False,
+            rollback_on_retry=True,
         )
-        assert res_opt_out.passed is True
-        assert conn_opt_out.attempts >= 2
-        assert conn_opt_out.rollbacks == 0
+        assert res_opt_in.passed is True
+        assert conn_opt_in.attempts >= 2
+        assert conn_opt_in.rollbacks >= 1
 
     def test_sql_oracle_rolls_back_when_rollback_on_retry_opted_in(self) -> None:
         class _Cursor:

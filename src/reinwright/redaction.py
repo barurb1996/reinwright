@@ -16,137 +16,44 @@ from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 REDACTED = "[REDACTED]"
 
-SECRET_HEADER_NAMES: frozenset[str] = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "api-key",
-        "apikey",
-        "x-auth-token",
-        "x-access-token",
-        "x-session-token",
-        "x-csrf-token",
-        "x-xsrf-token",
-        "x-goog-api-key",
-        "x-webhook-secret",
-        "x-hub-signature",
-        "x-hub-signature-256",
-        "stripe-signature",
-    }
-)
+SECRET_HEADER_NAMES: frozenset[str] = frozenset({
+    "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key",
+    "api-key", "apikey", "x-auth-token", "x-access-token", "x-session-token",
+    "x-csrf-token", "x-xsrf-token", "x-goog-api-key", "x-webhook-secret",
+    "x-hub-signature", "x-hub-signature-256", "stripe-signature",
+})
 
 SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
-    "auth",
-    "token",
-    "secret",
-    "api-key",
-    "apikey",
-    "cookie",
-    "password",
-    "passwd",
-    "credential",
-    "signature",
-    "session",
-    "private-key",
+    "auth", "token", "secret", "api-key", "apikey", "cookie",
+    "password", "passwd", "credential", "signature", "session", "private-key",
 )
 
-SENSITIVE_QUERY_EXACT: frozenset[str] = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "token",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "secret",
-        "client_secret",
-        "password",
-        "passwd",
-        "pwd",
-        "passcode",
-        "pin",
-        "cvc",
-        "cvv",
-        "key",
-        "auth",
-        "sig",
-        "signature",
-        "private_key",
-        "authorization",
-        "credential",
-        "session",
-        "session_id",
-    }
-)
+SENSITIVE_QUERY_EXACT: frozenset[str] = frozenset({
+    "api_key", "apikey", "token", "access_token", "refresh_token", "id_token",
+    "secret", "client_secret", "password", "passwd", "pwd", "passcode", "pin",
+    "cvc", "cvv", "key", "auth", "sig", "signature", "private_key",
+    "authorization", "credential", "session", "session_id",
+})
 
 SENSITIVE_QUERY_SUBSTRINGS: tuple[str, ...] = (
-    "api_key",
-    "apikey",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "passcode",
-    "private_key",
-    "privatekey",
-    "signature",
-    "credential",
+    "api_key", "apikey", "token", "secret", "password", "passwd", "passcode",
+    "private_key", "privatekey", "signature", "credential",
 )
 
 SENSITIVE_BODY_KEY_SUBSTRINGS: tuple[str, ...] = (
-    "password",
-    "passwd",
-    "pwd",
-    "passcode",
-    "pin",
-    "cvc",
-    "cvv",
-    "ssn",
-    "secret",
-    "client_secret",
-    "api_key",
-    "apikey",
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "auth_token",
-    "private_key",
-    "privatekey",
-    "token",
-    "authorization",
+    "password", "passwd", "pwd", "passcode", "pin", "cvc", "cvv", "ssn", "secret",
+    "client_secret", "api_key", "apikey", "access_token", "refresh_token", "id_token",
+    "auth_token", "private_key", "privatekey", "token", "authorization",
 )
 
-_SENSITIVE_KEY_EXACT_TOKENS: frozenset[str] = frozenset(
-    {
-        "password",
-        "passwd",
-        "pwd",
-        "passcode",
-        "pin",
-        "cvc",
-        "cvv",
-        "ssn",
-        "secret",
-        "apikey",
-        "token",
-        "tokens",
-        "authorization",
-    }
-)
+_SENSITIVE_KEY_EXACT_TOKENS: frozenset[str] = frozenset({
+    "password", "passwd", "pwd", "passcode", "pin", "cvc", "cvv", "ssn",
+    "secret", "apikey", "token", "tokens", "authorization",
+})
 
 _SENSITIVE_KEY_LONG_SUBSTRINGS: tuple[str, ...] = (
-    "password",
-    "passwd",
-    "passcode",
-    "secret",
-    "api_key",
-    "apikey",
-    "private_key",
-    "privatekey",
-    "authorization",
+    "password", "passwd", "passcode", "secret", "api_key", "apikey",
+    "private_key", "privatekey", "authorization",
 )
 
 NON_SENSITIVE_TOKEN_KEYS: frozenset[str] = frozenset(
@@ -261,7 +168,7 @@ BEARER_BASIC_RE = re.compile(
     r"(?i)\b(Bearer|Basic|Token|ApiKey)\s+([A-Za-z0-9._~+/=-]{4,})"
 )
 _MASKED_SECRET_OUTPUT_RE = re.compile(
-    r"^[A-Za-z0-9._~+/=-]{3,4}\*{3}[A-Za-z0-9._~+/=-]{2,4}$"
+    r"^[A-Za-z0-9._~+/=-]{2,4}\*{3}[A-Za-z0-9._~+/=-]{2,4}$"
 )
 BEARER_BASIC_SCAN_RE = re.compile(r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})")
 QUERY_SECRET_SCAN_RE = re.compile(
@@ -308,7 +215,11 @@ _NON_SENSITIVE_FIELD_PHRASE_RE = re.compile(
     r"token[_-]?count|input[_-]?tokens|output[_-]?tokens)(?![A-Za-z0-9])"
 )
 _FORM_URLENCODED_PAIR_RE = re.compile(
-    r"^[A-Za-z0-9_.%\-+]+=[^\s&]*(?:&[A-Za-z0-9_.%\-+]+=[^\s&]*)*$"
+    r"^[A-Za-z0-9_.%\-+]+(?:=[^\s&]*)?(?:&[A-Za-z0-9_.%\-+]+(?:=[^\s&]*)?)*&?$"
+)
+_MULTIPART_PART_RE = re.compile(
+    r"""(Content-Disposition:\s*form-data;[^\r\n]*?\bname=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;\r\n]+))[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([\s\S]*?)(?=\r?\n--|\Z)""",
+    re.IGNORECASE,
 )
 
 AWS_KEY_INLINE_RE = re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16,})(?![A-Za-z0-9])")
@@ -457,17 +368,15 @@ def is_plain_english_basic_word(scheme: str, token: str) -> bool:
 
 
 def mask_secret_match(value: str) -> str:
-    """Return a masked representation that never contains the raw secret value."""
+    """Return a masked representation that never leaks short secrets or >4 chars of long ones."""
     if not value:
         return ""
     if value.startswith("-----BEGIN"):
         return "-----BEGIN...[REDACTED]...PRIVATE KEY-----"
-    if len(value) <= 10:
+    if len(value) <= 16:
         return REDACTED
-    masked = f"{value[:3]}***{value[-2:]}" if len(value) <= 20 else f"{value[:4]}***{value[-4:]}"
-    if value in masked:
-        return REDACTED
-    return masked
+    masked = f"{value[:2]}***{value[-2:]}"
+    return REDACTED if value in masked else masked
 
 
 def redact_secret(text: str, secret: str | None) -> str:
@@ -703,33 +612,42 @@ def mask_inline_secrets(snippet: str) -> str:
     return _scrub_inline_secrets(snippet, masker=mask_secret_match, skip_placeholders=True)
 
 
+def _redact_multipart_text(text: str) -> str:
+    """Redact sensitive form fields and inline secrets inside multipart/form-data payloads."""
+    if "content-disposition:" not in text.lower():
+        return redact_inline_secrets(text)
+
+    def _replace_part(match: re.Match[str]) -> str:
+        header_block = match.group(1)
+        field_name = match.group(2) or match.group(3) or match.group(4) or ""
+        part_body = match.group(5)
+        if is_sensitive_key(field_name) or is_sensitive_field(field_name):
+            return f"{header_block}{REDACTED}"
+        if "filename=" in header_block.lower():
+            return match.group(0)
+        return f"{header_block}{redact_inline_secrets(part_body)}"
+
+    return _MULTIPART_PART_RE.sub(_replace_part, text)
+
+
 def redact_body(body: Any) -> Any:
     """Return a recursively secret-redacted copy of *body* without mutating the original."""
     if body is None or isinstance(body, (bool, int, float)):
         return body
 
     if isinstance(body, Mapping):
-        redacted_map: dict[Any, Any] = {}
-        for key, value in body.items():
-            if isinstance(key, str) and is_sensitive_key(key):
-                redacted_map[key] = REDACTED
-            else:
-                redacted_map[key] = redact_body(value)
-        return redacted_map
+        return {
+            key: REDACTED if (isinstance(key, str) and is_sensitive_key(key)) else redact_body(val)
+            for key, val in body.items()
+        }
 
     if isinstance(body, list):
-        redacted_list: list[Any] = []
-        for item in body:
-            if (
-                isinstance(item, tuple)
-                and len(item) == 2
-                and isinstance(item[0], str)
-                and is_sensitive_key(item[0])
-            ):
-                redacted_list.append((item[0], REDACTED))
-            else:
-                redacted_list.append(redact_body(item))
-        return redacted_list
+        return [
+            (item[0], REDACTED)
+            if (isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) and is_sensitive_key(item[0]))
+            else redact_body(item)
+            for item in body
+        ]
 
     if isinstance(body, tuple):
         if len(body) == 2 and isinstance(body[0], str) and is_sensitive_key(body[0]):
@@ -741,7 +659,11 @@ def redact_body(body: Any) -> Any:
         try:
             decoded = raw.decode("utf-8", errors="strict")
         except UnicodeDecodeError:
-            return bytearray(raw) if isinstance(body, bytearray) else raw
+            # Binary payloads (e.g. multipart/form-data with PNG + password field):
+            # use lossless 1:1 latin-1 mapping to scrub sensitive fields & inline secrets.
+            latin = raw.decode("latin-1")
+            scrubbed = _redact_multipart_text(latin).encode("latin-1", errors="replace")
+            return bytearray(scrubbed) if isinstance(body, bytearray) else scrubbed
         redacted_text = redact_body(decoded)
         encoded = (
             redacted_text.encode("utf-8")
@@ -763,6 +685,9 @@ def redact_body(body: Any) -> Any:
                     return json.dumps(redacted_obj, ensure_ascii=False)
                 return redact_inline_secrets(body)
             return redact_inline_secrets(body)
+
+        if "content-disposition:" in stripped.lower():
+            return _redact_multipart_text(body)
 
         if (
             "\n" not in body
