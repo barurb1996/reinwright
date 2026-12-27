@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import urlparse
 
+from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import (
     ActionOutcome,
     ActionType,
@@ -383,7 +384,7 @@ class FakeMobileDriver:
                     url_after=self._url,
                     duration_ms=self._step_duration_ms,
                 )
-            target_desc = target_desc or f"deep_link:{url}"
+            target_desc = target_desc or f"deep_link:{redact_inline_secrets(redact_url(url))}"
         elif action.action == ActionType.SWIPE:
             target_desc = target_desc or f"swipe:{action.direction or action.text or 'up'}"
         elif action.action == ActionType.LONG_PRESS:

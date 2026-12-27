@@ -17,7 +17,7 @@ from reinwright.plugins import (
     PluginSARIFEntry,
 )
 from reinwright.protocols import BrowserDriver
-from reinwright.redaction import redact_inline_secrets
+from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import (
     A11yImpact,
     InvariantConfig,
@@ -91,15 +91,45 @@ def _mobile_ext_dict(harness_or_evidence: Any) -> dict[str, Any]:
     return dict(ext) if isinstance(ext, Mapping) else {}
 
 
+def _redact_mobile_uri(raw: str) -> str:
+    """Redact userinfo, sensitive query params, and inline secrets from mobile URIs."""
+    if not raw:
+        return raw
+    return redact_inline_secrets(redact_url(raw))
+
+
 def _sanitize_log_dump(entry: AppLogRecord) -> dict[str, Any]:
     redacted = entry.model_copy(
         update={
+            "level": redact_inline_secrets(entry.level),
             "message": redact_inline_secrets(entry.message),
             "tag": redact_inline_secrets(entry.tag),
             "timestamp": redact_inline_secrets(entry.timestamp) if entry.timestamp else entry.timestamp,
         }
     )
     return redacted.model_dump(mode="json")
+
+
+def _sanitize_a11y_report(report: MobileA11yReport) -> MobileA11yReport:
+    """Return a copy of *report* with screen URI and violation strings redacted."""
+    safe_violations = [
+        v.model_copy(
+            update={
+                "rule_id": redact_inline_secrets(v.rule_id),
+                "message": redact_inline_secrets(v.message),
+                "element_id": redact_inline_secrets(v.element_id),
+                "element_class": redact_inline_secrets(v.element_class),
+                "suggestion": redact_inline_secrets(v.suggestion),
+            }
+        )
+        for v in report.violations
+    ]
+    return report.model_copy(
+        update={
+            "screen": _redact_mobile_uri(report.screen),
+            "violations": safe_violations,
+        }
+    )
 
 
 def _parse_mobile_a11y_reports(ext: Mapping[str, Any]) -> list[MobileA11yReport]:
@@ -236,6 +266,8 @@ def audit_mobile_a11y(
             scale=scale,
             rules=rules,
         )
+
+    report = _sanitize_a11y_report(report)
 
     ext = _mobile_ext_dict(harness)
     reports = list(ext.get("mobile_a11y_reports") or ())
@@ -376,18 +408,26 @@ class MobilePlugin(BaseReinwrightPlugin):
             return {MOBILE_EXTENSION_NAMESPACE: mobile_ext}
 
         mobile_ext.pop("device_logs_error", None)
-        if drained:
+        if not drained:
+            with self._state_lock, contextlib.suppress(TypeError):
+                self._last_batch_by_driver.pop(driver, None)
+        else:
             sanitized = [_sanitize_log_dump(entry) for entry in drained]
             batch_sig = json.dumps(sanitized, sort_keys=True)
+            existing_logs = list(mobile_ext.get("app_logs") or ())
             with self._state_lock:
                 try:
                     prev_sig = self._last_batch_by_driver.get(driver)
                 except TypeError:
                     prev_sig = None
-                if batch_sig != prev_sig:
+                already_recorded_in_harness = (
+                    batch_sig == prev_sig
+                    and len(existing_logs) >= len(sanitized)
+                    and existing_logs[-len(sanitized) :] == sanitized
+                )
+                if not already_recorded_in_harness:
                     with contextlib.suppress(TypeError):
                         self._last_batch_by_driver[driver] = batch_sig
-                    existing_logs = list(mobile_ext.get("app_logs") or ())
                     existing_logs.extend(sanitized)
                     mobile_ext["app_logs"] = existing_logs
         return {MOBILE_EXTENSION_NAMESPACE: mobile_ext}
@@ -508,7 +548,7 @@ class MobilePlugin(BaseReinwrightPlugin):
         safe_test_uri = redact_inline_secrets(evidence.test_name)
         mob_reports = get_mobile_a11y_reports(evidence)
         for mob_rep in mob_reports:
-            safe_screen_uri = redact_inline_secrets(mob_rep.screen or evidence.test_name)
+            safe_screen_uri = _redact_mobile_uri(mob_rep.screen or evidence.test_name)
             for mob_v in mob_rep.violations:
                 safe_rule_name = redact_inline_secrets(mob_v.rule_id)
                 rule_id = (

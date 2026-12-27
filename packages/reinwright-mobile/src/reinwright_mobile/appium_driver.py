@@ -22,6 +22,7 @@ from typing import Any, ClassVar
 
 import httpx
 
+from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import (
     ActionOutcome,
     ActionType,
@@ -48,9 +49,13 @@ from reinwright_mobile.gestures import (
 )
 from reinwright_mobile.grounding import (
     MobileGrounding,
+    _infer_viewport_from_xml,
     annotate_mobile_screenshot,
+    draw_mobile_action_marker,
     extract_page_text_from_xml,
+    extract_webview_bounds_from_xml,
 )
+from reinwright_mobile.reporter import _classify_mobile_log
 from reinwright_mobile.types import (
     AppLogRecord,
     MobileDeviceConfig,
@@ -453,86 +458,6 @@ def _append_webview_dom_elements(
             continue
 
 
-def _draw_action_marker(
-    screenshot_png: bytes,
-    x: float,
-    y: float,
-    *,
-    label: str = "",
-    viewport_width: int | None = None,
-    viewport_height: int | None = None,
-) -> bytes:
-    """Lazily import Pillow to draw a concentric target marker and optional label at `(x, y)`."""
-    from PIL import Image, ImageDraw, ImageFont
-
-    with Image.open(io.BytesIO(screenshot_png)) as source:
-        base = source.convert("RGBA")
-
-    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    img_w, img_h = base.size
-    sx = (img_w / viewport_width) if viewport_width and viewport_width > 0 else 1.0
-    sy = (img_h / viewport_height) if viewport_height and viewport_height > 0 else 1.0
-
-    px = max(0, min(img_w - 1, int(round(x * sx))))
-    py = max(0, min(img_h - 1, int(round(y * sy))))
-
-    outer_r, mid_r, inner_r = 22, 14, 6
-    draw.ellipse(
-        [px - outer_r, py - outer_r, px + outer_r, py + outer_r],
-        fill=(239, 68, 68, 55),
-        outline=(220, 38, 38, 220),
-        width=2,
-    )
-    draw.ellipse(
-        [px - mid_r, py - mid_r, px + mid_r, py + mid_r],
-        outline=(255, 255, 255, 245),
-        width=3,
-    )
-    draw.ellipse(
-        [px - inner_r, py - inner_r, px + inner_r, py + inner_r],
-        fill=(220, 38, 38, 255),
-        outline=(255, 255, 255, 255),
-        width=1,
-    )
-
-    if label:
-        try:
-            font: Any = ImageFont.load_default(size=12)
-        except TypeError:  # pragma: no cover - Pillow < 10.1 fallback
-            font = ImageFont.load_default()
-        text_box = draw.textbbox((0, 0), label, font=font)
-        text_w = text_box[2] - text_box[0]
-        text_h = text_box[3] - text_box[1]
-        pad_x, pad_y = 6, 3
-        pill_w = text_w + pad_x * 2
-        pill_h = text_h + pad_y * 2
-
-        lx = float(px + outer_r + 6)
-        if lx + pill_w > img_w:
-            lx = max(0.0, float(px - outer_r - 6) - pill_w)
-        ly = max(0, min(img_h - pill_h, py - pill_h // 2))
-
-        draw.rounded_rectangle(
-            [lx, ly, lx + pill_w, ly + pill_h],
-            radius=4,
-            fill=(15, 23, 42, 230),
-            outline=(239, 68, 68, 245),
-            width=1,
-        )
-        draw.text(
-            (lx + pad_x, ly + pad_y - text_box[1]),
-            label,
-            fill=(255, 255, 255, 255),
-            font=font,
-        )
-
-    composited = Image.alpha_composite(base, overlay)
-    out = io.BytesIO()
-    composited.save(out, format="PNG")
-    return out.getvalue()
-
-
 def _parse_log_entry(raw: Any, platform: MobilePlatform) -> AppLogRecord:
     """Convert a raw Appium 2 `mobile: getLogs` or broadcast log entry into an `AppLogRecord`."""
     if isinstance(raw, AppLogRecord):
@@ -730,6 +655,8 @@ class AppiumW3CDriver:
         self._last_url = self._default_app_url()
         self._last_source = ""
         self._last_native_source = ""
+        self._last_native_viewport: tuple[int, int] | None = None
+        self._webview_overlay_rect: tuple[float, float, float | None, float | None] | None = None
         self._last_viewport: tuple[int, int] = (
             (390, 844) if config.platform == MobilePlatform.IOS else (1080, 1920)
         )
@@ -738,6 +665,7 @@ class AppiumW3CDriver:
         self._console_callbacks: list[Callable[[str], None]] = []
         self._page_error_callbacks: list[Callable[[str], None]] = []
         self._log_buffer: deque[AppLogRecord] = deque(maxlen=self._max_log_buffer)
+        self._incident_log_buffer: deque[AppLogRecord] = deque(maxlen=200)
         self._seen_log_counts: dict[tuple[str, str, str, str], int] = {}
         self._logs_broadcasting = False
 
@@ -853,20 +781,47 @@ class AppiumW3CDriver:
 
     @classmethod
     def _is_unsupported_command_error(cls, exc: httpx.HTTPStatusError) -> bool:
-        """Return True when an Appium `mobile:*` command is unsupported (excluding stale elements)."""
+        """Return True only when an Appium `mobile:*` command is genuinely unsupported."""
         if cls._is_stale_element_error(exc):
             return False
-        if exc.response.status_code in (404, 405, 501):
-            return True
         err, msg = cls._extract_w3c_error(exc.response)
         err_low = err.lower()
         msg_low = msg.lower()
+        # Never treat live session, missing element, or invalid state failures as unsupported.
+        if err_low in (
+            "invalid session id",
+            "no such element",
+            "stale element reference",
+            "invalid element state",
+            "session not created",
+            "timeout",
+            "script timeout",
+        ):
+            return False
+        if exc.response.status_code in (405, 501):
+            return True
+        if exc.response.status_code == 404:
+            if not err_low and not msg_low:
+                return True
+            if err_low in ("unknown command", "unknown method", "unsupported operation", "unsupported"):
+                return True
+            return any(
+                token in f"{err_low} {msg_low}"
+                for token in (
+                    "unknown command",
+                    "unknown method",
+                    "not implemented",
+                    "unsupported",
+                    "unrecognized",
+                )
+            )
         return err_low in (
             "unknown command",
             "unknown method",
             "unsupported operation",
+            "unsupported",
         ) or any(
-            token in msg_low
+            token in f"{err_low} {msg_low}"
             for token in (
                 "unknown command",
                 "unknown method",
@@ -904,17 +859,18 @@ class AppiumW3CDriver:
             return
         detail = ""
         err, msg = cls._extract_w3c_error(resp)
-        if err and msg:
-            detail = f" [W3C {err}: {msg}]"
-        elif msg or err:
-            detail = f" [W3C {msg or err}]"
-        if detail:
-            raise httpx.HTTPStatusError(
-                f"Appium HTTP {resp.status_code} for {resp.request.method} {resp.request.url}{detail}",
-                request=resp.request,
-                response=resp,
-            )
-        resp.raise_for_status()
+        safe_err = redact_inline_secrets(err) if err else ""
+        safe_msg = redact_inline_secrets(msg) if msg else ""
+        if safe_err and safe_msg:
+            detail = f" [W3C {safe_err}: {safe_msg}]"
+        elif safe_msg or safe_err:
+            detail = f" [W3C {safe_msg or safe_err}]"
+        safe_url = redact_url(str(resp.request.url))
+        raise httpx.HTTPStatusError(
+            f"Appium HTTP {resp.status_code} for {resp.request.method} {safe_url}{detail}",
+            request=resp.request,
+            response=resp,
+        )
 
     def _send_with_retry(
         self,
@@ -960,7 +916,8 @@ class AppiumW3CDriver:
             or (body.get("sessionId") if isinstance(body, dict) else None)
         )
         if not sid or not isinstance(sid, str):
-            raise RuntimeError(f"Appium POST /session response missing sessionId: {body!r}")
+            safe_body = redact_inline_secrets(repr(body))
+            raise RuntimeError(f"Appium POST /session response missing sessionId: {safe_body}")
         self._session_id = sid
         self._closed = False
         caps = value.get("capabilities") if isinstance(value, dict) else None
@@ -1052,20 +1009,86 @@ class AppiumW3CDriver:
                     body = resp.json()
                     val = body.get("value") if isinstance(body, dict) else body
                     if isinstance(val, str) and val.strip():
-                        new_ctx = val.strip()
-                        if (
-                            not self._current_context.upper().startswith("WEBVIEW")
-                            and new_ctx.upper().startswith("WEBVIEW")
-                            and self._last_source
-                        ):
-                            self._last_native_source = self._last_source
-                        self._current_context = new_ctx
+                        self._current_context = val.strip()
         return self._current_context
 
     def _is_webview_context(self, *, refresh: bool = False) -> bool:
         """Return True when the active Appium context is a `WEBVIEW_*` context."""
         ctx = self._refresh_current_context() if refresh else self._current_context
         return ctx.upper().startswith("WEBVIEW")
+
+    def _resolve_webview_overlay_rect(
+        self,
+        screenshot_png: bytes | None,
+    ) -> tuple[float, float, float | None, float | None]:
+        """Compute `(offset_x, offset_y, content_width, content_height)` in screenshot pixels."""
+        if not self._last_native_source or screenshot_png is None:
+            return (0.0, 0.0, None, None)
+        wv_bounds = extract_webview_bounds_from_xml(
+            self._last_native_source,
+            platform=self._config.platform,
+        )
+        if wv_bounds is None:
+            return (0.0, 0.0, None, None)
+
+        img_w = 0
+        img_h = 0
+        with contextlib.suppress(Exception):
+            from PIL import Image
+
+            with Image.open(io.BytesIO(screenshot_png)) as img:
+                img_w, img_h = img.width, img.height
+        if img_w <= 0 or img_h <= 0:
+            return (wv_bounds.x, wv_bounds.y, wv_bounds.width, wv_bounds.height)
+
+        native_w = 0.0
+        native_h = 0.0
+        if self._last_native_viewport is not None:
+            native_w = float(self._last_native_viewport[0])
+            native_h = float(self._last_native_viewport[1])
+        elif self._config.platform == MobilePlatform.IOS:
+            inferred_ios = _infer_viewport_from_xml(
+                self._last_native_source,
+                MobilePlatform.IOS,
+            )
+            if inferred_ios is not None:
+                native_w, native_h = float(inferred_ios[0]), float(inferred_ios[1])
+            elif self._pixel_ratio is not None and self._pixel_ratio > 0.0:
+                native_w = float(img_w) / self._pixel_ratio
+                native_h = float(img_h) / self._pixel_ratio
+            else:
+                native_w, native_h = float(img_w), float(img_h)
+        elif self._device_screen_size is not None:
+            native_w = float(self._device_screen_size[0])
+            native_h = float(self._device_screen_size[1])
+        else:
+            native_w, native_h = float(img_w), float(img_h)
+
+        # Guard against Chromedriver returning a WebView-only screenshot (without native
+        # status bar / app bar): do not double-offset when image already matches WebView rect.
+        if (wv_bounds.x > 0.0 or wv_bounds.y > 0.0) and wv_bounds.width > 0.0 and wv_bounds.height > 0.0:
+            exact_wv_dims = (
+                abs(img_w - wv_bounds.width) <= 4.0 and abs(img_h - wv_bounds.height) <= 4.0
+            )
+            wv_ratio = wv_bounds.width / wv_bounds.height
+            img_ratio = img_w / float(img_h)
+            cropped_to_wv = (
+                native_h > 0.0
+                and img_h < native_h * 0.95
+                and abs(img_ratio - wv_ratio) <= 0.12
+                and abs(img_ratio - (native_w / native_h)) > 0.12
+            )
+            if exact_wv_dims or cropped_to_wv:
+                return (0.0, 0.0, None, None)
+
+        scale_x = (img_w / native_w) if native_w > 0.0 else 1.0
+        scale_y = (img_h / native_h) if native_h > 0.0 else 1.0
+
+        ox = max(0.0, min(float(img_w - 1), wv_bounds.x * scale_x))
+        oy = max(0.0, min(float(img_h - 1), wv_bounds.y * scale_y))
+        cw = max(1.0, min(float(img_w) - ox, wv_bounds.width * scale_x))
+        ch = max(1.0, min(float(img_h) - oy, wv_bounds.height * scale_y))
+        return (ox, oy, cw, ch)
 
     def _snapshot_webview(
         self,
@@ -1130,6 +1153,9 @@ class AppiumW3CDriver:
         if vh <= 0:
             vh = self._last_viewport[1]
 
+        ox, oy, cw, ch = self._resolve_webview_overlay_rect(screenshot_png)
+        self._webview_overlay_rect = (ox, oy, cw, ch)
+
         screenshot_b64 = PageSnapshot.encode_png(screenshot_png)
         annotated_b64: str | None = None
         if screenshot_png is not None:
@@ -1140,6 +1166,10 @@ class AppiumW3CDriver:
                         marks,
                         viewport_width=vw,
                         viewport_height=vh,
+                        offset_x=ox,
+                        offset_y=oy,
+                        content_width=cw,
+                        content_height=ch,
                     )
                     annotated_b64 = PageSnapshot.encode_png(annotated_png)
                 except Exception:
@@ -1208,6 +1238,8 @@ class AppiumW3CDriver:
             scale_factor=self._pixel_ratio,
         )
         self._last_viewport = (snap.viewport_width, snap.viewport_height)
+        self._last_native_viewport = self._last_viewport
+        self._webview_overlay_rect = None
         return snap
 
     def _perform_w3c_actions(self, actions: list[dict[str, Any]]) -> None:
@@ -1262,7 +1294,8 @@ class AppiumW3CDriver:
         sid = self._ensure_session()
         deadline = time.monotonic() + self._focus_timeout_s
         interval = self._focus_poll_interval_s
-        while True:
+        max_polls = 20
+        for poll_idx in range(max_polls):
             try:
                 resp = self._client.get(f"/session/{sid}/element/active")
             except httpx.HTTPError:
@@ -1287,10 +1320,11 @@ class AppiumW3CDriver:
                 return None
 
             remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
+            if remaining <= 0.0 or poll_idx + 1 >= max_polls:
                 return None
             if interval > 0.0:
                 time.sleep(min(interval, remaining))
+        return None
 
     def _clear_active_element(self) -> bool:
         """Poll active element and clear it via native W3C `/clear` (with `mobile: replaceElementValue` fallback)."""
@@ -1413,10 +1447,10 @@ class AppiumW3CDriver:
             try:
                 self._request_json("POST", f"/session/{sid}/element/{eid}/clear", json_body={})
             except httpx.HTTPStatusError as exc:
-                if self._is_stale_element_error(exc):
+                if self._is_stale_element_error(exc) or not self._is_unsupported_command_error(exc):
                     raise
             except httpx.HTTPError:
-                pass
+                raise
         self._request_json(
             "POST",
             f"/session/{sid}/element/{eid}/value",
@@ -1470,14 +1504,23 @@ class AppiumW3CDriver:
             label = action.action.value.upper()
             if action.mark_id is not None:
                 label = f"{label} #{action.mark_id}"
+            ox, oy, cw, ch = (
+                self._webview_overlay_rect
+                if (self._is_webview_context() and self._webview_overlay_rect is not None)
+                else (0.0, 0.0, None, None)
+            )
             with contextlib.suppress(Exception):
-                raw_png = _draw_action_marker(
+                raw_png = draw_mobile_action_marker(
                     raw_png,
                     target_x,
                     target_y,
                     label=label,
                     viewport_width=self._last_viewport[0],
                     viewport_height=self._last_viewport[1],
+                    offset_x=ox,
+                    offset_y=oy,
+                    content_width=cw,
+                    content_height=ch,
                 )
         return PageSnapshot.encode_png(raw_png)
 
@@ -1581,7 +1624,7 @@ class AppiumW3CDriver:
             and mark.tag.lower() == "select"
             and mark.selector
         ):
-            self._request_json(
+            selected = self._request_json(
                 "POST",
                 f"/session/{ctx.sid}/execute/sync",
                 json_body={
@@ -1601,6 +1644,8 @@ class AppiumW3CDriver:
                     "args": [mark.selector, option_text],
                 },
             )
+            if selected is False:
+                raise ValueError(f"WebView <select> element not found for selector {mark.selector!r}")
             return None
 
         # On native mobile (Android EditText / iOS TextField), forms frequently
@@ -1633,7 +1678,7 @@ class AppiumW3CDriver:
         return None
 
     def _action_press(self, ctx: _MobileActionContext) -> str | None:
-        raw_key = (ctx.action.key or "Enter").strip()
+        raw_key = "space" if ctx.action.key == " " else (ctx.action.key or "Enter").strip()
         mapped = W3C_KEY_CODES.get(raw_key.lower(), raw_key)
         self._w3c_send_keys(mapped)
         return ctx.target_desc or f"press:{raw_key}"
@@ -1659,7 +1704,8 @@ class AppiumW3CDriver:
         if not url:
             raise ValueError(f"{ctx.action.action.value.upper()} action requires `url`")
         self.open_deep_link(url)
-        return ctx.target_desc or f"deep_link:{url}"
+        safe_url = redact_inline_secrets(redact_url(url))
+        return ctx.target_desc or f"deep_link:{safe_url}"
 
     def _action_background_app(self, ctx: _MobileActionContext) -> str | None:
         seconds = max(
@@ -1772,7 +1818,7 @@ class AppiumW3CDriver:
             # Local validation failure (e.g. blocked deep link scheme): avoid extra HTTP calls.
             return ActionOutcome(
                 success=False,
-                error=str(exc),
+                error=redact_inline_secrets(str(exc)),
                 target_x=target_x,
                 target_y=target_y,
                 target_description=target_desc,
@@ -1787,7 +1833,7 @@ class AppiumW3CDriver:
             )
             return ActionOutcome(
                 success=False,
-                error=str(exc),
+                error=redact_inline_secrets(str(exc)),
                 target_x=target_x,
                 target_y=target_y,
                 target_description=target_desc,
@@ -1855,14 +1901,10 @@ class AppiumW3CDriver:
     def switch_context(self, context_name: str) -> None:
         """Switch active Appium context via `POST /session/{id}/context`."""
         sid = self._ensure_session()
-        if (
-            not self._current_context.upper().startswith("WEBVIEW")
-            and context_name.upper().startswith("WEBVIEW")
-        ):
-            self._last_native_source = self._last_source
         self._request_json("POST", f"/session/{sid}/context", json_body={"name": context_name})
         self._current_context = context_name
         if not context_name.upper().startswith("WEBVIEW"):
+            self._webview_overlay_rect = None
             self._last_url = self._default_app_url()
 
     def launch_app(self, app_id: str | None = None) -> None:
@@ -1927,6 +1969,16 @@ class AppiumW3CDriver:
         )
         self._logs_broadcasting = False
 
+    def _append_log_record(self, rec: AppLogRecord) -> None:
+        """Append *rec* to the bounded ring buffer while preserving evicted crash/ANR incidents."""
+        if (
+            self._log_buffer.maxlen is not None
+            and len(self._log_buffer) >= self._log_buffer.maxlen
+            and _classify_mobile_log(self._log_buffer[0]) is not None
+        ):
+            self._incident_log_buffer.append(self._log_buffer[0])
+        self._log_buffer.append(rec)
+
     def ingest_log_lines(
         self,
         lines: Sequence[str | dict[str, Any] | AppLogRecord] | str,
@@ -1940,16 +1992,16 @@ class AppiumW3CDriver:
             if isinstance(item, str) and not item.strip():
                 continue
             rec = _parse_log_entry(item, self._config.platform)
-            self._log_buffer.append(rec)
+            self._append_log_record(rec)
             ingested.append(rec)
         return ingested
 
     def device_logs(self, *, clear: bool = False) -> list[AppLogRecord]:
         """Fetch Android `logcat` or iOS `syslog` entries via Appium 2 `mobile: getLogs`.
 
-        Maintains a bounded `deque` ring buffer so `clear=False` preserves accumulated
-        logs across calls and `clear=True` returns and flushes the buffer cleanly
-        (filtering out already-seen entries even when the backend does not auto-drain).
+        Maintains a bounded `deque` ring buffer (pinning evicted crash/ANR incidents so
+        noisy bursts never hide crashes) and fails closed on live transport/session errors
+        while returning buffered logs when `mobile: getLogs` is unsupported.
         """
         sid = self._ensure_session()
         log_type = "syslog" if self._config.platform == MobilePlatform.IOS else "logcat"
@@ -1968,7 +2020,9 @@ class AppiumW3CDriver:
                 raw_lines = [ln for ln in entries.splitlines() if ln.strip()]
                 fetched = [_parse_log_entry(ln, self._config.platform) for ln in raw_lines]
                 fetch_ok = True
-        except (httpx.HTTPError, ValueError):
+        except httpx.HTTPStatusError as exc:
+            if not self._is_unsupported_command_error(exc):
+                raise
             fetched = []
 
         if fetch_ok:
@@ -1979,7 +2033,7 @@ class AppiumW3CDriver:
                 batch_seen[key] = count_in_batch
                 prev_seen = self._seen_log_counts.get(key, 0)
                 if count_in_batch > prev_seen:
-                    self._log_buffer.append(rec)
+                    self._append_log_record(rec)
             # Replace _seen_log_counts with the current poll's counts so when Appium drains
             # its log buffer (returning [] or only newly emitted lines), previously drained
             # entries are forgotten and repeated identical log lines on later polls are kept.
@@ -1988,8 +2042,9 @@ class AppiumW3CDriver:
                 batch_seen.pop(oldest, None)
             self._seen_log_counts = batch_seen
 
-        out = list(self._log_buffer)
+        out = [*self._incident_log_buffer, *self._log_buffer]
         if clear:
+            self._incident_log_buffer.clear()
             self._log_buffer.clear()
         return out
 
@@ -2058,7 +2113,11 @@ class AppiumW3CDriver:
                 or self._config.device_name
                 or "app"
             )
-            suffix = _compute_ios_screen_suffix(self._last_source) if self._last_source else ""
+            suffix = (
+                _compute_ios_screen_suffix(self._last_native_source)
+                if self._last_native_source
+                else ""
+            )
             if suffix:
                 self._last_url = f"ios://{bundle}/{suffix}"
             elif bundle_resolved_from_api or not self._last_url or self._last_url.startswith("ios://"):

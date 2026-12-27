@@ -184,6 +184,22 @@ _IOS_ROOT_SKIP_TYPES: frozenset[str] = frozenset(
     }
 )
 
+_IOS_SUBTREE_SKIP_TYPES: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypeStatusBar",
+        "XCUIElementTypeKeyboard",
+    }
+)
+
+_IOS_SCROLLABLE_TYPES: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypeScrollView",
+        "XCUIElementTypeTable",
+        "XCUIElementTypeCollectionView",
+        "XCUIElementTypeWebView",
+    }
+)
+
 _IOS_CONTAINER_TYPES: frozenset[str] = frozenset(
     {
         "AppiumAUT",
@@ -335,8 +351,16 @@ def _ios_node_visibility(
     In SwiftUI and React Native, parent containers frequently report `visible="false"`
     while child controls carry `visible="true"`. Descendants under a hidden ancestor are
     only treated as visible when they explicitly declare `visible="true"`.
+    Status bars, software keyboards, and explicitly hidden `XCUIElementTypeWindow`
+    subtrees are excluded cleanly.
     """
-    if elem_type in _IOS_ROOT_SKIP_TYPES:
+    if elem_type in _IOS_SUBTREE_SKIP_TYPES:
+        return False, True
+    if elem_type == "AppiumAUT":
+        return True, ancestor_hidden
+    if elem_type in ("XCUIElementTypeApplication", "XCUIElementTypeWindow"):
+        if "visible" in attrs and not _bool_attr(attrs, "visible", default=True):
+            return False, True
         return True, ancestor_hidden
     if "visible" in attrs:
         explicit = _bool_attr(attrs, "visible", default=True)
@@ -662,16 +686,22 @@ def _format_offscreen_entry(
     return f"{direction}: <{tag}> {clean_label}"
 
 
-def _disambiguate_duplicate_identifiers(marks: list[ElementMark]) -> None:
+def _disambiguate_duplicate_identifiers(
+    marks: list[ElementMark],
+    *,
+    extra_a11y_counts: dict[str, int] | None = None,
+    extra_res_counts: dict[str, int] | None = None,
+) -> None:
     """Clear colliding `accessibility_id`/`resource_id` across marks on the same screen.
 
-    When multiple interactive elements share the same `accessibility_id` (e.g. duplicate
-    iOS `name` or Android `content-desc` across list rows) or `resource_id`, Appium lookup
-    by that identifier always resolves to item #1. Clearing colliding identifiers forces
-    unambiguous tree-indexed `platform_xpath` targeting while preserving unique IDs.
+    When multiple interactive elements (including scrolled offscreen siblings) share the
+    same `accessibility_id` (e.g. duplicate iOS `name` or Android `content-desc` across
+    list rows) or `resource_id`, Appium lookup by that identifier always resolves to
+    item #1. Clearing colliding identifiers forces unambiguous tree-indexed
+    `platform_xpath` targeting while preserving unique IDs.
     """
-    a11y_counts: dict[str, int] = {}
-    res_counts: dict[str, int] = {}
+    a11y_counts: dict[str, int] = dict(extra_a11y_counts) if extra_a11y_counts else {}
+    res_counts: dict[str, int] = dict(extra_res_counts) if extra_res_counts else {}
     for mark in marks:
         if mark.accessibility_id:
             a11y_counts[mark.accessibility_id] = a11y_counts.get(mark.accessibility_id, 0) + 1
@@ -752,6 +782,8 @@ def _parse_android_tree(
 ) -> list[ElementMark]:
     marks: list[ElementMark] = []
     seen_offscreen: set[str] = set()
+    offscreen_a11y_counts: dict[str, int] = {}
+    offscreen_res_counts: dict[str, int] = {}
 
     def _record_offscreen(entry: str | None) -> None:
         if offscreen_out is None or entry is None:
@@ -888,8 +920,16 @@ def _parse_android_tree(
                                 platform_xpath=xpath,
                             )
                         )
-                elif offscreen_out is not None and len(offscreen_out) < max_offscreen:
-                    if is_interactive:
+                elif is_interactive:
+                    if content_desc:
+                        offscreen_a11y_counts[content_desc] = (
+                            offscreen_a11y_counts.get(content_desc, 0) + 1
+                        )
+                    if resource_id:
+                        offscreen_res_counts[resource_id] = (
+                            offscreen_res_counts.get(resource_id, 0) + 1
+                        )
+                    if offscreen_out is not None and len(offscreen_out) < max_offscreen:
                         off_text = raw_text
                         if not off_text and not content_desc and is_container:
                             off_text = _collect_descendant_text_android(elem)
@@ -908,11 +948,16 @@ def _parse_android_tree(
                         _record_offscreen(
                             _format_offscreen_entry(direction, off_tag, off_label, off_ctx)
                         )
-                    elif is_heading and not password:
-                        heading_label = content_desc or raw_text
-                        _record_offscreen(
-                            _format_offscreen_entry(direction, "heading", heading_label)
-                        )
+                elif (
+                    offscreen_out is not None
+                    and len(offscreen_out) < max_offscreen
+                    and is_heading
+                    and not password
+                ):
+                    heading_label = content_desc or raw_text
+                    _record_offscreen(
+                        _format_offscreen_entry(direction, "heading", heading_label)
+                    )
 
         is_list_here = short_cls in _ANDROID_LIST_CONTAINER_CLASSES
         next_row = None if is_list_here else current_row
@@ -929,7 +974,11 @@ def _parse_android_tree(
             )
 
     _visit(root, f"/{root.tag}")
-    _disambiguate_duplicate_identifiers(marks)
+    _disambiguate_duplicate_identifiers(
+        marks,
+        extra_a11y_counts=offscreen_a11y_counts,
+        extra_res_counts=offscreen_res_counts,
+    )
     return marks
 
 
@@ -948,11 +997,13 @@ def _is_ios_static_text_interactive(
     """Return True when an iOS ``XCUIElementTypeStaticText`` acts as a tappable control."""
     if not enabled or in_interactive_parent:
         return False
-    if _bool_attr(attrs, "hittable") or _bool_attr(attrs, "clickable"):
-        return True
+    # Check semantic `header` trait before `hittable` so iOS headings that report
+    # `hittable="true"` (common in XCUITest) stay non-interactive headings.
     if "header" in traits and not (traits & _IOS_INTERACTIVE_TRAITS):
         return False
-    if "header" not in traits and bool(traits & _IOS_INTERACTIVE_TRAITS):
+    if _bool_attr(attrs, "hittable") or _bool_attr(attrs, "clickable"):
+        return True
+    if bool(traits & _IOS_INTERACTIVE_TRAITS):
         return True
     if bool(name_attr) and name_attr != label_attr and name_attr != value_attr:
         return True
@@ -1005,6 +1056,7 @@ def _parse_ios_tree(
 ) -> list[ElementMark]:
     marks: list[ElementMark] = []
     seen_offscreen: set[str] = set()
+    offscreen_a11y_counts: dict[str, int] = {}
 
     def _record_offscreen(entry: str | None) -> None:
         if offscreen_out is None or entry is None:
@@ -1032,13 +1084,18 @@ def _parse_ios_tree(
         attrs = elem.attrib
         elem_type = (attrs.get("type") or elem.tag or "").strip()
 
+        if elem_type in _IOS_SUBTREE_SKIP_TYPES:
+            return
+
         node_visible, child_ancestor_hidden = _ios_node_visibility(
             attrs, elem_type, ancestor_hidden
         )
 
-        # Never abort recursion on visible="false" containers (SwiftUI / RN frequently mark
-        # parent containers visible="false" while child controls carry visible="true").
-        if not node_visible and elem_type not in _IOS_CONTAINER_TYPES:
+        # Hidden system/overlay windows (XCUIElementTypeWindow visible="false") do not host
+        # visible controls; never abort recursion on SwiftUI/RN visible="false" containers.
+        if not node_visible and (
+            elem_type == "XCUIElementTypeWindow" or elem_type not in _IOS_CONTAINER_TYPES
+        ):
             return
 
         if elem_type in _IOS_ROW_TYPES:
@@ -1158,8 +1215,12 @@ def _parse_ios_tree(
                         )
                         if elem_type not in _IOS_NON_LEAF_INTERACTIVE_TYPES:
                             emitted_leaf_interactive = True
-                elif offscreen_out is not None and len(offscreen_out) < max_offscreen:
-                    if is_interactive:
+                elif is_interactive:
+                    if name_attr:
+                        offscreen_a11y_counts[name_attr] = (
+                            offscreen_a11y_counts.get(name_attr, 0) + 1
+                        )
+                    if offscreen_out is not None and len(offscreen_out) < max_offscreen:
                         off_tag, _, _ = _map_ios_tag_role(elem_type)
                         if elem_type == "XCUIElementTypeStaticText":
                             off_label = label_attr or value_attr or name_attr
@@ -1179,13 +1240,18 @@ def _parse_ios_tree(
                         _record_offscreen(
                             _format_offscreen_entry(direction, off_tag, off_label, off_ctx)
                         )
-                        if elem_type not in _IOS_NON_LEAF_INTERACTIVE_TYPES:
-                            emitted_leaf_interactive = True
-                    elif elem_type == "XCUIElementTypeStaticText" and "header" in traits:
-                        header_label = label_attr or value_attr or name_attr
-                        _record_offscreen(
-                            _format_offscreen_entry(direction, "heading", header_label)
-                        )
+                    if elem_type not in _IOS_NON_LEAF_INTERACTIVE_TYPES:
+                        emitted_leaf_interactive = True
+                elif (
+                    offscreen_out is not None
+                    and len(offscreen_out) < max_offscreen
+                    and elem_type == "XCUIElementTypeStaticText"
+                    and "header" in traits
+                ):
+                    header_label = label_attr or value_attr or name_attr
+                    _record_offscreen(
+                        _format_offscreen_entry(direction, "heading", header_label)
+                    )
 
         is_list_here = elem_type in _IOS_LIST_CONTAINER_TYPES
         next_row = None if is_list_here else current_row
@@ -1208,7 +1274,7 @@ def _parse_ios_tree(
             )
 
     _visit(root, f"/{root.tag}")
-    _disambiguate_duplicate_identifiers(marks)
+    _disambiguate_duplicate_identifiers(marks, extra_a11y_counts=offscreen_a11y_counts)
     return marks
 
 
@@ -1334,10 +1400,14 @@ def _extract_page_text_from_root(
         def _walk_ios(elem: ET.Element, ancestor_hidden: bool = False) -> None:
             attrs = elem.attrib
             elem_type = (attrs.get("type") or elem.tag or "").strip()
+            if elem_type in _IOS_SUBTREE_SKIP_TYPES:
+                return
             node_visible, child_ancestor_hidden = _ios_node_visibility(
                 attrs, elem_type, ancestor_hidden
             )
-            if not node_visible and elem_type not in _IOS_CONTAINER_TYPES:
+            if not node_visible and (
+                elem_type == "XCUIElementTypeWindow" or elem_type not in _IOS_CONTAINER_TYPES
+            ):
                 return
             if node_visible and elem_type not in _IOS_ROOT_SKIP_TYPES:
                 label = (attrs.get("label") or "").strip()
@@ -1418,7 +1488,7 @@ def extract_webview_bounds_from_xml(
         return None
     try:
         root = safe_parse_xml(xml_source)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError):
         return None
 
     resolved_platform = platform if platform is not None else detect_mobile_platform(xml_source)
@@ -1439,10 +1509,14 @@ def extract_webview_bounds_from_xml(
         def _walk_ios(elem: ET.Element, ancestor_hidden: bool = False) -> None:
             attrs = elem.attrib
             elem_type = (attrs.get("type") or elem.tag or "").strip()
+            if elem_type in _IOS_SUBTREE_SKIP_TYPES:
+                return
             node_visible, child_ancestor_hidden = _ios_node_visibility(
                 attrs, elem_type, ancestor_hidden
             )
-            if not node_visible and elem_type not in _IOS_CONTAINER_TYPES:
+            if not node_visible and (
+                elem_type == "XCUIElementTypeWindow" or elem_type not in _IOS_CONTAINER_TYPES
+            ):
                 return
             if node_visible and elem_type == "XCUIElementTypeWebView":
                 x = _float_attr(attrs, "x", 0.0)
@@ -1483,26 +1557,38 @@ def _infer_viewport_from_root(
         win_h = 0
         all_w = 0
         all_h = 0
-        for elem in root.iter():
+
+        def _walk_ios_vp(elem: ET.Element) -> None:
+            nonlocal win_w, win_h, all_w, all_h
             attrs = elem.attrib
+            elem_type = (attrs.get("type") or elem.tag or "").strip()
+            if elem_type in _IOS_SUBTREE_SKIP_TYPES:
+                return
             x = _float_attr(attrs, "x", 0.0)
             y = _float_attr(attrs, "y", 0.0)
             w = _float_attr(attrs, "width", 0.0)
             h = _float_attr(attrs, "height", 0.0)
-            if w <= 0.0 or h <= 0.0:
-                continue
-            right = int(round(x + w))
-            bottom = int(round(y + h))
-            elem_type = (attrs.get("type") or elem.tag or "").strip()
-            if elem_type in ("XCUIElementTypeApplication", "XCUIElementTypeWindow"):
-                if right > win_w:
-                    win_w = right
-                if bottom > win_h:
-                    win_h = bottom
-            if right > all_w:
-                all_w = right
-            if bottom > all_h:
-                all_h = bottom
+            has_rect = w > 0.0 and h > 0.0
+            if has_rect:
+                right = int(round(x + w))
+                bottom = int(round(y + h))
+                if elem_type in ("XCUIElementTypeApplication", "XCUIElementTypeWindow"):
+                    if right > win_w:
+                        win_w = right
+                    if bottom > win_h:
+                        win_h = bottom
+                if right > all_w:
+                    all_w = right
+                if bottom > all_h:
+                    all_h = bottom
+            # Do not descend into scrollable containers whose children can extend far
+            # past the clipped viewport frame.
+            if elem_type in _IOS_SCROLLABLE_TYPES and has_rect:
+                return
+            for child in elem:
+                _walk_ios_vp(child)
+
+        _walk_ios_vp(root)
         if win_w >= 50 and win_h >= 50:
             return win_w, win_h
         if all_w >= 50 and all_h >= 50:
@@ -1552,7 +1638,7 @@ def _infer_viewport_from_xml(
         return None
     try:
         root = safe_parse_xml(xml_source)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError):
         return None
     return _infer_viewport_from_root(root, platform)
 
@@ -1955,14 +2041,17 @@ class MobileGrounding:
         annotated_b64: str | None = None
         if screenshot_png is not None:
             if annotate_som and marks:
-                annotated_png = annotate_mobile_screenshot(
-                    screenshot_png,
-                    marks,
-                    viewport_width=vw,
-                    viewport_height=vh,
-                    scale_factor=scale_factor,
-                )
-                annotated_b64 = PageSnapshot.encode_png(annotated_png)
+                try:
+                    annotated_png = annotate_mobile_screenshot(
+                        screenshot_png,
+                        marks,
+                        viewport_width=vw,
+                        viewport_height=vh,
+                        scale_factor=scale_factor,
+                    )
+                    annotated_b64 = PageSnapshot.encode_png(annotated_png)
+                except ImportError:
+                    annotated_b64 = screenshot_b64
             else:
                 annotated_b64 = screenshot_b64
 

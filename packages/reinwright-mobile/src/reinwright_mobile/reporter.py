@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import html
-import re
 from collections.abc import Sequence
 from typing import Any, TypeVar
 
-from reinwright.redaction import redact_inline_secrets as _redact_inline_secrets
+from reinwright.redaction import (
+    redact_inline_secrets as _redact_inline_secrets,
+)
+from reinwright.redaction import (
+    redact_url as _redact_url,
+)
 from reinwright.types import TestEvidence
+from reinwright_mobile.invariants import (
+    _ANDROID_ANR_MARKERS,
+    _ANDROID_BENIGN_EVICTION_RE,
+    _ANDROID_CRASH_MARKERS,
+    _IOS_CRASH_MARKERS,
+)
 from reinwright_mobile.types import (
     AppLogRecord,
     MobileA11yReport,
@@ -34,28 +44,13 @@ def _dedup_models(*groups: Sequence[_T]) -> list[_T]:
                 result.append(item)
     return result
 
-_MOBILE_CRASH_MARKERS_LOWER: tuple[str, ...] = (
-    "fatal exception",
-    "sigsegv",
-    "sigabrt",
-    "abort message:",
-    "has died",
-    "native crash",
-    "exc_bad_access",
-    "exc_crash",
-    "terminating app due to uncaught exception",
-    "fatal error:",
+_MOBILE_CRASH_MARKERS_LOWER: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        marker.lower() for marker in (*_ANDROID_CRASH_MARKERS, *_IOS_CRASH_MARKERS)
+    )
 )
-_MOBILE_ANR_MARKERS_LOWER: tuple[str, ...] = (
-    "anr in",
-    "application not responding",
-    "input dispatching timed out",
-)
-
-
-_ANDROID_BENIGN_EVICTION_RE = re.compile(
-    r"has died\s*:\s*(?:cch(?:\+\d+)?|prev|svcb|prcp|btop)\b",
-    re.IGNORECASE,
+_MOBILE_ANR_MARKERS_LOWER: tuple[str, ...] = tuple(
+    marker.lower() for marker in _ANDROID_ANR_MARKERS
 )
 
 
@@ -131,6 +126,7 @@ def _render_mobile_logs_section(ev: TestEvidence) -> str:
         else:
             row_cls = ""
             status_badge = '<span class="badge badge-neutral">OK</span>'
+        safe_level = _redact_inline_secrets(log.level)
         safe_tag = _redact_inline_secrets(log.tag)
         safe_msg = _redact_inline_secrets(log.message)
         safe_ts = _redact_inline_secrets(log.timestamp) if log.timestamp else ""
@@ -138,7 +134,7 @@ def _render_mobile_logs_section(ev: TestEvidence) -> str:
             f'<tr class="{row_cls}">'
             f"<td>{status_badge}</td>"
             f'<td><span class="cat-pill">{esc(log.platform.value)}</span></td>'
-            f'<td class="mono">{esc(log.level)}</td>'
+            f'<td class="mono">{esc(safe_level)}</td>'
             f'<td class="mono small">{esc(safe_tag or "—")}</td>'
             f'<td class="mono cell-wrap">{esc(safe_msg)}</td>'
             f'<td class="mono small">{esc(safe_ts or "—")}</td>'
@@ -211,7 +207,9 @@ def _render_mobile_a11y_block(
             )
         else:
             body = '<p class="empty-state">0 mobile accessibility violations detected.</p>'
-        safe_screen = _redact_inline_secrets(rep.screen) if rep.screen else "Mobile Screen"
+        safe_screen = (
+            _redact_inline_secrets(_redact_url(rep.screen)) if rep.screen else "Mobile Screen"
+        )
         mobile_cards.append(
             '<div class="audit-card">'
             '<div class="audit-header">'

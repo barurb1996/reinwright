@@ -141,6 +141,9 @@ _IOS_TRANSPARENT_VISIBILITY_CONTAINERS: frozenset[str] = frozenset(
         "XCUIElementTypeLayoutArea",
         "XCUIElementTypeLayoutItem",
         "XCUIElementTypeSheet",
+        "XCUIElementTypeAlert",
+        "XCUIElementTypeDialog",
+        "XCUIElementTypeWebView",
         "XCUIElementTypeDrawer",
         "XCUIElementTypePopover",
     }

@@ -250,11 +250,12 @@ def test_mobile_hybrid_zero_trust_checkout(tmp_path: Path) -> None:
     sarif_path = SARIFSink().write([evidence], report_dir / "results.sarif")
     evidence_path = save_evidence([evidence], report_dir / "evidence.json")
 
-    harness.record_assertion(
-        "artifacts_written",
-        passed=html_path.exists() and sarif_path.exists() and evidence_path.exists(),
-        message="HTML5, SARIF 2.1.0, and JSON evidence artifacts written to disk",
-    )
+    if not (html_path.exists() and html_path.stat().st_size > 0):
+        raise AssertionError(f"Expected non-empty HTML report at {html_path}")
+    if not (sarif_path.exists() and sarif_path.stat().st_size > 0):
+        raise AssertionError(f"Expected non-empty SARIF report at {sarif_path}")
+    if not (evidence_path.exists() and evidence_path.stat().st_size > 0):
+        raise AssertionError(f"Expected non-empty evidence JSON at {evidence_path}")
 
     # Zero Vendor Lock-In Note:
     # - Run with `--reinwright-cache=record` once, then `--reinwright-cache=replay` in CI

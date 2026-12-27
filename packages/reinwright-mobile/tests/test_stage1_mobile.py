@@ -279,8 +279,10 @@ class TestAppiumW3CDriverP0Hardening:
         cfg = MobileDeviceConfig(platform=MobilePlatform.ANDROID, device_name="Pixel 8")
         with AppiumW3CDriver(cfg, transport=transport, include_screenshots=False) as driver:
             assert len(driver.device_logs(clear=True)) == 1
-            assert driver.device_logs(clear=True) == []
-            # Non-draining server returning same entry after 500 error should still deduplicate
+            # Live HTTP 500 fails closed (raises so MobilePlugin flags device_logs_error)
+            with pytest.raises(httpx.HTTPStatusError):
+                driver.device_logs(clear=True)
+            # Non-draining server returning same entry after 500 error still deduplicates
             assert driver.device_logs(clear=True) == []
 
     def test_w3c_pinch_clamps_coordinates_inside_viewport_bounds(self) -> None:

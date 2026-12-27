@@ -24,9 +24,12 @@ import contextlib
 import copy
 import fnmatch
 import importlib
+import ipaddress
 import json
+import logging
 import math
 import re
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -38,6 +41,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from reinwright.redaction import (
+    REDACTED,
     redact_body,
     redact_headers,
     redact_inline_secrets,
@@ -45,9 +49,51 @@ from reinwright.redaction import (
 )
 from reinwright.types import NetworkRecord
 
+logger = logging.getLogger(__name__)
+
 _DEFAULT_MAX_BODY_BYTES = 1_048_576
+_DEFAULT_MAX_REQUEST_READ_BYTES = 16 * 1024 * 1024
 _DEFAULT_UPSTREAM_TIMEOUT = 30.0
 _SOCKET_TIMEOUT_S = 10.0
+_MAX_CHUNK_TRAILER_LINES = 64
+
+_HTTPX_DECODED_ENCODINGS: frozenset[str] = frozenset({"gzip", "x-gzip", "deflate", "identity"})
+
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "100.100.100.200",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "fd00:ec2::254",
+    }
+)
+_BLOCKED_IPV4_LINK_LOCAL = ipaddress.ip_network("169.254.0.0/16")
+_BLOCKED_IPV6_METADATA = ipaddress.ip_network("fd00:ec2::/32")
+
+_VALID_HOST_HEADER_RE = re.compile(
+    r"^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+)(?::\d{1,5})?$"
+)
+_STRICT_HEX_RE = re.compile(rb"^[0-9a-fA-F]{1,16}$")
+_TRUNCATED_JSON_SECRET_TAIL_RE = re.compile(
+    r'("[^"]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|'
+    r'private[_-]?key|auth|credential|session|cookie|jwt|bearer)[^"]*"\s*:\s*")([^"\r\n]*)$',
+    re.IGNORECASE,
+)
+
+
+class _BodyTooLargeError(ValueError):
+    """Raised when an incoming HTTP request body exceeds the proxy read limit."""
+
+
+class _ProxyTargetError(ValueError):
+    """Raised when a proxy target URL is rejected (HTTP 400/403)."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
     {
@@ -296,65 +342,214 @@ def _connection_header_tokens(headers: Iterable[tuple[str, str]]) -> set[str]:
     return tokens
 
 
+def _filter_accept_encoding(raw_value: str) -> str | None:
+    """Keep only encodings natively decoded by stdlib/httpx (`gzip`, `deflate`, `identity`)."""
+    kept: list[str] = []
+    for part in raw_value.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        encoding = token.split(";", 1)[0].strip().lower()
+        if encoding in _HTTPX_DECODED_ENCODINGS:
+            kept.append(token)
+    return ", ".join(kept) if kept else None
+
+
 def _filter_forward_request_headers(
     headers: Iterable[tuple[str, str]],
 ) -> list[tuple[str, str]]:
-    """Strip hop-by-hop headers plus ``host`` and ``content-length`` before forwarding."""
+    """Strip hop-by-hop headers, ``host``/``content-length``, and undecodable ``Accept-Encoding``."""
     pairs = list(headers)
     extra_hop = _connection_header_tokens(pairs)
     skip = _HOP_BY_HOP_HEADERS | extra_hop | {"host", "content-length"}
-    return [(k, v) for k, v in pairs if k.lower() not in skip]
+    filtered: list[tuple[str, str]] = []
+    for k, v in pairs:
+        low = k.lower()
+        if low in skip:
+            continue
+        if low == "accept-encoding":
+            safe_ae = _filter_accept_encoding(v)
+            if safe_ae:
+                filtered.append((k, safe_ae))
+            continue
+        filtered.append((k, v))
+    return filtered
+
+
+def _response_encoding_was_decoded(headers: Iterable[tuple[str, str]]) -> bool:
+    """Return True if all response ``Content-Encoding`` tokens are decoded by ``httpx``."""
+    encodings: list[str] = []
+    for name, value in headers:
+        if name.lower() == "content-encoding":
+            for part in value.split(","):
+                tok = part.strip().lower()
+                if tok:
+                    encodings.append(tok)
+    if not encodings:
+        return True
+    return all(enc in _HTTPX_DECODED_ENCODINGS for enc in encodings)
 
 
 def _filter_relay_response_headers(
     headers: Iterable[tuple[str, str]],
     *,
     preserve_content_length: bool = False,
+    strip_content_encoding: bool = True,
 ) -> list[tuple[str, str]]:
-    """Strip hop-by-hop and decompressed encoding headers before relaying to mobile client."""
+    """Strip hop-by-hop headers (and ``Content-Encoding`` only when decoded) before relay."""
     pairs = list(headers)
     extra_hop = _connection_header_tokens(pairs)
-    skip = _HOP_BY_HOP_HEADERS | extra_hop | {"content-encoding"}
+    skip = _HOP_BY_HOP_HEADERS | extra_hop
+    if strip_content_encoding:
+        skip = skip | {"content-encoding"}
     if not preserve_content_length:
         skip = skip | {"content-length"}
     return [(k, v) for k, v in pairs if k.lower() not in skip]
 
 
-def _read_incoming_body(rfile: Any, headers: Mapping[str, Any] | Message[str, str]) -> bytes:
-    """Read an HTTP/1.x request body supporting both ``Content-Length`` and chunked encoding."""
-    transfer_encoding = str(headers.get("Transfer-Encoding") or "").lower()
-    if "chunked" in transfer_encoding:
+def _header_values_ci(headers: Mapping[str, Any] | Message[str, str], target_name: str) -> list[str]:
+    """Return all values for *target_name* (case-insensitive) from Message or Mapping."""
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        raw = get_all(target_name)
+        if raw:
+            return [str(v) for v in raw]
+        return []
+    target_low = target_name.lower()
+    return [str(v) for k, v in _iter_header_pairs(headers) if k.lower() == target_low]
+
+
+def _read_exact_bytes(rfile: Any, count: int) -> bytes:
+    """Read exactly *count* bytes or raise ``ValueError`` on premature EOF."""
+    if count <= 0:
+        return b""
+    buf = bytearray()
+    remaining = count
+    while remaining > 0:
+        piece = rfile.read(remaining)
+        if not piece:
+            raise ValueError("Truncated HTTP request body (unexpected EOF)")
+        buf.extend(piece)
+        remaining -= len(piece)
+    return bytes(buf)
+
+
+def _read_incoming_body(
+    rfile: Any,
+    headers: Mapping[str, Any] | Message[str, str],
+    *,
+    max_read_bytes: int = _DEFAULT_MAX_REQUEST_READ_BYTES,
+) -> bytes:
+    """Read an HTTP/1.x request body strictly enforcing RFC 9112 framing & size limits."""
+    te_values = _header_values_ci(headers, "Transfer-Encoding")
+    te_tokens = [
+        tok.strip().lower()
+        for val in te_values
+        for tok in val.split(",")
+        if tok.strip()
+    ]
+    cl_values = [v.strip() for v in _header_values_ci(headers, "Content-Length") if v.strip()]
+
+    if te_tokens:
+        if "chunked" not in te_tokens or te_tokens[-1] != "chunked":
+            raise ValueError("Unsupported or malformed Transfer-Encoding header")
         chunks: list[bytes] = []
+        total_read = 0
         while True:
             size_line = rfile.readline(65536)
             if not size_line:
-                break
-            size_token = size_line.split(b";", 1)[0].strip()
-            if not size_token:
-                continue
+                raise ValueError("Truncated chunked HTTP body (missing terminator)")
+            if not size_line.endswith(b"\n"):
+                raise ValueError("Overlong HTTP chunk size line")
+            size_token = size_line.rstrip(b"\r\n").split(b";", 1)[0].strip()
+            if not size_token or _STRICT_HEX_RE.match(size_token) is None:
+                raise ValueError("Invalid HTTP chunk size")
             chunk_size = int(size_token, 16)
-            if chunk_size < 0:
-                raise ValueError("Negative HTTP chunk size")
             if chunk_size == 0:
-                while True:
-                    trailer = rfile.readline(65536)
-                    if not trailer or trailer in (b"\r\n", b"\n"):
+                for _ in range(_MAX_CHUNK_TRAILER_LINES + 1):
+                    trailer = rfile.readline(16384)
+                    if not trailer:
+                        raise ValueError("Truncated chunked HTTP trailers")
+                    if trailer in (b"\r\n", b"\n"):
                         break
+                else:
+                    raise ValueError("Too many HTTP chunk trailer lines")
                 break
-            chunk = rfile.read(chunk_size)
+            total_read += chunk_size
+            if total_read > max_read_bytes:
+                raise _BodyTooLargeError(
+                    f"Request body exceeds maximum allowed size ({max_read_bytes} bytes)"
+                )
+            chunk = _read_exact_bytes(rfile, chunk_size)
             chunks.append(chunk)
-            rfile.readline(2)
+            crlf = _read_exact_bytes(rfile, 2)
+            if crlf != b"\r\n":
+                raise ValueError("Malformed HTTP chunk terminator (expected CRLF)")
         return b"".join(chunks)
 
-    raw_length = headers.get("Content-Length")
-    if raw_length is None or not str(raw_length).strip():
+    if not cl_values:
         return b""
-    content_length = int(str(raw_length).strip())
-    if content_length < 0:
-        raise ValueError("Negative Content-Length header")
+
+    parsed_lengths: set[int] = set()
+    for raw_len in cl_values:
+        if not raw_len.isdigit():
+            raise ValueError("Invalid Content-Length header")
+        parsed_lengths.add(int(raw_len))
+    if len(parsed_lengths) > 1:
+        raise ValueError("Conflicting Content-Length headers")
+    content_length = next(iter(parsed_lengths))
+    if content_length > max_read_bytes:
+        raise _BodyTooLargeError(
+            f"Content-Length ({content_length} bytes) exceeds maximum allowed size ({max_read_bytes} bytes)"
+        )
     if content_length == 0:
         return b""
-    return bytes(rfile.read(content_length))
+    return _read_exact_bytes(rfile, content_length)
+
+
+def _scrub_truncated_secret_tail(body: Any) -> Any:
+    """Scrub unclosed sensitive JSON string values that crossed ``max_body_bytes`` truncation."""
+    if not isinstance(body, str) or not body:
+        return body
+    return _TRUNCATED_JSON_SECRET_TAIL_RE.sub(rf"\1{REDACTED}", body)
+
+
+def _is_blocked_metadata_target(url: str) -> bool:
+    """Return True when *url* targets a cloud metadata endpoint or link-local metadata IP."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in _BLOCKED_METADATA_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in _BLOCKED_IPV4_LINK_LOCAL
+    if ip.ipv4_mapped is not None and ip.ipv4_mapped in _BLOCKED_IPV4_LINK_LOCAL:
+        return True
+    return ip in _BLOCKED_IPV6_METADATA
+
+
+def _validate_host_header(host_header: str) -> tuple[str, int | None] | None:
+    """Validate an HTTP ``Host`` header against authority/userinfo/path/fragment injection."""
+    cleaned = host_header.strip()
+    if not cleaned or _VALID_HOST_HEADER_RE.match(cleaned) is None:
+        return None
+    parsed = urlsplit(f"http://{cleaned}")
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path or parsed.query or parsed.fragment or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    return parsed.hostname.lower(), port
 
 
 def build_mobile_network_record(
@@ -421,12 +616,13 @@ def build_mobile_network_record(
         if graphql_operation is not None
         else _detect_graphql_operation(parsed_req_body)
     )
+    safe_gql = redact_inline_secrets(resolved_gql) if resolved_gql else resolved_gql
 
     safe_url = redact_url(url)
     safe_req_headers = redact_headers(raw_req_headers, redact_values=True)
     safe_resp_headers = redact_headers(raw_resp_headers, redact_values=True)
-    safe_req_body = redact_body(parsed_req_body)
-    safe_resp_body = redact_body(parsed_resp_body)
+    safe_req_body = _scrub_truncated_secret_tail(redact_body(parsed_req_body))
+    safe_resp_body = _scrub_truncated_secret_tail(redact_body(parsed_resp_body))
     safe_failure = redact_inline_secrets(failure_text) if failure_text else failure_text
 
     return NetworkRecord(
@@ -441,7 +637,7 @@ def build_mobile_network_record(
         failed=bool(failed),
         failure_text=safe_failure,
         duration_ms=max(0.0, float(duration_ms)),
-        graphql_operation=resolved_gql,
+        graphql_operation=safe_gql,
         source=source,
         started_offset_ms=max(0.0, float(started_offset_ms)),
     ).with_raw_snapshot(
@@ -460,6 +656,10 @@ def build_mobile_network_record(
 class _SilentThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+
+class _SilentThreadingHTTPServerV6(_SilentThreadingHTTPServer):
+    address_family = socket.AF_INET6
 
 
 class MobileNetworkProxy:
@@ -597,9 +797,15 @@ class MobileNetworkProxy:
             harness = self._harness
             on_record = self._on_record
         if harness is not None:
-            harness.record_network(record)
+            try:
+                harness.record_network(record)
+            except Exception as exc:
+                logger.warning("MobileNetworkProxy harness.record_network failed: %s", exc)
         if on_record is not None:
-            on_record(record)
+            try:
+                on_record(record)
+            except Exception as exc:
+                logger.warning("MobileNetworkProxy on_record callback failed: %s", exc)
 
     def _create_upstream_client(self) -> httpx.Client:
         client_kwargs: dict[str, Any] = {
@@ -613,29 +819,84 @@ class MobileNetworkProxy:
             client_kwargs["verify"] = self._verify_tls
         return httpx.Client(**client_kwargs)
 
+    def _is_self_target(self, url: str) -> bool:
+        """Return True when *url* targets this proxy's own listening address/port."""
+        bound_port = self._bound_port
+        if bound_port is None or bound_port <= 0:
+            return False
+        parsed = urlsplit(url)
+        try:
+            target_port = parsed.port
+        except ValueError:
+            return True
+        effective_port = target_port if target_port is not None else (
+            443 if parsed.scheme.lower() == "https" else 80
+        )
+        if effective_port != bound_port:
+            return False
+        target_host = (parsed.hostname or "").strip().lower().strip("[]")
+        self_hosts = {
+            self._host.strip().lower().strip("[]"),
+            "127.0.0.1",
+            "localhost",
+            "::1",
+            "0.0.0.0",
+            "::",
+        }
+        return target_host in self_hosts
+
     def _resolve_upstream_url(
         self,
         raw_target: str,
         headers: Mapping[str, Any] | Message[str, str],
     ) -> str | None:
         if self._target_base_url is not None:
-            return _build_reverse_target_url(self._target_base_url, raw_target)
+            candidate = _build_reverse_target_url(self._target_base_url, raw_target)
+            if _is_blocked_metadata_target(candidate):
+                raise _ProxyTargetError(
+                    403,
+                    "Blocked proxy request to cloud metadata / link-local endpoint.",
+                )
+            if self._is_self_target(candidate):
+                raise _ProxyTargetError(
+                    400,
+                    "Refused recursive self-proxy target pointing back to MobileNetworkProxy.",
+                )
+            return candidate
 
         parsed = urlsplit(raw_target)
         if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+            if _is_blocked_metadata_target(raw_target):
+                raise _ProxyTargetError(
+                    403,
+                    "Blocked proxy request to cloud metadata / link-local endpoint.",
+                )
+            if self._is_self_target(raw_target):
+                raise _ProxyTargetError(
+                    400,
+                    "Refused recursive self-proxy target pointing back to MobileNetworkProxy.",
+                )
             return raw_target
 
-        # Fallback: relative path with explicit non-self Host header
+        # Fallback: relative path with strictly validated non-self Host header
         host_header = str(headers.get("Host") or "").strip()
         if host_header:
-            self_hosts = {
-                f"{self._host}:{self.port}".lower(),
-                f"127.0.0.1:{self.port}",
-                f"localhost:{self.port}",
-            }
-            if host_header.lower() not in self_hosts:
-                path_part = raw_target if raw_target.startswith("/") else f"/{raw_target}"
-                return f"http://{host_header}{path_part}"
+            validated_host = _validate_host_header(host_header)
+            if validated_host is None:
+                raise _ProxyTargetError(400, "Malformed or unsafe Host header.")
+            hostname, port = validated_host
+            host_part = f"[{hostname}]" if ":" in hostname else hostname
+            authority = f"{host_part}:{port}" if port is not None else host_part
+            path_part = raw_target if raw_target.startswith("/") else f"/{raw_target}"
+            candidate = f"http://{authority}{path_part}"
+            if _is_blocked_metadata_target(candidate):
+                raise _ProxyTargetError(
+                    403,
+                    "Blocked proxy request to cloud metadata / link-local endpoint.",
+                )
+            if self._is_self_target(candidate):
+                return None
+            return candidate
         return None
 
     def _register_handler_thread(self) -> threading.Thread:
@@ -682,7 +943,11 @@ class MobileNetworkProxy:
                     try:
                         self.close_connection = True
                         method = self.command.upper()
-                        upstream_url = owner._resolve_upstream_url(self.path, self.headers)
+                        try:
+                            upstream_url = owner._resolve_upstream_url(self.path, self.headers)
+                        except _ProxyTargetError as exc:
+                            self._send_json(exc.status_code, {"error": str(exc)})
+                            return
                         if upstream_url is None:
                             self._send_json(
                                 400,
@@ -699,7 +964,17 @@ class MobileNetworkProxy:
                             return
 
                         try:
-                            raw_req_bytes = _read_incoming_body(self.rfile, self.headers)
+                            raw_req_bytes = _read_incoming_body(
+                                self.rfile,
+                                self.headers,
+                                max_read_bytes=max(
+                                    owner._max_body_bytes * 4,
+                                    _DEFAULT_MAX_REQUEST_READ_BYTES,
+                                ),
+                            )
+                        except _BodyTooLargeError as exc:
+                            self._send_json(413, {"error": redact_inline_secrets(str(exc))})
+                            return
                         except ValueError as exc:
                             self._send_json(
                                 400,
@@ -784,6 +1059,9 @@ class MobileNetworkProxy:
                         relay_headers = _filter_relay_response_headers(
                             upstream_resp_headers,
                             preserve_content_length=(method == "HEAD"),
+                            strip_content_encoding=_response_encoding_was_decoded(
+                                upstream_resp_headers
+                            ),
                         )
 
                         with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
@@ -839,9 +1117,14 @@ class MobileNetworkProxy:
                 def do_TRACE(self) -> None:
                     self._proxy_request()
 
+            server_cls = (
+                _SilentThreadingHTTPServerV6
+                if ":" in self._host
+                else _SilentThreadingHTTPServer
+            )
             try:
-                server = _SilentThreadingHTTPServer(
-                    (self._host, self._requested_port),
+                server = server_cls(
+                    (self._host.strip("[]"), self._requested_port),
                     _MobileProxyHandler,
                 )
             except Exception:
@@ -948,13 +1231,19 @@ def _extract_flow_url(req: Any) -> str:
 def _extract_flow_body(message: Any) -> Any:
     if message is None:
         return None
-    content = getattr(message, "content", None)
+    try:
+        content = getattr(message, "content", None)
+    except (ValueError, LookupError, TypeError):
+        content = None
     if content is not None:
         return content
     raw_content = getattr(message, "raw_content", None)
     if raw_content is not None:
         return raw_content
-    text = getattr(message, "text", None)
+    try:
+        text = getattr(message, "text", None)
+    except (ValueError, LookupError, TypeError):
+        text = None
     if text is not None:
         return text
     return getattr(message, "body", None)
@@ -1022,9 +1311,15 @@ class MitmproxyNetworkAddon:
             harness = self._harness
             on_record = self._on_record
         if harness is not None:
-            harness.record_network(record)
+            try:
+                harness.record_network(record)
+            except Exception as exc:
+                logger.warning("MobileNetworkProxy harness.record_network failed: %s", exc)
         if on_record is not None:
-            on_record(record)
+            try:
+                on_record(record)
+            except Exception as exc:
+                logger.warning("MobileNetworkProxy on_record callback failed: %s", exc)
 
     def response(self, flow: Any) -> NetworkRecord | None:
         """``mitmproxy`` response hook converting a completed HTTP/HTTPS flow to a record."""

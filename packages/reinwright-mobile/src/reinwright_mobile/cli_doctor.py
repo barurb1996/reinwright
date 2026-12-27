@@ -10,6 +10,8 @@ from typing import Any
 
 import httpx
 
+from reinwright.redaction import redact_url
+
 
 def _parse_adb_devices_output(stdout: str) -> list[str]:
     """Extract online device/emulator serials from `adb devices` stdout."""
@@ -92,12 +94,13 @@ def _check_appium_status(
 ) -> tuple[bool, str]:
     """Probe `<appium_url>/status` with a short timeout (100% mockable via `transport`)."""
     base = (appium_url or "http://127.0.0.1:4723").rstrip("/")
+    safe_base = redact_url(base)
     status_url = f"{base}/status"
     try:
         with httpx.Client(transport=transport, timeout=timeout) as client:
             resp = client.get(status_url)
     except (httpx.HTTPError, OSError):
-        return False, f"not reachable ({base}, optional)"
+        return False, f"not reachable ({safe_base}, optional)"
     if 200 <= resp.status_code < 300:
         ready_note = ""
         try:
@@ -107,8 +110,8 @@ def _check_appium_status(
                 ready_note = " [not ready]"
         except ValueError:
             pass
-        return True, f"reachable ({base}{ready_note})"
-    return False, f"unreachable (HTTP {resp.status_code} from {base}, optional)"
+        return True, f"reachable ({safe_base}{ready_note})"
+    return False, f"unreachable (HTTP {resp.status_code} from {safe_base}, optional)"
 
 
 def run_mobile_doctor(

@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 import pytest
 from PIL import Image
-from reinwright_mobile.appium_driver import AppiumW3CDriver, _draw_action_marker
+from reinwright_mobile.appium_driver import AppiumW3CDriver
 from reinwright_mobile.gestures import (
     W3C_KEY_BACKSPACE,
     build_backspace_actions,
@@ -23,6 +23,7 @@ from reinwright_mobile.gestures import (
     build_swipe_actions,
     build_tap_actions,
 )
+from reinwright_mobile.grounding import draw_mobile_action_marker
 from reinwright_mobile.types import AppLogRecord, MobileDeviceConfig, MobilePlatform
 
 from conftest import make_png_bytes
@@ -882,7 +883,7 @@ class TestTransportRetriesAndStaleRecovery:
 class TestPublicAPIBoundaryAndActionMarker:
     def test_lazy_pillow_action_marker_draws_marker_preserving_dimensions(self) -> None:
         raw_png = make_png_bytes(width=390, height=844, color=(255, 255, 255))
-        marked = _draw_action_marker(
+        marked = draw_mobile_action_marker(
             raw_png,
             195.0,
             422.0,
