@@ -266,3 +266,204 @@ def test_mobile_plugin_singleton_detects_identical_crash_across_drivers() -> Non
     viols: list[object] = []
     check_mobile_invariants(invariants=InvariantConfig(), app_logs=[crash], violations=viols)  # type: ignore[arg-type]
     assert "MY_TOP_SECRET_12345" not in str(viols)
+
+
+@pytest.mark.parametrize(
+    ("tag", "message"),
+    [
+        ("ReportCrash", "Exception Type: EXC_BREAKPOINT (SIGTRAP) api_key=ios_secret_111"),
+        ("SpringBoard", "Termination Reason: FRONTBOARD 0x8badf00d Bearer ios_tok_222"),
+        ("FrontBoard", "Watchdog timeout exceeded for scene com.example.app password=ios_pw_333"),
+    ],
+)
+def test_hardened_ios_crash_markers_and_sarif_redaction(tag: str, message: str) -> None:
+    clear_registered_plugins()
+    register_plugin(MobilePlugin())
+
+    harness = AssertionHarness(test_name="tests/mobile/test_ios_crashes.py::test_watchdog")
+    record_app_log(
+        harness,
+        AppLogRecord(
+            platform=MobilePlatform.IOS,
+            level="ERROR",
+            tag=tag,
+            message=message,
+            timestamp="2026-12-27T12:00:00Z api_key=ts_secret_444",
+        ),
+    )
+
+    ver = harness.evaluate()
+    assert ver.passed is False
+    assert "no_app_crashes" in {v.rule for v in ver.invariant_violations}
+
+    ev = harness.build_evidence(metadata={"platform": "ios"}, report=ver)
+    sarif = render_sarif_report([ev])
+    assert sarif["version"] == "2.1.0"
+    results = sarif["runs"][0]["results"]
+    assert any(r["ruleId"] == "zero-trust/app-crash" for r in results)
+
+    serialized = f"{ver.model_dump_json()} {sarif}"
+    for secret in ("ios_secret_111", "ios_tok_222", "ios_pw_333", "ts_secret_444"):
+        assert secret not in serialized
+
+
+def test_android_anr_and_lmkd_evictions_and_sarif_screen_uri_redaction() -> None:
+    clear_registered_plugins()
+    register_plugin(MobilePlugin())
+
+    # Benign LMKD evictions (cch, cch+5, prev, svcb, prcp, btop) MUST NOT fail
+    benign_harness = AssertionHarness(test_name="tests/mobile/test_lmkd.py::test_benign")
+    for suffix in ("cch", "cch+5 CEM", "prev LAST", "svcb", "prcp", "btop"):
+        record_app_log(
+            benign_harness,
+            AppLogRecord(
+                platform=MobilePlatform.ANDROID,
+                level="INFO",
+                tag="ActivityManager",
+                message=f"Process com.google.android.gms (pid 1234) has died: {suffix}",
+            ),
+        )
+    assert benign_harness.evaluate().passed is True
+
+    # ANR + mobile-a11y with secret in screen URI emits clean redacted SARIF 2.1.0 + HTML
+    anr_harness = AssertionHarness(test_name="tests/mobile/test_anr.py::test_anr")
+    record_app_log(
+        anr_harness,
+        AppLogRecord(
+            platform=MobilePlatform.ANDROID,
+            level="ERROR",
+            tag="ActivityManager",
+            message="Application Not Responding in com.demo.app api_key=anr_secret_888",
+        ),
+    )
+    audit_mobile_a11y(
+        anr_harness,
+        SAMPLE_BAD_ANDROID_XML,
+        platform=MobilePlatform.ANDROID,
+        screen="app://checkout?token=screen_secret_999",
+        fail_on_violation=False,
+    )
+    ver = anr_harness.evaluate()
+    assert ver.passed is False
+    assert {"no_anr", "no_a11y_violations"} <= {v.rule for v in ver.invariant_violations}
+
+    ev = anr_harness.build_evidence(metadata={"platform": "android"}, report=ver)
+    sarif = render_sarif_report([ev])
+    rule_ids = {r["ruleId"] for r in sarif["runs"][0]["results"]}
+    assert "zero-trust/app-anr" in rule_ids
+    assert "mobile-a11y/missing-label" in rule_ids
+    sarif_str = str(sarif)
+    assert "anr_secret_888" not in sarif_str
+    assert "screen_secret_999" not in sarif_str
+
+    html = render_html_report([ev])
+    assert "Application Not Responding" in html
+    assert "anr_secret_888" not in html
+    assert "screen_secret_999" not in html
+
+
+def test_audit_mobile_a11y_platform_aware_density_and_public_only_harness() -> None:
+    from reinwright_mobile.plugin import collect_device_logs
+
+    from reinwright.exceptions import AccessibilityViolationError
+    from reinwright.types import VerificationReport
+
+    ios_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <AppiumAUT>
+      <XCUIElementTypeApplication name="Shop" visible="true" x="0" y="0" width="390" height="844">
+        <XCUIElementTypeButton name="ok_btn" label="OK" enabled="true" visible="true" x="10" y="10" width="44" height="44" />
+      </XCUIElementTypeApplication>
+    </AppiumAUT>
+    """
+
+    class _IOSDriverWithDensity:
+        platform = MobilePlatform.IOS
+        display_density = 3.0
+
+        def page_source(self) -> str:
+            return ios_xml
+
+        def current_url(self) -> str:
+            return "ios://com.shop/Home"
+
+        def device_logs(self, *, clear: bool = False) -> list[AppLogRecord]:
+            return [AppLogRecord(platform=MobilePlatform.IOS, level="INFO", tag="App", message="OK")]
+
+    # Public-only duck-typed harness (NO _driver, NO _require_driver, NO _format_failure_report!)
+    class _PublicOnlyHarness:
+        test_name = "test_public_only_mobile_harness"
+
+        def __init__(self, driver: object) -> None:
+            self.driver = driver
+            self._exts: dict[str, object] = {}
+
+        @property
+        def extensions(self) -> dict[str, object]:
+            return dict(self._exts)
+
+        def set_extension(self, namespace: str, value: object) -> None:
+            self._exts[namespace] = value
+
+        def evaluate(self) -> VerificationReport:
+            return VerificationReport(passed=False)
+
+    public_harness = _PublicOnlyHarness(_IOSDriverWithDensity())
+    # Explicit platform="ios" MUST ignore driver.display_density=3.0
+    rep_ios = audit_mobile_a11y(public_harness, platform=MobilePlatform.IOS)
+    assert rep_ios.passed is True
+    assert len(collect_device_logs(public_harness)) == 1
+
+    # Failing audit raises AccessibilityViolationError without calling any private harness method
+    class _BadDriver:
+        platform = MobilePlatform.ANDROID
+        display_density = 3.0
+
+        def page_source(self) -> str:
+            return SAMPLE_BAD_ANDROID_XML
+
+        def current_url(self) -> str:
+            return "android://com.shop/.Bad"
+
+    bad_public_harness = _PublicOnlyHarness(_BadDriver())
+    with pytest.raises(AccessibilityViolationError, match="test_public_only_mobile_harness"):
+        audit_mobile_a11y(bad_public_harness, fail_on_violation=True)
+
+
+def test_mobile_plugin_optional_network_proxy_and_zero_private_core_imports() -> None:
+    import ast
+    from pathlib import Path
+
+    import httpx
+    from reinwright_mobile.network_proxy import MobileNetworkProxy
+    from reinwright_mobile.plugin import attach_mobile_network_proxy
+
+    harness = AssertionHarness(test_name="test_plugin_proxy_interop")
+    plugin = MobilePlugin()
+    assert plugin.network_proxy is None
+
+    with MobileNetworkProxy(
+        target_base_url="https://api.example.com",
+        upstream_transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"ok": True})),
+    ) as proxy:
+        plugin.attach_network_proxy(proxy, harness=harness)
+        assert plugin.network_proxy is proxy
+        attach_mobile_network_proxy(harness, proxy)
+        with httpx.Client(trust_env=False) as client:
+            assert client.get(f"{proxy.proxy_url}/ping").status_code == 200
+        plugin.detach_network_proxy()
+        assert plugin.network_proxy is None
+
+    assert len(harness.network_records) == 1
+    assert harness.verify().passed is True
+
+    # Enforce Non-Negotiable Rule #1 across all owned source modules
+    src_dir = Path(__file__).resolve().parent.parent / "src" / "reinwright_mobile"
+    for filename in ("network_proxy.py", "invariants.py", "a11y.py", "mobile_a11y.py", "plugin.py"):
+        tree = ast.parse((src_dir / filename).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("reinwright.core"), f"{filename}: {node.module}"
+                assert not node.module.startswith("reinwright.harness"), f"{filename}: {node.module}"
+                if node.module == "reinwright" or node.module.startswith("reinwright."):
+                    for alias in node.names:
+                        assert not alias.name.startswith("_"), f"{filename}: {alias.name}"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from reinwright.redaction import redact_inline_secrets
 from reinwright.types import (
@@ -31,6 +31,9 @@ _ANDROID_ANR_MARKERS: tuple[str, ...] = (
 _IOS_CRASH_MARKERS: tuple[str, ...] = (
     "EXC_BAD_ACCESS",
     "EXC_CRASH",
+    "EXC_BREAKPOINT",
+    "0x8badf00d",
+    "Watchdog",
     "Terminating app due to uncaught exception",
     "Fatal error:",
     "SIGABRT",
@@ -87,12 +90,12 @@ def check_mobile_invariants(
     mobile_opts = invariants.plugin_options.get("mobile", {})
     no_app_crashes = (
         bool(mobile_opts.get("no_app_crashes", True))
-        if isinstance(mobile_opts, dict)
+        if isinstance(mobile_opts, Mapping)
         else True
     )
     no_anr = (
         bool(mobile_opts.get("no_anr", True))
-        if isinstance(mobile_opts, dict)
+        if isinstance(mobile_opts, Mapping)
         else True
     )
     if no_app_crashes:
@@ -112,7 +115,7 @@ def check_mobile_invariants(
                 crash_hits.append(
                     {
                         "platform": log.platform.value,
-                        "level": log.level,
+                        "level": _redact_mobile_log_text(log.level),
                         "tag": _redact_mobile_log_text(log.tag),
                         "marker": matched_marker,
                         "message": _redact_mobile_log_text(log.message),
@@ -149,7 +152,7 @@ def check_mobile_invariants(
                 anr_hits.append(
                     {
                         "platform": log.platform.value,
-                        "level": log.level,
+                        "level": _redact_mobile_log_text(log.level),
                         "tag": _redact_mobile_log_text(log.tag),
                         "marker": matched_marker,
                         "message": _redact_mobile_log_text(log.message),
