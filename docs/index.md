@@ -1,4 +1,4 @@
-# Reinwright v3.0.0
+# Reinwright v3.1.0
 
 **Zero-Trust AI Testing Platform for Python — *"AI Drives & Probes, Human Judges."***
 
@@ -8,14 +8,16 @@ Reinwright separates **untrusted AI actuation** from **deterministic human verif
 
 ## Why Zero-Trust Separation of Powers?
 
-| Problem in Traditional Suites | Problem in "AI-Everything" Tools | Reinwright v3.0.0 Solution |
+| Problem in Traditional Suites | Problem in "AI-Everything" Tools | Reinwright v3.1.0 Solution |
 | :--- | :--- | :--- |
 | Brittle CSS/XPath selectors break whenever markup or class names shift. | LLM-as-a-judge (`aiAssert`, `aiVerify`) produces **silent false positives** when an HTTP `500`, uncaught `TypeError`, or schema break happens behind a clean UI. | **AI Actuators (`AIDriver` / `AsyncAIDriver`, `AIAPIExplorer` / `AsyncAIAPIExplorer`)** drive & probe inside hard bounds. **Human Oracles (`AssertionHarness` / `AsyncAssertionHarness`)** render every verdict deterministically. |
 | Writing global telemetry, contract, BOLA, race-condition, and SARIF boilerplate takes hundreds of lines. | Unbounded LLM loops burn CI budget on every pull request and leak secrets into prompts or caches. | **Active AI Oracle Guard** blocks pass/fail LLM prompts at `$0.00` before any call. **Replay Cache** replays CI at `$0.00`, and **`reinwright eject`** compiles flows into standalone Playwright tests. |
 
 ---
 
-## What's New in v3.0.0
+## What's New in v3.1.0 & v3.0.0
+
+- **`v3.1.0` Stabilization, Security Hardening & Zero-Bloat Ratchet:** Unified sync/async twins via Sans-I/O generators (`-17.1%` / `-11,420 LOC` net in `src/reinwright/`), closed binary/chunked secret-redaction and MCP SSRF redirect/peer-IP gaps, aligned `AsyncAssertionHarness.expect_url`/`expect_title` with sync, made `SQLOracle` `rollback_on_retry=False` opt-in, added real `pytest-asyncio` + headless Chromium async & `eject --async` E2E tests, and enforced an automated CI LOC/parity/async-blocking ratchet.
 
 1. **True Async Parity Across the Entire Stack:**
    - Native `AsyncPlaywrightDriver` (`playwright.async_api`), `AsyncBaseHTTPProvider` (`httpx.AsyncClient` with async equal-jitter retries), and `AsyncAIDriver` (`await ai.achieve(...)`, `await ai.read(...)`) plus `async_driver` and `async_ai` pytest fixtures.

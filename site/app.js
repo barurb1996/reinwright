@@ -304,7 +304,7 @@ function renderApiTable(contenders, defects) {
 
 function renderWhenToPick(contenders, currentRelease) {
   const el = document.getElementById("pick-cards");
-  const ver = currentRelease ? `v${currentRelease}` : "v3.0.0";
+  const ver = currentRelease ? `v${currentRelease}` : "v3.1.0";
   const unique = contenders.filter((c) => c.id !== "reinwright_http");
   el.innerHTML = unique
     .map(

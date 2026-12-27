@@ -3,7 +3,7 @@
 **Zero-Trust AI Testing Platform for Python — *"AI Drives & Probes, Human Judges."***
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![Version 3.0.0](https://img.shields.io/badge/version-3.0.0-0A9EDC)](https://github.com/barurb1996/reinwright)
+[![Version 3.1.0](https://img.shields.io/badge/version-3.1.0-0A9EDC)](https://github.com/barurb1996/reinwright)
 [![Docs & Benchmarks](https://img.shields.io/badge/docs%20%26%20benchmarks-GitHub%20Pages-10B981)](https://barurb1996.github.io/reinwright/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/reinwright/actions/workflows/ci.yml)
@@ -69,7 +69,9 @@ Exposes 4 focused Verification Gate tools over the official `mcp` SDK: `verify_u
 
 ---
 
-## What's New in v3.0.0
+## What's New in v3.1.0 & v3.0.0
+
+- **`v3.1.0` Stabilization & Zero-Bloat Ratchet:** Sans-I/O sync/async unification cutting core source by `-17.1%` (`66,953 → 55,533 LOC`), CI-enforced LOC/parity/async-blocking guards, binary & 2 MB chunked secret redaction, MCP redirect/peer-IP SSRF hardening, opt-in `SQLOracle` retry rollback, contextual Oracle Guard, env-var k6/Locust exports, and real `pytest-asyncio` + Chromium E2E tests (including `reinwright eject --async`).
 
 - **True Async Parity:** Native `AsyncPlaywrightDriver`, `AsyncBaseHTTPProvider` (`httpx.AsyncClient` + async equal-jitter retries), async provider methods (`adecide_action`, `aextract`, `aclose`), `AsyncAIDriver`, and pytest fixtures `async_driver` & `async_ai`.
 - **Unified `AsyncAssertionHarness` & API Parity:** Standardized `expect_*` methods (`expect_url`, `expect_text`, `expect_api`, etc.; legacy `assert_*` kept as `DeprecationWarning` aliases) + full parity for `audit_security`, `collect_web_vitals`, `expect_auth_matrix`, `expect_idempotent`, `fuzz_openapi`, `expect_sql_row`, `capture_webhooks`, `mock_upstream`, `simulate_network`, `HarnessHook`, `arun_auth_matrix`, `arun_idempotency_probe`, `arun_openapi_fuzz`, and `AsyncAIAPIExplorer`.

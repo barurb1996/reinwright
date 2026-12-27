@@ -71,6 +71,29 @@ def page() -> Generator[Page, None, None]:
         pw.stop()
 """
 
+_EJECTED_ASYNC_CONFTEST_PY = """\
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator
+
+import pytest_asyncio
+from playwright.async_api import Page, async_playwright
+
+
+@pytest_asyncio.fixture
+async def page() -> AsyncGenerator[Page, None]:
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        context = await browser.new_context(viewport={"width": 1280, "height": 720})
+        pg = await context.new_page()
+        pg.set_default_timeout(10_000)
+        try:
+            yield pg
+        finally:
+            await context.close()
+            await browser.close()
+"""
+
 
 class _ScriptedRecordProvider:
     """Offline deterministic provider choosing actions from live snapshots during RECORD."""
@@ -113,9 +136,11 @@ def _run_ejected_pytest(
     ejected_file: Path,
     *,
     base_url: str,
+    async_mode: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Execute an ejected Playwright test file via subprocess pytest preserving Playwright env."""
-    (test_dir / "conftest.py").write_text(_EJECTED_CONFTEST_PY, encoding="utf-8")
+    conftest_src = _EJECTED_ASYNC_CONFTEST_PY if async_mode else _EJECTED_CONFTEST_PY
+    (test_dir / "conftest.py").write_text(conftest_src, encoding="utf-8")
 
     env = dict(os.environ)
     env["BASE_URL"] = base_url
@@ -532,6 +557,91 @@ def test_eject_compiles_repeatable_row_without_testid_and_executes_strict_mode(
     assert proc.returncode == 0, (
         f"Ejected repeatable row strict-mode test failed!\n"
         f"--- GENERATED CODE ---\n{eject_res.code}\n"
+        f"--- STDOUT ---\n{proc.stdout}\n"
+        f"--- STDERR ---\n{proc.stderr}"
+    )
+
+
+@pytest.mark.browser
+def test_e2e_record_eject_async_cli_and_execute_pytest_asyncio_on_real_chromium(
+    browser_page: Page,
+    spa_torture_server: str,
+    tmp_path: Path,
+) -> None:
+    """Record multi-step form flow -> `reinwright eject --async` -> run under pytest-asyncio + Chromium."""
+    cache_dir = tmp_path / "async_cli_cache"
+    store = ReplayCacheStore(cache_dir)
+    test_name = "test_form_navigation_async_cli_eject"
+
+    driver = PlaywrightDriver(browser_page, include_screenshots=False, annotate_som=False)
+    driver.goto(f"{spa_torture_server}/forms-and-actions")
+
+    def _fill_customer(snap: PageSnapshot) -> AgentAction:
+        mark = next(m for m in snap.marks if "Customer Name" in (m.name or ""))
+        return AgentAction(action=ActionType.FILL, mark_id=mark.mark_id, text="Grace Hopper")
+
+    def _fill_quantity(snap: PageSnapshot) -> AgentAction:
+        mark = next(m for m in snap.marks if "Quantity" in (m.name or ""))
+        return AgentAction(action=ActionType.FILL, mark_id=mark.mark_id, text="3")
+
+    def _select_priority(snap: PageSnapshot) -> AgentAction:
+        mark = next(m for m in snap.marks if "Priority" in (m.name or ""))
+        return AgentAction(action=ActionType.SELECT, mark_id=mark.mark_id, text="High")
+
+    def _click_save(snap: PageSnapshot) -> AgentAction:
+        mark = next(m for m in snap.marks if "Save Order" in (m.text or ""))
+        return AgentAction(action=ActionType.CLICK, mark_id=mark.mark_id)
+
+    ai = AIDriver(
+        driver,
+        _ScriptedRecordProvider([_fill_customer, _fill_quantity, _select_priority, _click_save]),
+        config=AgentConfig(
+            cache_mode=CacheMode.RECORD,
+            cache_dir=str(cache_dir),
+            include_screenshots=False,
+            annotate_som=False,
+        ),
+        cache_store=store,
+        test_name=test_name,
+    )
+    res = ai.achieve("Complete order form and save order")
+    assert res.completed is True
+    assert driver.current_url().endswith("/forms-and-actions/submitted")
+
+    ejected_dir = tmp_path / "async_cli_ejected"
+    ejected_dir.mkdir(parents=True, exist_ok=True)
+    ejected_file = ejected_dir / "test_async_cli_ejected_form.py"
+
+    exit_code = cli_main(
+        [
+            "eject",
+            str(cache_dir),
+            "--async",
+            "-o",
+            str(ejected_file),
+            "--base-url",
+            spa_torture_server,
+        ]
+    )
+    assert exit_code == 0
+    assert ejected_file.exists()
+    code = ejected_file.read_text(encoding="utf-8")
+    ast.parse(code)
+    assert "@pytest.mark.asyncio" in code
+    assert "async def test_" in code
+    assert "async with attach_async_playwright_page(" in code
+    assert "await async_harness.afinalize()" in code
+    assert "await expect(page).to_have_url(" in code
+
+    proc = _run_ejected_pytest(
+        ejected_dir,
+        ejected_file,
+        base_url=spa_torture_server,
+        async_mode=True,
+    )
+    assert proc.returncode == 0, (
+        f"Async CLI-ejected Playwright test failed!\n"
+        f"--- GENERATED CODE ---\n{code}\n"
         f"--- STDOUT ---\n{proc.stdout}\n"
         f"--- STDERR ---\n{proc.stderr}"
     )

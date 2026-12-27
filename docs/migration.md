@@ -1,4 +1,16 @@
-# Migration Guide (`v2.x -> v3.0.0`)
+# Migration Guide (`v2.x -> v3.0.0 -> v3.1.0`)
+
+## Upgrading from `v3.0.x` to `v3.1.0`
+
+Reinwright `v3.1.0` is a drop-in stabilization release with **zero removed public APIs** and three targeted safety/parity alignments:
+
+1. **`AsyncAssertionHarness.expect_url()` / `expect_title()` default to substring match (`exact=False`):** matches synchronous `AssertionHarness`. Pass `exact=True` for full-string equality. Deprecated `assert_url()` / `assert_title()` retain legacy `contains=False` behavior until `v4.0.0`.
+2. **`SQLOracle.expect_row()` / `aexpect_row()` default `rollback_on_retry=False`:** polling retries no longer roll back a caller's uncommitted transaction unless `rollback_on_retry=True` is passed explicitly.
+3. **k6 / Locust journey exports (`records_to_k6_script`, `records_to_locust_file`):** redacted secrets in URLs and request bodies now emit environment variable placeholders (`__ENV.API_TOKEN` / `os.environ.get("LOCUST_AUTH_TOKEN", "")`, or `""` when `auth_env_var=None`) instead of literal `"[REDACTED]"` strings, and mutating requests include dynamic-correlation `TODO` comments.
+
+---
+
+## Upgrading from `v2.x` to `v3.0.0`
 
 Reinwright `v3.0.0` ("True Async Parity, Focused Core & Open-Source Ecosystem") delivers full native async parity across drivers, providers, AI actuation, harnesses, API probes, and modern SQL oracles while focusing MCP on the official `mcp` SDK and scoping `LoadRunner` as a lightweight smoke-SLA gate.
 

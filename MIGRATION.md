@@ -1,4 +1,19 @@
-# Migrating to Reinwright v3.0.0 (and Historical v2.x / v1.x Migrations)
+# Migrating to Reinwright v3.1.0 (and Historical v3.0 / v2.x / v1.x Migrations)
+
+---
+
+## Migrating from v3.0.x to v3.1.0
+
+Reinwright `v3.1.0` is a drop-in stabilization release with **zero removed public APIs** and **three targeted behavioral alignments** that close sync/async drift and fail-closed safety bugs:
+
+1. **`AsyncAssertionHarness.expect_url()` and `expect_title()` default to substring match (matching `AssertionHarness`):**
+   - In `v3.0.0`, `AssertionHarness.expect_url("/dashboard")` matched by substring while `AsyncAssertionHarness.expect_url("/dashboard")` defaulted to exact equality.
+   - In `v3.1.0`, `await async_harness.expect_url("/dashboard")` and `await async_harness.expect_title("Checkout")` default to substring match (`exact=False`) just like sync `AssertionHarness`. Pass `exact=True` when you want exact full-string matching.
+   - Deprecated aliases `await async_harness.assert_url(...)` and `await async_harness.assert_title(...)` retain their legacy exact-match default (`contains=False`) for backward compatibility until `v4.0.0`.
+2. **`SQLOracle.expect_row()` / `aexpect_row()` opt-in rollback on retry (`rollback_on_retry=False` default):**
+   - Polling retries no longer call `conn.rollback()` automatically by default (preventing silent rollback of uncommitted test transactions). Pass `rollback_on_retry=True` explicitly if your DB driver requires an explicit rollback between polling attempts (e.g. PostgreSQL after a transient query error).
+3. **k6 / Locust exports replace literal `"[REDACTED]"` with env-var placeholders (`records_to_k6_script` / `records_to_locust_file`):**
+   - Sensitive URL parameters and JSON/form/raw body values are now emitted as `__ENV.API_TOKEN` (k6) or `os.environ.get("LOCUST_AUTH_TOKEN", "")` (Locust) — or `""` when `auth_env_var=None` — instead of broken literal `"[REDACTED]"` strings.
 
 ---
 

@@ -5,6 +5,45 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2026-12-27
+
+### Stabilization, Security Hardening, Real Async Parity & Zero-Bloat CI Ratchet
+
+A strict **feature-freeze stabilization release**: zero new features, CLI flags, exporters, or MCP tools — focused entirely on eliminating sync/async drift, closing P0/P1 security and oracle bugs, proving async flows under real `pytest-asyncio` and real Chromium, and enforcing an automated downward-only LOC ratchet (`src/reinwright/`: `66,953 → 55,533 LOC`, **`-17.1%` / `-11,420 LOC`**).
+
+#### Security & Reliability Fixes
+- **Unified Binary Redaction & 2+2 Masking (`reinwright.redaction`, `audits/security.py`)**:
+  - `redact_body()` now strips secrets from `bytes` / `bytearray` payloads cleanly, and `redact_secret()` uses safe 2+2 masking (`<= 4` revealed chars total, never leaking full short tokens).
+  - `scan_secrets()` scans payloads up to 2 MB in overlapping chunks and emits an explicit fail-closed truncation finding if an input exceeds the scan ceiling instead of silently skipping the tail.
+- **MCP SSRF Defense-in-Depth (`harness/mcp/ssrf.py`, `harness/mcp/tools_verify.py`)**:
+  - Strips sensitive/credential headers (`Authorization`, `Cookie`, `Proxy-Authorization`, etc.) across cross-origin redirects and validates the post-connect peer `server_addr()` IP against blocked private/link-local/metadata ranges before trusting a response.
+- **Fail-Closed `SQLOracle` Transaction & Thread Safety (`harness/oracles.py`)**:
+  - `SQLOracle.expect_row()` / `aexpect_row()` now default to `rollback_on_retry: bool | None = False` (opt-in `True`) so polling never silently rolls back a caller's uncommitted transaction, and sync DB-API cursors are executed safely inside worker threads when invoked asynchronously.
+- **Contextual AI Oracle Guard (`oracle_guard.py`)**:
+  - Replaced broad single-word false positives with contextual verdict matching so legitimate UI prompts (e.g. `"Enter the 2FA verification code"`, `"Dismiss the alert popup"`) pass while pass/fail verdict prompts remain strictly blocked at `$0.00`.
+- **Hardened Composite GitHub Action (`action/action.yml`)**:
+  - `install-playwright` defaults to `auto` (skipping Chromium downloads on browserless API runs), exits fail-closed on pytest/evidence errors, and paginates PR comments to deduplicate across >30 comments.
+- **Executable k6 / Locust Exports (`perf/journey_bridge.py`)**:
+  - Replaced literal `"[REDACTED]"` strings in generated k6/Locust URLs and JSON/form/raw bodies with environment variable placeholders (`__ENV.API_TOKEN` / `os.environ.get("LOCUST_AUTH_TOKEN", "")`, or `""` when `auth_env_var=None`) and added correlation `TODO` comments on mutating requests (`POST`/`PUT`/`PATCH`/`DELETE`).
+
+#### True Async Parity & Real Chromium Verification
+- **Real `pytest-asyncio` & Chromium E2E Coverage**:
+  - Added `pytest-asyncio>=0.24.0` to `[project.optional-dependencies].dev`, added native `async def test_*` integration tests (`tests/async/test_pytest_asyncio_integration.py`), real headless Chromium async E2E tests (`tests/browser_e2e/test_async_chromium_e2e.py`), and real Chromium execution of `reinwright eject --async` output under `pytest-asyncio` (`tests/browser_e2e/test_spa_torture_eject_e2e.py`).
+- **Async Body Capture, Fixture Auto-Attach & Resource Hygiene**:
+  - `AsyncPlaywrightZeroTrustBridge` and `AsyncPlaywrightDriver` now capture `text/html`, `xml`, and `javascript` response bodies on 4xx/5xx responses and when `no_secret_leaks` is active.
+  - `async_harness` fixture auto-attaches `async_driver` when present; `AsyncPlaywrightDriver._close_sync_fallback` removed its `_impl_obj` internal Playwright hack; `AsyncBaseHTTPProvider` closes replaced `httpx.AsyncClient` instances across event-loop switches; `AsyncAIDriver` offloads `ReplayCacheStore` disk I/O via `asyncio.to_thread()`.
+- **Aligned `AsyncAssertionHarness` Semantics & Typed Signatures**:
+  - `AsyncAssertionHarness.expect_url()` and `expect_title()` now default to substring match (matching `AssertionHarness`), while deprecated `assert_url()` / `assert_title()` retain exact-match backward compatibility.
+  - Drained `_KNOWN_HARNESS_PARITY_DRIFT` to empty (`0` drifted methods); moved `AsyncNetworkChaosController` to `core/chaos.py`.
+
+#### Architecture, Zero-Bloat Ratchet & Benchmark Truthfulness
+- **Sans-I/O Sync/Async Unification (`-11,420 LOC` net in `src/reinwright/`)**:
+  - Unified sync/async twins through shared Sans-I/O effect generators (`core/_sans_io.py`) across `AIDriver`/`AsyncAIDriver`, `PlaywrightDriver`/`AsyncPlaywrightDriver`/`AsyncPlaywrightZeroTrustBridge`, `core/grounding.py`, `core/providers/` (`_gen_post_json` + `_StructuredHTTPProvider`), `api/` (`_client_base.py`, `_asgi_lifespan.py` shared by `AsyncReinwrightAPIClient` and `SyncASGITransport`, `explorer.py`, `security_probes.py`), `contracts/fuzzer.py`, `harness/oracles.py`, and `reporter/` (`_sanitize.py`, `sarif.py`).
+  - Reduced `>1,000 LOC` monoliths from **18 → 8** and legacy large-file exceptions from **40 → 26**; eliminated `lifecycle.py`'s `active_harness.evaluate` monkey-patch and deferred synthetic `TestEvidence` construction in `evaluator.py` when no plugins or plugin errors are present.
+- **CI Guardrails (`tests/test_architecture_imports.py`, `.github/workflows/ci.yml`, `.github/workflows/pages.yml`)**:
+  - Added downward-only total LOC ratchet (`_MAX_TOTAL_SRC_LOC = 55_650`), per-file ceilings (`_NEW_FILE_MAX_LOC = 600`), JS/CSS asset ceiling (`_MAX_ASSETS_LOC = 3_750`), `_COMPAT_LAZY_EXPORTS <= 150` freeze, `test_sync_async_harness_api_parity`, `test_no_blocking_calls_in_async_functions`, and expanded `core-only-install` CI matrix to 24 test modules.
+  - Synchronized `site/` dashboard & `CODE_SNIPPETS` with `v3.1.0`, fixed `browser_use_v1_0_12.json` `S2c_live` classification and broken report links, and gated `pages.yml` on `scripts/verify_site_and_benchmarks.py`.
+
 ## [3.0.0] - 2026-12-27
 
 ### True Async Parity, Focused Core & Open-Source Ecosystem

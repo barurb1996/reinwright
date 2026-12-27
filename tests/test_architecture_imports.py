@@ -831,7 +831,7 @@ def test_core_has_zero_mobile_or_xml_safe_references() -> None:
 # v3.1+ Zero-Bloat LOC Ratchet, Async Parity Guard & Async Blocking Guard
 # ---------------------------------------------------------------------------
 
-_MAX_TOTAL_SRC_LOC = 55_800
+_MAX_TOTAL_SRC_LOC = 55_650
 _MAX_ASSETS_LOC = 3_750
 _NEW_FILE_MAX_LOC = 600
 _MAX_COMPAT_LAZY_EXPORTS = 150
