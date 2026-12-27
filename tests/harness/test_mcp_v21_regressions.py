@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from reinwright.harness import mcp_server
-from reinwright.harness.mcp.framing import TOOL_DEFINITIONS
+from reinwright.harness.mcp.framing import ALL_TOOL_DEFINITIONS, TOOL_DEFINITIONS
 from reinwright.harness.mcp_server import (
     probe_url_zero_trust,
     run_zero_trust_tests,
@@ -215,9 +215,10 @@ class TestMCPAxeOnlyA11y:
         assert clean["a11y"] is None
 
     def test_mcp_tool_definitions_have_no_minimal_engine_references(self) -> None:
-        serialized = json.dumps(TOOL_DEFINITIONS).lower()
+        assert len(TOOL_DEFINITIONS) == 4
+        serialized = json.dumps(ALL_TOOL_DEFINITIONS).lower()
         assert "minimal" not in serialized
-        tools_by_name = {t["name"]: t for t in TOOL_DEFINITIONS}
+        tools_by_name = {t["name"]: t for t in ALL_TOOL_DEFINITIONS}
         for name in ("verify_url", "probe_url_zero_trust"):
             desc = tools_by_name[name]["inputSchema"]["properties"]["check_a11y"]["description"]
             assert "axe-core" in desc

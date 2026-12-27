@@ -38,7 +38,6 @@ _CATEGORY_PRIORITY_ORDER: tuple[str, ...] = (
     "http_4xx",
     "console_error",
     "a11y_violation",
-    "mobile_a11y_violation",
     "visual_regression",
     "perf_budget",
     "assertion_failure",
@@ -155,9 +154,28 @@ def _discover_screenshot_paths(evidence_dir: Path, ev: TestEvidence) -> list[str
     return discovered
 
 
+def _load_summary_deps() -> tuple[Any, Any, Any, Any]:
+    """Import summary helpers from ``reinwright.reporter.summary``, falling back to ``harness.cli``."""
+    try:
+        from reinwright.reporter.summary import (  # type: ignore[attr-defined]
+            _collect_test_violations,
+            _load_summary_evidences,
+            build_summary_payload,
+            format_markdown_summary,
+        )
+    except ImportError:
+        from reinwright.harness.cli import (
+            _collect_test_violations,
+            _load_summary_evidences,
+            build_summary_payload,
+            format_markdown_summary,
+        )
+    return _collect_test_violations, _load_summary_evidences, build_summary_payload, format_markdown_summary
+
+
 def _inspect_single_evidence(ev: TestEvidence) -> dict[str, Any]:
     """Build an anonymized, redacted diagnostic view of one ``TestEvidence`` record."""
-    from reinwright.harness.cli import _collect_test_violations
+    _collect_test_violations, _, _, _ = _load_summary_deps()
     from reinwright.reporter.summary import _dedup_items, _ev_token_usage
 
     effective_status, zt_failed = _effective_status(ev)
@@ -252,7 +270,7 @@ def inspect_evidence(
     only_failed: bool = False,
 ) -> dict[str, Any]:
     """Inspect anonymized/redacted Reinwright ``evidence.json`` records."""
-    from reinwright.harness.cli import _load_summary_evidences, build_summary_payload
+    _, _load_summary_evidences, build_summary_payload, _ = _load_summary_deps()
     from reinwright.reporter.summary import _is_zero_trust_violation
     from reinwright.types import TestStatus
 
@@ -280,11 +298,7 @@ def summarize_evidence(
     format: str = "markdown",
 ) -> dict[str, Any] | str:
     """Render a PR-ready Markdown, JSON, or text summary from Reinwright evidence."""
-    from reinwright.harness.cli import (
-        _load_summary_evidences,
-        build_summary_payload,
-        format_markdown_summary,
-    )
+    _, _load_summary_evidences, build_summary_payload, format_markdown_summary = _load_summary_deps()
     from reinwright.reporter.summary import format_terminal_summary
 
     if not isinstance(format, str) or format not in _ALLOWED_SUMMARY_FORMATS:
@@ -409,7 +423,7 @@ def _diagnose_single_failure(
             evidence_excerpt=f"expected={_redact_strict_nested(cv.expected)} actual={_redact_strict_nested(cv.actual)}",
         )
 
-    # 4. Security, Web A11y, Mobile A11y
+    # 4. Security & Web A11y (plugin-provided diagnostics flow through extensions)
     for finding, rep_url in _iter_unique_finding_pairs(
         _dedup_items(ev.security_reports, ver.security_reports if ver else ()), "findings", "url"
     ):
@@ -433,23 +447,6 @@ def _diagnose_single_failure(
             suggested_fix=_suggest_a11y_fix(viol.rule_id, viol.selector),
             evidence_excerpt=f"selector={viol.selector} impact={viol.impact.value}",
         )
-
-    seen_mob: set[str] = set()
-    for mrep in _dedup_items(ev.mobile_a11y_reports, ver.mobile_a11y_reports if ver else ()):
-        for mv in mrep.violations:
-            key = mv.model_dump_json()
-            if key in seen_mob:
-                continue
-            seen_mob.add(key)
-            el = mv.element_id or mv.element_class or mrep.screen or ev.test_name
-            _record(
-                f"Mobile A11y violation [{mv.rule_id}]: {mv.message}",
-                priority="high" if mv.impact.value in {"critical", "serious"} else "medium",
-                category="mobile_a11y_violation", target=el,
-                problem=f"[{mv.rule_id} / {mrep.platform.value}] {mv.message}",
-                suggested_fix=mv.suggestion or f"Fix mobile accessibility rule `{mv.rule_id}` on `{el}`.",
-                evidence_excerpt=f"platform={mrep.platform.value} element={el} impact={mv.impact.value}",
-            )
 
     # 5. Deduplicated Perf/SLA violations
     seen_sla: set[tuple[str, str]] = set()
@@ -641,7 +638,7 @@ def inspect_failure(
     test_name: str | None = None,
 ) -> dict[str, Any]:
     """Produce compact, coding-agent-ready failure diagnostics with actionable fixes."""
-    from reinwright.harness.cli import _load_summary_evidences
+    _, _load_summary_evidences, _, _ = _load_summary_deps()
     from reinwright.reporter.summary import _is_zero_trust_violation
     from reinwright.types import TestStatus
 

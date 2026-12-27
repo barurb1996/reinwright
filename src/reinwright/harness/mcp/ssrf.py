@@ -43,16 +43,34 @@ _ENUM_PYTEST_FLAGS: dict[str, tuple[frozenset[str], bool]] = {
     "--reinwright-browser": (frozenset({"chromium", "firefox", "webkit"}), False),
     "--reinwright-trace": (_ALLOWED_TRACE_MODES, False),
     "--reinwright-oracle-guard": (frozenset({"strict", "warn", "off"}), False),
-    "--reinwright-platform": (frozenset({"web", "android", "ios"}), False),
     "--reinwright-provider": (frozenset({"openai", "anthropic", "gemini", "ollama", "mock"}), True),
 }
 _VALUE_PYTEST_FLAGS = frozenset(
     {
         "-k", "-m", "-n", "--maxfail", "--reinwright-max-steps", "--reinwright-timeout",
         "--reinwright-device", "--reinwright-api-base-url", "--reinwright-model",
+        "--reinwright-platform",
         *_PATH_PYTEST_FLAGS, *_ENUM_PYTEST_FLAGS.keys(),
     }
 )
+
+
+def _allowed_platforms() -> frozenset[str]:
+    """Return ``'web'`` plus any platform registered via ``reinwright.plugins``."""
+    platforms: set[str] = {"web"}
+    try:
+        from reinwright.plugins import load_plugins
+    except ImportError:
+        return frozenset(platforms)
+    with contextlib.suppress(Exception):
+        for plugin in load_plugins():
+            raw = getattr(plugin, "platforms", None)
+            if raw is None:
+                raw = getattr(plugin, "supported_platforms", ())
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    platforms.add(item.strip().lower())
+    return frozenset(platforms)
 
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
@@ -595,6 +613,14 @@ def _validate_flag_value(flag: str, value: str, *, allow_private_network: bool =
         raise ValueError(f"Disallowed characters in value for {flag!r}: {cleaned!r}")
     if _has_path_traversal(cleaned):
         raise ValueError(f"Path traversal ('..') is forbidden in value for {flag!r}: {cleaned!r}")
+    if flag == "--reinwright-platform":
+        allowed_platforms = _allowed_platforms()
+        candidate = cleaned.lower()
+        if candidate not in allowed_platforms:
+            raise ValueError(
+                f"Flag {flag!r} must be one of {sorted(allowed_platforms)}, got {cleaned!r}"
+            )
+        return candidate
     if flag in _ENUM_PYTEST_FLAGS:
         allowed, normalize_lower = _ENUM_PYTEST_FLAGS[flag]
         candidate = cleaned.lower() if normalize_lower else cleaned

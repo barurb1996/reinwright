@@ -5,12 +5,17 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
+import queue
+import signal
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from reinwright.harness.mcp.ssrf import (
     _ALLOWED_CACHE_MODES,
@@ -38,14 +43,46 @@ from reinwright.harness.mcp.tools_diagnose import (
     _suggest_security_header_fix,
 )
 
+if TYPE_CHECKING:
+    from reinwright.harness.mcp.browser_pool import MCPBrowserPool
+
 _MAX_STDOUT_TAIL_LINES = 40
 _MAX_STDERR_TAIL_LINES = 20
 _PYTEST_TIMEOUT_SECONDS = 300
+_DEFAULT_PROGRESS_HEARTBEAT_S = 2.0
 _A11Y_MISSING_EXTRA_MSG = (
     "Accessibility audit requires axe-core ('axe-playwright-python'). "
     'Install it with: pip install "reinwright[a11y]" '
     "(or pass check_a11y=False to skip accessibility auditing)."
 )
+_PYTEST_PROGRESS_TOKENS = (
+    "PASSED",
+    "FAILED",
+    "ERROR",
+    "SKIPPED",
+    "XFAIL",
+    "XPASS",
+    "collecting",
+    "collected",
+    "::",
+)
+
+
+def _load_summary_deps() -> tuple[Any, Any, Any]:
+    """Import summary helpers from ``reinwright.reporter.summary``, falling back to ``harness.cli``."""
+    try:
+        from reinwright.reporter.summary import (  # type: ignore[attr-defined]
+            _collect_test_violations,
+            _load_summary_evidences,
+            build_summary_payload,
+        )
+    except ImportError:
+        from reinwright.harness.cli import (
+            _collect_test_violations,
+            _load_summary_evidences,
+            build_summary_payload,
+        )
+    return _collect_test_violations, _load_summary_evidences, build_summary_payload
 
 
 @dataclass(slots=True)
@@ -76,11 +113,11 @@ def _validate_number(value: Any, name: str, *, allow_zero: bool = False) -> floa
     return float(value)
 
 
-def _execute_browser_probe(
+def _run_probe_with_driver(
     *,
+    driver: Any,
     tool_label: str,
-    url: str,
-    timeout_ms: int,
+    normalized_url: str,
     wait_until: str | None,
     check_a11y: bool,
     check_security: bool,
@@ -92,22 +129,11 @@ def _execute_browser_probe(
     strict_redact: bool,
     allow_private_network: bool,
 ) -> _BrowserProbeOutcome:
-    from reinwright.core.driver import PlaywrightDriver
     from reinwright.harness.assertions import AssertionHarness
 
-    normalized_url = _validate_http_url(url, allow_private_network=allow_private_network)
     redact_fn = _redact_strict_text if strict_redact else _redact_text
     redact_url_fn = _redact_strict_url if strict_redact else _redact_text
     redact_nested_fn = _redact_strict_nested if strict_redact else _redact_nested
-
-    try:
-        driver = PlaywrightDriver.launch(headless=True, timeout_ms=timeout_ms, include_screenshots=False)
-    except Exception as exc:
-        raise RuntimeError(
-            f"Unable to launch Playwright Chromium browser for {tool_label}. "
-            "Ensure Playwright and Chromium are installed (`playwright install chromium`). "
-            f"Cause: {exc}"
-        ) from exc
 
     try:
         test_url = _redact_strict_url(normalized_url, redact_emails=False) if strict_redact else _redact_text(normalized_url)
@@ -117,7 +143,7 @@ def _execute_browser_probe(
 
         if wait_until is not None:
             try:
-                driver.goto(normalized_url, wait_until=wait_until)  # type: ignore[arg-type]
+                driver.goto(normalized_url, wait_until=wait_until)
             except TypeError:
                 driver.goto(normalized_url)
         else:
@@ -262,6 +288,68 @@ def _execute_browser_probe(
             driver.close()
 
 
+def _execute_browser_probe(
+    *,
+    tool_label: str,
+    url: str,
+    timeout_ms: int,
+    wait_until: str | None,
+    check_a11y: bool,
+    check_security: bool,
+    check_vitals: bool,
+    no_4xx: bool,
+    max_lcp_ms: float | None,
+    max_cls: float | None,
+    use_verify_a11y_format: bool,
+    strict_redact: bool,
+    allow_private_network: bool,
+    browser_pool: MCPBrowserPool | None = None,
+) -> _BrowserProbeOutcome:
+    normalized_url = _validate_http_url(url, allow_private_network=allow_private_network)
+
+    def _run(driver: Any) -> _BrowserProbeOutcome:
+        return _run_probe_with_driver(
+            driver=driver,
+            tool_label=tool_label,
+            normalized_url=normalized_url,
+            wait_until=wait_until,
+            check_a11y=check_a11y,
+            check_security=check_security,
+            check_vitals=check_vitals,
+            no_4xx=no_4xx,
+            max_lcp_ms=max_lcp_ms,
+            max_cls=max_cls,
+            use_verify_a11y_format=use_verify_a11y_format,
+            strict_redact=strict_redact,
+            allow_private_network=allow_private_network,
+        )
+
+    if browser_pool is not None:
+        try:
+            return browser_pool.run_with_driver(timeout_ms=timeout_ms, fn=_run)
+        except Exception as exc:
+            if isinstance(exc, ValueError):
+                raise
+            raise RuntimeError(
+                f"Unable to run Playwright Chromium browser pool for {tool_label}. "
+                "Ensure Playwright and Chromium are installed (`playwright install chromium`). "
+                f"Cause: {exc}"
+            ) from exc
+
+    from reinwright.core.driver import PlaywrightDriver
+
+    try:
+        driver = PlaywrightDriver.launch(headless=True, timeout_ms=timeout_ms, include_screenshots=False)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Unable to launch Playwright Chromium browser for {tool_label}. "
+            "Ensure Playwright and Chromium are installed (`playwright install chromium`). "
+            f"Cause: {exc}"
+        ) from exc
+
+    return _run(driver)
+
+
 def probe_url_zero_trust(
     url: str,
     check_a11y: bool = True,
@@ -271,6 +359,7 @@ def probe_url_zero_trust(
     allow_private_hosts: bool | None = None,
     *,
     allow_private_network: bool | None = None,
+    browser_pool: MCPBrowserPool | None = None,
 ) -> dict[str, Any]:
     """Run a live headless Zero-Trust probe against *url* with 0 LLM calls ($0.00)."""
     if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
@@ -291,6 +380,7 @@ def probe_url_zero_trust(
         allow_private_network=_resolve_allow_private_network(
             allow_private_hosts=allow_private_hosts, allow_private_network=allow_private_network
         ),
+        browser_pool=browser_pool,
     )
 
     http_5xx, http_4xx, failed_requests = [], [], []
@@ -342,6 +432,7 @@ def verify_url(
     allow_private_hosts: bool | None = None,
     *,
     allow_private_network: bool | None = None,
+    browser_pool: MCPBrowserPool | None = None,
 ) -> dict[str, Any]:
     """Fast deterministic verification gate for coding agents at ``$0.00`` LLM cost."""
     effective_allow_private = _resolve_allow_private_network(
@@ -368,6 +459,7 @@ def verify_url(
         use_verify_a11y_format=True,
         strict_redact=True,
         allow_private_network=effective_allow_private,
+        browser_pool=browser_pool,
     )
 
     http_errors: list[dict[str, Any]] = []
@@ -454,13 +546,157 @@ def verify_url(
     }
 
 
-def _run_pytest_subprocess(
-    cmd: list[str], *, cwd: Path, timeout_s: float, label: str, target: str
-) -> subprocess.CompletedProcess[str]:
+def _emit_progress_safe(
+    progress_callback: Callable[[int, int | None, str], None] | None,
+    progress: int,
+    total: int | None,
+    message: str,
+) -> None:
+    if progress_callback is None:
+        return
     try:
-        return subprocess.run(cmd, cwd=str(cwd), shell=False, capture_output=True, text=True, timeout=timeout_s, check=False)
+        progress_callback(progress, total, _redact_strict_text(message))
+    except Exception as exc:
+        _stderr_log(f"progress callback failed: {_redact_text(str(exc))}")
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate *proc* and any child processes in its session/process group."""
+    if os.name != "nt":
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=2.0)
+
+
+def _is_pytest_progress_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    return any(tok in stripped for tok in _PYTEST_PROGRESS_TOKENS)
+
+
+def _run_pytest_subprocess(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    timeout_s: float,
+    label: str,
+    target: str,
+    progress_callback: Callable[[int, int | None, str], None] | None = None,
+    heartbeat_interval_s: float = _DEFAULT_PROGRESS_HEARTBEAT_S,
+) -> subprocess.CompletedProcess[str]:
+    safe_target = _redact_strict_text(target)
+    if progress_callback is None:
+        try:
+            return subprocess.run(cmd, cwd=str(cwd), shell=False, capture_output=True, text=True, timeout=timeout_s, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"{label} timed out after {timeout_s}s for target {target!r}.") from exc
+
+    start_time = time.monotonic()
+    deadline = start_time + timeout_s
+    heartbeat = max(0.05, float(heartbeat_interval_s))
+    line_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "shell": False,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "bufsize": 1,
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+
+    def _reader(stream: Any, stream_name: str, sink: list[str]) -> None:
+        try:
+            if stream is None:
+                return
+            for line in iter(stream.readline, ""):
+                sink.append(line)
+                line_queue.put((stream_name, line))
+        finally:
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.close()
+            line_queue.put((stream_name, None))
+
+    t_out = threading.Thread(target=_reader, args=(proc.stdout, "stdout", stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr, "stderr", stderr_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    step = 0
+    done_streams = 0
+    last_emit = start_time
+
+    try:
+        while done_streams < 2 or proc.poll() is None:
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                _terminate_process_group(proc)
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                step += 1
+                _emit_progress_safe(
+                    progress_callback,
+                    step,
+                    None,
+                    f"{label} timed out after {timeout_s}s for target {safe_target!r}.",
+                )
+                raise RuntimeError(f"{label} timed out after {timeout_s}s for target {target!r}.")
+
+            wait_slice = min(remaining, heartbeat)
+            try:
+                _stream_name, raw_line = line_queue.get(timeout=wait_slice)
+            except queue.Empty:
+                elapsed = time.monotonic() - start_time
+                if proc.poll() is None and (time.monotonic() - last_emit) >= heartbeat * 0.9:
+                    step += 1
+                    _emit_progress_safe(
+                        progress_callback,
+                        step,
+                        None,
+                        f"Running {safe_target}... ({elapsed:.0f}s elapsed)",
+                    )
+                    last_emit = time.monotonic()
+                continue
+
+            if raw_line is None:
+                done_streams += 1
+                continue
+
+            if _is_pytest_progress_line(raw_line):
+                step += 1
+                _emit_progress_safe(progress_callback, step, None, raw_line.strip()[:240])
+                last_emit = time.monotonic()
+
+        returncode = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
     except subprocess.TimeoutExpired as exc:
+        _terminate_process_group(proc)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
         raise RuntimeError(f"{label} timed out after {timeout_s}s for target {target!r}.") from exc
+
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+
+    step += 1
+    _emit_progress_safe(progress_callback, step, step, f"Finished {safe_target} (exit_code={returncode})")
+    return subprocess.CompletedProcess(
+        cmd,
+        returncode,
+        stdout="".join(stdout_chunks),
+        stderr="".join(stderr_chunks),
+    )
 
 
 def run_zero_trust_tests(
@@ -472,7 +708,7 @@ def run_zero_trust_tests(
     allow_private_network: bool = False,
 ) -> dict[str, Any]:
     """Execute a Reinwright pytest target safely with strict argument validation."""
-    from reinwright.harness.cli import _load_summary_evidences, build_summary_payload
+    _, _load_summary_evidences, build_summary_payload = _load_summary_deps()
 
     workspace_root = _get_workspace_root()
     safe_target = _validate_target(target)
@@ -611,9 +847,10 @@ def verify_flow(
     *,
     allow_private_network: bool = False,
     replay_runner: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
+    progress_callback: Callable[[int, int | None, str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute a pytest flow target OR validate/replay a ``.reinwright-cache/*.json`` file."""
-    from reinwright.harness.cli import _collect_test_violations, _load_summary_evidences
+    _collect_test_violations, _load_summary_evidences, _ = _load_summary_deps()
     from reinwright.reporter.summary import _is_zero_trust_violation
     from reinwright.types import TestEvidence, TestStatus
 
@@ -629,6 +866,8 @@ def verify_flow(
 
     raw_ev_dir = Path(safe_evidence_dir)
     resolved_ev_dir = (raw_ev_dir if raw_ev_dir.is_absolute() else workspace_root / raw_ev_dir).resolve()
+
+    _emit_progress_safe(progress_callback, 0, None, f"Starting verification for {safe_target}")
 
     # Mode 1: Replay cache `.json` schema validation / optional custom replay_runner
     file_part = safe_target.split("::", 1)[0]
@@ -672,6 +911,8 @@ def verify_flow(
                 gate_status, exit_code = "FAIL", 1
                 summary_msg = f"FAIL: Replay cache {safe_target} failed schema validation with {len(failures)} issue(s) (no browser replay executed)."
 
+        _emit_progress_safe(progress_callback, 1, 1, f"Finished {safe_target} ({gate_status})")
+
         return {
             "gate_status": gate_status, "passed": passed, "mode": mode,
             "browser_replayed": browser_replayed, "schema_valid": schema_valid,
@@ -688,7 +929,14 @@ def verify_flow(
         cmd.append(f"--reinwright-trace={trace}")
     cmd.extend(safe_extra_args)
 
-    proc = _run_pytest_subprocess(cmd, cwd=workspace_root, timeout_s=timeout_val, label="verify_flow pytest execution", target=safe_target)
+    proc = _run_pytest_subprocess(
+        cmd,
+        cwd=workspace_root,
+        timeout_s=timeout_val,
+        label="verify_flow pytest execution",
+        target=safe_target,
+        progress_callback=progress_callback,
+    )
 
     evidence_path = resolved_ev_dir / "evidence.json"
     evidences: list[TestEvidence] = []

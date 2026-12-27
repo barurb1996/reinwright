@@ -12,13 +12,17 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from reinwright.harness.mcp import server as _server
+from reinwright.harness.mcp.browser_pool import MCPBrowserPool
 from reinwright.harness.mcp.framing import (
+    ALL_TOOL_DEFINITIONS,
+    CORE_TOOL_DEFINITIONS,
     JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND,
     JSONRPC_PARSE_ERROR,
     JSONRPC_SERVER_NOT_INITIALIZED,
+    LEGACY_TOOL_DEFINITIONS,
     MAX_CONTENT_LENGTH_BYTES,
     MAX_HEADER_LINES,
     MCP_PROTOCOL_VERSION,
@@ -79,6 +83,7 @@ def run_stdio_server(
     *,
     server: ReinwrightMCPServer | None = None,
     allow_private_network: bool = False,
+    include_legacy_tools: bool = False,
     max_content_length: int = MAX_CONTENT_LENGTH_BYTES,
     max_header_lines: int = MAX_HEADER_LINES,
     transport: Literal["auto", "sdk", "stdlib"] = "auto",
@@ -89,6 +94,7 @@ def run_stdio_server(
         stdout=stdout,
         server=server,
         allow_private_network=allow_private_network,
+        include_legacy_tools=include_legacy_tools,
         max_content_length=max_content_length,
         max_header_lines=max_header_lines,
         transport=transport,
@@ -103,6 +109,7 @@ def serve_stdio(
     *,
     server: ReinwrightMCPServer | None = None,
     allow_private_network: bool = False,
+    include_legacy_tools: bool = False,
     max_content_length: int = MAX_CONTENT_LENGTH_BYTES,
     transport: Literal["auto", "sdk", "stdlib"] = "auto",
 ) -> None:
@@ -112,6 +119,7 @@ def serve_stdio(
         stdout=stdout,
         server=server,
         allow_private_network=allow_private_network,
+        include_legacy_tools=include_legacy_tools,
         max_content_length=max_content_length,
         transport=transport,
     )
@@ -122,24 +130,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_mcp_parser().parse_args(list(argv) if argv is not None else None)
     run_stdio_server(
         allow_private_network=bool(args.allow_private_network),
+        include_legacy_tools=bool(args.legacy_tools),
         transport=args.transport,
     )
     return 0
 
 
 __all__ = [
+    "ALL_TOOL_DEFINITIONS",
+    "CORE_TOOL_DEFINITIONS",
     "JSONRPC_INTERNAL_ERROR",
     "JSONRPC_INVALID_PARAMS",
     "JSONRPC_INVALID_REQUEST",
     "JSONRPC_METHOD_NOT_FOUND",
     "JSONRPC_PARSE_ERROR",
     "JSONRPC_SERVER_NOT_INITIALIZED",
+    "LEGACY_TOOL_DEFINITIONS",
     "MAX_CONTENT_LENGTH_BYTES",
     "MAX_HEADER_LINES",
     "MCP_PROTOCOL_VERSION",
     "SERVER_NAME",
     "SUPPORTED_MCP_PROTOCOL_VERSIONS",
     "TOOL_DEFINITIONS",
+    "MCPBrowserPool",
     "ReinwrightMCPServer",
     "_ALLOWED_TRACE_MODES",
     "_VALUE_PYTEST_FLAGS",

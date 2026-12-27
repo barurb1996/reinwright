@@ -28,6 +28,7 @@ import socket
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -398,12 +399,13 @@ class TestOfficialMcpSdkAndFallback:
             lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))],
         )
 
-        # Mock Playwright launch for verify_url
-        monkeypatch.setattr(
-            mcp_server.PlaywrightDriver,
-            "launch",
-            staticmethod(lambda **_: _CleanVerifyDriver()),
-        )
+        # Provide a mock browser pool returning _CleanVerifyDriver
+        class _FakePool:
+            def run_with_driver(self, *, timeout_ms: int, fn: Callable[[Any], Any]) -> Any:
+                return fn(_CleanVerifyDriver())
+
+            def close(self) -> None:
+                pass
 
         # Prepare fixture files for verify_flow (cache), diff_api_contract, inspect_failure
         cache_dir = tmp_path / ".reinwright-cache"
@@ -427,7 +429,8 @@ class TestOfficialMcpSdkAndFallback:
         from mcp import ClientSession
         from mcp.shared.memory import create_client_server_memory_streams
 
-        sdk_server = build_mcp_sdk_server()
+        rw_server = ReinwrightMCPServer(browser_pool=_FakePool())  # type: ignore[arg-type]
+        sdk_server = build_mcp_sdk_server(rw_server)
 
         async def _exercise() -> dict[str, Any]:
             async with (
@@ -490,17 +493,12 @@ class TestOfficialMcpSdkAndFallback:
 
         out = asyncio.run(_exercise())
         assert out["server_name"] == "reinwright"
-        for expected_tool in (
-            "probe_url_zero_trust",
-            "run_zero_trust_tests",
-            "inspect_evidence",
-            "summarize_evidence",
+        assert set(out["tool_names"]) == {
             "verify_url",
             "verify_flow",
             "diff_api_contract",
             "inspect_failure",
-        ):
-            assert expected_tool in out["tool_names"]
+        }
 
         url_payload = json.loads(out["verify_url"].content[0].text)
         assert out["verify_url"].is_error is False
@@ -855,12 +853,17 @@ class TestVerifyUrlTool:
         assert "--allow-private-network" in resp["result"]["content"][0]["text"]
 
         # When server IS started with allow_private_network=True, private host works
-        monkeypatch.setattr(
-            mcp_server.PlaywrightDriver,
-            "launch",
-            staticmethod(lambda **_: _CleanVerifyDriver("http://192.168.1.50/health")),
+        class _FakePrivatePool:
+            def run_with_driver(self, *, timeout_ms: int, fn: Callable[[Any], Any]) -> Any:
+                return fn(_CleanVerifyDriver("http://192.168.1.50/health"))
+
+            def close(self) -> None:
+                pass
+
+        server_optin = ReinwrightMCPServer(
+            allow_private_network=True,
+            browser_pool=_FakePrivatePool(),  # type: ignore[arg-type]
         )
-        server_optin = ReinwrightMCPServer(allow_private_network=True)
         server_optin.handle_message(
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
         )
@@ -1548,7 +1551,7 @@ class TestP0SdkAsyncAndToolFixes:
         loop_thread_id: list[int] = []
         worker_thread_ids: list[int] = []
 
-        def _playwright_sync_loop_guard_launch(**_kwargs: Any) -> _CleanVerifyDriver:
+        def _playwright_sync_loop_guard_run(*, timeout_ms: int, fn: Callable[[Any], Any]) -> Any:
             worker_thread_ids.append(threading.get_ident())
             # Exact invariant Playwright Sync API enforces:
             try:
@@ -1559,13 +1562,17 @@ class TestP0SdkAsyncAndToolFixes:
                 raise RuntimeError(
                     "It looks like you are using Playwright Sync API inside the asyncio loop."
                 )
-            return _CleanVerifyDriver()
+            return fn(_CleanVerifyDriver())
 
-        monkeypatch.setattr(
-            mcp_server.PlaywrightDriver, "launch", staticmethod(_playwright_sync_loop_guard_launch)
+        class _LoopGuardPool:
+            run_with_driver = staticmethod(_playwright_sync_loop_guard_run)
+
+            def close(self) -> None:
+                pass
+
+        sdk_server = build_mcp_sdk_server(
+            ReinwrightMCPServer(browser_pool=_LoopGuardPool())  # type: ignore[arg-type]
         )
-
-        sdk_server = build_mcp_sdk_server()
 
         async def _run_in_event_loop() -> Any:
             loop_thread_id.append(threading.get_ident())

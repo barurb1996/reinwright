@@ -10,12 +10,13 @@ Reinwright's MCP server is organized under `src/reinwright/harness/mcp/` (with `
 
 | Module | Responsibility |
 | --- | --- |
-| `mcp/server.py` | `ReinwrightMCPServer`, official `mcp` SDK transport (with `asyncio.to_thread` offload for sync Playwright/subprocess tools and thread-local `stdout` -> `stderr` isolation), stdlib JSON-RPC 2.0 stdio loop, and CLI parser. |
-| `mcp/ssrf.py` | SSRF URL/IP/DNS validation (fail-closed DNS, hop-by-hop HTTP redirect guard), `REINWRIGHT_MCP_ROOT` workspace confinement, pytest flag allowlisting, and secret/PII redaction. |
-| `mcp/framing.py` | MCP protocol negotiation, `Content-Length`/NDJSON framing (`10 MiB` body cap, `64`-line header cap, strict UTF-8 byte boundary checks), and JSON Schema argument validation (`type`, `enum`, `minimum`, finite numbers rejecting `NaN`/`Inf`). |
-| `mcp/tools_verify.py` | `verify_url`, `probe_url_zero_trust`, `verify_flow`, and `run_zero_trust_tests`. |
+| `mcp/server.py` | `ReinwrightMCPServer`, official `mcp` SDK transport (with `asyncio.to_thread` offload, `notifications/progress` forwarding, and thread-local `stdout` -> `stderr` isolation), stdlib JSON-RPC 2.0 stdio loop, `atexit`/clean shutdown, and CLI parser (`--legacy-tools`). |
+| `mcp/browser_pool.py` | `MCPBrowserPool`: thread-safe, lazily started warm headless Chromium pool pinned to a single dedicated `ThreadPoolExecutor(max_workers=1)` OS thread, per-request isolated `BrowserContext`, crash recovery, and clean shutdown. |
+| `mcp/ssrf.py` | SSRF URL/IP/DNS validation (fail-closed DNS, hop-by-hop HTTP redirect guard), `REINWRIGHT_MCP_ROOT` workspace confinement, pytest flag allowlisting (including plugin-registered platforms), and secret/PII redaction. |
+| `mcp/framing.py` | MCP protocol negotiation, `Content-Length`/NDJSON framing (`10 MiB` body cap, `64`-line header cap, strict UTF-8 byte boundary checks), `CORE_TOOL_DEFINITIONS` / `LEGACY_TOOL_DEFINITIONS` split, and JSON Schema argument validation (`type`, `enum`, `minimum`, finite numbers rejecting `NaN`/`Inf`). |
+| `mcp/tools_verify.py` | `verify_url`, `verify_flow` (streaming `Popen` with secret-redacted progress callbacks & heartbeats), and legacy `probe_url_zero_trust` / `run_zero_trust_tests`. |
 | `mcp/tools_diff.py` | `diff_api_contract` (OpenAPI spec-vs-spec including `requestBody` & `parameters`, spec-vs-traffic, and traffic snapshot vs spec/traffic). |
-| `mcp/tools_diagnose.py` | `inspect_failure`, `inspect_evidence`, and `summarize_evidence`. |
+| `mcp/tools_diagnose.py` | `inspect_failure`, and legacy `inspect_evidence` / `summarize_evidence`. |
 
 Reinwright supports **two stdio transports** sharing one canonical tool registry (`ReinwrightMCPServer`):
 
@@ -65,7 +66,31 @@ python -m reinwright.harness.mcp_server --transport stdlib
 
 # Opt in to RFC 1918 / loopback / CGNAT private network probing (metadata/multicast/reserved remain blocked)
 python -m reinwright.harness.mcp_server --allow-private-network
+
+# Expose deprecated v1 legacy tools alongside the 4 default Verification Gate tools
+python -m reinwright.harness.mcp_server --legacy-tools
 ```
+
+### Warm Chromium Browser Pool (`MCPBrowserPool`)
+
+In MCP v2.3.0, `ReinwrightMCPServer` owns a thread-safe **`MCPBrowserPool`** that keeps headless Chromium warm across `verify_url` (and legacy `probe_url_zero_trust`) invocations:
+
+- **Lazy start:** No worker thread or Chromium process is launched on server startup or non-browser tool calls (`verify_flow`, `diff_api_contract`, `inspect_failure`).
+- **Single-thread greenlet affinity:** All Playwright Sync API operations run on one dedicated `ThreadPoolExecutor(max_workers=1, thread_name_prefix="reinwright-mcp-browser")` OS thread.
+- **Per-request isolation:** Every request gets a fresh `BrowserContext` and `Page` with its SSRF route guard attached; closing the driver never closes the shared `Browser`, and `page`/`context` are always closed in `finally`.
+- **Crash recovery:** Before creating a context, the pool checks `browser.is_connected()`; if disconnected or if `new_context()` throws a browser-closed/crashed error, it tears down the dead session on the pool thread, relaunches Chromium, and retries once.
+- **Clean shutdown:** `server.close()` and `pool.close()` close Chromium/Playwright on the pool thread and shut down the executor. Both `run_stdio_server` and `run_mcp_sdk_stdio` close the server in `finally:` and register/unregister `atexit` cleanup cleanly.
+
+### Progress Notifications during `verify_flow`
+
+`verify_flow` streams pytest output via `subprocess.Popen` (with process-group termination on timeout) and emits **secret-redacted MCP `notifications/progress` events** whenever the client supplies `params._meta.progressToken`:
+
+- Start notification (`Starting verification for <target>`)
+- Pytest progress lines (`collecting`, `collected`, `PASSED`, `FAILED`, `ERROR`, `SKIPPED`, nodeids)
+- Periodic heartbeat every ~`2s` while running (`Running <target>... (<elapsed>s elapsed)`)
+- Completion notification (`Finished <target> (exit_code=<code>)`)
+
+Both the stdlib JSON-RPC 2.0 transport (mirroring incoming NDJSON / `Content-Length` framing) and the official `mcp` SDK transport (`session.send_progress_notification` scheduled on the asyncio loop via `asyncio.run_coroutine_threadsafe`) support progress notifications.
 
 > **Stdio Discipline:** All server diagnostics and per-thread captured tool `stdout` are routed strictly to `sys.stderr` via a thread-local proxy (never mutating global `sys.stdout` unsafely across worker threads). `sys.stdout` is reserved exclusively for MCP JSON-RPC frames.
 
@@ -397,9 +422,9 @@ Transforms Reinwright `evidence.json` (or an evidence directory) into compact, c
 
 #### Failure Categories (`primary_category`)
 
-`backend_5xx`, `auth_matrix_violation`, `frontend_page_error`, `fuzz_finding`, `idempotency_violation`, `contract_violation`, `security_header`, `network_failure`, `network_assertion`, `http_4xx`, `console_error`, `a11y_violation`, `mobile_a11y_violation`, `visual_regression`, `perf_budget`, `assertion_failure`, `unknown`.
+`backend_5xx`, `auth_matrix_violation`, `frontend_page_error`, `fuzz_finding`, `idempotency_violation`, `contract_violation`, `security_header`, `network_failure`, `network_assertion`, `http_4xx`, `console_error`, `a11y_violation`, `visual_regression`, `perf_budget`, `assertion_failure`, `unknown`.
 
-`inspect_failure` deduplicates SLA violations across `load_results` and `verification.sla_results`, covers all Reinwright verification pillars (`network_results`, `visual_diffs`, `mobile_a11y_reports`, `auth_matrix_reports`, `fuzz_reports`, `idempotency_reports`), and skips intentional 4xx traffic (`is_negative_probe=True`, `no_4xx=False`, and `ignore_http_urls`).
+`inspect_failure` deduplicates SLA violations across `load_results` and `verification.sla_results`, covers all core Reinwright verification pillars (`network_results`, `visual_diffs`, `auth_matrix_reports`, `fuzz_reports`, `idempotency_reports`), and skips intentional 4xx traffic (`is_negative_probe=True`, `no_4xx=False`, and `ignore_http_urls`). Platform-specific diagnostics from optional plugins (such as `reinwright-mobile`) flow through `TestEvidence.extensions`.
 
 #### Example Response
 
@@ -442,16 +467,18 @@ Transforms Reinwright `evidence.json` (or an evidence directory) into compact, c
 
 ---
 
-## Compatibility / Zero-Trust Tools
+## Deprecated Legacy Tools (`--legacy-tools`)
 
-All v1.x Zero-Trust MCP tools remain fully supported alongside the v2.0 Verification Gate tools:
+Starting in **Reinwright v2.3.0**, `tools/list` exposes **only the 4 core Verification Gate tools** (`verify_url`, `verify_flow`, `diff_api_contract`, `inspect_failure`) by default so coding agents have a crisp, low-overhead tool surface. Calling a deprecated v1 tool without `--legacy-tools` returns a JSON-RPC `-32602` (`Invalid params`) error instructing the user to pass `--legacy-tools` or switch to the replacement tool.
 
-| Tool | Purpose |
-| --- | --- |
-| `probe_url_zero_trust` | Live headless Chromium Zero-Trust probe at `$0.00` LLM cost (HTTP 5xx/4xx, failed requests, console/page errors, Core Web Vitals, WCAG 2.1 A/AA, security hygiene). |
-| `run_zero_trust_tests` | Execute pytest Zero-Trust suites via `subprocess.run(..., shell=False)` with strict flag allowlisting and replay-first defaults (`--reinwright-cache=replay`). |
-| `inspect_evidence` | Inspect anonymized/redacted `evidence.json` records (violations, failed requests, A11y, security with `redacted_evidence` only, LLM token/cost telemetry, healed steps, trace path). |
-| `summarize_evidence` | Render PR-ready `markdown`, `json`, or `text` summaries from Reinwright evidence artifacts. |
+Pass `--legacy-tools` (`reinwright mcp --legacy-tools`, or `ReinwrightMCPServer(include_legacy_tools=True)`) to expose all 8 tools:
+
+| Legacy Tool | Replacement | Description Prefix |
+| --- | --- | --- |
+| `probe_url_zero_trust` | `verify_url` | `[DEPRECATED: use verify_url instead]` |
+| `run_zero_trust_tests` | `verify_flow` | `[DEPRECATED: use verify_flow instead]` |
+| `inspect_evidence` | `inspect_failure` | `[DEPRECATED: use inspect_failure instead]` |
+| `summarize_evidence` | `inspect_failure` | `[DEPRECATED: use inspect_failure instead]` |
 
 ---
 
