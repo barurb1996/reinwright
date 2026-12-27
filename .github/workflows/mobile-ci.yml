@@ -1,0 +1,229 @@
+name: Mobile CI (reinwright-mobile)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/reinwright-mobile/**"
+      - ".github/workflows/mobile-ci.yml"
+  pull_request:
+    paths:
+      - "packages/reinwright-mobile/**"
+      - ".github/workflows/mobile-ci.yml"
+  workflow_dispatch:
+    inputs:
+      api_level:
+        description: "Android Emulator API level"
+        required: false
+        default: "34"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-plugin-gates:
+    name: Offline Plugin Gates (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install reinwright and reinwright-mobile plugin
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,web]"
+          pip install --no-deps -e packages/reinwright-mobile
+
+      - name: Verify automatic entry-point plugin discovery
+        run: |
+          python - <<'PY'
+          from reinwright.plugins import discover_plugins, list_registered_platforms
+
+          plugins = discover_plugins(reload=True)
+          names = [p.name for p in plugins]
+          assert "mobile" in names, f"Expected 'mobile' plugin via entry points, got: {names}"
+
+          platforms = set(list_registered_platforms())
+          assert {"android", "ios"} <= platforms, (
+              f"Expected 'android' and 'ios' platforms registered, got: {sorted(platforms)}"
+          )
+          print(f"Discovered plugins: {names}; platforms: {sorted(platforms)}")
+          PY
+
+      - name: Lint reinwright-mobile with Ruff
+        run: |
+          ruff check \
+            packages/reinwright-mobile/src \
+            packages/reinwright-mobile/tests \
+            packages/reinwright-mobile/examples
+
+      - name: Type-check reinwright-mobile with Mypy
+        env:
+          MYPYPATH: src:packages/reinwright-mobile/src
+        run: mypy packages/reinwright-mobile/src
+
+      - name: Run offline unit and integration tests
+        run: |
+          pytest --rootdir=packages/reinwright-mobile \
+            packages/reinwright-mobile/tests \
+            -m "not emulator" -v
+
+      - name: Run offline quickstart example
+        run: pytest packages/reinwright-mobile/examples/test_mobile_quickstart.py -v
+
+  android-emulator-e2e:
+    name: Android Emulator E2E (API ${{ inputs.api_level || 34 }})
+    needs: offline-plugin-gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable KVM hardware acceleration
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm is not available on this runner; hardware-accelerated Android Emulator cannot run."
+            exit 1
+          fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install reinwright and reinwright-mobile plugin
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,web]"
+          pip install --no-deps -e packages/reinwright-mobile
+
+      - name: Install Appium 2 and UIAutomator2 driver
+        run: |
+          npm install -g appium@2
+          appium driver install uiautomator2
+          appium --version
+          appium driver list --installed
+
+      - name: Download ApiDemos sample APK
+        env:
+          APK_URL: https://github.com/appium/android-apidemos/releases/download/v6.0.2/ApiDemos-debug.apk
+          APK_PATH: ${{ runner.temp }}/ApiDemos-debug.apk
+        run: |
+          curl -fsSL --retry 3 --retry-delay 5 -o "$APK_PATH" "$APK_URL"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "::error::Downloaded APK is missing or empty at $APK_PATH"
+            exit 1
+          fi
+          python - "$APK_PATH" <<'PY'
+          import sys
+          import zipfile
+
+          apk_path = sys.argv[1]
+          if not zipfile.is_zipfile(apk_path):
+              raise SystemExit(f"Downloaded file is not a valid APK/ZIP archive: {apk_path}")
+          with zipfile.ZipFile(apk_path) as zf:
+              if "AndroidManifest.xml" not in zf.namelist():
+                  raise SystemExit(f"Downloaded archive missing AndroidManifest.xml: {apk_path}")
+          print(f"Verified sample APK: {apk_path}")
+          PY
+
+      - name: Run Android Emulator E2E smoke suite
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ inputs.api_level || 34 }}
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            mkdir -p .reinwright-mobile-report
+
+            APPIUM_PID=""
+            cleanup() {
+              if [ -n "${APPIUM_PID}" ] && kill -0 "${APPIUM_PID}" 2>/dev/null; then
+                echo "Stopping Appium server (PID ${APPIUM_PID})..."
+                kill "${APPIUM_PID}" 2>/dev/null || true
+                wait "${APPIUM_PID}" 2>/dev/null || true
+              fi
+            }
+            trap cleanup EXIT
+
+            appium --address 127.0.0.1 --port 4723 --log-level info \
+              > .reinwright-mobile-report/appium.log 2>&1 &
+            APPIUM_PID=$!
+
+            echo "Waiting for Appium 2 readiness at http://127.0.0.1:4723/status..."
+            ready=0
+            for _ in $(seq 1 60); do
+              if ! kill -0 "${APPIUM_PID}" 2>/dev/null; then
+                echo "::error::Appium process exited prematurely."
+                tail -n 100 .reinwright-mobile-report/appium.log || true
+                exit 1
+              fi
+              if curl -fsS http://127.0.0.1:4723/status >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+
+            if [ "${ready}" -ne 1 ]; then
+              echo "::error::Timed out waiting for Appium 2 server readiness."
+              tail -n 100 .reinwright-mobile-report/appium.log || true
+              exit 1
+            fi
+
+            REINWRIGHT_RUN_EMULATOR_E2E=1 \
+            REINWRIGHT_APP="${RUNNER_TEMP}/ApiDemos-debug.apk" \
+            REINWRIGHT_APPIUM_URL="http://127.0.0.1:4723" \
+            pytest --rootdir=packages/reinwright-mobile \
+              packages/reinwright-mobile/tests/emulator_e2e \
+              -m emulator -v \
+              --reinwright-report-dir=.reinwright-mobile-report \
+              --reinwright-sarif=.reinwright-mobile-report/results.sarif
+
+      - name: Upload HTML5, SARIF, and Appium log artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reinwright-mobile-emulator-report-${{ github.run_id }}
+          if-no-files-found: warn
+          path: .reinwright-mobile-report
