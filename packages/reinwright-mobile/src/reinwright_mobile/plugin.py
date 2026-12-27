@@ -347,7 +347,7 @@ class MobilePlugin(BaseReinwrightPlugin):
     """Official ``reinwright.plugins`` implementation for native Android & iOS testing."""
 
     name = "mobile"
-    version = "2.3.0"
+    version = "0.1.0"
     platforms: Mapping[str, Callable[..., BrowserDriver]] = {
         "android": _android_driver_factory,
         "ios": _ios_driver_factory,

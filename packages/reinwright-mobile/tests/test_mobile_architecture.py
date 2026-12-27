@@ -18,13 +18,15 @@ import ast
 import base64
 import io
 import json
+import re
+import tomllib
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 import reinwright_mobile
-from reinwright_mobile import AppiumW3CDriver, MobileDeviceConfig, MobilePlatform
+from reinwright_mobile import AppiumW3CDriver, MobileDeviceConfig, MobilePlatform, MobilePlugin
 
 from conftest import make_png_bytes
 
@@ -175,6 +177,19 @@ def test_zero_top_level_optional_imports() -> None:
                     if mod_name.split(".", 1)[0] in OPTIONAL_TOP_LEVEL_DEPS:
                         violations.append(f"{rel}:{lineno} eager dynamic import {mod_name}")
     assert not violations, "Eager optional-dependency imports found:\n" + "\n".join(violations)
+
+
+def test_version_lockstep_and_metadata() -> None:
+    """Package version in pyproject.toml, __version__, and MobilePlugin.version must match."""
+    pkg_root = MOBILE_SRC_DIR.parents[1]
+    pyproject = tomllib.loads((pkg_root / "pyproject.toml").read_text(encoding="utf-8"))
+    version = pyproject["project"]["version"]
+    assert re.match(r"^\d+\.\d+\.\d+(?:[a-zA-Z0-9.-]*)?$", version), f"Invalid semver: {version!r}"
+    assert reinwright_mobile.__version__ == version
+    assert MobilePlugin.version == version
+    assert (pkg_root / "LICENSE").is_file()
+    assert (pkg_root / "README.md").is_file()
+    assert (pkg_root / "CHANGELOG.md").is_file()
 
 
 def test_top_level_all_exports_valid_and_unique() -> None:
