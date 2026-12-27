@@ -15,6 +15,11 @@ dependencies = [
     "reinwright>=2.3.0,<3.0.0",
 ]
 
+[project.optional-dependencies]
+https = [
+    "mitmproxy>=10.0.0",
+]
+
 [project.entry-points."reinwright.plugins"]
 mobile = "reinwright_mobile.plugin:MobilePlugin"
 

@@ -10,7 +10,7 @@ from collections.abc import Callable, Collection, Mapping
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from reinwright.exceptions import AccessibilityViolationError
+from reinwright.exceptions import AccessibilityViolationError, ReinwrightError
 from reinwright.plugins import (
     BaseReinwrightPlugin,
     PluginHTMLSection,
@@ -24,6 +24,7 @@ from reinwright.types import (
     InvariantViolation,
     PageSnapshot,
     TestEvidence,
+    VerificationReport,
 )
 from reinwright_mobile.a11y import MobileA11yAuditor
 from reinwright_mobile.invariants import check_mobile_invariants
@@ -138,6 +139,28 @@ def record_app_log(harness: Any, record: AppLogRecord) -> None:
     harness.set_extension(MOBILE_EXTENSION_NAMESPACE, ext)
 
 
+def _resolve_harness_driver(harness: Any, driver: Any = None) -> Any:
+    """Resolve explicit *driver*, preferring public ``harness.driver`` before fallback."""
+    if driver is not None:
+        return driver
+    public_driver = getattr(harness, "driver", None)
+    if public_driver is not None:
+        return public_driver
+    return getattr(harness, "_driver", None)
+
+
+def _format_mobile_failure_report(harness: Any, report: VerificationReport) -> str:
+    """Format a Zero-Trust verification failure strictly via public report/harness APIs."""
+    test_name = str(getattr(harness, "test_name", "mobile_test") or "mobile_test")
+    failures = list(report.all_failures)
+    lines = [
+        f"Zero-Trust verification failed for {test_name!r} ({len(failures)} failure(s)):"
+    ]
+    for item in failures:
+        lines.append(f"  - {redact_inline_secrets(item)}")
+    return "\n".join(lines)
+
+
 def collect_device_logs(
     harness: Any,
     driver: Any = None,
@@ -145,7 +168,7 @@ def collect_device_logs(
     clear: bool = False,
 ) -> list[AppLogRecord]:
     """Collect native device logs from *driver* (or harness's attached driver) into extensions."""
-    target = driver if driver is not None else getattr(harness, "_driver", None)
+    target = _resolve_harness_driver(harness, driver)
     if target is None:
         return []
     device_logs_fn = getattr(target, "device_logs", None)
@@ -198,36 +221,21 @@ def audit_mobile_a11y(
             rules=rules,
         )
     else:
-        target = driver_or_xml if driver_or_xml is not None else harness._require_driver()
-        if platform is not None:
-            xml_source = target.page_source()
-            resolved_screen = screen
-            if not resolved_screen and callable(getattr(target, "current_url", None)):
-                with contextlib.suppress(Exception):
-                    resolved_screen = str(target.current_url() or "")
-            resolved_density = density
-            if resolved_density is None:
-                raw_density = getattr(target, "display_density", None)
-                if isinstance(raw_density, (int, float)) and raw_density > 0:
-                    resolved_density = float(raw_density)
-            report = auditor.audit_xml(
-                xml_source,
-                platform=platform,
-                screen=resolved_screen,
-                min_impact=min_impact,
-                density=resolved_density,
-                scale=scale,
-                rules=rules,
+        target = _resolve_harness_driver(harness, driver_or_xml)
+        if target is None:
+            raise ReinwrightError(
+                "audit_mobile_a11y requires a mobile driver, XML string, or a harness "
+                "with an attached driver."
             )
-        else:
-            report = auditor.audit_driver(
-                target,
-                screen=screen,
-                min_impact=min_impact,
-                density=density,
-                scale=scale,
-                rules=rules,
-            )
+        report = auditor.audit_driver(
+            target,
+            platform=platform,
+            screen=screen,
+            min_impact=min_impact,
+            density=density,
+            scale=scale,
+            rules=rules,
+        )
 
     ext = _mobile_ext_dict(harness)
     reports = list(ext.get("mobile_a11y_reports") or ())
@@ -238,11 +246,22 @@ def audit_mobile_a11y(
     if fail_on_violation and not report.passed:
         ver = harness.evaluate()
         raise AccessibilityViolationError(
-            harness._format_failure_report(ver),
+            _format_mobile_failure_report(harness, ver),
             violations=list(report.violations),
             report=ver,
         )
     return report
+
+
+def attach_mobile_network_proxy(harness: Any, proxy: Any) -> Any:
+    """Attach a :class:`~reinwright_mobile.network_proxy.MobileNetworkProxy` to *harness*."""
+    attach_fn = getattr(proxy, "attach_harness", None)
+    if not callable(attach_fn):
+        raise TypeError(
+            "attach_mobile_network_proxy requires a proxy exposing a callable .attach_harness(harness) method."
+        )
+    attach_fn(harness)
+    return proxy
 
 
 def _create_mobile_driver_for_platform(
@@ -302,9 +321,28 @@ class MobilePlugin(BaseReinwrightPlugin):
         "ios": _ios_driver_factory,
     }
 
-    def __init__(self) -> None:
+    def __init__(self, *, network_proxy: Any | None = None) -> None:
         self._state_lock = threading.Lock()
         self._last_batch_by_driver: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
+        self._network_proxy: Any | None = network_proxy
+
+    @property
+    def network_proxy(self) -> Any | None:
+        """Return the optionally attached :class:`MobileNetworkProxy`, if any."""
+        with self._state_lock:
+            return self._network_proxy
+
+    def attach_network_proxy(self, proxy: Any, *, harness: Any | None = None) -> None:
+        """Attach an optional :class:`MobileNetworkProxy` (and optionally wire *harness*)."""
+        with self._state_lock:
+            self._network_proxy = proxy
+        if harness is not None:
+            attach_mobile_network_proxy(harness, proxy)
+
+    def detach_network_proxy(self) -> None:
+        """Clear any attached :class:`MobileNetworkProxy` reference."""
+        with self._state_lock:
+            self._network_proxy = None
 
     def collect_evidence_extensions(
         self,
@@ -467,25 +505,28 @@ class MobilePlugin(BaseReinwrightPlugin):
 
     def map_sarif_results(self, evidence: TestEvidence) -> list[PluginSARIFEntry]:
         entries: list[PluginSARIFEntry] = []
+        safe_test_uri = redact_inline_secrets(evidence.test_name)
         mob_reports = get_mobile_a11y_reports(evidence)
         for mob_rep in mob_reports:
+            safe_screen_uri = redact_inline_secrets(mob_rep.screen or evidence.test_name)
             for mob_v in mob_rep.violations:
+                safe_rule_name = redact_inline_secrets(mob_v.rule_id)
                 rule_id = (
-                    mob_v.rule_id
-                    if mob_v.rule_id.startswith("mobile-a11y/")
-                    else f"mobile-a11y/{mob_v.rule_id}"
+                    safe_rule_name
+                    if safe_rule_name.startswith("mobile-a11y/")
+                    else f"mobile-a11y/{safe_rule_name}"
                 )
                 entries.append(
                     PluginSARIFEntry(
                         rule_id=rule_id,
-                        rule_name=mob_v.rule_id,
-                        short_description=(
+                        rule_name=safe_rule_name,
+                        short_description=redact_inline_secrets(
                             f"Mobile accessibility rule ({mob_rep.platform.value}): {mob_v.rule_id}"
                         ),
                         message=redact_inline_secrets(mob_v.message),
                         level=_a11y_sarif_level(mob_v.impact),
                         tags=["accessibility", "mobile", mob_rep.platform.value],
-                        uri=mob_rep.screen or evidence.test_name,
+                        uri=safe_screen_uri,
                         properties={
                             "category": "mobile-accessibility",
                             "platform": mob_rep.platform.value,
@@ -511,7 +552,7 @@ class MobilePlugin(BaseReinwrightPlugin):
                             message=redact_inline_secrets(inv.message),
                             level="error",
                             tags=["zero-trust", "mobile", "crash"],
-                            uri=evidence.test_name,
+                            uri=safe_test_uri,
                             properties={"category": "zero-trust", "invariant": inv.rule},
                         )
                     )
@@ -526,7 +567,7 @@ class MobilePlugin(BaseReinwrightPlugin):
                             message=redact_inline_secrets(inv.message),
                             level="error",
                             tags=["zero-trust", "mobile", "anr"],
-                            uri=evidence.test_name,
+                            uri=safe_test_uri,
                             properties={"category": "zero-trust", "invariant": inv.rule},
                         )
                     )
@@ -543,6 +584,7 @@ __all__ = [
     "MOBILE_ACTION_PROMPT_ADDENDUM",
     "MOBILE_EXTENSION_NAMESPACE",
     "MobilePlugin",
+    "attach_mobile_network_proxy",
     "audit_mobile_a11y",
     "collect_device_logs",
     "get_app_logs",

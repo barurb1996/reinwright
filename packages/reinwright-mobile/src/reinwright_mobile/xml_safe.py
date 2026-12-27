@@ -1,9 +1,9 @@
 """Stdlib-only hardened XML parser guarding against XXE, Billion Laughs, and oversized payloads.
 
-Reinwright maintains a strict Zero-Bloat dependency budget (only 4 core runtime
-dependencies), so XML view hierarchies from mobile drivers (Android UIAutomator2 /
-iOS XCUITest) are validated against DTD/entity declarations and byte-size limits
-before invoking ``xml.etree.ElementTree.fromstring``.
+Reinwright maintains a strict Zero-Bloat dependency budget, so XML view hierarchies from
+mobile drivers (Android UIAutomator2 / iOS XCUITest) are validated against DTD/entity
+declarations, byte-size limits, nesting depth, element count, and attribute count before
+invoking ``xml.etree.ElementTree.fromstring``.
 """
 
 from __future__ import annotations
@@ -15,24 +15,45 @@ from typing import Any
 
 DEFAULT_MAX_XML_BYTES = 10 * 1024 * 1024  # 10 MiB
 DEFAULT_MAX_XML_DEPTH = 256
+DEFAULT_MAX_XML_ELEMENTS = 100_000
+DEFAULT_MAX_XML_ATTRIBUTES = 256
 
-_FORBIDDEN_DECL_AT_OFFSET_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_FORBIDDEN_DECL_AT_OFFSET_RE = re.compile(
+    r"<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST|NOTATION)\b",
+    re.IGNORECASE,
+)
+_XML_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
 _DTD_FORBIDDEN_MSG = (
     "XML payload rejected: DTD/entity declarations (<!DOCTYPE / <!ENTITY) are forbidden."
 )
 
 
+def _validate_positive_int(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer.")
+
+
 def _is_forbidden_decl_at_position(text: str, lineno: int, offset: int) -> bool:
-    """Return True if a syntax error at *(lineno, offset)* starts on a DTD/ENTITY declaration."""
-    lines = text.splitlines(keepends=True)
+    """Return True if a syntax error at *(lineno, offset)* starts on a DTD/ENTITY declaration.
+
+    Uses XML 1.0 line endings (``\\r\\n``, ``\\n``, ``\\r``) to stay aligned with Expat's line
+    numbering even when Unicode line separators (e.g. ``\\u2028``) appear inside comments or text.
+    """
+    lines = _XML_LINE_SPLIT_RE.split(text)
     if lineno < 1 or lineno > len(lines):
         return False
     tail = lines[lineno - 1][max(0, offset) :]
     return _FORBIDDEN_DECL_AT_OFFSET_RE.match(tail) is not None
 
 
-def _validate_xml_no_dtd(text: str, *, max_depth: int = DEFAULT_MAX_XML_DEPTH) -> None:
-    """Pre-validate XML with Expat, strictly forbidding DTD/entity declarations and deep nesting.
+def _validate_xml_no_dtd(
+    text: str,
+    *,
+    max_depth: int = DEFAULT_MAX_XML_DEPTH,
+    max_elements: int = DEFAULT_MAX_XML_ELEMENTS,
+    max_attributes: int = DEFAULT_MAX_XML_ATTRIBUTES,
+) -> None:
+    """Pre-validate XML with Expat, strictly forbidding DTD/entity declarations and DoS abuse.
 
     Because Expat parses real XML structure, properly escaped text content,
     attributes, CDATA sections, and comments containing literal ``<!DOCTYPE``
@@ -41,15 +62,31 @@ def _validate_xml_no_dtd(text: str, *, max_depth: int = DEFAULT_MAX_XML_DEPTH) -
     parser = expat.ParserCreate()
     if hasattr(parser, "SetParamEntityParsing"):
         parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    if hasattr(parser, "SetBillionLaughsAttackProtectionMaximumAmplification"):
+        parser.SetBillionLaughsAttackProtectionMaximumAmplification(1.0)
+    if hasattr(parser, "SetBillionLaughsAttackProtectionActivationThreshold"):
+        parser.SetBillionLaughsAttackProtectionActivationThreshold(65_536)
 
     depth = 0
+    element_count = 0
 
-    def _on_start_element(_name: str, _attrs: dict[str, str]) -> None:
-        nonlocal depth
+    def _on_start_element(_name: str, attrs: dict[str, str]) -> None:
+        nonlocal depth, element_count
         depth += 1
         if depth > max_depth:
             raise ValueError(
                 f"XML payload rejected: nesting depth ({depth}) exceeds limit of {max_depth}."
+            )
+        element_count += 1
+        if element_count > max_elements:
+            raise ValueError(
+                f"XML payload rejected: element count ({element_count}) exceeds limit of "
+                f"{max_elements}."
+            )
+        if len(attrs) > max_attributes:
+            raise ValueError(
+                f"XML payload rejected: attribute count ({len(attrs)}) exceeds limit of "
+                f"{max_attributes}."
             )
 
     def _on_end_element(_name: str) -> None:
@@ -86,19 +123,21 @@ def safe_parse_xml(
     *,
     max_bytes: int = DEFAULT_MAX_XML_BYTES,
     max_depth: int = DEFAULT_MAX_XML_DEPTH,
+    max_elements: int = DEFAULT_MAX_XML_ELEMENTS,
+    max_attributes: int = DEFAULT_MAX_XML_ATTRIBUTES,
 ) -> ET.Element:
-    """Safely parse *xml_source* with stdlib ElementTree after blocking DTD/XXE/size/depth abuse.
+    """Safely parse *xml_source* with stdlib ElementTree after blocking DTD/XXE/DoS abuse.
 
     Raises:
-        ValueError: If *xml_source* exceeds *max_bytes*, exceeds *max_depth*,
-            contains null bytes, or declares ``<!DOCTYPE`` or ``<!ENTITY``
-            (XXE / Billion Laughs).
+        ValueError: If *xml_source* exceeds *max_bytes*, *max_depth*, *max_elements*,
+            or *max_attributes*, contains null bytes or invalid UTF-8, or declares
+            ``<!DOCTYPE`` / ``<!ENTITY`` / DTD markup declarations (XXE / Billion Laughs).
         ET.ParseError: If the XML syntax itself is malformed.
     """
-    if max_bytes <= 0:
-        raise ValueError("max_bytes must be a positive integer.")
-    if max_depth <= 0:
-        raise ValueError("max_depth must be a positive integer.")
+    _validate_positive_int(max_bytes, "max_bytes")
+    _validate_positive_int(max_depth, "max_depth")
+    _validate_positive_int(max_elements, "max_elements")
+    _validate_positive_int(max_attributes, "max_attributes")
 
     if isinstance(xml_source, (bytes, bytearray)):
         if len(xml_source) > max_bytes:
@@ -125,13 +164,31 @@ def safe_parse_xml(
     else:
         raise TypeError(f"xml_source must be str or bytes, got {type(xml_source).__name__}.")
 
-    _validate_xml_no_dtd(text, max_depth=max_depth)
+    # Strip at most one leading UTF-8 BOM (RFC 7303 / XML 1.0 Appendix F) so BOM-prefixed
+    # `str` and `bytes` payloads parse identically across libexpat versions, while still
+    # rejecting malformed duplicate-BOM payloads (which Expat would otherwise consume as a
+    # second BOM after stripping the first).
+    if text.startswith("\ufeff"):
+        text = text[1:]
+        if text.startswith("\ufeff"):
+            parse_err = ET.ParseError("not well-formed (duplicate UTF-8 BOM): line 1, column 1")
+            parse_err.position = (1, 1)
+            raise parse_err
+
+    _validate_xml_no_dtd(
+        text,
+        max_depth=max_depth,
+        max_elements=max_elements,
+        max_attributes=max_attributes,
+    )
 
     return ET.fromstring(text)  # noqa: S314
 
 
 __all__ = [
+    "DEFAULT_MAX_XML_ATTRIBUTES",
     "DEFAULT_MAX_XML_BYTES",
     "DEFAULT_MAX_XML_DEPTH",
+    "DEFAULT_MAX_XML_ELEMENTS",
     "safe_parse_xml",
 ]

@@ -493,3 +493,78 @@ def test_auditor_class_and_audit_driver_offline() -> None:
 
     with pytest.raises(TypeError, match="page_source"):
         auditor.audit_driver(object())
+
+
+def test_mobile_a11y_reexport_module_matches_a11y() -> None:
+    import reinwright_mobile.a11y as a11y_mod
+    import reinwright_mobile.mobile_a11y as alias_mod
+
+    assert set(alias_mod.__all__) == set(a11y_mod.__all__)
+    for symbol in a11y_mod.__all__:
+        assert getattr(alias_mod, symbol) is getattr(a11y_mod, symbol)
+
+
+def test_audit_driver_platform_aware_density_detection_android_vs_ios() -> None:
+    android_3x_xml = """
+    <hierarchy rotation="0">
+      <android.widget.Button
+          resource-id="com.example:id/exact_48dp_at_3x"
+          text="Exact"
+          clickable="true"
+          enabled="true"
+          bounds="[0,0][144,144]" />
+      <android.widget.Button
+          resource-id="com.example:id/undersized_at_3x"
+          text="Small"
+          clickable="true"
+          enabled="true"
+          bounds="[0,200][143,344]" />
+    </hierarchy>
+    """
+
+    class _AndroidDriverWithDensity:
+        platform = MobilePlatform.ANDROID
+        display_density = 3.0
+
+        def page_source(self) -> str:
+            return android_3x_xml
+
+        def current_url(self) -> str:
+            return "android://com.example/.CheckoutActivity"
+
+    auditor = MobileA11yAuditor()
+    android_report = auditor.audit_driver(_AndroidDriverWithDensity())
+    assert android_report.passed is False
+    assert [v.element_id for v in android_report.violations] == ["com.example:id/undersized_at_3x"]
+    assert android_report.violations[0].rule_id == RULE_TOUCH_TARGET_SIZE
+
+    # iOS XCUITest coordinates are already in logical points (44x44pt).
+    # Even if driver exposes display_density=3.0 (e.g. Retina pixel ratio),
+    # iOS auditing MUST ignore driver.display_density unless explicit scale is passed.
+    class _IOSDriverWithDensity:
+        platform = MobilePlatform.IOS
+        display_density = 3.0
+
+        def page_source(self) -> str:
+            return CLEAN_IOS_XML
+
+        def current_url(self) -> str:
+            return "ios://com.example.shop/Checkout"
+
+    ios_report = auditor.audit_driver(_IOSDriverWithDensity())
+    assert ios_report.passed is True
+    assert ios_report.violations == []
+
+    # When explicit scale=2.0 IS supplied on iOS, it is honored (44 / 2.0 = 22pt < 44pt)
+    ios_scaled = auditor.audit_driver(_IOSDriverWithDensity(), scale=2.0)
+    assert ios_scaled.passed is False
+    assert any(v.rule_id == RULE_TOUCH_TARGET_SIZE for v in ios_scaled.violations)
+
+    # Even without driver.platform attribute, XML platform auto-detection ignores density on iOS
+    class _PlatformlessIOSDriver:
+        display_density = 3.0
+
+        def page_source(self) -> str:
+            return CLEAN_IOS_XML
+
+    assert auditor.audit_driver(_PlatformlessIOSDriver()).passed is True

@@ -121,6 +121,31 @@ _IOS_ROW_TYPES: frozenset[str] = frozenset(
     }
 )
 
+_IOS_TRANSPARENT_VISIBILITY_CONTAINERS: frozenset[str] = frozenset(
+    {
+        "XCUIElementTypeApplication",
+        "XCUIElementTypeWindow",
+        "XCUIElementTypeOther",
+        "XCUIElementTypeScrollView",
+        "XCUIElementTypeCollectionView",
+        "XCUIElementTypeTable",
+        "XCUIElementTypeCell",
+        "XCUIElementTypeTableRow",
+        "XCUIElementTypeOutline",
+        "XCUIElementTypeOutlineRow",
+        "XCUIElementTypeGroup",
+        "XCUIElementTypeNavigationBar",
+        "XCUIElementTypeTabBar",
+        "XCUIElementTypeToolbar",
+        "XCUIElementTypeSplitGroup",
+        "XCUIElementTypeLayoutArea",
+        "XCUIElementTypeLayoutItem",
+        "XCUIElementTypeSheet",
+        "XCUIElementTypeDrawer",
+        "XCUIElementTypePopover",
+    }
+)
+
 IOS_INTERACTIVE_TYPES: frozenset[str] = frozenset(
     {
         "XCUIElementTypeButton",
@@ -441,6 +466,47 @@ def _ios_own_text_value(elem: ET.Element) -> str:
     return (elem.attrib.get("text") or "").strip()
 
 
+def _resolve_platform_hint(
+    platform: MobilePlatform | str | None,
+    xml_source: str,
+) -> MobilePlatform | None:
+    if platform is not None:
+        return _normalize_platform(platform)
+    if not isinstance(xml_source, str) or not xml_source.strip():
+        return None
+    try:
+        root = safe_parse_xml(xml_source.strip())
+    except ET.ParseError:
+        return None
+    return _detect_platform(root)
+
+
+def _ios_node_visibility(
+    elem: ET.Element,
+    *,
+    ancestor_hidden: bool,
+    allow_container_override: bool,
+) -> bool:
+    """Return True if an iOS element should be treated as visible.
+
+    SwiftUI and React Native frequently wrap visible interactive controls inside
+    ``XCUIElementTypeOther`` / ``ScrollView`` / ``CollectionView`` containers that
+    report ``visible="false"``. When *allow_container_override* is True, a
+    descendant that explicitly declares ``visible="true"`` (and has valid on-screen
+    bounds) is still treated as visible, while descendants with ``visible="false"``
+    or missing ``visible`` under a hidden container remain hidden.
+    """
+    raw_visible = (elem.attrib.get("visible") or "").strip().lower()
+    if raw_visible == "false":
+        return False
+    bounds, size, has_bounds = _parse_ios_bounds(elem)
+    if _is_zero_or_offscreen(bounds, size, has_bounds):
+        return False
+    if ancestor_hidden:
+        return allow_container_override and raw_visible == "true"
+    return True
+
+
 def _has_ios_accessible_label(elem: ET.Element) -> bool:
     if (elem.attrib.get("label") or "").strip():
         return True
@@ -448,18 +514,26 @@ def _has_ios_accessible_label(elem: ET.Element) -> bool:
         return True
     if _ios_own_text_value(elem):
         return True
-    stack = list(elem)
+    stack: list[tuple[ET.Element, bool, bool]] = [(child, False, True) for child in elem]
     while stack:
-        child = stack.pop()
-        if not _is_ios_visible(child):
-            continue
-        if (child.attrib.get("label") or "").strip():
-            return True
-        if (child.attrib.get("name") or "").strip():
-            return True
-        if _ios_own_text_value(child):
-            return True
-        stack.extend(child)
+        child, ancestor_hidden, allow_override = stack.pop()
+        child_visible = _ios_node_visibility(
+            child,
+            ancestor_hidden=ancestor_hidden,
+            allow_container_override=allow_override,
+        )
+        if child_visible:
+            if (child.attrib.get("label") or "").strip():
+                return True
+            if (child.attrib.get("name") or "").strip():
+                return True
+            if _ios_own_text_value(child):
+                return True
+            for grandchild in child:
+                stack.append((grandchild, False, True))
+        elif allow_override and _ios_element_class(child) in _IOS_TRANSPARENT_VISIBILITY_CONTAINERS:
+            for grandchild in child:
+                stack.append((grandchild, True, True))
     return False
 
 
@@ -581,18 +655,34 @@ class MobileA11yAuditor:
             elem: ET.Element,
             *,
             ancestor_hidden: bool,
+            allow_ios_override: bool,
             id_scope: tuple[Any, ...],
         ) -> None:
             nonlocal total_elements, checked_elements
 
             tag = _strip_ns(elem.tag)
             is_wrapper = tag in _WRAPPER_TAGS
-            node_visible = (
-                True
-                if is_wrapper
-                else (_is_android_visible(elem) if is_android else _is_ios_visible(elem))
-            )
-            hidden = ancestor_hidden or not node_visible
+            if is_wrapper:
+                hidden = False
+                child_allow_override = True
+            elif is_android:
+                node_visible = _is_android_visible(elem)
+                hidden = ancestor_hidden or not node_visible
+                child_allow_override = False
+            else:
+                node_visible = _ios_node_visibility(
+                    elem,
+                    ancestor_hidden=ancestor_hidden,
+                    allow_container_override=allow_ios_override,
+                )
+                hidden = not node_visible
+                if not hidden:
+                    child_allow_override = True
+                else:
+                    child_allow_override = (
+                        allow_ios_override
+                        and _ios_element_class(elem) in _IOS_TRANSPARENT_VISIBILITY_CONTAINERS
+                    )
 
             if not is_wrapper:
                 total_elements += 1
@@ -616,9 +706,14 @@ class MobileA11yAuditor:
 
             child_scopes = _child_row_scopes(elem, is_android=is_android, current_scope=id_scope)
             for child, child_scope in zip(elem, child_scopes, strict=True):
-                _visit(child, ancestor_hidden=hidden, id_scope=child_scope)
+                _visit(
+                    child,
+                    ancestor_hidden=hidden,
+                    allow_ios_override=child_allow_override,
+                    id_scope=child_scope,
+                )
 
-        _visit(root, ancestor_hidden=False, id_scope=())
+        _visit(root, ancestor_hidden=False, allow_ios_override=True, id_scope=())
 
         filtered_violations = [
             v for v in raw_violations if _IMPACT_ORDER[v.impact] >= threshold_rank
@@ -761,20 +856,27 @@ class MobileA11yAuditor:
         self,
         driver: Any,
         *,
+        platform: MobilePlatform | str | None = None,
         screen: str = "",
         min_impact: A11yImpact | str | None = None,
         density: float | None = None,
         scale: float | None = None,
         rules: Collection[str] | None = None,
     ) -> MobileA11yReport:
-        """Audit the current screen of any driver exposing ``page_source()`` and ``platform``."""
+        """Audit the current screen of any driver exposing ``page_source()`` and ``platform``.
+
+        On Android, automatically detects ``driver.display_density`` when *density*
+        is omitted. On iOS (where XCUITest XML coordinates are already in logical
+        points), ``driver.display_density`` is intentionally ignored unless an
+        explicit *scale* is supplied.
+        """
         page_source_fn = getattr(driver, "page_source", None)
         if not callable(page_source_fn):
             raise TypeError(
                 "audit_driver requires a mobile driver exposing a callable .page_source() method."
             )
         xml_source = page_source_fn()
-        driver_platform = getattr(driver, "platform", None)
+        raw_platform = platform if platform is not None else getattr(driver, "platform", None)
         resolved_screen = screen
         if not resolved_screen:
             current_url_fn = getattr(driver, "current_url", None)
@@ -783,14 +885,26 @@ class MobileA11yAuditor:
                     val = current_url_fn()
                     if isinstance(val, str):
                         resolved_screen = val
+
+        platform_hint = _resolve_platform_hint(raw_platform, xml_source)
         resolved_density = density
-        if resolved_density is None and not self._density_explicit:
-            raw_driver_density = getattr(driver, "display_density", None)
-            if isinstance(raw_driver_density, (int, float)) and raw_driver_density > 0:
+        if (
+            resolved_density is None
+            and not self._density_explicit
+            and platform_hint != MobilePlatform.IOS
+        ):
+            raw_driver_density: Any = None
+            with contextlib.suppress(Exception):
+                raw_driver_density = getattr(driver, "display_density", None)
+            if (
+                isinstance(raw_driver_density, (int, float))
+                and not isinstance(raw_driver_density, bool)
+                and raw_driver_density > 0
+            ):
                 resolved_density = float(raw_driver_density)
         return self.audit_xml(
             xml_source,
-            platform=driver_platform,
+            platform=raw_platform,
             screen=resolved_screen,
             min_impact=min_impact,
             density=resolved_density,
