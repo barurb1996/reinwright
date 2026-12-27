@@ -5,6 +5,40 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-27
+
+### True Async Parity, Focused Core & Open-Source Ecosystem
+
+#### Breaking Changes
+- **Removed 4 Deprecated v1 Legacy MCP Tools (`src/reinwright/harness/mcp/`)**: Permanently removed `probe_url_zero_trust`, `run_zero_trust_tests`, `inspect_evidence`, `summarize_evidence`, `LEGACY_TOOL_DEFINITIONS`, `ALL_TOOL_DEFINITIONS`, `--legacy-tools`, and `include_legacy_tools`. `reinwright mcp` now exposes exclusively the **4 Verification Gate tools** (`verify_url`, `verify_flow`, `diff_api_contract`, `inspect_failure`).
+- **Official `mcp` SDK Required for Stdio MCP Server**: Removed the hand-rolled stdlib JSON-RPC framing parser (`handle_message`, `negotiate_protocol_version`, `MCP_PROTOCOL_VERSION`, `SUPPORTED_MCP_PROTOCOL_VERSIONS`, `JSONRPC_*`, `MAX_CONTENT_LENGTH_BYTES`, `MAX_HEADER_LINES`) and `--transport stdlib` / `--transport auto` (only `--transport sdk`, the default, is accepted). Running `reinwright mcp` / `run_stdio_server()` / `serve_stdio()` now requires `pip install "reinwright[mcp]"` (raising a clear `ImportError` if omitted) while keeping `import reinwright`, `import reinwright.harness.mcp`, and in-process `ReinwrightMCPServer()` 100% `core-only-install` safe.
+
+#### Deprecated
+- **Legacy `assert_*` Methods on `AsyncAssertionHarness`**: `assert_url`, `assert_title`, `assert_text_visible`, `assert_selector_visible`, `assert_cookie`, `assert_local_storage`, `assert_session_storage`, `assert_no_5xx`, `assert_no_console_errors`, `assert_no_page_errors`, `assert_network_called`, and `assert_api` are now thin wrappers emitting `DeprecationWarning` in favor of the unified `expect_*` API (scheduled for removal in `v4.0.0`). `assert_that(...)` remains non-deprecated.
+
+#### Added
+- **Native Async Core & Providers (`reinwright.core.async_driver`, `async_agent`, `providers/async_base`, `protocols.py`)**:
+  - Added `AsyncBrowserDriver`, `AsyncLLMProvider`, and `AsyncRouteMockableDriver` runtime-checkable protocols.
+  - Added native `AsyncPlaywrightDriver` on `playwright.async_api` (supporting both `await AsyncPlaywrightDriver.launch(...)` and `AsyncPlaywrightDriver.lazy(...)`) sharing locator-first resolution, `extract_page_snapshot_async`, redaction, upload confinement, and network/WS/GraphQL/SSE parsers with `PlaywrightDriver`.
+  - Added `AsyncBaseHTTPProvider` (`httpx.AsyncClient` + async equal-jitter retries + `Retry-After` + timeout budget) and native async methods (`adecide_action`, `aextract`, `aclose`, `async with`, `async_transport`) across OpenAI, Anthropic, Gemini, Ollama, and Mock providers.
+  - Added `AsyncAIDriver` (`await ai.goto(...)`, `await ai.achieve(...)`, `await ai.read(...)`) with full Active AI Oracle Guard enforcement, `ReplayCacheStore` (`off`/`record`/`replay`/`heal`), loop guard, and `HarnessHook` callbacks, plus pytest fixtures `async_driver` and `async_ai`.
+- **Unified `AsyncAssertionHarness`, Async API Probes & Modern `SQLOracle` (`harness/async_harness.py`, `api/`, `contracts/fuzzer.py`, `harness/oracles.py`)**:
+  - Standardized `AsyncAssertionHarness` onto `expect_*` methods (`expect_url`, `expect_title`, `expect_text`, `expect_selector_visible`, `expect_cookie`, `expect_local_storage`, `expect_session_storage`, `expect_no_5xx`, `expect_no_console_errors`, `expect_no_page_errors`, `expect_network_called`, `expect_api`) and wired full cross-pillar parity: `audit_security`, `collect_web_vitals`, `expect_auth_matrix`, `expect_idempotent`, `fuzz_openapi`, `expect_openapi_conformance`, `expect_schema_snapshot`, `expect_sql_row`, `capture_webhooks`, `mock_upstream`, `simulate_network`, `attach_async_driver`, and full `HarnessHook` protocol.
+  - Aligned `ReinwrightAPIClient` and `AsyncReinwrightAPIClient` options (`follow_redirects`, `openapi_validator`, `attach_observer`/`detach_observer`, and post-core `redactor`).
+  - Added native async `arun_auth_matrix`, `arun_idempotency_probe` (`asyncio.gather` + `asyncio.Barrier`), `arun_openapi_fuzz`, and `AsyncAIAPIExplorer` (with Oracle Guard enforcement).
+  - Extended `SQLOracle` (`query_rows`/`expect_row` + async `aquery_rows`/`aexpect_row`/`aexpect_sql_row`) via duck-typing with **zero new core dependencies** to support SQLAlchemy (`Engine`/`Connection`/`Session` + `AsyncEngine`/`AsyncConnection`/`AsyncSession`), `asyncpg` (`Connection`/`Pool`), and `psycopg` v3 (sync & async) alongside SQLite and DB-API 2.0.
+- **Locust Load Script Export (`reinwright.perf.journey_bridge`)**:
+  - Added `records_to_locust_file(..., output_path=...)` alongside `records_to_k6_script(..., output_path=...)` with matching journey filtering, deduplication, `catch_response=True` status checks, AST validity, and strict secret redaction (`LOCUST_AUTH_TOKEN` / `LOCUST_BASIC_AUTH`) via `reinwright.redaction`.
+- **Open-Source Ecosystem (Docs, Composite GitHub Action, Starters & `eject` Benchmark)**:
+  - Added MkDocs Material documentation site (`mkdocs.yml`, `docs/`) published via `.github/workflows/pages.yml` while preserving the interactive benchmark dashboard at `/benchmarks/`.
+  - Added reusable composite GitHub Action (`action/action.yml`, `action/README.md`) with injection-safe `env:` input passing, `$GITHUB_STEP_SUMMARY`, deduplicated PR comments, and SARIF 2.1.0 upload.
+  - Added 3 runnable, offline-verifiable production starters under `examples/starters/` (`fastapi_async_zero_trust`, `playwright_dropin_zero_trust`, `mcp_coding_agent`).
+  - Added deterministic offline `reinwright eject` quality & pass-rate benchmark suite (`benchmarks/eject_quality/`, measured results in `benchmarks/results/eject_quality_v3_0_0.json`: `10/10` AST valid, `10/10` Ruff clean, `10/10` zero secret leaks, `93.9%` semantic `get_by_*` locators, `10/10` sync+async offline pass-rate).
+  - Rewrote `README.md` into a concise landing page (<180 lines) and updated `MIGRATION.md`, `benchmarks/BENCHMARK_REPORT.md`, `benchmarks/scenarios.md`, and `site/data/benchmarks.json`.
+
+#### Changed
+- **Scoped `LoadRunner` as Lightweight Smoke-SLA Gate (`reinwright.perf.load_runner`)**: Documented `LoadRunner` explicitly as an in-pytest smoke-SLA gate and added soft threshold constants (`SMOKE_SLA_MAX_RECOMMENDED_VUS = 50`, `SMOKE_SLA_MAX_RECOMMENDED_DURATION_S = 60.0`) emitting a `UserWarning` pointing to k6 (`records_to_k6_script`) and Locust (`records_to_locust_file`) delegation.
+
 ## [2.3.0] - 2026-12-27
 
 ### Plugin API + Extract Mobile, MCP v2 Warm Pool, Streaming Evidence & De-Monolithing

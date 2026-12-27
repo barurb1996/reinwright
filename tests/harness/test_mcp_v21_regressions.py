@@ -1,4 +1,4 @@
-"""Regression tests for MCP run_zero_trust_tests stale-evidence purge and axe-only a11y (v2.1.0)."""
+"""Regression tests for MCP verify_flow stale-evidence purge and axe-only a11y."""
 
 from __future__ import annotations
 
@@ -12,13 +12,8 @@ from typing import Any
 import pytest
 
 from reinwright.harness import mcp_server
-from reinwright.harness.mcp.framing import ALL_TOOL_DEFINITIONS, TOOL_DEFINITIONS
-from reinwright.harness.mcp_server import (
-    probe_url_zero_trust,
-    run_zero_trust_tests,
-    verify_flow,
-    verify_url,
-)
+from reinwright.harness.mcp.framing import CORE_TOOL_DEFINITIONS, TOOL_DEFINITIONS
+from reinwright.harness.mcp_server import verify_flow, verify_url
 from reinwright.reporter.summary import save_evidence
 from reinwright.types import NetworkRecord, TestEvidence, TestStatus
 from tests.conftest import FakeBrowserDriver
@@ -62,26 +57,25 @@ class _CleanDriver(FakeBrowserDriver):
         return {"violations": [], "passes": [{"id": "image-alt"}]}
 
 
-class TestRunZeroTrustTestsStaleEvidencePurge:
+class TestVerifyFlowStaleEvidencePurge:
     def test_collection_error_never_returns_stale_evidence_or_shards(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
-        report_dir = tmp_path / ".reinwright-report"
-        report_dir.mkdir(parents=True)
+        ev_dir = tmp_path / ".reinwright-report"
+        ev_dir.mkdir(parents=True)
 
         stale_ev = TestEvidence(test_name="test_stale_previous_run", status=TestStatus.PASSED)
-        save_evidence([stale_ev], report_dir / "evidence.json")
-        save_evidence([stale_ev], report_dir / "evidence.gw0.json")
-        save_evidence([stale_ev], report_dir / "workers" / "gw1.json")
-        unrelated = report_dir / "trends.json"
+        save_evidence([stale_ev], ev_dir / "evidence.json")
+        save_evidence([stale_ev], ev_dir / "evidence.gw0.json")
+        save_evidence([stale_ev], ev_dir / "workers" / "gw1.json")
+        unrelated = ev_dir / "trends.json"
         unrelated.write_text('{"runs": []}', encoding="utf-8")
 
         def _collection_error_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            # By the time pytest runs, stale evidence & shards must already be removed
-            assert not (report_dir / "evidence.json").exists()
-            assert not (report_dir / "evidence.gw0.json").exists()
-            assert not (report_dir / "workers" / "gw1.json").exists()
+            assert not (ev_dir / "evidence.json").exists()
+            assert not (ev_dir / "evidence.gw0.json").exists()
+            assert not (ev_dir / "workers" / "gw1.json").exists()
             assert unrelated.exists()
             return subprocess.CompletedProcess(
                 args=cmd,
@@ -92,68 +86,38 @@ class TestRunZeroTrustTestsStaleEvidencePurge:
 
         monkeypatch.setattr(mcp_server.subprocess, "run", _collection_error_run)
 
-        result = run_zero_trust_tests(
-            target="tests/test_broken.py",
-            report_dir=str(report_dir),
-        )
-
-        assert result["exit_code"] == 2
-        assert result["passed"] is False
-        assert result["summary"] is None
-        assert not (report_dir / "evidence.json").exists()
+        res = verify_flow("tests/test_broken.py", evidence_dir=str(ev_dir))
+        assert res["exit_code"] == 2
+        assert res["passed"] is False
+        assert res["evidence_path"] is None
+        assert not (ev_dir / "evidence.json").exists()
         assert unrelated.exists()
 
-    def test_fresh_evidence_written_by_pytest_is_summarized(
+    def test_fresh_evidence_written_by_pytest_is_discovered(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
-        report_dir = tmp_path / ".reinwright-report"
+        ev_dir = tmp_path / ".reinwright-report"
 
         save_evidence(
             [TestEvidence(test_name="test_old_stale", status=TestStatus.FAILED)],
-            report_dir / "evidence.json",
+            ev_dir / "evidence.json",
         )
 
         def _fresh_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            assert not (report_dir / "evidence.json").exists()
+            assert not (ev_dir / "evidence.json").exists()
             save_evidence(
                 [TestEvidence(test_name="test_fresh_pass", status=TestStatus.PASSED)],
-                report_dir / "evidence.json",
+                ev_dir / "evidence.json",
             )
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="1 passed\n", stderr="")
 
         monkeypatch.setattr(mcp_server.subprocess, "run", _fresh_run)
 
-        result = run_zero_trust_tests(target="tests/test_fresh.py", report_dir=str(report_dir))
-        assert result["passed"] is True
-        assert result["summary"] is not None
-        assert result["summary"]["summary"]["total"] == 1
-        assert result["summary"]["summary"]["passed"] == 1
-        assert "test_old_stale" not in json.dumps(result["summary"])
-
-    def test_verify_flow_also_purges_stale_shards(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
-        ev_dir = tmp_path / ".reinwright-report"
-        stale_ev = TestEvidence(test_name="test_stale_flow", status=TestStatus.PASSED)
-        save_evidence([stale_ev], ev_dir / "evidence.json")
-        save_evidence([stale_ev], ev_dir / "evidence.gw0.json")
-        save_evidence([stale_ev], ev_dir / "workers" / "gw0.json")
-
-        def _failing_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            assert not (ev_dir / "evidence.json").exists()
-            assert not (ev_dir / "evidence.gw0.json").exists()
-            assert not (ev_dir / "workers" / "gw0.json").exists()
-            return subprocess.CompletedProcess(
-                args=cmd, returncode=2, stdout="ERROR collecting tests/test_flow.py\n", stderr=""
-            )
-
-        monkeypatch.setattr(mcp_server.subprocess, "run", _failing_run)
-
-        res = verify_flow("tests/test_flow.py", evidence_dir=str(ev_dir))
-        assert res["passed"] is False
-        assert res["evidence_path"] is None
+        res = verify_flow("tests/test_fresh.py", evidence_dir=str(ev_dir))
+        assert res["passed"] is True
+        assert res["gate_status"] == "PASS"
+        assert res["evidence_path"] == str((ev_dir / "evidence.json").resolve())
 
 
 class TestMCPAxeOnlyA11y:
@@ -194,32 +158,17 @@ class TestMCPAxeOnlyA11y:
             for issue in res["actionable_issues"]
         )
 
-    def test_probe_url_zero_trust_returns_actionable_error_without_minimal_fallback(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        self._block_axe(monkeypatch)
-        res = probe_url_zero_trust("https://app.example.com/home")
-
-        assert res["passed"] is False
-        assert res["a11y"]["passed"] is False
-        assert 'pip install "reinwright[a11y]"' in res["a11y"]["error"]
-        assert "minimal" not in res["a11y"]["error"].lower()
-        assert any(
-            v["rule"] == "audit_error" and "reinwright[a11y]" in v["message"]
-            for v in res["invariant_violations"]
-        )
-
         # check_a11y=False succeeds cleanly
-        clean = probe_url_zero_trust("https://app.example.com/home", check_a11y=False)
+        clean = verify_url("https://app.example.com/home", check_a11y=False)
         assert clean["passed"] is True
         assert clean["a11y"] is None
 
     def test_mcp_tool_definitions_have_no_minimal_engine_references(self) -> None:
         assert len(TOOL_DEFINITIONS) == 4
-        serialized = json.dumps(ALL_TOOL_DEFINITIONS).lower()
+        assert TOOL_DEFINITIONS == CORE_TOOL_DEFINITIONS
+        serialized = json.dumps(TOOL_DEFINITIONS).lower()
         assert "minimal" not in serialized
-        tools_by_name = {t["name"]: t for t in ALL_TOOL_DEFINITIONS}
-        for name in ("verify_url", "probe_url_zero_trust"):
-            desc = tools_by_name[name]["inputSchema"]["properties"]["check_a11y"]["description"]
-            assert "axe-core" in desc
-            assert "reinwright[a11y]" in desc
+        tools_by_name = {t["name"]: t for t in TOOL_DEFINITIONS}
+        desc = tools_by_name["verify_url"]["inputSchema"]["properties"]["check_a11y"]["description"]
+        assert "axe-core" in desc
+        assert "reinwright[a11y]" in desc

@@ -1,10 +1,45 @@
-# Reinwright v1.0.0 Benchmark Specification (Wave 0)
+# Reinwright Benchmark Specification (`v1.0.0–v3.0.0`)
 
-Apples-to-apples benchmark comparing **Playwright (selector-driven)** vs **Reinwright v1.0.0 ("AI Drives & Probes, Human Judges")** vs **Pure-AI ("AI-stuff" / LLM-as-a-judge)** on live public web apps and REST APIs.
+Apples-to-apples benchmark specifications covering:
+1. **Deterministic Offline `reinwright eject` Quality & Pass-Rate Suite (`EQ1–EQ5`, New in `v3.0.0`)** — `$0.00` LLM cost, zero browser downloads, runnable locally on every commit via `python benchmarks/eject_quality/run_eject_benchmark.py`.
+2. **Historical Live-LLM E2E (`S1–S8`) & Browserless API (`S9–S10`) Suites** — comparing **Playwright (selector-driven)** vs **Reinwright ("AI Drives & Probes, Human Judges")** vs **Pure-AI ("AI-stuff" / LLM-as-a-judge)** and API testing frameworks.
 
 ---
 
-## 1. Hard Rules & Fairness Guarantees
+## 0. `v3.0.0` Deterministic `eject` Quality Suite (`EQ1–EQ5`) & Live Re-Run Templates
+
+### 0.1 Offline `reinwright eject` Quality Suite (`benchmarks/eject_quality/`)
+
+- **Command:** `python benchmarks/eject_quality/run_eject_benchmark.py`
+- **Output Artifact:** `benchmarks/results/eject_quality_v3_0_0.json`
+- **Cost & Determinism:** `0` LLM calls, `$0.00`, 100% deterministic offline execution across both **sync** and **`--async`** compiled Playwright modules (`5` fixtures × `2` modes = `10` modules).
+- **Measured Dimensions:**
+  1. Valid Python AST (`ast.parse`) and `ruff check --select E,F,I,UP,B,SIM` cleanliness.
+  2. Zero secret leakage (password, API key, and session token canaries absent from ejected code and replaced by `os.environ.get("TEST_*", "CHANGE_ME")`).
+  3. Locator-first hygiene ratio (`get_by_test_id`, `get_by_role`, `get_by_label`, `get_by_placeholder`, `get_by_text` vs CSS `locator` and raw coordinate clicks).
+  4. Offline execution pass-rate against a Fake Playwright `Page` + real `AssertionHarness` / `AsyncAssertionHarness` with active `expect(page).to_have_url(...)` checks.
+
+### 0.2 `v3.0.0` Live-LLM Re-Run Command Templates (Not Fabricated — Run Only with Real Keys)
+
+When running optional live-LLM benchmarks on `v3.0.0` (including native `AsyncPlaywrightDriver` / `AsyncAIDriver` / `AsyncAssertionHarness` flows), use the following templates with explicit spend caps:
+
+```bash
+# 1. Browserless API Zero-Trust benchmark ($0.00, 2 core deps, 0 Playwright binaries)
+pytest benchmarks/reinwright_suite/test_s9_backend_powerhouse.py -v
+
+# 2. Live E2E Record -> Replay ($0.00) -> Eject pipeline (requires reinwright[web] + API key)
+pytest benchmarks/reinwright_suite/test_s1_checkout.py \
+  --reinwright-provider=anthropic \
+  --reinwright-model=claude-haiku-4-5-20251001 \
+  --reinwright-cache=record
+pytest benchmarks/reinwright_suite/test_s1_checkout.py --reinwright-cache=replay
+reinwright eject .reinwright-cache/ -o /tmp/test_s1_ejected.py --check
+reinwright eject .reinwright-cache/ --async -o /tmp/test_s1_ejected_async.py --check
+```
+
+---
+
+## 1. Historical Wave 0 Hard Rules & Fairness Guarantees (`v1.0.0–v1.5.0`)
 
 1. **Zero Core Modifications:** Never modify `pyproject.toml`, `uv.lock`, `src/reinwright/**`, `tests/**`, or `examples/**`.
 2. **Never Mask Reinwright v1.0.0 Friction:** Observe and document any genuine bugs, UX rough edges, or telemetry gaps honestly in `notes` and final analysis.

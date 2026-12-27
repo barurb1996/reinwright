@@ -22,12 +22,10 @@ from reinwright.redaction import (
     redact_url,
 )
 from reinwright.redaction import mask_inline_secrets as _redact_inline_secrets
-from reinwright.redaction import redact_headers as _shared_redact_headers
 
 _ALLOWED_CACHE_MODES = frozenset({"off", "record", "replay", "heal"})
-_ALLOWED_SUMMARY_FORMATS = frozenset({"markdown", "json", "text"})
 _ALLOWED_WAIT_UNTIL = frozenset({"load", "domcontentloaded", "networkidle", "commit"})
-_ALLOWED_TRANSPORTS = frozenset({"auto", "sdk", "stdlib"})
+_ALLOWED_TRANSPORTS = frozenset({"sdk"})
 _ALLOWED_TRACE_MODES = frozenset({"off", "on-failure", "all"})
 _ALLOWED_XDIST_KEYWORDS = frozenset({"auto", "logical"})
 
@@ -142,22 +140,8 @@ def _stderr_log(message: str) -> None:
         sys.stderr.flush()
 
 
-def _redact_header_map(headers: Mapping[str, str]) -> dict[str, str]:
-    return _shared_redact_headers(headers, redact_values=True)
-
-
 def _redact_text(text: str) -> str:
     return _redact_inline_secrets(text) if text else text
-
-
-def _redact_nested(value: Any) -> Any:
-    if isinstance(value, str):
-        return _redact_text(value)
-    if isinstance(value, list):
-        return [_redact_nested(item) for item in value]
-    if isinstance(value, dict):
-        return {str(k): _redact_nested(v) for k, v in value.items()}
-    return value
 
 
 def _redact_strict_text(text: str, *, redact_emails: bool = True) -> str:

@@ -4,6 +4,8 @@ on:
   push:
     branches: ["main"]
     paths:
+      - "docs/**"
+      - "mkdocs.yml"
       - "site/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -18,23 +20,45 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MkDocs Material
+        run: |
+          python -m pip install --upgrade pip
+          pip install "mkdocs-material>=9.5,<10"
+
+      - name: Build MkDocs Material documentation (strict)
+        run: mkdocs build --strict -d _site
+
+      - name: Copy interactive benchmark dashboard under /benchmarks/
+        run: |
+          mkdir -p _site/benchmarks
+          cp -R site/. _site/benchmarks/
+
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v5
 
-      - name: Upload static site artifact
+      - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: "site"
+          path: "_site"
 
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

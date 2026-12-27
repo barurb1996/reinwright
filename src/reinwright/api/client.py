@@ -160,9 +160,12 @@ class ReinwrightAPIClient:
         self,
         base_url: str = "",
         *,
-        headers: dict[str, str] | None = None,
-        auth_headers: dict[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        auth_headers: Mapping[str, str] | None = None,
         timeout_s: float = 30.0,
+        follow_redirects: bool = False,
+        redactor: Callable[[Any], Any] | Any | None = None,
+        openapi_validator: Any | None = None,
         transport: httpx.BaseTransport | None = None,
         on_record: Callable[[NetworkRecord], None] | None = None,
         on_assertion: Callable[[AssertionResult], Any] | None = None,
@@ -177,16 +180,30 @@ class ReinwrightAPIClient:
             k.lower() for k in (auth_headers or {})
         )
 
+        self._redactor = redactor
+        self._openapi_validator = openapi_validator
         self._on_record = on_record
         self._on_assertion = on_assertion
+        self._network_observers: list[Callable[[NetworkRecord], Any]] = []
+        self._assertion_observers: list[Callable[[AssertionResult], Any]] = []
+        if on_record is not None:
+            self._network_observers.append(on_record)
+        if on_assertion is not None:
+            self._assertion_observers.append(on_assertion)
+
         self.records: list[NetworkRecord] = []
+        self.history: list[NetworkRecord] = self.records
+        self.openapi_violations: list[Any] = []
         self._session_start = time.perf_counter()
         self._lock = threading.RLock()
+        self._negative_probe_depth: int = 0
+        self._delegate_record_emit: bool = False
 
         client_kwargs: dict[str, Any] = {
             "base_url": base_url,
             "headers": merged_headers,
             "timeout": timeout_s,
+            "follow_redirects": follow_redirects,
         }
         if transport is not None:
             client_kwargs["transport"] = transport
@@ -201,9 +218,12 @@ class ReinwrightAPIClient:
         raise_app_exceptions: bool = True,
         root_path: str = "",
         lifespan: bool = True,
-        headers: dict[str, str] | None = None,
-        auth_headers: dict[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        auth_headers: Mapping[str, str] | None = None,
         timeout_s: float = 30.0,
+        follow_redirects: bool = False,
+        redactor: Callable[[Any], Any] | Any | None = None,
+        openapi_validator: Any | None = None,
         on_record: Callable[[NetworkRecord], None] | None = None,
         on_assertion: Callable[[AssertionResult], Any] | None = None,
     ) -> ReinwrightAPIClient:
@@ -219,6 +239,9 @@ class ReinwrightAPIClient:
             headers=headers,
             auth_headers=auth_headers,
             timeout_s=timeout_s,
+            follow_redirects=follow_redirects,
+            redactor=redactor,
+            openapi_validator=openapi_validator,
             transport=transport,
             on_record=on_record,
             on_assertion=on_assertion,
@@ -232,9 +255,12 @@ class ReinwrightAPIClient:
         base_url: str = "http://testserver",
         raise_app_exceptions: bool = True,
         script_name: str = "",
-        headers: dict[str, str] | None = None,
-        auth_headers: dict[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        auth_headers: Mapping[str, str] | None = None,
         timeout_s: float = 30.0,
+        follow_redirects: bool = False,
+        redactor: Callable[[Any], Any] | Any | None = None,
+        openapi_validator: Any | None = None,
         on_record: Callable[[NetworkRecord], None] | None = None,
         on_assertion: Callable[[AssertionResult], Any] | None = None,
     ) -> ReinwrightAPIClient:
@@ -249,10 +275,50 @@ class ReinwrightAPIClient:
             headers=headers,
             auth_headers=auth_headers,
             timeout_s=timeout_s,
+            follow_redirects=follow_redirects,
+            redactor=redactor,
+            openapi_validator=openapi_validator,
             transport=transport,
             on_record=on_record,
             on_assertion=on_assertion,
         )
+
+    def attach_observer(
+        self,
+        on_network: Callable[[NetworkRecord], Any] | None = None,
+        *,
+        on_assertion: Callable[[AssertionResult], Any] | None = None,
+    ) -> ReinwrightAPIClient:
+        """Register telemetry observer callback(s) idempotently."""
+        with self._lock:
+            if on_network is not None and on_network not in self._network_observers:
+                self._network_observers.append(on_network)
+            if on_assertion is not None and on_assertion not in self._assertion_observers:
+                self._assertion_observers.append(on_assertion)
+        return self
+
+    def detach_observer(
+        self,
+        on_network: Callable[[NetworkRecord], Any] | None = None,
+        *,
+        on_assertion: Callable[[AssertionResult], Any] | None = None,
+    ) -> None:
+        """Unregister previously attached observer callback(s)."""
+        with self._lock:
+            if on_network is not None:
+                self._network_observers[:] = [
+                    cb for cb in self._network_observers if cb != on_network
+                ]
+            if on_assertion is not None:
+                self._assertion_observers[:] = [
+                    cb for cb in self._assertion_observers if cb != on_assertion
+                ]
+
+    def _emit_assertion(self, result: AssertionResult) -> None:
+        with self._lock:
+            observers = list(self._assertion_observers)
+        for cb in observers:
+            cb(result)
 
     def __enter__(self) -> ReinwrightAPIClient:
         transport = getattr(self._client, "_transport", None)
@@ -268,11 +334,73 @@ class ReinwrightAPIClient:
         with self._lock:
             self._client.close()
 
+    def _redact_url_value(self, url: str) -> str:
+        safe = redact_url(url)
+        fn = getattr(self._redactor, "redact_url", None)
+        if callable(fn):
+            return str(fn(safe))
+        return safe
+
+    def _redact_headers_value(
+        self,
+        headers: Mapping[str, str],
+        *,
+        extra_secret_names: frozenset[str],
+    ) -> dict[str, str]:
+        safe = redact_headers(headers, extra_secret_names=extra_secret_names)
+        fn = getattr(self._redactor, "redact_headers", None)
+        if callable(fn):
+            try:
+                return dict(fn(safe, extra_secret_names=extra_secret_names))
+            except TypeError:
+                return dict(fn(safe))
+        return safe
+
+    def _redact_body_value(self, body: Any) -> Any:
+        safe = redact_body(body)
+        fn = getattr(self._redactor, "redact_body", None)
+        if callable(fn):
+            return fn(safe)
+        return safe
+
+    def _redact_text_value(self, text: str) -> str:
+        safe = redact_text(text)
+        fn = getattr(self._redactor, "redact_text", None)
+        if callable(fn):
+            return str(fn(safe))
+        return safe
+
+    def _apply_record_redactor(self, record: NetworkRecord) -> NetworkRecord:
+        if callable(self._redactor):
+            result = self._redactor(record)
+            if isinstance(result, NetworkRecord):
+                return result
+        return record
+
     def _emit_record(self, record: NetworkRecord) -> None:
+        if self._delegate_record_emit:
+            with self._lock:
+                observers = list(self._network_observers)
+            for cb in observers:
+                cb(record)
+            return
+
+        record = self._apply_record_redactor(record)
         with self._lock:
             self.records.append(record)
-            if self._on_record is not None:
-                self._on_record(record)
+            validator = self._openapi_validator
+            observers = list(self._network_observers)
+
+        if validator is not None:
+            validate_fn = getattr(validator, "validate_record", None)
+            if callable(validate_fn):
+                violations = validate_fn(record)
+                if violations:
+                    with self._lock:
+                        self.openapi_violations.extend(violations)
+
+        for cb in observers:
+            cb(record)
 
     def _clone_isolated_client(self, *, inherit_cookies: bool = True) -> ReinwrightAPIClient:
         """Create a thread-isolated client clone sharing the transport without closing it."""
@@ -286,7 +414,8 @@ class ReinwrightAPIClient:
             auth = self._client.auth
             secret_header_names = self._secret_header_names
             session_start = self._session_start
-            on_assertion = self._on_assertion
+            redactor = self._redactor
+            negative_probe_depth = self._negative_probe_depth
             initial_cookies = (
                 [copy.deepcopy(cookie) for cookie in self._client.cookies.jar]
                 if inherit_cookies
@@ -295,10 +424,14 @@ class ReinwrightAPIClient:
 
         worker = ReinwrightAPIClient(
             base_url=base_url,
+            follow_redirects=follow_redirects,
+            redactor=redactor,
             transport=_NonClosingTransport(transport),
             on_record=self._emit_record,
-            on_assertion=on_assertion,
+            on_assertion=self._emit_assertion,
         )
+        worker._delegate_record_emit = True
+        worker._negative_probe_depth = negative_probe_depth
         worker._client.headers = httpx.Headers(header_items)
         worker._client.timeout = timeout
         worker._client.follow_redirects = follow_redirects
@@ -357,6 +490,7 @@ class ReinwrightAPIClient:
                 merged_req_headers: dict[str, str] = _extract_headers(self._client.headers)
                 secret_header_names = self._secret_header_names
                 base_url = self._client.base_url
+                is_neg_probe = self._negative_probe_depth > 0
             if headers:
                 merged_req_headers.update(headers)
             exc_request = getattr(exc, "request", None)
@@ -369,20 +503,21 @@ class ReinwrightAPIClient:
                         raw_failed_url = str(httpx.URL(raw_failed_url).copy_merge_params(params))
             failed_record = NetworkRecord(
                 method=upper_method,
-                url=redact_url(raw_failed_url),
+                url=self._redact_url_value(raw_failed_url),
                 status=None,
                 resource_type="fetch",
-                request_headers=redact_headers(
+                request_headers=self._redact_headers_value(
                     merged_req_headers, extra_secret_names=secret_header_names
                 ),
                 response_headers={},
-                request_body=redact_body(req_body),
+                request_body=self._redact_body_value(req_body),
                 response_body=None,
                 failed=True,
-                failure_text=redact_text(str(exc)),
+                failure_text=self._redact_text_value(str(exc)),
                 duration_ms=duration_ms,
                 graphql_operation=graphql_operation,
                 source="api",
+                is_negative_probe=is_neg_probe,
                 started_offset_ms=started_offset_ms,
             ).with_raw_snapshot(
                 url=raw_failed_url,
@@ -401,6 +536,7 @@ class ReinwrightAPIClient:
         duration_ms = max(0.0, (time.perf_counter() - start) * 1000.0)
         with self._lock:
             secret_header_names = self._secret_header_names
+            is_neg_probe = self._negative_probe_depth > 0
         raw_req_headers = _extract_headers(response.request.headers)
         raw_resp_headers = _extract_headers(response.headers)
         parsed_body = _parse_response_body(response)
@@ -408,22 +544,23 @@ class ReinwrightAPIClient:
 
         record = NetworkRecord(
             method=upper_method,
-            url=redact_url(raw_url),
+            url=self._redact_url_value(raw_url),
             status=response.status_code,
             resource_type="fetch",
-            request_headers=redact_headers(
+            request_headers=self._redact_headers_value(
                 raw_req_headers, extra_secret_names=secret_header_names
             ),
-            response_headers=redact_headers(
+            response_headers=self._redact_headers_value(
                 raw_resp_headers, extra_secret_names=secret_header_names
             ),
-            request_body=redact_body(req_body),
-            response_body=redact_body(parsed_body),
+            request_body=self._redact_body_value(req_body),
+            response_body=self._redact_body_value(parsed_body),
             failed=False,
             failure_text=None,
             duration_ms=duration_ms,
             graphql_operation=graphql_operation,
             source="api",
+            is_negative_probe=is_neg_probe,
             started_offset_ms=started_offset_ms,
         ).with_raw_snapshot(
             url=raw_url,
@@ -446,7 +583,7 @@ class ReinwrightAPIClient:
             content=response.content,
             body=parsed_body,
             record=record,
-            on_assertion=self._on_assertion,
+            on_assertion=self._emit_assertion,
         )
 
     def get(self, path: str, **kwargs: Any) -> APIResponse:

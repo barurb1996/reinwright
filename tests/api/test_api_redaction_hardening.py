@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from reinwright.api.client import ReinwrightAPIClient, bearer_auth
 from reinwright.exceptions import InvariantViolationError, SecurityViolationError
 from reinwright.harness.assertions import AssertionHarness
-from reinwright.harness.mcp_server import inspect_evidence
+from reinwright.harness.mcp_server import inspect_failure
 from reinwright.reporter.html_report import generate_html_report
 from reinwright.reporter.junit import generate_junit_report
 from reinwright.reporter.sarif import generate_sarif_report
@@ -104,7 +104,7 @@ def test_p0_api_client_no_secret_leaks_detects_json_body_and_query_param_leaks(
     terminal_summary = format_terminal_summary(evidence)
 
     monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
-    mcp_resp = inspect_evidence(str(ev_path))
+    mcp_resp = inspect_failure(str(ev_path))
     mcp_text = json.dumps(mcp_resp)
 
     artifacts: dict[str, str] = {
@@ -114,7 +114,7 @@ def test_p0_api_client_no_secret_leaks_detects_json_body_and_query_param_leaks(
         "junit.xml": junit_path.read_text(encoding="utf-8"),
         "results.sarif": sarif_path.read_text(encoding="utf-8"),
         "terminal_summary": terminal_summary,
-        "mcp_inspect_evidence": mcp_text,
+        "mcp_inspect_failure": mcp_text,
     }
     for artifact_name, content in artifacts.items():
         for raw_secret in (leaked_password, leaked_aws_key, leaked_query_key, auth_token):

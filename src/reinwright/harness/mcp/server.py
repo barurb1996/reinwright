@@ -1,4 +1,4 @@
-"""MCP JSON-RPC 2.0 server, official ``mcp`` SDK transport (async-safe), and CLI entrypoint."""
+"""Official ``mcp`` SDK server backend, thread-safe stdio runner, and CLI entrypoint."""
 
 from __future__ import annotations
 
@@ -17,45 +17,28 @@ from typing import Any, Literal
 from reinwright import __version__
 from reinwright.harness.mcp.browser_pool import MCPBrowserPool
 from reinwright.harness.mcp.framing import (
-    _LEGACY_TOOL_REPLACEMENTS,
-    ALL_TOOL_DEFINITIONS,
     CORE_TOOL_DEFINITIONS,
-    JSONRPC_INVALID_PARAMS,
-    JSONRPC_INVALID_REQUEST,
-    JSONRPC_METHOD_NOT_FOUND,
-    JSONRPC_PARSE_ERROR,
-    JSONRPC_SERVER_NOT_INITIALIZED,
-    MAX_CONTENT_LENGTH_BYTES,
-    MAX_HEADER_LINES,
-    MCP_PROTOCOL_VERSION,
     SERVER_NAME,
     _InvalidParamsError,
-    _jsonrpc_error,
-    _jsonrpc_result,
-    _loads_strict_json,
-    _MessageTooLargeError,
-    _read_next_message_with_framing,
-    _resolve_io_stream,
     _validate_tool_arguments,
-    _write_framed_response,
-    negotiate_protocol_version,
 )
 from reinwright.harness.mcp.ssrf import (
     _ALLOWED_TRANSPORTS,
     _redact_text,
     _stderr_log,
 )
-from reinwright.harness.mcp.tools_diagnose import (
-    inspect_evidence,
-    inspect_failure,
-    summarize_evidence,
-)
+from reinwright.harness.mcp.tools_diagnose import inspect_failure
 from reinwright.harness.mcp.tools_diff import diff_api_contract
-from reinwright.harness.mcp.tools_verify import (
-    probe_url_zero_trust,
-    run_zero_trust_tests,
-    verify_flow,
-    verify_url,
+from reinwright.harness.mcp.tools_verify import verify_flow, verify_url
+
+_MCP_SDK_INSTALL_ERROR = (
+    "Official MCP SDK is required for 'reinwright mcp'. "
+    'Install it with: pip install "reinwright[mcp]"'
+)
+_STDLIB_TRANSPORT_REMOVED_ERROR = (
+    "The built-in 'stdlib' MCP transport was removed in v3.0.0. "
+    "Reinwright now uses the official 'mcp' SDK exclusively (transport='sdk'). "
+    'Install it with: pip install "reinwright[mcp]"'
 )
 
 # ---------------------------------------------------------------------------
@@ -119,28 +102,20 @@ def _redirect_thread_stdout_to_stderr() -> Iterator[None]:
 
 
 class ReinwrightMCPServer:
-    """Canonical MCP server registry & JSON-RPC 2.0 dispatcher for Reinwright."""
+    """Canonical in-process tool registry and dispatcher for Reinwright's 4 MCP tools."""
 
     def __init__(
         self,
         *,
         allow_private_network: bool = False,
-        include_legacy_tools: bool = False,
         browser_pool: MCPBrowserPool | None = None,
     ) -> None:
-        self._initialized = False
         self._allow_private_network = bool(allow_private_network)
-        self._include_legacy_tools = bool(include_legacy_tools)
         self._browser_pool: MCPBrowserPool = (
             browser_pool if browser_pool is not None else MCPBrowserPool()
         )
         self._closed = False
-        self._protocol_version: str = MCP_PROTOCOL_VERSION
         self._tool_handlers: dict[str, Callable[..., Any]] = {
-            "probe_url_zero_trust": self._handle_probe_url_zero_trust,
-            "run_zero_trust_tests": self._handle_run_zero_trust_tests,
-            "inspect_evidence": inspect_evidence,
-            "summarize_evidence": summarize_evidence,
             "verify_url": self._handle_verify_url,
             "verify_flow": self._handle_verify_flow,
             "diff_api_contract": diff_api_contract,
@@ -162,19 +137,9 @@ class ReinwrightMCPServer:
         return self._allow_private_network
 
     @property
-    def include_legacy_tools(self) -> bool:
-        """Whether deprecated v1 legacy MCP tools are exposed and callable."""
-        return self._include_legacy_tools
-
-    @property
     def browser_pool(self) -> MCPBrowserPool:
         """Warm Chromium browser pool used for live URL verification tools."""
         return self._browser_pool
-
-    @property
-    def protocol_version(self) -> str:
-        """The negotiated MCP protocol version for the active session."""
-        return self._protocol_version
 
     def close(self) -> None:
         """Close the warm browser pool and unregister atexit cleanup (idempotent)."""
@@ -191,19 +156,6 @@ class ReinwrightMCPServer:
                 "allow_private_hosts=True requires starting the MCP server with "
                 "--allow-private-network (SSRF protection)."
             )
-
-    def _handle_probe_url_zero_trust(self, **kwargs: Any) -> dict[str, Any]:
-        self._guard_private_host_escalation(kwargs)
-        return probe_url_zero_trust(
-            **kwargs,
-            allow_private_network=self._allow_private_network,
-            browser_pool=self._browser_pool,
-        )
-
-    def _handle_run_zero_trust_tests(self, **kwargs: Any) -> dict[str, Any]:
-        return run_zero_trust_tests(
-            **kwargs, allow_private_network=self._allow_private_network
-        )
 
     def _handle_verify_url(self, **kwargs: Any) -> dict[str, Any]:
         self._guard_private_host_escalation(kwargs)
@@ -226,9 +178,8 @@ class ReinwrightMCPServer:
         )
 
     def list_tools(self) -> list[dict[str, Any]]:
-        """Return MCP tool descriptors with JSON Schemas."""
-        definitions = ALL_TOOL_DEFINITIONS if self._include_legacy_tools else CORE_TOOL_DEFINITIONS
-        return [dict(tool) for tool in definitions]
+        """Return MCP tool descriptors with JSON Schemas for the 4 core Verification Gate tools."""
+        return [dict(tool) for tool in CORE_TOOL_DEFINITIONS]
 
     def call_tool(
         self,
@@ -238,23 +189,24 @@ class ReinwrightMCPServer:
         progress_callback: Callable[[int, int | None, str], None] | None = None,
     ) -> dict[str, Any]:
         """Validate and dispatch a tool call, returning an MCP tool result payload."""
-        if not isinstance(name, str) or not name.strip():
-            raise _InvalidParamsError("Tool 'name' must be a non-empty string.")
-        if arguments is None:
-            resolved_args: dict[str, Any] = {}
-        elif isinstance(arguments, dict):
-            resolved_args = arguments
-        else:
-            raise _InvalidParamsError("Tool 'arguments' must be an object.")
+        try:
+            if not isinstance(name, str) or not name.strip():
+                raise _InvalidParamsError("Tool 'name' must be a non-empty string.")
+            if arguments is None:
+                resolved_args: dict[str, Any] = {}
+            elif isinstance(arguments, dict):
+                resolved_args = arguments
+            else:
+                raise _InvalidParamsError("Tool 'arguments' must be an object.")
 
-        if name in _LEGACY_TOOL_REPLACEMENTS and not self._include_legacy_tools:
-            replacement = _LEGACY_TOOL_REPLACEMENTS[name]
-            raise _InvalidParamsError(
-                f"Legacy tool {name!r} is disabled by default in MCP v2; "
-                f"restart with --legacy-tools to enable it, or use {replacement!r} instead."
-            )
+            validated_args = _validate_tool_arguments(name, resolved_args)
+        except _InvalidParamsError as exc:
+            error_text = json.dumps({"error": _redact_text(str(exc))}, indent=2)
+            return {
+                "content": [{"type": "text", "text": error_text}],
+                "isError": True,
+            }
 
-        validated_args = _validate_tool_arguments(name, resolved_args)
         handler = self._tool_handlers[name]
 
         try:
@@ -273,139 +225,6 @@ class ReinwrightMCPServer:
 
         text = output if isinstance(output, str) else json.dumps(output, indent=2, default=str)
         return {"content": [{"type": "text", "text": text}], "isError": False}
-
-    def handle_message(
-        self,
-        raw_message: str | bytes | bytearray | dict[str, Any],
-        *,
-        progress_emitter: Callable[[dict[str, Any]], None] | None = None,
-    ) -> dict[str, Any] | None:
-        """Process a single JSON-RPC 2.0 request or notification."""
-        if isinstance(raw_message, (str, bytes, bytearray)):
-            try:
-                message: Any = _loads_strict_json(raw_message)
-            except (json.JSONDecodeError, ValueError) as exc:
-                msg = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
-                return _jsonrpc_error(None, JSONRPC_PARSE_ERROR, f"Parse error: {msg}")
-        else:
-            message = raw_message
-
-        if not isinstance(message, dict):
-            return _jsonrpc_error(
-                None, JSONRPC_INVALID_REQUEST, "Invalid Request: expected JSON object."
-            )
-
-        has_id = "id" in message
-        msg_id = message.get("id")
-
-        if message.get("jsonrpc") != "2.0":
-            return _jsonrpc_error(
-                msg_id if has_id else None,
-                JSONRPC_INVALID_REQUEST,
-                "Invalid Request: 'jsonrpc' must be '2.0'.",
-            )
-
-        method = message.get("method")
-        if not isinstance(method, str) or not method:
-            return _jsonrpc_error(
-                msg_id if has_id else None,
-                JSONRPC_INVALID_REQUEST,
-                "Invalid Request: 'method' must be a non-empty string.",
-            )
-
-        params = message.get("params")
-
-        if method == "notifications/initialized":
-            self._initialized = True
-            return _jsonrpc_result(msg_id, {}) if has_id else None
-
-        if method == "initialize":
-            if params is not None and not isinstance(params, dict):
-                return _jsonrpc_error(
-                    msg_id, JSONRPC_INVALID_PARAMS, "Invalid params: expected object."
-                )
-            requested_version = params.get("protocolVersion") if isinstance(params, dict) else None
-            negotiated = negotiate_protocol_version(requested_version)
-            self._protocol_version = negotiated
-            self._initialized = True
-            if not has_id:
-                return None
-            return _jsonrpc_result(
-                msg_id,
-                {
-                    "protocolVersion": negotiated,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": SERVER_NAME, "version": __version__},
-                },
-            )
-
-        if method == "ping":
-            return _jsonrpc_result(msg_id, {}) if has_id else None
-
-        if method == "tools/list":
-            if params is not None and not isinstance(params, dict):
-                return _jsonrpc_error(
-                    msg_id, JSONRPC_INVALID_PARAMS, "Invalid params: expected object."
-                )
-            return _jsonrpc_result(msg_id, {"tools": self.list_tools()}) if has_id else None
-
-        if method == "tools/call":
-            if not self._initialized:
-                if not has_id:
-                    return None
-                return _jsonrpc_error(
-                    msg_id,
-                    JSONRPC_SERVER_NOT_INITIALIZED,
-                    "Server not initialized: call 'initialize' before 'tools/call'.",
-                )
-            if not isinstance(params, dict):
-                if not has_id:
-                    return None
-                return _jsonrpc_error(
-                    msg_id,
-                    JSONRPC_INVALID_PARAMS,
-                    "Invalid params: 'tools/call' requires a params object with 'name'.",
-                )
-            progress_callback: Callable[[int, int | None, str], None] | None = None
-            raw_meta = params.get("_meta")
-            raw_token = raw_meta.get("progressToken") if isinstance(raw_meta, dict) else None
-            if (
-                progress_emitter is not None
-                and raw_token is not None
-                and not isinstance(raw_token, bool)
-                and isinstance(raw_token, (str, int))
-            ):
-                def _emit_progress(progress: int, total: int | None, message: str) -> None:
-                    notif_params: dict[str, Any] = {
-                        "progressToken": raw_token,
-                        "progress": progress,
-                        "message": _redact_text(message),
-                    }
-                    if total is not None:
-                        notif_params["total"] = total
-                    progress_emitter(
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "notifications/progress",
-                            "params": notif_params,
-                        }
-                    )
-
-                progress_callback = _emit_progress
-
-            try:
-                tool_result = self.call_tool(
-                    params.get("name"),  # type: ignore[arg-type]
-                    params.get("arguments"),
-                    progress_callback=progress_callback,
-                )
-            except _InvalidParamsError as exc:
-                return _jsonrpc_error(msg_id, JSONRPC_INVALID_PARAMS, str(exc)) if has_id else None
-            return _jsonrpc_result(msg_id, tool_result) if has_id else None
-
-        if not has_id:
-            return None
-        return _jsonrpc_error(msg_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +296,6 @@ def build_mcp_sdk_server(
     server: ReinwrightMCPServer | None = None,
     *,
     allow_private_network: bool = False,
-    include_legacy_tools: bool = False,
 ) -> Any:
     """Build an official ``mcp`` SDK ``Server`` backed by ``ReinwrightMCPServer``.
 
@@ -489,19 +307,12 @@ def build_mcp_sdk_server(
         import mcp.types as mcp_types
         from mcp.server.lowlevel import Server
     except ImportError as exc:
-        raise ImportError(
-            "Official MCP SDK is not installed. "
-            'Install it with: pip install "reinwright[mcp]" '
-            "(or run with --transport stdlib for the built-in zero-dependency transport)."
-        ) from exc
+        raise ImportError(_MCP_SDK_INSTALL_ERROR) from exc
 
     rw_server = (
         server
         if server is not None
-        else ReinwrightMCPServer(
-            allow_private_network=allow_private_network,
-            include_legacy_tools=include_legacy_tools,
-        )
+        else ReinwrightMCPServer(allow_private_network=allow_private_network)
     )
 
     def _make_sdk_tools() -> list[Any]:
@@ -521,18 +332,11 @@ def build_mcp_sdk_server(
         arguments: dict[str, Any] | None,
         progress_callback: Callable[[int, int | None, str], None] | None = None,
     ) -> Any:
-        try:
-            payload = rw_server.call_tool(
-                tool_name,
-                arguments or {},
-                progress_callback=progress_callback,
-            )
-        except _InvalidParamsError as exc:
-            error_text = json.dumps({"error": _redact_text(str(exc))}, indent=2)
-            return mcp_types.CallToolResult.model_validate(
-                {"content": [{"type": "text", "text": error_text}], "isError": True}
-            )
-
+        payload = rw_server.call_tool(
+            tool_name,
+            arguments or {},
+            progress_callback=progress_callback,
+        )
         content_blocks = [
             {"type": "text", "text": str(item.get("text", ""))}
             for item in payload.get("content", [])
@@ -543,6 +347,7 @@ def build_mcp_sdk_server(
 
     init_params = inspect.signature(Server.__init__).parameters
     if "on_list_tools" in init_params and "on_call_tool" in init_params:
+
         async def _on_list_tools(_ctx: Any, _params: Any) -> Any:
             return mcp_types.ListToolsResult(tools=_make_sdk_tools())
 
@@ -598,21 +403,16 @@ def run_mcp_sdk_stdio(
     server: ReinwrightMCPServer | None = None,
     *,
     allow_private_network: bool = False,
-    include_legacy_tools: bool = False,
 ) -> int:
     """Run the Reinwright MCP server over stdio using the official ``mcp`` SDK."""
     try:
         from mcp.server.stdio import stdio_server
     except ImportError as exc:
-        raise ImportError(
-            "Official MCP SDK stdio transport is not installed. "
-            'Install it with: pip install "reinwright[mcp]".'
-        ) from exc
+        raise ImportError(_MCP_SDK_INSTALL_ERROR) from exc
 
     sdk_server = build_mcp_sdk_server(
         server,
         allow_private_network=allow_private_network,
-        include_legacy_tools=include_legacy_tools,
     )
     rw_server: ReinwrightMCPServer = sdk_server._reinwright_server
 
@@ -634,115 +434,57 @@ def run_mcp_sdk_stdio(
     return 0
 
 
-def run_stdio_server(
-    stdin: Any | None = None,
-    stdout: Any | None = None,
-    *,
-    server: ReinwrightMCPServer | None = None,
-    allow_private_network: bool = False,
-    include_legacy_tools: bool = False,
-    max_content_length: int = MAX_CONTENT_LENGTH_BYTES,
-    max_header_lines: int = MAX_HEADER_LINES,
-    transport: Literal["auto", "sdk", "stdlib"] = "auto",
-    _sdk_runner: Callable[..., Any] | None = None,
-    _sdk_available: Callable[[], bool] | None = None,
-) -> None:
-    """Run the Reinwright MCP server loop over stdio until EOF."""
+def _validate_transport_name(transport: str) -> Literal["sdk"]:
+    if transport == "stdlib":
+        raise ValueError(_STDLIB_TRANSPORT_REMOVED_ERROR)
     if transport not in _ALLOWED_TRANSPORTS:
         raise ValueError(
             f"transport must be one of {sorted(_ALLOWED_TRANSPORTS)}, got {transport!r}"
         )
+    return "sdk"
+
+
+def run_stdio_server(
+    *,
+    server: ReinwrightMCPServer | None = None,
+    allow_private_network: bool = False,
+    transport: Literal["sdk"] = "sdk",
+    _sdk_runner: Callable[..., Any] | None = None,
+) -> None:
+    """Run the Reinwright MCP server over stdio using the official ``mcp`` SDK."""
+    _validate_transport_name(transport)
 
     mcp_server = (
         server
         if server is not None
-        else ReinwrightMCPServer(
-            allow_private_network=allow_private_network,
-            include_legacy_tools=include_legacy_tools,
-        )
+        else ReinwrightMCPServer(allow_private_network=allow_private_network)
     )
     sdk_runner = _sdk_runner if _sdk_runner is not None else run_mcp_sdk_stdio
-    sdk_avail = _sdk_available if _sdk_available is not None else is_mcp_sdk_available
-
-    if transport == "sdk":
-        sdk_runner(mcp_server, include_legacy_tools=mcp_server.include_legacy_tools)
-        return
-
-    if transport == "auto" and stdin is None and stdout is None and sdk_avail():
-        sdk_runner(mcp_server, include_legacy_tools=mcp_server.include_legacy_tools)
-        return
-
-    raw_in = stdin if stdin is not None else sys.stdin
-    raw_out = stdout if stdout is not None else sys.stdout
-    in_stream, in_binary = _resolve_io_stream(raw_in)
-    out_stream, out_binary = _resolve_io_stream(raw_out)
-    write_lock = threading.Lock()
-
-    def _write_safe(payload: dict[str, Any], *, framing_style: Any) -> None:
-        with write_lock:
-            _write_framed_response(
-                out_stream, payload, framing=framing_style, is_binary=out_binary
-            )
-
-    atexit.register(mcp_server.close)
     try:
-        while True:
-            try:
-                raw_message, framing = _read_next_message_with_framing(
-                    in_stream,
-                    is_binary=in_binary,
-                    max_content_length=max_content_length,
-                    max_header_lines=max_header_lines,
-                )
-            except _MessageTooLargeError as exc:
-                _stderr_log(str(exc))
-                _write_safe(
-                    _jsonrpc_error(None, JSONRPC_INVALID_REQUEST, str(exc)),
-                    framing_style=exc.framing,
-                )
-                break
-
-            if raw_message is None:
-                break
-
-            def _emit_progress_frame(
-                notification: dict[str, Any], _framing: Any = framing
-            ) -> None:
-                _write_safe(notification, framing_style=_framing)
-
-            response = mcp_server.handle_message(
-                raw_message, progress_emitter=_emit_progress_frame
-            )
-            if response is None:
-                continue
-
-            _write_safe(response, framing_style=framing)
+        sdk_runner(mcp_server)
     finally:
         mcp_server.close()
-        with contextlib.suppress(Exception):
-            atexit.unregister(mcp_server.close)
 
 
 def serve_stdio(
-    stdin: Any | None = None,
-    stdout: Any | None = None,
     *,
     server: ReinwrightMCPServer | None = None,
     allow_private_network: bool = False,
-    include_legacy_tools: bool = False,
-    max_content_length: int = MAX_CONTENT_LENGTH_BYTES,
-    transport: Literal["auto", "sdk", "stdlib"] = "auto",
+    transport: Literal["sdk"] = "sdk",
 ) -> None:
-    """Alias for :func:`run_stdio_server` supporting ``transport='auto'|'sdk'|'stdlib'``."""
+    """Alias for :func:`run_stdio_server` using the official ``mcp`` SDK transport."""
     run_stdio_server(
-        stdin=stdin,
-        stdout=stdout,
         server=server,
         allow_private_network=allow_private_network,
-        include_legacy_tools=include_legacy_tools,
-        max_content_length=max_content_length,
         transport=transport,
     )
+
+
+def _parse_mcp_transport(value: str) -> str:
+    try:
+        return _validate_transport_name(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def build_mcp_parser() -> argparse.ArgumentParser:
@@ -751,7 +493,7 @@ def build_mcp_parser() -> argparse.ArgumentParser:
         prog="reinwright-mcp",
         description=(
             "Start Reinwright's MCP Verification Gate server over stdio "
-            "(official mcp SDK or zero-dependency stdlib JSON-RPC 2.0)."
+            '(official mcp SDK; install with `pip install "reinwright[mcp]"`).'
         ),
     )
     parser.add_argument(
@@ -766,23 +508,10 @@ def build_mcp_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--legacy-tools",
-        action="store_true",
-        default=False,
-        help=(
-            "Expose deprecated v1 legacy MCP tools (probe_url_zero_trust, run_zero_trust_tests, "
-            "inspect_evidence, summarize_evidence) alongside the 4 core Verification Gate tools."
-        ),
-    )
-    parser.add_argument(
         "--transport",
-        choices=("auto", "sdk", "stdlib"),
-        default="auto",
-        help=(
-            "Stdio transport implementation: 'auto' (default, uses official mcp SDK "
-            "when installed and falls back to stdlib), 'sdk' (require official mcp SDK), "
-            "or 'stdlib' (force built-in zero-dependency JSON-RPC 2.0 transport)."
-        ),
+        type=_parse_mcp_transport,
+        default="sdk",
+        help="Stdio transport backend: 'sdk' (official mcp SDK, default).",
     )
     return parser
 
@@ -792,7 +521,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_mcp_parser().parse_args(list(argv) if argv is not None else None)
     run_stdio_server(
         allow_private_network=bool(args.allow_private_network),
-        include_legacy_tools=bool(args.legacy_tools),
         transport=args.transport,
     )
     return 0

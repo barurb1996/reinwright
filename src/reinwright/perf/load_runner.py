@@ -1,4 +1,12 @@
-"""Concurrent HTTP load runner using ThreadPoolExecutor and httpx.Client."""
+"""Lightweight in-pytest HTTP smoke-SLA gate backed by ThreadPoolExecutor and httpx.Client.
+
+``LoadRunner`` is intentionally scoped as a lightweight, deterministic, in-process
+smoke-SLA gate for pytest suites (validating p50/p90/p95/p99 latency, throughput,
+and error-rate budgets under modest concurrency). It is NOT intended as a distributed
+or high-concurrency load generator: for heavy, sustained, or distributed load testing,
+export recorded journeys to **k6** via :func:`reinwright.perf.records_to_k6_script`
+or **Locust** via :func:`reinwright.perf.records_to_locust_file`.
+"""
 
 from __future__ import annotations
 
@@ -23,6 +31,8 @@ from reinwright.types import (
 )
 
 DEFAULT_EXPECTED_STATUSES: frozenset[int] = frozenset(range(200, 300))
+SMOKE_SLA_MAX_RECOMMENDED_VUS: int = 50
+SMOKE_SLA_MAX_RECOMMENDED_DURATION_S: float = 60.0
 logger = logging.getLogger(__name__)
 
 
@@ -145,7 +155,14 @@ class _NonClosingTransport(httpx.BaseTransport):
 
 
 class LoadRunner:
-    """Deterministic concurrent HTTP load generator backed by `httpx.Client`."""
+    """Lightweight in-process pytest smoke-SLA gate backed by ``httpx.Client``.
+
+    Designed for fast, deterministic in-pytest smoke performance & SLA assertions
+    (up to :data:`SMOKE_SLA_MAX_RECOMMENDED_VUS` virtual users and
+    :data:`SMOKE_SLA_MAX_RECOMMENDED_DURATION_S` seconds). For sustained, high-concurrency,
+    or distributed load testing, delegate to **k6** (``records_to_k6_script()``) or
+    **Locust** (``records_to_locust_file()``).
+    """
 
     def __init__(
         self,
@@ -342,7 +359,15 @@ class LoadRunner:
         name: str = "load_test",
         expected_statuses: Collection[int] | None = None,
     ) -> LoadTestResult:
-        """Run a load test across one or more targets and return aggregated percentiles."""
+        """Run an in-process smoke-SLA check across one or more targets and return percentiles.
+
+        Emits a :class:`UserWarning` when ``config.vus`` exceeds
+        :data:`SMOKE_SLA_MAX_RECOMMENDED_VUS` or ``config.duration_s`` exceeds
+        :data:`SMOKE_SLA_MAX_RECOMMENDED_DURATION_S`, recommending delegation to k6
+        (``records_to_k6_script()``) or Locust (``records_to_locust_file()``), while
+        still executing deterministically and failing closed on empty runs or SLA
+        violations.
+        """
         target_list = [targets] if isinstance(targets, LoadTarget) else list(targets)
         if not target_list:
             raise ValueError("LoadRunner.run requires at least one LoadTarget")
@@ -353,6 +378,24 @@ class LoadRunner:
             else self._expected_statuses
         )
         cfg = config or LoadTestConfig()
+        exceeded_bounds: list[str] = []
+        if cfg.vus > SMOKE_SLA_MAX_RECOMMENDED_VUS:
+            exceeded_bounds.append(f"vus={cfg.vus} > {SMOKE_SLA_MAX_RECOMMENDED_VUS}")
+        if cfg.duration_s > SMOKE_SLA_MAX_RECOMMENDED_DURATION_S:
+            exceeded_bounds.append(
+                f"duration_s={cfg.duration_s} > {SMOKE_SLA_MAX_RECOMMENDED_DURATION_S}"
+            )
+        if exceeded_bounds:
+            smoke_warn_msg = (
+                "LoadRunner is scoped as a lightweight in-pytest smoke-SLA gate "
+                f"({', '.join(exceeded_bounds)} exceeds recommended smoke-SLA bounds: "
+                f"vus <= {SMOKE_SLA_MAX_RECOMMENDED_VUS}, "
+                f"duration_s <= {SMOKE_SLA_MAX_RECOMMENDED_DURATION_S}s). "
+                "For heavy, sustained, or distributed load testing, delegate to k6 via "
+                "records_to_k6_script() or Locust via records_to_locust_file()."
+            )
+            logger.warning(smoke_warn_msg)
+            warnings.warn(smoke_warn_msg, UserWarning, stacklevel=2)
         if self._transport_lock is not None and cfg.vus > 1:
             warn_msg = (
                 f"LoadRunner is configured with a shared transport and lock_shared_transport=True, "

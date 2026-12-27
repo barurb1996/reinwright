@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "reinwright": {
+      "command": "reinwright",
+      "args": ["mcp"],
+      "env": {
+        "REINWRIGHT_CACHE": "replay"
+      }
+    }
+  }
+}

@@ -1,0 +1,90 @@
+site_name: Reinwright
+site_description: "Zero-Trust AI Testing Platform for Python — AI Drives & Probes, Human Judges."
+site_url: https://barurb1996.github.io/reinwright/
+repo_name: barurb1996/reinwright
+repo_url: https://github.com/barurb1996/reinwright
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  language: en
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra_javascript:
+  - javascripts/mermaid-init.js
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/barurb1996/reinwright
+    - icon: fontawesome/brands/python
+      link: https://pypi.org/project/reinwright/
+
+not_in_nav: |
+  MCP_SERVER.md
+  CI_SELF_HEALING.md
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Quickstart & Extras: quickstart.md
+      - Drop-In Playwright: drop-in-playwright.md
+      - Reusable GitHub Action: github-action.md
+  - Core Platform:
+      - Zero-Trust API & Oracles: api-zero-trust.md
+      - True Async Parity: async-parity.md
+      - AI Actuator, Replay & Eject: ai-actuator-eject.md
+      - Performance, SLA & Load Export: perf-and-sla.md
+  - Ecosystem & Agents:
+      - MCP Verification Gate: mcp-verification-gate.md
+      - Plugins & Mobile: plugins-and-mobile.md
+  - Upgrading:
+      - Migration Guide (v2 to v3): migration.md
+  - Benchmarks: https://barurb1996.github.io/reinwright/benchmarks/

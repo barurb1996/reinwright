@@ -1,18 +1,23 @@
 """Deterministic Backend State Oracles for Reinwright ("AI Drives, Human Judges").
 
 Provides zero-LLM, zero-dependency deterministic state verifiers:
-- :class:`SQLOracle` / :func:`expect_sql_row`: verifies persisted SQL rows via
-  ``sqlite3.Connection``, read-only SQLite file paths, or any DB-API 2.0 connection.
+- :class:`SQLOracle` / :func:`expect_sql_row` / :func:`aexpect_sql_row`: verifies
+  persisted SQL rows via ``sqlite3.Connection``, read-only SQLite file paths,
+  DB-API 2.0 / ``psycopg`` sync & async connections, duck-typed SQLAlchemy
+  sync/async ``Engine``/``Connection``/``Session``, and ``asyncpg`` connections/pools.
 - :class:`WebhookCaptureServer` / :func:`expect_webhook`: spins up an ephemeral local
-  HTTP capture server with automatic secret-header redaction to assert outbound webhooks.
+  HTTP capture server (supporting both ``with`` and ``async with``) with automatic
+  secret-header redaction to assert outbound webhooks.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import fnmatch
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import re
@@ -54,6 +59,7 @@ __all__ = [
     "SQLOracle",
     "WebhookCall",
     "WebhookCaptureServer",
+    "aexpect_sql_row",
     "expect_sql_row",
     "expect_webhook",
 ]
@@ -183,7 +189,331 @@ def _is_non_transient_sql_error(exc: Exception) -> bool:
         return False
 
     mro_names = {cls.__name__ for cls in type(exc).__mro__}
-    return "ProgrammingError" in mro_names
+    return "ProgrammingError" in mro_names or any("SyntaxError" in name for name in mro_names)
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _close_unawaited_coroutine(obj: Any) -> None:
+    if inspect.iscoroutine(obj):
+        with contextlib.suppress(Exception):
+            obj.close()
+
+
+def _column_name(col: Any) -> str:
+    if isinstance(col, str):
+        return col
+    name = getattr(col, "name", None)
+    if isinstance(name, str) and name:
+        return name
+    return str(col[0])
+
+
+def _rows_to_dicts(columns: Sequence[str], raw_rows: Any) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for raw in raw_rows or ():
+        if isinstance(raw, Mapping):
+            rows.append({col: raw.get(col) for col in columns})
+        elif hasattr(raw, "_mapping"):
+            mapping = raw._mapping
+            rows.append({col: mapping.get(col) for col in columns})
+        else:
+            rows.append(dict(zip(columns, raw, strict=False)))
+    return rows
+
+
+def _extract_sqlalchemy_result_sync(result: Any, owner: Any) -> list[dict[str, Any]]:
+    if inspect.isawaitable(result):
+        _close_unawaited_coroutine(result)
+        raise TypeError(
+            "Async SQL handle requires SQLOracle.aquery_rows() or aexpect_sql_row()."
+        )
+    try:
+        if getattr(result, "returns_rows", True) is False:
+            return []
+        mappings_fn = getattr(result, "mappings", None)
+        if callable(mappings_fn):
+            mapped = mappings_fn()
+            all_fn = getattr(mapped, "all", None)
+            if callable(all_fn):
+                return [dict(r) for r in (all_fn() or ())]
+            fetchall_fn = getattr(mapped, "fetchall", None)
+            if callable(fetchall_fn):
+                return [dict(r) for r in (fetchall_fn() or ())]
+            return [dict(r) for r in mapped]
+        keys_fn = getattr(result, "keys", None)
+        if callable(keys_fn):
+            columns = [str(k) for k in keys_fn()]
+            if not columns:
+                return []
+            fetchall_fn = getattr(result, "fetchall", None)
+            all_fn = getattr(result, "all", None)
+            if callable(fetchall_fn):
+                raw_rows = fetchall_fn()
+            elif callable(all_fn):
+                raw_rows = all_fn()
+            else:
+                raw_rows = list(result)
+            return _rows_to_dicts(columns, raw_rows)
+        description = getattr(result, "description", None)
+        if description:
+            columns = [_column_name(col) for col in description]
+            fetchall_fn = getattr(result, "fetchall", None)
+            raw_rows = fetchall_fn() if callable(fetchall_fn) else list(result)
+            return _rows_to_dicts(columns, raw_rows)
+        return []
+    finally:
+        if result is not owner:
+            close_fn = getattr(result, "close", None)
+            if callable(close_fn) and not inspect.iscoroutinefunction(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+
+
+async def _aextract_sqlalchemy_result(result: Any, owner: Any) -> list[dict[str, Any]]:
+    try:
+        if getattr(result, "returns_rows", True) is False:
+            return []
+        mappings_fn = getattr(result, "mappings", None)
+        if callable(mappings_fn):
+            mapped = await _maybe_await(mappings_fn())
+            all_fn = getattr(mapped, "all", None)
+            if callable(all_fn):
+                raw_mapped = await _maybe_await(all_fn())
+                return [dict(r) for r in (raw_mapped or ())]
+            fetchall_fn = getattr(mapped, "fetchall", None)
+            if callable(fetchall_fn):
+                raw_mapped = await _maybe_await(fetchall_fn())
+                return [dict(r) for r in (raw_mapped or ())]
+            return [dict(r) for r in mapped]
+        keys_fn = getattr(result, "keys", None)
+        if callable(keys_fn):
+            raw_keys = await _maybe_await(keys_fn())
+            columns = [str(k) for k in (raw_keys or ())]
+            if not columns:
+                return []
+            fetchall_fn = getattr(result, "fetchall", None)
+            all_fn = getattr(result, "all", None)
+            if callable(fetchall_fn):
+                raw_rows = await _maybe_await(fetchall_fn())
+            elif callable(all_fn):
+                raw_rows = await _maybe_await(all_fn())
+            else:
+                raw_rows = list(result)
+            return _rows_to_dicts(columns, raw_rows)
+        description = getattr(result, "description", None)
+        if description:
+            columns = [_column_name(col) for col in description]
+            fetchall_fn = getattr(result, "fetchall", None)
+            raw_rows = await _maybe_await(fetchall_fn()) if callable(fetchall_fn) else list(result)
+            return _rows_to_dicts(columns, raw_rows)
+        return []
+    finally:
+        if result is not owner:
+            close_fn = getattr(result, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    await _maybe_await(close_fn())
+
+
+def _query_dbapi_cursor_sync(
+    conn: Any,
+    query: str,
+    params: Sequence[Any] | Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    cursor: Any = None
+    try:
+        cursor = conn.cursor()
+        if (
+            inspect.isawaitable(cursor)
+            or (hasattr(cursor, "__aenter__") and not hasattr(cursor, "__enter__"))
+            or inspect.iscoroutinefunction(getattr(cursor, "execute", None))
+        ):
+            _close_unawaited_coroutine(cursor)
+            cursor = None
+            raise TypeError(
+                "Async SQL connection requires SQLOracle.aquery_rows() or aexpect_sql_row()."
+            )
+        if _is_empty_params(params):
+            exec_res = cursor.execute(query)
+        else:
+            exec_res = cursor.execute(query, params)
+        if inspect.isawaitable(exec_res):
+            _close_unawaited_coroutine(exec_res)
+            raise TypeError(
+                "Async SQL connection requires SQLOracle.aquery_rows() or aexpect_sql_row()."
+            )
+        description = getattr(cursor, "description", None)
+        if not description:
+            return []
+        columns = [_column_name(col) for col in description]
+        raw_rows = cursor.fetchall()
+        return _rows_to_dicts(columns, raw_rows)
+    finally:
+        if cursor is not None:
+            close_cursor = getattr(cursor, "close", None)
+            if callable(close_cursor) and not inspect.iscoroutinefunction(close_cursor):
+                close_cursor()
+
+
+def _query_sqlalchemy_conn_or_session_sync(
+    target: Any,
+    query: str,
+    params: Sequence[Any] | Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    empty = _is_empty_params(params)
+    exec_driver = getattr(target, "exec_driver_sql", None)
+    if callable(exec_driver):
+        result = exec_driver(query) if empty else exec_driver(query, params)
+        return _extract_sqlalchemy_result_sync(result, target)
+
+    # SQLAlchemy 2.0 Session exposes `.connection()` returning a Connection with `.exec_driver_sql`.
+    conn_fn = getattr(target, "connection", None)
+    if callable(conn_fn):
+        conn = conn_fn()
+        if inspect.isawaitable(conn):
+            _close_unawaited_coroutine(conn)
+            raise TypeError(
+                "Async SQL session requires SQLOracle.aquery_rows() or aexpect_sql_row()."
+            )
+        conn_exec = getattr(conn, "exec_driver_sql", None)
+        if callable(conn_exec):
+            result = conn_exec(query) if empty else conn_exec(query, params)
+            return _extract_sqlalchemy_result_sync(result, conn)
+
+    exec_fn = getattr(target, "execute", None)
+    if callable(exec_fn):
+        result = exec_fn(query) if empty else exec_fn(query, params)
+        return _extract_sqlalchemy_result_sync(result, target)
+
+    raise TypeError(
+        f"Unsupported SQL connection/session type: {type(target).__name__}"
+    )
+
+
+async def _aquery_asyncpg_conn(
+    conn: Any,
+    query: str,
+    params: Sequence[Any] | Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    fetch_fn = getattr(conn, "fetch", None)
+    if not callable(fetch_fn):
+        raise TypeError(
+            f"Expected asyncpg-compatible connection exposing .fetch(), got {type(conn).__name__}"
+        )
+    if _is_empty_params(params):
+        raw_rows = await _maybe_await(fetch_fn(query))
+    elif isinstance(params, Mapping):
+        raise TypeError(
+            "asyncpg connections require positional sequence parameters (e.g. $1, $2), "
+            "not a mapping."
+        )
+    elif isinstance(params, Sequence) and not isinstance(params, (str, bytes, bytearray)):
+        raw_rows = await _maybe_await(fetch_fn(query, *params))
+    else:
+        raw_rows = await _maybe_await(fetch_fn(query, params))
+
+    rows: list[dict[str, Any]] = []
+    for raw in raw_rows or ():
+        if isinstance(raw, Mapping):
+            rows.append(dict(raw))
+        else:
+            keys_fn = getattr(raw, "keys", None)
+            if callable(keys_fn):
+                rows.append({str(k): raw[k] for k in keys_fn()})
+            else:
+                rows.append(dict(raw))
+    return rows
+
+
+async def _aextract_cursor_rows(cur: Any) -> list[dict[str, Any]]:
+    description = getattr(cur, "description", None)
+    if not description:
+        return []
+    columns = [_column_name(col) for col in description]
+    raw_rows = await _maybe_await(cur.fetchall())
+    return _rows_to_dicts(columns, raw_rows)
+
+
+async def _aquery_async_cursor_obj(
+    cur_or_cm: Any,
+    query: str,
+    params: Sequence[Any] | Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    empty = _is_empty_params(params)
+    if hasattr(cur_or_cm, "__aenter__") and hasattr(cur_or_cm, "__aexit__"):
+        async with cur_or_cm as cur:
+            if empty:
+                await _maybe_await(cur.execute(query))
+            else:
+                await _maybe_await(cur.execute(query, params))
+            return await _aextract_cursor_rows(cur)
+
+    cur = await _maybe_await(cur_or_cm)
+    try:
+        if empty:
+            await _maybe_await(cur.execute(query))
+        else:
+            await _maybe_await(cur.execute(query, params))
+        return await _aextract_cursor_rows(cur)
+    finally:
+        close_fn = getattr(cur, "close", None)
+        if callable(close_fn):
+            await _maybe_await(close_fn())
+
+
+async def _aquery_sqlalchemy_conn_or_session(
+    target: Any,
+    query: str,
+    params: Sequence[Any] | Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    empty = _is_empty_params(params)
+    exec_driver = getattr(target, "exec_driver_sql", None)
+    if callable(exec_driver):
+        result = await _maybe_await(exec_driver(query) if empty else exec_driver(query, params))
+        return await _aextract_sqlalchemy_result(result, target)
+
+    conn_fn = getattr(target, "connection", None)
+    if callable(conn_fn):
+        conn = await _maybe_await(conn_fn())
+        conn_exec = getattr(conn, "exec_driver_sql", None)
+        if callable(conn_exec):
+            result = await _maybe_await(conn_exec(query) if empty else conn_exec(query, params))
+            return await _aextract_sqlalchemy_result(result, conn)
+
+    exec_fn = getattr(target, "execute", None)
+    if callable(exec_fn):
+        result = await _maybe_await(exec_fn(query) if empty else exec_fn(query, params))
+        return await _aextract_sqlalchemy_result(result, target)
+
+    raise TypeError(
+        f"Unsupported async SQL connection/session type: {type(target).__name__}"
+    )
+
+
+def _is_async_handle(obj: Any) -> bool:
+    """Return True if *obj* exposes coroutine SQL lifecycle methods or async context entry."""
+    if hasattr(obj, "__aenter__"):
+        return True
+    for attr in ("exec_driver_sql", "execute", "cursor", "connection", "rollback", "close", "fetch"):
+        fn = getattr(obj, attr, None)
+        if inspect.iscoroutinefunction(fn):
+            return True
+    return False
+
+
+async def _run_sync_with_thread_fallback(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run synchronous DB I/O in a worker thread, falling back cleanly on sqlite3 thread-affinity errors."""
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except sqlite3.ProgrammingError as exc:
+        if "same thread" in str(exc).lower():
+            return fn(*args)
+        raise
 
 
 def _with_polling_metadata(
@@ -227,7 +557,44 @@ def _with_polling_metadata(
 
 
 class SQLOracle:
-    """Deterministic SQL backend state oracle (SQLite + DB-API 2.0)."""
+    """Deterministic SQL backend state oracle (SQLite, DB-API 2.0, SQLAlchemy, asyncpg, psycopg)."""
+
+    @staticmethod
+    def _query_checked_out_sync(
+        conn: Any,
+        query: str,
+        params: Sequence[Any] | Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        if isinstance(conn, sqlite3.Connection) or callable(getattr(conn, "cursor", None)):
+            return _query_dbapi_cursor_sync(conn, query, params)
+        if callable(getattr(conn, "exec_driver_sql", None)) or callable(
+            getattr(conn, "execute", None)
+        ):
+            return _query_sqlalchemy_conn_or_session_sync(conn, query, params)
+        raise TypeError(
+            "Checked-out connection must expose .cursor(), .exec_driver_sql(), or .execute(); "
+            f"got {type(conn).__name__}"
+        )
+
+    @staticmethod
+    async def _aquery_checked_out(
+        conn: Any,
+        query: str,
+        params: Sequence[Any] | Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        if callable(getattr(conn, "fetch", None)):
+            return await _aquery_asyncpg_conn(conn, query, params)
+        if callable(getattr(conn, "exec_driver_sql", None)) or callable(
+            getattr(conn, "execute", None)
+        ):
+            return await _aquery_sqlalchemy_conn_or_session(conn, query, params)
+        if callable(getattr(conn, "cursor", None)):
+            cur = conn.cursor()
+            return await _aquery_async_cursor_obj(cur, query, params)
+        raise TypeError(
+            "Checked-out async connection must expose .exec_driver_sql(), .execute(), .fetch(), "
+            f"or .cursor(); got {type(conn).__name__}"
+        )
 
     @staticmethod
     def query_rows(
@@ -237,92 +604,230 @@ class SQLOracle:
     ) -> list[dict[str, Any]]:
         """Execute a parameterized SQL *query* and return rows as dictionaries.
 
-        Supports:
+        Supports (purely via duck-typing, zero extra dependencies):
         1. ``sqlite3.Connection``
         2. ``Path`` or ``str`` path to an existing SQLite database file (opened strictly
            read-only via SQLite URI ``?mode=ro`` and closed cleanly in ``finally``).
-        3. Any DB-API 2.0 connection object exposing ``.cursor()``.
+        3. Any DB-API 2.0 or ``psycopg`` sync connection exposing ``.cursor()``.
+        4. SQLAlchemy sync ``Engine`` (exposing ``.connect()``, checked-out connection
+           closed automatically), ``Connection``, and ``Session`` (caller-owned, never closed).
         """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("SQL query must be a non-empty string.")
 
-        owns_connection = False
         if isinstance(connection_or_path, (str, Path)):
             resolved = Path(connection_or_path).expanduser().resolve()
             if not resolved.exists():
                 raise FileNotFoundError(f"SQLite database file not found: {resolved}")
             quoted_path = quote(resolved.as_posix(), safe="/:")
             conn: Any = sqlite3.connect(f"file:{quoted_path}?mode=ro", uri=True)
-            owns_connection = True
-        elif isinstance(connection_or_path, sqlite3.Connection) or callable(
-            getattr(connection_or_path, "cursor", None)
-        ):
-            conn = connection_or_path
-        else:
-            raise TypeError(
-                "connection_or_path must be a sqlite3.Connection, a SQLite file path "
-                "(str | Path), or a DB-API 2.0 connection exposing .cursor(); "
-                f"got {type(connection_or_path).__name__}"
-            )
-
-        cursor: Any = None
-        try:
-            cursor = conn.cursor()
-            if _is_empty_params(params):
-                cursor.execute(query)
-            else:
-                cursor.execute(query, params)
-            description = getattr(cursor, "description", None)
-            if not description:
-                return []
-            columns = [col[0] for col in description]
-            raw_rows = cursor.fetchall()
-            rows: list[dict[str, Any]] = []
-            for raw in raw_rows:
-                if isinstance(raw, Mapping):
-                    rows.append({col: raw.get(col) for col in columns})
-                else:
-                    rows.append(dict(zip(columns, raw, strict=False)))
-            return rows
-        finally:
-            if cursor is not None:
-                close_cursor = getattr(cursor, "close", None)
-                if callable(close_cursor):
-                    close_cursor()
-            if owns_connection:
+            try:
+                return _query_dbapi_cursor_sync(conn, query, params)
+            finally:
                 conn.close()
 
-    @classmethod
-    def _evaluate_expect_row_attempt(
-        cls,
+        if isinstance(connection_or_path, sqlite3.Connection) or callable(
+            getattr(connection_or_path, "cursor", None)
+        ):
+            return _query_dbapi_cursor_sync(connection_or_path, query, params)
+
+        if callable(getattr(connection_or_path, "exec_driver_sql", None)) or callable(
+            getattr(connection_or_path, "execute", None)
+        ):
+            return _query_sqlalchemy_conn_or_session_sync(connection_or_path, query, params)
+
+        connect_fn = getattr(connection_or_path, "connect", None)
+        if callable(connect_fn):
+            cm = connect_fn()
+            if hasattr(cm, "__aenter__") and not hasattr(cm, "__enter__"):
+                raise TypeError(
+                    "Async SQL engine requires SQLOracle.aquery_rows() or aexpect_sql_row()."
+                )
+            if inspect.isawaitable(cm):
+                _close_unawaited_coroutine(cm)
+                raise TypeError(
+                    "Async SQL engine requires SQLOracle.aquery_rows() or aexpect_sql_row()."
+                )
+            if hasattr(cm, "__enter__") and hasattr(cm, "__exit__"):
+                with cm as checked_out:
+                    return SQLOracle._query_checked_out_sync(checked_out, query, params)
+            try:
+                return SQLOracle._query_checked_out_sync(cm, query, params)
+            finally:
+                close_fn = getattr(cm, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+        if callable(getattr(connection_or_path, "acquire", None)) or callable(
+            getattr(connection_or_path, "fetch", None)
+        ):
+            raise TypeError(
+                "Async database connection/pool requires SQLOracle.aquery_rows() or "
+                "aexpect_sql_row()."
+            )
+
+        raise TypeError(
+            "connection_or_path must be a sqlite3.Connection, a SQLite file path "
+            "(str | Path), a DB-API 2.0 / psycopg connection exposing .cursor(), or a "
+            "SQLAlchemy Engine/Connection/Session; "
+            f"got {type(connection_or_path).__name__}"
+        )
+
+    @staticmethod
+    async def aquery_rows(
         connection_or_path: Any,
         query: str,
-        params: Sequence[Any] | Mapping[str, Any],
+        params: Sequence[Any] | Mapping[str, Any] = (),
+    ) -> list[dict[str, Any]]:
+        """Asynchronously execute a parameterized SQL *query* and return rows as dictionaries.
+
+        Supports (purely via duck-typing, zero extra dependencies):
+        1. SQLAlchemy async ``AsyncEngine`` (``async with engine.connect() as conn:``),
+           ``AsyncConnection``, and ``AsyncSession``.
+        2. ``asyncpg`` connections (``await conn.fetch(query, *params)``) and pools
+           (``async with pool.acquire() as conn:``).
+        3. ``psycopg`` v3 ``AsyncConnection`` (``async with conn.cursor() as cur:``).
+        4. All synchronous handles supported by :meth:`query_rows` (SQLite file paths,
+           ``sqlite3.Connection``, DB-API 2.0 / ``psycopg`` sync, SQLAlchemy sync
+           ``Engine``/``Connection``/``Session``), running blocking I/O via
+           :func:`asyncio.to_thread` when safe.
+        """
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("SQL query must be a non-empty string.")
+
+        # 1. SQLite file path -> offload read-only open/query/close to worker thread
+        if isinstance(connection_or_path, (str, Path)):
+            return await asyncio.to_thread(SQLOracle.query_rows, connection_or_path, query, params)
+
+        # 2. Live sqlite3.Connection -> run directly to respect check_same_thread affinity
+        if isinstance(connection_or_path, sqlite3.Connection):
+            return SQLOracle.query_rows(connection_or_path, query, params)
+
+        # 3. asyncpg Pool (.acquire())
+        acquire_fn = getattr(connection_or_path, "acquire", None)
+        if callable(acquire_fn):
+            acquired = acquire_fn()
+            if hasattr(acquired, "__aenter__") and hasattr(acquired, "__aexit__"):
+                async with acquired as conn:
+                    return await _aquery_asyncpg_conn(conn, query, params)
+            conn = await _maybe_await(acquired)
+            try:
+                return await _aquery_asyncpg_conn(conn, query, params)
+            finally:
+                release_fn = getattr(connection_or_path, "release", None)
+                if callable(release_fn):
+                    await _maybe_await(release_fn(conn))
+
+        # 4. asyncpg Connection (.fetch())
+        if callable(getattr(connection_or_path, "fetch", None)):
+            return await _aquery_asyncpg_conn(connection_or_path, query, params)
+
+        # 5. psycopg v3 AsyncConnection or sync DB-API connection (.cursor())
+        if callable(getattr(connection_or_path, "cursor", None)):
+            if _is_async_handle(connection_or_path):
+                cur = connection_or_path.cursor()
+                return await _aquery_async_cursor_obj(cur, query, params)
+            # Probe cursor in case a lightweight fake async connection only defines cursor()
+            cur = connection_or_path.cursor()
+            if (
+                inspect.isawaitable(cur)
+                or hasattr(cur, "__aenter__")
+                or inspect.iscoroutinefunction(getattr(cur, "execute", None))
+            ):
+                return await _aquery_async_cursor_obj(cur, query, params)
+
+            def _exec_sync_cursor() -> list[dict[str, Any]]:
+                try:
+                    if _is_empty_params(params):
+                        cur.execute(query)
+                    else:
+                        cur.execute(query, params)
+                    description = getattr(cur, "description", None)
+                    if not description:
+                        return []
+                    columns = [_column_name(col) for col in description]
+                    raw_rows = cur.fetchall()
+                    return _rows_to_dicts(columns, raw_rows)
+                finally:
+                    close_cursor = getattr(cur, "close", None)
+                    if callable(close_cursor):
+                        close_cursor()
+
+            return await _run_sync_with_thread_fallback(_exec_sync_cursor)
+
+        # 6. SQLAlchemy AsyncConnection / AsyncSession or sync Connection / Session
+        if callable(getattr(connection_or_path, "exec_driver_sql", None)) or callable(
+            getattr(connection_or_path, "execute", None)
+        ):
+            if _is_async_handle(connection_or_path):
+                return await _aquery_sqlalchemy_conn_or_session(connection_or_path, query, params)
+            return await _run_sync_with_thread_fallback(
+                _query_sqlalchemy_conn_or_session_sync,
+                connection_or_path,
+                query,
+                params,
+            )
+
+        # 7. SQLAlchemy AsyncEngine or sync Engine (.connect())
+        connect_fn = getattr(connection_or_path, "connect", None)
+        if callable(connect_fn):
+            dispose_fn = getattr(connection_or_path, "dispose", None)
+            if callable(dispose_fn) and not inspect.iscoroutinefunction(dispose_fn):
+                return await _run_sync_with_thread_fallback(
+                    SQLOracle.query_rows,
+                    connection_or_path,
+                    query,
+                    params,
+                )
+            cm = connect_fn()
+            if hasattr(cm, "__aenter__") and hasattr(cm, "__aexit__"):
+                async with cm as conn:
+                    return await SQLOracle._aquery_checked_out(conn, query, params)
+            if inspect.isawaitable(cm):
+                conn = await cm
+                try:
+                    return await SQLOracle._aquery_checked_out(conn, query, params)
+                finally:
+                    close_fn = getattr(conn, "close", None)
+                    if callable(close_fn):
+                        await _maybe_await(close_fn())
+            if hasattr(cm, "__enter__") and hasattr(cm, "__exit__"):
+
+                def _run_sync_cm() -> list[dict[str, Any]]:
+                    with cm as checked_out:
+                        return SQLOracle._query_checked_out_sync(checked_out, query, params)
+
+                return await _run_sync_with_thread_fallback(_run_sync_cm)
+
+            def _run_sync_direct() -> list[dict[str, Any]]:
+                try:
+                    return SQLOracle._query_checked_out_sync(cm, query, params)
+                finally:
+                    close_fn = getattr(cm, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+
+            return await _run_sync_with_thread_fallback(_run_sync_direct)
+
+        raise TypeError(
+            "connection_or_path must be a supported sync or async SQL handle "
+            "(SQLite path/connection, DB-API 2.0 / psycopg, SQLAlchemy sync/async "
+            "Engine/Connection/Session, or asyncpg connection/pool); "
+            f"got {type(connection_or_path).__name__}"
+        )
+
+    @staticmethod
+    def _build_rows_assertion_result(
+        rows: list[dict[str, Any]],
         *,
         label: str,
         expected_summary: dict[str, Any],
         expected: Mapping[str, Any] | None,
         min_rows: int,
         max_rows: int | None,
-        predicate: Callable[[list[dict[str, Any]]], bool] | None,
-    ) -> tuple[AssertionResult, bool]:
-        """Perform a single SQL expectation check and return ``(result, fail_fast)``."""
-        try:
-            rows = cls.query_rows(connection_or_path, query, params)
-        except Exception as exc:
-            fail_fast = _is_non_transient_sql_error(exc)
-            return (
-                AssertionResult(
-                    name=label,
-                    category="state",
-                    passed=False,
-                    message=f"SQL oracle query failed: {redact_inline_secrets(str(exc))}",
-                    expected=expected_summary,
-                    actual=None,
-                ),
-                fail_fast,
-            )
-
+        predicate_error: str | None = None,
+        predicate_ok: bool | None = None,
+    ) -> AssertionResult:
         if expected is not None:
             matched_rows = [row for row in rows if _row_matches_expected(row, expected)]
         else:
@@ -361,19 +866,13 @@ class SQLOracle:
             else:
                 errors.append(f"expected at most {max_rows} row(s), returned {matched_count}")
 
-        if predicate is not None:
-            try:
-                predicate_ok = bool(predicate(matched_rows))
-            except Exception as exc:
-                errors.append(
-                    f"predicate raised {type(exc).__name__}: {redact_inline_secrets(str(exc))}"
-                )
-            else:
-                if not predicate_ok:
-                    errors.append(
-                        f"predicate returned False for {matched_count} matched row(s): "
-                        f"{safe_matched_preview!r}"
-                    )
+        if predicate_error is not None:
+            errors.append(predicate_error)
+        elif predicate_ok is False:
+            errors.append(
+                f"predicate returned False for {matched_count} matched row(s): "
+                f"{safe_matched_preview!r}"
+            )
 
         passed = len(errors) == 0
         if passed:
@@ -392,14 +891,131 @@ class SQLOracle:
             "matched_count": matched_count,
             "rows": safe_rows_actual,
         }
+        return AssertionResult(
+            name=label,
+            category="state",
+            passed=passed,
+            message=message,
+            expected=expected_summary,
+            actual=actual_summary,
+        )
+
+    @classmethod
+    def _evaluate_expect_row_attempt(
+        cls,
+        connection_or_path: Any,
+        query: str,
+        params: Sequence[Any] | Mapping[str, Any],
+        *,
+        label: str,
+        expected_summary: dict[str, Any],
+        expected: Mapping[str, Any] | None,
+        min_rows: int,
+        max_rows: int | None,
+        predicate: Callable[[list[dict[str, Any]]], bool] | None,
+    ) -> tuple[AssertionResult, bool]:
+        """Perform a single SQL expectation check and return ``(result, fail_fast)``."""
+        try:
+            rows = cls.query_rows(connection_or_path, query, params)
+        except Exception as exc:
+            fail_fast = _is_non_transient_sql_error(exc)
+            return (
+                AssertionResult(
+                    name=label,
+                    category="state",
+                    passed=False,
+                    message=f"SQL oracle query failed: {redact_inline_secrets(str(exc))}",
+                    expected=expected_summary,
+                    actual=None,
+                ),
+                fail_fast,
+            )
+
+        matched_rows = (
+            [row for row in rows if _row_matches_expected(row, expected)]
+            if expected is not None
+            else list(rows)
+        )
+        predicate_error: str | None = None
+        predicate_ok: bool | None = None
+        if predicate is not None:
+            try:
+                predicate_ok = bool(predicate(matched_rows))
+            except Exception as exc:
+                predicate_error = (
+                    f"predicate raised {type(exc).__name__}: {redact_inline_secrets(str(exc))}"
+                )
+
         return (
-            AssertionResult(
-                name=label,
-                category="state",
-                passed=passed,
-                message=message,
-                expected=expected_summary,
-                actual=actual_summary,
+            cls._build_rows_assertion_result(
+                rows,
+                label=label,
+                expected_summary=expected_summary,
+                expected=expected,
+                min_rows=min_rows,
+                max_rows=max_rows,
+                predicate_error=predicate_error,
+                predicate_ok=predicate_ok,
+            ),
+            False,
+        )
+
+    @classmethod
+    async def _aevaluate_expect_row_attempt(
+        cls,
+        connection_or_path: Any,
+        query: str,
+        params: Sequence[Any] | Mapping[str, Any],
+        *,
+        label: str,
+        expected_summary: dict[str, Any],
+        expected: Mapping[str, Any] | None,
+        min_rows: int,
+        max_rows: int | None,
+        predicate: Callable[[list[dict[str, Any]]], Any] | None,
+    ) -> tuple[AssertionResult, bool]:
+        """Perform a single async SQL expectation check and return ``(result, fail_fast)``."""
+        try:
+            rows = await cls.aquery_rows(connection_or_path, query, params)
+        except Exception as exc:
+            fail_fast = _is_non_transient_sql_error(exc)
+            return (
+                AssertionResult(
+                    name=label,
+                    category="state",
+                    passed=False,
+                    message=f"SQL oracle query failed: {redact_inline_secrets(str(exc))}",
+                    expected=expected_summary,
+                    actual=None,
+                ),
+                fail_fast,
+            )
+
+        matched_rows = (
+            [row for row in rows if _row_matches_expected(row, expected)]
+            if expected is not None
+            else list(rows)
+        )
+        predicate_error: str | None = None
+        predicate_ok: bool | None = None
+        if predicate is not None:
+            try:
+                predicate_ok = bool(await _maybe_await(predicate(matched_rows)))
+            except Exception as exc:
+                predicate_error = (
+                    f"predicate raised {type(exc).__name__}: {redact_inline_secrets(str(exc))}"
+                )
+
+        return (
+            cls._build_rows_assertion_result(
+                rows,
+                label=label,
+                expected_summary=expected_summary,
+                expected=expected,
+                min_rows=min_rows,
+                max_rows=max_rows,
+                predicate_error=predicate_error,
+                predicate_ok=predicate_ok,
             ),
             False,
         )
@@ -537,6 +1153,108 @@ class SQLOracle:
 
             time.sleep(min(interval_s, max(0.0, remaining)))
 
+    @classmethod
+    async def aexpect_row(
+        cls,
+        connection_or_path: Any,
+        query: str,
+        params: Sequence[Any] | Mapping[str, Any] = (),
+        *,
+        expected: Mapping[str, Any] | None = None,
+        min_rows: int = 1,
+        max_rows: int | None = None,
+        predicate: Callable[[list[dict[str, Any]]], Any] | None = None,
+        name: str | None = None,
+        timeout_s: float = 0.0,
+        poll_interval_ms: int = 50,
+        rollback_on_retry: bool | None = None,
+    ) -> AssertionResult:
+        """Asynchronously execute *query* and deterministically assert row content and predicates.
+
+        Supports all sync and async SQL handles handled by :meth:`aquery_rows` with
+        non-blocking ``asyncio.sleep`` eventual-consistency polling, fail-fast on
+        non-transient SQL errors, optional async/sync ``rollback_on_retry``, and strict
+        secret redaction on errors and row previews.
+        """
+        if min_rows < 0:
+            raise ValueError("min_rows must be >= 0.")
+        if max_rows is not None and max_rows < 0:
+            raise ValueError("max_rows must be >= 0.")
+        _validate_polling_options(timeout_s, poll_interval_ms)
+
+        compact_query = " ".join(query.split()) if isinstance(query, str) else str(query)
+        preview_query = compact_query if len(compact_query) <= 80 else f"{compact_query[:77]}..."
+        label = name or f"sql:{preview_query}"
+
+        expected_summary: dict[str, Any] = {"min_rows": min_rows}
+        if max_rows is not None:
+            expected_summary["max_rows"] = max_rows
+        if expected is not None:
+            expected_summary["expected"] = redact_body(dict(expected))
+
+        if timeout_s == 0.0:
+            result, _ = await cls._aevaluate_expect_row_attempt(
+                connection_or_path,
+                query,
+                params,
+                label=label,
+                expected_summary=expected_summary,
+                expected=expected,
+                min_rows=min_rows,
+                max_rows=max_rows,
+                predicate=predicate,
+            )
+            return result
+
+        start = time.monotonic()
+        deadline = start + timeout_s
+        interval_s = poll_interval_ms / 1000.0
+        attempts = 0
+        has_live_connection = not isinstance(connection_or_path, (str, Path))
+        should_rollback = (
+            not isinstance(connection_or_path, sqlite3.Connection)
+            if rollback_on_retry is None
+            else bool(rollback_on_retry)
+        )
+
+        while True:
+            attempts += 1
+            result, fail_fast = await cls._aevaluate_expect_row_attempt(
+                connection_or_path,
+                query,
+                params,
+                label=label,
+                expected_summary=expected_summary,
+                expected=expected,
+                min_rows=min_rows,
+                max_rows=max_rows,
+                predicate=predicate,
+            )
+            now = time.monotonic()
+            elapsed = max(0.0, now - start)
+            if result.passed:
+                return _with_polling_metadata(result, attempts=attempts, elapsed_s=elapsed)
+
+            if fail_fast:
+                return _with_polling_metadata(
+                    result,
+                    attempts=attempts,
+                    elapsed_s=elapsed,
+                    failed_fast=True,
+                )
+
+            if has_live_connection and should_rollback:
+                rollback_fn = getattr(connection_or_path, "rollback", None)
+                if callable(rollback_fn):
+                    with contextlib.suppress(Exception):
+                        await _maybe_await(rollback_fn())
+
+            remaining = deadline - now
+            if remaining <= 0.0:
+                return _with_polling_metadata(result, attempts=attempts, elapsed_s=elapsed)
+
+            await asyncio.sleep(min(interval_s, max(0.0, remaining)))
+
 
 def expect_sql_row(
     connection_or_path: Any,
@@ -554,6 +1272,36 @@ def expect_sql_row(
 ) -> AssertionResult:
     """Convenience wrapper delegating to :meth:`SQLOracle.expect_row`."""
     return SQLOracle.expect_row(
+        connection_or_path,
+        query,
+        params,
+        expected=expected,
+        min_rows=min_rows,
+        max_rows=max_rows,
+        predicate=predicate,
+        name=name,
+        timeout_s=timeout_s,
+        poll_interval_ms=poll_interval_ms,
+        rollback_on_retry=rollback_on_retry,
+    )
+
+
+async def aexpect_sql_row(
+    connection_or_path: Any,
+    query: str,
+    params: Sequence[Any] | Mapping[str, Any] = (),
+    *,
+    expected: Mapping[str, Any] | None = None,
+    min_rows: int = 1,
+    max_rows: int | None = None,
+    predicate: Callable[[list[dict[str, Any]]], Any] | None = None,
+    name: str | None = None,
+    timeout_s: float = 0.0,
+    poll_interval_ms: int = 50,
+    rollback_on_retry: bool | None = None,
+) -> AssertionResult:
+    """Async convenience wrapper delegating to :meth:`SQLOracle.aexpect_row`."""
+    return await SQLOracle.aexpect_row(
         connection_or_path,
         query,
         params,
@@ -829,6 +1577,12 @@ class WebhookCaptureServer:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.stop()
+
+    async def __aenter__(self) -> WebhookCaptureServer:
+        return await asyncio.to_thread(self.start)
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await asyncio.to_thread(self.stop)
 
     def wait_for_calls(self, count: int = 1, *, timeout_s: float = 5.0) -> list[WebhookCall]:
         """Block until at least *count* webhook calls are captured or *timeout_s* elapses."""

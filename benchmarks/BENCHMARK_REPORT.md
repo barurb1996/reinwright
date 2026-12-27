@@ -1,13 +1,49 @@
-# Benchmark Report: Playwright vs Reinwright (`v1.0.0 -> v1.2.0 -> v1.4.0` & `v1.5.0`) vs Pure-AI ("AI-Stuff") & `browser-use`
+# Benchmark Report: Playwright vs Reinwright (`v1.0.0 -> v1.2.0 -> v1.4.0`, `v1.5.0`, & `v3.0.0`) vs Pure-AI ("AI-Stuff") & `browser-use`
 
-> **Independent Audit & Synthesis (Wave 2: `v1.0.0` + Wave 3: `v1.2.0` + Wave 4: `v1.4.0` + S9 API: `v1.5.0`)**  
-> **Measured On:** Reinwright `v1.0.0` -> `v1.2.0` -> `v1.4.0` (E2E `S1–S8` & `browser-use` H2H) and `v1.5.0` (Backend/API `S9`). *Current package release: `v1.8.1`.*  
-> **Execution Date:** 2026-12-15 | **Environment:** Windows 11, Python 3.12.13, Playwright 1.66.0, pytest 9.2.0  
-> **Locked LLM Model (identical for Reinwright and Pure-AI):** `anthropic/claude-haiku-4-5-20251001` (`temperature=0.0`, pricing `$1.00 / 1M` input, `$5.00 / 1M` output)  
+> **Independent Audit & Synthesis (Wave 2: `v1.0.0` + Wave 3: `v1.2.0` + Wave 4: `v1.4.0` + S9/S10 API: `v1.5.0` + Eject Quality: `v3.0.0`)**  
+> **Measured On:**
+> - **Deterministic Offline `reinwright eject` Quality Suite (`EQ1–EQ5`, Sync + Async):** Measured locally for **`v3.0.0`** (`benchmarks/results/eject_quality_v3_0_0.json`, `0` LLM calls, `$0.00`).
+> - **Historical Live-LLM E2E (`S1–S8` & `browser-use` H2H):** Measured on `v1.0.0` -> `v1.2.0` -> `v1.4.0` (clearly distinguished below; no live-LLM numbers were fabricated for `v3.0.0`).
+> - **Historical Browserless API H2H (`S9` & `S10`):** Measured on `v1.5.0` (`$0.00`, `0` browsers launched). *Current release: `v3.0.0` (2 core deps: `pydantic`, `httpx`; lazy optional extras).*
+> **Historical Wave 4 Live Execution Date:** 2026-12-15 | **Environment:** Windows 11, Python 3.12.13, Playwright 1.66.0, pytest 9.2.0  
+> **Locked LLM Model (identical for Reinwright and Pure-AI in historical live runs):** `anthropic/claude-haiku-4-5-20251001` (`temperature=0.0`, pricing `$1.00 / 1M` input, `$5.00 / 1M` output)  
 > **Wave 4 LLM Cost (targeted `S1 record`/`S1 replay`/`S3 heal` re-benchmark, 7 runs):** **`$0.20803 USD`** (budget cap `<= $0.25 USD` — **0 discrepancy** vs built-in `ev.token_usage.cost_usd`, `max_cost_diff_usd = $0.00000000`; total across all 19 official runs in `reinwright.json`: **`$0.31837 USD`**)
 
 > **Methodology & Fairness Note (Out-of-the-Box Zero-Trust Gates vs Manual Boilerplate):**  
 > Throughout this report, `Playwright (Standard baseline)` and `pytest + httpx (Standard baseline)` reflect idiomatic happy-path suites *without* custom global error listeners, manual schema-diff harnesses, or custom concurrency barriers. Both Playwright and `pytest + httpx` **can** catch every defect tested in `S2`, `S8`, and `S9` when you write the corresponding `page.on("response"/"pageerror"/"console")` listeners (~33 LOC in S8), multi-role auth fixtures, concurrency barriers, schema validators, and DB polling helpers manually. What this benchmark measures is **built-in Zero-Trust enforcement out of the box** versus standard baseline suites and LLM-as-Judge tools.
+
+---
+
+## 0. New in `v3.0.0`: Deterministic Offline `reinwright eject` Quality & Pass-Rate Benchmark (`EQ1–EQ5`)
+
+To verify Reinwright's **"Zero Vendor Lock-In"** promise quantitatively for **`v3.0.0`** without fabricating live LLM numbers, we created a deterministic, 100% offline benchmark suite in [`benchmarks/eject_quality/`](eject_quality/README.md) (`python benchmarks/eject_quality/run_eject_benchmark.py`, `$0.00` LLM cost, `0` browser downloads).
+
+Each of the 5 recorded ReplayCache v2 scenarios (`EQ1–EQ5`) is compiled via `compile_cache_to_playwright(...)` in **both sync and `--async` modes** (**10 generated Playwright Python test modules**, **80 compiled steps**) and evaluated on:
+1. **Valid Python AST & Ruff Lint Cleanliness:** `ast.parse()` + `ruff check --select E,F,I,UP,B,SIM`.
+2. **Zero Secret Leakage:** Verifying secret canaries (password, API key, session token) never appear in ejected code and are replaced by `os.environ.get("TEST_*", "CHANGE_ME")`.
+3. **Locator-First Hygiene:** Ratio of semantic Playwright locators (`get_by_test_id`, `get_by_role`, `get_by_label`, `get_by_placeholder`, `get_by_text`) vs CSS fallback (`locator`) and raw coordinate clicks (`mouse.click`).
+4. **Deterministic Execution Pass-Rate:** Importing and executing every generated sync (`def test_*(page, harness)`) and async (`async def test_*(page, async_harness)`) function against an offline Fake Playwright `Page` + real `AssertionHarness` / `AsyncAssertionHarness` with active URL transition assertions.
+
+### Measured `v3.0.0` `eject` Quality Results ([`benchmarks/results/eject_quality_v3_0_0.json`](results/eject_quality_v3_0_0.json))
+
+| Metric (`EQ1–EQ5`, Sync + `--async`, Offline `$0.00`) | Measured Result | Notes |
+| :--- | :---: | :--- |
+| **Compiled Test Modules** | **`10`** (`5` sync + `5` async) | `80` total recorded steps compiled (`mean 0.98 ms` / module) |
+| **Valid Python AST (`ast.parse`)** | **`10/10` (`100.0%`)** | Every sync & async module parses cleanly |
+| **Ruff Lint Clean (`E,F,I,UP,B,SIM`)** | **`10/10` (`100.0%`)** | `0` lint warnings/errors on ejected Python code |
+| **Zero Secret Leakage** | **`10/10` (`100.0%`)** | `0/6` canaries leaked; `TEST_PASSWORD`, `TEST_API_KEY`, `TEST_SESSION_TOKEN` emitted via `os.environ.get(...)` |
+| **Locator-First Hygiene (All 5 Scenarios)** | **`31/33` (`93.9%`) semantic** | `16` `get_by_role`, `9` `get_by_test_id`, `4` `get_by_placeholder`, `2` `get_by_label`, `1` CSS fallback, `1` canvas coordinate fallback (`97.0%` non-coordinate; **`100.0%` semantic** on EQ1–EQ4) |
+| **Offline Execution Pass-Rate (Sync + Async)** | **`10/10` (`100.0%`)** | `5/5` sync (`100%`) + `5/5` async (`100%`), `16` `expect(page).to_have_url(...)` assertions verified, `mean 7.99 ms` exec |
+
+| Scenario | Sync / Async Status | Steps (per mode) | Semantic Locators | Secret Leaks | URL Assertions |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`EQ1_login_secrets`** (password, API key, token, `<select>`) | `PASS` / `PASS` | `7` | `6/6` (`100.0%`) | `0/3` (`TEST_*` env) | `1` / `1` |
+| **`EQ2_checkout_flow`** (card-scoped `filter(has_text=...)`, 3 routes) | `PASS` / `PASS` | `9` | `8/8` (`100.0%`) | n/a | `3` / `3` |
+| **`EQ3_shadow_iframe_tabs`** (Shadow DOM roles, nested iframes, dialog, tabs) | `PASS` / `PASS` | `8` | `5/5` (`100.0%`) | n/a | `1` / `1` |
+| **`EQ4_onboarding_wizard`** (type, select, upload, drag-and-drop, hover, press) | `PASS` / `PASS` | `10` | `10/10` (`100.0%`) | n/a | `2` / `2` |
+| **`EQ5_mixed_fallback_hygiene`** (semantic + legacy CSS + canvas coord click) | `PASS` / `PASS` | `6` | `2/4` (`50.0%`, `1` CSS + `1` coord) | n/a | `1` / `1` |
+
+> **Truthfulness Note:** `EQ1–EQ5` above are **real measured deterministic/offline metrics** executed on this repository (`benchmarks/results/eject_quality_v3_0_0.json`). Live-LLM E2E (`S1–S8`) and API H2H (`S9–S10`) numbers below are **preserved historical runs** from `v1.4.0` / `v1.5.0`; see [`benchmarks/scenarios.md`](scenarios.md) for the updated `v3.0.0` live-LLM re-run command templates (including `AsyncPlaywrightDriver` / `AsyncAIDriver` parity).
 
 ---
 

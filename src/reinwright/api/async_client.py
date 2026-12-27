@@ -448,6 +448,7 @@ class AsyncReinwrightAPIClient:
         self._session_start = time.perf_counter()
         self._closed = False
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._negative_probe_depth: int = 0
 
         self.records: list[NetworkRecord] = []
         self.history: list[NetworkRecord] = self.records
@@ -577,35 +578,39 @@ class AsyncReinwrightAPIClient:
         await self.aclose()
 
     # ------------------------------------------------------------------
-    # Redaction helpers
+    # Redaction helpers (core reinwright.redaction ALWAYS runs first)
     # ------------------------------------------------------------------
 
     def _redact_url_value(self, url: str) -> str:
+        safe = redact_url(url)
         fn = getattr(self._redactor, "redact_url", None)
         if callable(fn):
-            return str(fn(url))
-        return redact_url(url)
+            return str(fn(safe))
+        return safe
 
     def _redact_headers_value(self, headers: Mapping[str, str]) -> dict[str, str]:
+        safe = redact_headers(headers, extra_secret_names=self._secret_header_names)
         fn = getattr(self._redactor, "redact_headers", None)
         if callable(fn):
             try:
-                return dict(fn(headers, extra_secret_names=self._secret_header_names))
+                return dict(fn(safe, extra_secret_names=self._secret_header_names))
             except TypeError:
-                return dict(fn(headers))
-        return redact_headers(headers, extra_secret_names=self._secret_header_names)
+                return dict(fn(safe))
+        return safe
 
     def _redact_body_value(self, body: Any) -> Any:
+        safe = redact_body(body)
         fn = getattr(self._redactor, "redact_body", None)
         if callable(fn):
-            return fn(body)
-        return redact_body(body)
+            return fn(safe)
+        return safe
 
     def _redact_text_value(self, text: str) -> str:
+        safe = redact_text(text)
         fn = getattr(self._redactor, "redact_text", None)
         if callable(fn):
-            return str(fn(text))
-        return redact_text(text)
+            return str(fn(safe))
+        return safe
 
     def _apply_record_redactor(self, record: NetworkRecord) -> NetworkRecord:
         if callable(self._redactor):
@@ -670,6 +675,7 @@ class AsyncReinwrightAPIClient:
             duration_ms=duration_ms,
             graphql_operation=graphql_operation,
             source="api",
+            is_negative_probe=self._negative_probe_depth > 0,
             started_offset_ms=started_offset_ms,
         ).with_raw_snapshot(
             url=raw_failed_url,
@@ -760,6 +766,7 @@ class AsyncReinwrightAPIClient:
             duration_ms=duration_ms,
             graphql_operation=graphql_operation,
             source="api",
+            is_negative_probe=self._negative_probe_depth > 0,
             started_offset_ms=started_offset_ms,
         ).with_raw_snapshot(
             url=raw_url,
@@ -920,6 +927,7 @@ class AsyncReinwrightAPIClient:
                         ),
                         duration_ms=duration_ms,
                         source="api",
+                        is_negative_probe=self._negative_probe_depth > 0,
                         started_offset_ms=started_offset_ms,
                     ).with_raw_snapshot(
                         url=raw_url,

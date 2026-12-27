@@ -20,10 +20,9 @@ from reinwright.harness.mcp_server import (
     _validate_http_url,
     _validate_report_dir,
     _validate_target,
-    inspect_evidence,
-    probe_url_zero_trust,
-    run_zero_trust_tests,
-    summarize_evidence,
+    inspect_failure,
+    verify_flow,
+    verify_url,
 )
 from reinwright.reporter.summary import load_evidence, save_evidence
 from reinwright.types import (
@@ -79,7 +78,7 @@ class TestMCPSsrfProtection:
         with pytest.raises(ValueError, match="SSRF|Blocked"):
             _validate_http_url(blocked_url)
         with pytest.raises(ValueError, match="SSRF|Blocked"):
-            probe_url_zero_trust(blocked_url)
+            verify_url(blocked_url)
 
     @pytest.mark.parametrize(
         "loopback_url",
@@ -223,9 +222,7 @@ class TestMCPWorkspaceConfinement:
             with pytest.raises(ValueError):
                 _validate_evidence_path(bad)
             with pytest.raises(ValueError):
-                inspect_evidence(bad)
-            with pytest.raises(ValueError):
-                summarize_evidence(bad)
+                inspect_failure(bad)
 
     def test_default_workspace_root_uses_cwd(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -239,9 +236,9 @@ class TestMCPWorkspaceConfinement:
         with pytest.raises(ValueError):
             _validate_evidence_path("/etc/passwd")
         with pytest.raises(ValueError):
-            run_zero_trust_tests(target="/tmp/evil_test.py")
+            verify_flow(target="/tmp/evil_test.py")
 
-    def test_run_zero_trust_tests_executes_and_reads_report_under_mcp_root(
+    def test_verify_flow_executes_and_reads_report_under_mcp_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         other_cwd = tmp_path / "other_cwd"
@@ -266,12 +263,11 @@ class TestMCPWorkspaceConfinement:
 
         monkeypatch.setattr(mcp_server.subprocess, "run", _fake_run)
 
-        result = run_zero_trust_tests("tests/test_a.py", report_dir=".rw-out")
+        result = verify_flow("tests/test_a.py", evidence_dir=".rw-out")
         assert captured["kwargs"]["cwd"] == str(sandbox.resolve())
         assert Path(result["evidence_path"]) == sandbox.resolve() / ".rw-out" / "evidence.json"
-        assert result["summary"] is not None
-        assert result["summary"]["summary"]["total"] == 1
-        assert result["summary"]["summary"]["passed"] == 1
+        assert result["passed"] is True
+        assert result["gate_status"] == "PASS"
 
 
 # ---------------------------------------------------------------------------
