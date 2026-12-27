@@ -77,15 +77,21 @@ class ReinwrightAPIClient(_BaseAPIClient):
         on_assertion: Callable[[AssertionResult], Any] | None = None,
     ) -> None:
         self._init_api_common(
-            base_url=base_url, auth_headers=auth_headers, redactor=redactor,
-            openapi_validator=openapi_validator, on_record=on_record, on_assertion=on_assertion,
+            base_url=base_url,
+            auth_headers=auth_headers,
+            redactor=redactor,
+            openapi_validator=openapi_validator,
+            on_record=on_record,
+            on_assertion=on_assertion,
         )
         merged_headers = {**(headers or {}), **(auth_headers or {})}
         self._lock = threading.RLock()
         self._delegate_record_emit: bool = False
         client_kwargs: dict[str, Any] = {
-            "base_url": base_url, "headers": merged_headers,
-            "timeout": timeout_s, "follow_redirects": follow_redirects,
+            "base_url": base_url,
+            "headers": merged_headers,
+            "timeout": timeout_s,
+            "follow_redirects": follow_redirects,
         }
         if transport is not None:
             client_kwargs["transport"] = transport
@@ -111,12 +117,22 @@ class ReinwrightAPIClient(_BaseAPIClient):
     ) -> ReinwrightAPIClient:
         """Create an in-process client bound directly to an ASGI 3.0 application."""
         transport = SyncASGITransport(
-            app=app, raise_app_exceptions=raise_app_exceptions, root_path=root_path, lifespan=lifespan
+            app=app,
+            raise_app_exceptions=raise_app_exceptions,
+            root_path=root_path,
+            lifespan=lifespan,
         )
         return cls(
-            base_url=base_url, headers=headers, auth_headers=auth_headers, timeout_s=timeout_s,
-            follow_redirects=follow_redirects, redactor=redactor, openapi_validator=openapi_validator,
-            transport=transport, on_record=on_record, on_assertion=on_assertion,
+            base_url=base_url,
+            headers=headers,
+            auth_headers=auth_headers,
+            timeout_s=timeout_s,
+            follow_redirects=follow_redirects,
+            redactor=redactor,
+            openapi_validator=openapi_validator,
+            transport=transport,
+            on_record=on_record,
+            on_assertion=on_assertion,
         )
 
     @classmethod
@@ -141,9 +157,16 @@ class ReinwrightAPIClient(_BaseAPIClient):
             app=app, raise_app_exceptions=raise_app_exceptions, script_name=script_name
         )
         return cls(
-            base_url=base_url, headers=headers, auth_headers=auth_headers, timeout_s=timeout_s,
-            follow_redirects=follow_redirects, redactor=redactor, openapi_validator=openapi_validator,
-            transport=transport, on_record=on_record, on_assertion=on_assertion,
+            base_url=base_url,
+            headers=headers,
+            auth_headers=auth_headers,
+            timeout_s=timeout_s,
+            follow_redirects=follow_redirects,
+            redactor=redactor,
+            openapi_validator=openapi_validator,
+            transport=transport,
+            on_record=on_record,
+            on_assertion=on_assertion,
         )
 
     def attach_observer(
@@ -167,9 +190,13 @@ class ReinwrightAPIClient(_BaseAPIClient):
     ) -> None:
         with self._lock:
             if on_network is not None:
-                self._network_observers[:] = [cb for cb in self._network_observers if cb != on_network]
+                self._network_observers[:] = [
+                    cb for cb in self._network_observers if cb != on_network
+                ]
             if on_assertion is not None:
-                self._assertion_observers[:] = [cb for cb in self._assertion_observers if cb != on_assertion]
+                self._assertion_observers[:] = [
+                    cb for cb in self._assertion_observers if cb != on_assertion
+                ]
 
     def _emit_assertion(self, result: AssertionResult) -> None:
         with self._lock:
@@ -220,11 +247,17 @@ class ReinwrightAPIClient(_BaseAPIClient):
             follow_redirects, auth = self._client.follow_redirects, self._client.auth
             secret_header_names, session_start = self._secret_header_names, self._session_start
             redactor, negative_probe_depth = self._redactor, self._negative_probe_depth
-            initial_cookies = [copy.deepcopy(c) for c in self._client.cookies.jar] if inherit_cookies else []
+            initial_cookies = (
+                [copy.deepcopy(c) for c in self._client.cookies.jar] if inherit_cookies else []
+            )
 
         worker = ReinwrightAPIClient(
-            base_url=base_url, follow_redirects=follow_redirects, redactor=redactor,
-            transport=_NonClosingTransport(transport), on_record=self._emit_record, on_assertion=self._emit_assertion,
+            base_url=base_url,
+            follow_redirects=follow_redirects,
+            redactor=redactor,
+            transport=_NonClosingTransport(transport),
+            on_record=self._emit_record,
+            on_assertion=self._emit_assertion,
         )
         worker._delegate_record_emit = True
         worker._negative_probe_depth = negative_probe_depth
@@ -235,7 +268,8 @@ class ReinwrightAPIClient(_BaseAPIClient):
             worker._client.auth = auth
         if mounts:
             worker._client._mounts = {
-                pat: (_NonClosingTransport(tr) if tr is not None else None) for pat, tr in mounts.items()
+                pat: (_NonClosingTransport(tr) if tr is not None else None)
+                for pat, tr in mounts.items()
             }
         worker._secret_header_names, worker._session_start = secret_header_names, session_start
         for cookie in initial_cookies:
@@ -258,7 +292,13 @@ class ReinwrightAPIClient(_BaseAPIClient):
     ) -> APIResponse:
         upper_method = method.upper()
         req_kwargs = _build_req_kwargs(
-            params=params, headers=headers, json_body=json, data=data, content=content, timeout=timeout, extra=kwargs
+            params=params,
+            headers=headers,
+            json_body=json,
+            data=data,
+            content=content,
+            timeout=timeout,
+            extra=kwargs,
         )
         req_body = _extract_request_body(json_body=json, data=data, content=content)
         start = time.perf_counter()
@@ -275,10 +315,19 @@ class ReinwrightAPIClient(_BaseAPIClient):
                 is_neg = self._negative_probe_depth > 0
             self._emit_record(
                 self._build_failed_record_common(
-                    method=upper_method, path=path, params=params, headers=headers, req_body=req_body,
-                    exc=exc, duration_ms=duration_ms, started_offset_ms=started_offset_ms,
-                    graphql_operation=graphql_operation, client_headers=client_hdrs, base_url=base_url,
-                    secret_header_names=secret_names, is_negative_probe=is_neg,
+                    method=upper_method,
+                    path=path,
+                    params=params,
+                    headers=headers,
+                    req_body=req_body,
+                    exc=exc,
+                    duration_ms=duration_ms,
+                    started_offset_ms=started_offset_ms,
+                    graphql_operation=graphql_operation,
+                    client_headers=client_hdrs,
+                    base_url=base_url,
+                    secret_header_names=secret_names,
+                    is_negative_probe=is_neg,
                 )
             )
             raise
@@ -288,9 +337,15 @@ class ReinwrightAPIClient(_BaseAPIClient):
             secret_names = self._secret_header_names
             is_neg = self._negative_probe_depth > 0
         record, api_resp = self._build_success_record_and_response(
-            upper_method=upper_method, response=response, req_body=req_body, duration_ms=duration_ms,
-            started_offset_ms=started_offset_ms, graphql_operation=graphql_operation,
-            secret_header_names=secret_names, is_negative_probe=is_neg, on_assertion=self._emit_assertion,
+            upper_method=upper_method,
+            response=response,
+            req_body=req_body,
+            duration_ms=duration_ms,
+            started_offset_ms=started_offset_ms,
+            graphql_operation=graphql_operation,
+            secret_header_names=secret_names,
+            is_negative_probe=is_neg,
+            on_assertion=self._emit_assertion,
         )
         self._emit_record(record)
         return api_resp
@@ -330,7 +385,17 @@ class ReinwrightAPIClient(_BaseAPIClient):
 
 
 __all__ = [
-    "ReinwrightAPIClient", "SECRET_HEADER_NAMES", "_extract_headers", "_extract_request_body",
-    "_infer_graphql_operation", "_parse_response_body", "api_key_auth", "basic_auth", "bearer_auth",
-    "redact_body", "redact_headers", "redact_text", "redact_url",
+    "ReinwrightAPIClient",
+    "SECRET_HEADER_NAMES",
+    "_extract_headers",
+    "_extract_request_body",
+    "_infer_graphql_operation",
+    "_parse_response_body",
+    "api_key_auth",
+    "basic_auth",
+    "bearer_auth",
+    "redact_body",
+    "redact_headers",
+    "redact_text",
+    "redact_url",
 ]

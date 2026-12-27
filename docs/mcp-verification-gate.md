@@ -1,6 +1,6 @@
 # MCP Verification Gate (`reinwright mcp`)
 
-Reinwright v3.0.0 ships a focused, deterministic **Model Context Protocol (MCP) Verification Gate Server** powered exclusively by the **official Python `mcp` SDK** (`pip install "reinwright[mcp]"`). AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, and any MCP client) verify web pages, pytest flows, API contracts, and failure evidence in a closed loop at **`$0.00` LLM cost**.
+Reinwright v3.1.0 ships a focused, deterministic **Model Context Protocol (MCP) Verification Gate Server** powered exclusively by the **official Python `mcp` SDK** (`pip install "reinwright[mcp]"`). AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, and any MCP client) verify web pages, pytest flows, API contracts, and failure evidence in a closed loop at **`$0.00` LLM cost**.
 
 ---
 

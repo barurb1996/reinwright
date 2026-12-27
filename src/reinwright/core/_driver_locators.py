@@ -61,7 +61,7 @@ def _is_raw_frame_selector(segment: str) -> bool:
 
 
 def _segment_to_frame_locator_selector(segment: str) -> str:
-    if (idx_match := _FRAME_INDEX_RE.match(segment)):
+    if idx_match := _FRAME_INDEX_RE.match(segment):
         idx = int(idx_match.group(1))
         if idx < 1:
             raise ValueError(f"Invalid 1-based frame index segment: {segment!r}")
@@ -115,7 +115,8 @@ def _direct_child_frames_of(page: Any, parent_frame: Any) -> list[Any]:
     if isinstance(direct, Sequence) and not isinstance(direct, (str, bytes)):
         return [f for f in direct if f is not parent_frame]
     return [
-        f for f in (getattr(page, "frames", None) or [])
+        f
+        for f in (getattr(page, "frames", None) or [])
         if f is not parent_frame and getattr(f, "parent_frame", None) is parent_frame
     ]
 
@@ -128,22 +129,25 @@ def _gen_match_child_frame_in_tree(
     if not children:
         return None
 
-    if (idx_match := _FRAME_INDEX_RE.match(segment)):
+    if idx_match := _FRAME_INDEX_RE.match(segment):
         idx = int(idx_match.group(1)) - 1
         return children[idx] if 0 <= idx < len(children) else None
 
-    if (nth_match := _IFRAME_NTH_RE.match(segment)):
+    if nth_match := _IFRAME_NTH_RE.match(segment):
         idx = int(nth_match.group(1))
         return children[idx] if 0 <= idx < len(children) else None
 
-    if (nth_type_match := _IFRAME_NTH_OF_TYPE_RE.match(segment)):
+    if nth_type_match := _IFRAME_NTH_OF_TYPE_RE.match(segment):
         idx = int(nth_type_match.group(1)) - 1
         return children[idx] if 0 <= idx < len(children) else None
 
-    if (id_match := _IFRAME_ID_RE.match(segment)):
+    if id_match := _IFRAME_ID_RE.match(segment):
         target_id = id_match.group(1).strip()
         for child in children:
-            if str(getattr(child, "id", "") or getattr(child, "frame_id", "") or "").strip() == target_id:
+            if (
+                str(getattr(child, "id", "") or getattr(child, "frame_id", "") or "").strip()
+                == target_id
+            ):
                 return child
             frame_el_fn = getattr(child, "frame_element", None)
             if callable(frame_el_fn):
@@ -158,7 +162,7 @@ def _gen_match_child_frame_in_tree(
                     continue
         return None
 
-    if (attr_match := _IFRAME_ATTR_RE.match(segment)):
+    if attr_match := _IFRAME_ATTR_RE.match(segment):
         attr_name, attr_val = attr_match.group(1), attr_match.group(2)
         for child in children:
             if attr_name == "name" and str(getattr(child, "name", "") or "").strip() == attr_val:
@@ -373,7 +377,12 @@ def _gen_select_option_on_locator(driver: Any, loc: Any, option: str) -> Generat
     try:
         yield ("call", loc.select_option, (), {"label": option, "timeout": label_timeout_ms})
     except Exception:
-        yield ("call", loc.select_option, (), {"value": option, "timeout": driver._action_timeout_ms})
+        yield (
+            "call",
+            loc.select_option,
+            (),
+            {"value": option, "timeout": driver._action_timeout_ms},
+        )
 
 
 def _gen_arm_spa_activity_tracker(driver: Any) -> Generator[Any, Any, None]:
@@ -424,10 +433,18 @@ def _gen_settle_after_navigation(driver: Any) -> Generator[Any, Any, None]:
         remaining_ms = int((deadline - time.perf_counter()) * 1000.0)
         if remaining_ms < 20:
             return
-        settle_opts = {"quietMs": min(_SPA_SETTLE_QUIET_MS, remaining_ms), "maxWaitMs": remaining_ms}
+        settle_opts = {
+            "quietMs": min(_SPA_SETTLE_QUIET_MS, remaining_ms),
+            "maxWaitMs": remaining_ms,
+        }
         try:
             if callable(wait_fn):
-                yield ("call", wait_fn, (_SPA_SETTLE_JS,), {"arg": settle_opts, "timeout": max(50, remaining_ms + 150)})
+                yield (
+                    "call",
+                    wait_fn,
+                    (_SPA_SETTLE_JS,),
+                    {"arg": settle_opts, "timeout": max(50, remaining_ms + 150)},
+                )
             elif callable(eval_fn):
                 yield ("call", eval_fn, (_SPA_SETTLE_JS, settle_opts), {})
             return
@@ -436,7 +453,12 @@ def _gen_settle_after_navigation(driver: Any) -> Generator[Any, Any, None]:
             if attempt == 0 and ("execution context" in msg or "navigat" in msg):
                 if callable(wait_load):
                     with contextlib.suppress(Exception):
-                        yield ("call", wait_load, ("domcontentloaded",), {"timeout": max(50, min(remaining_ms, 500))})
+                        yield (
+                            "call",
+                            wait_load,
+                            ("domcontentloaded",),
+                            {"timeout": max(50, min(remaining_ms, 500))},
+                        )
                 continue
             _LOGGER.debug("Ignoring SPA settle evaluation error: %s", exc)
             return

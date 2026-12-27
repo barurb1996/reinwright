@@ -54,7 +54,9 @@ class AsyncPlaywrightZeroTrustBridge:
         max_response_body_bytes: int = MAX_RESPONSE_BODY_BYTES,
     ) -> None:
         if page is None:
-            raise ValueError("AsyncPlaywrightZeroTrustBridge requires a non-None Playwright async page.")
+            raise ValueError(
+                "AsyncPlaywrightZeroTrustBridge requires a non-None Playwright async page."
+            )
         if harness is None:
             raise ValueError("AsyncPlaywrightZeroTrustBridge requires a non-None AssertionHarness.")
 
@@ -65,7 +67,9 @@ class AsyncPlaywrightZeroTrustBridge:
         self._attached = False
         self._detached = False
 
-        self._request_start_times: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
+        self._request_start_times: weakref.WeakKeyDictionary[Any, float] = (
+            weakref.WeakKeyDictionary()
+        )
         self._request_start_times_fallback: dict[int, tuple[Any, float]] = {}
         self._observed_websockets: weakref.WeakSet[Any] = weakref.WeakSet()
         self._observed_websockets_fallback: dict[int, Any] = {}
@@ -188,31 +192,50 @@ class AsyncPlaywrightZeroTrustBridge:
             self._ws_listeners.append((ws, False, event_name, handler))
 
     def _handle_request(self, request: Any) -> None:
-        _record_weak_entry(request, time.perf_counter(), self._request_start_times, self._request_start_times_fallback)
+        _record_weak_entry(
+            request,
+            time.perf_counter(),
+            self._request_start_times,
+            self._request_start_times_fallback,
+        )
 
     def _handle_response(self, response: Any) -> None:
         try:
             request = getattr(response, "request", None)
             now = time.perf_counter()
-            start = _pop_weak_entry(request, self._request_start_times, self._request_start_times_fallback)
+            start = _pop_weak_entry(
+                request, self._request_start_times, self._request_start_times_fallback
+            )
             duration_ms = (now - start) * 1000.0 if start is not None else 0.0
-            started_offset_ms = max(0.0, ((start if start is not None else now) - self._session_start) * 1000.0)
+            started_offset_ms = max(
+                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
+            )
             raw_url = str(getattr(response, "url", "") or getattr(request, "url", "") or "")
             status = int(getattr(response, "status", 200))
             raw_req_headers = _safe_raw_headers(request)
             raw_resp_headers = _safe_raw_headers(response)
             content_type = raw_resp_headers.get("content-type", "").lower()
-            req_body = _extract_request_body(request, raw_req_headers, max_bytes=self._max_response_body_bytes)
+            req_body = _extract_request_body(
+                request, raw_req_headers, max_bytes=self._max_response_body_bytes
+            )
             record = build_response_network_record(
-                request=request, raw_url=raw_url, status=status,
-                raw_req_headers=raw_req_headers, raw_resp_headers=raw_resp_headers,
-                req_body=req_body, response_body=None, duration_ms=duration_ms,
-                started_offset_ms=started_offset_ms, redact=True,
+                request=request,
+                raw_url=raw_url,
+                status=status,
+                raw_req_headers=raw_req_headers,
+                raw_resp_headers=raw_resp_headers,
+                req_body=req_body,
+                response_body=None,
+                duration_ms=duration_ms,
+                started_offset_ms=started_offset_ms,
+                redact=True,
             )
         except Exception:
             return
 
-        if _should_capture_body(status, content_type, scan_secrets=_harness_scans_secrets(self._harness)):
+        if _should_capture_body(
+            status, content_type, scan_secrets=_harness_scans_secrets(self._harness)
+        ):
             self._body_queue.schedule_body_capture(
                 response, record, content_type, raw_resp_headers, lock=self._harness_lock()
             )
@@ -221,18 +244,29 @@ class AsyncPlaywrightZeroTrustBridge:
     def _handle_request_failed(self, request: Any) -> None:
         try:
             now = time.perf_counter()
-            start = _pop_weak_entry(request, self._request_start_times, self._request_start_times_fallback)
+            start = _pop_weak_entry(
+                request, self._request_start_times, self._request_start_times_fallback
+            )
             duration_ms = (now - start) * 1000.0 if start is not None else 0.0
-            started_offset_ms = max(0.0, ((start if start is not None else now) - self._session_start) * 1000.0)
+            started_offset_ms = max(
+                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
+            )
             failure = getattr(request, "failure", None)
             raw_failure_text = str(failure) if failure else "request failed"
             raw_url = str(getattr(request, "url", "") or "")
             raw_req_headers = _safe_raw_headers(request)
-            req_body = _extract_request_body(request, raw_req_headers, max_bytes=self._max_response_body_bytes)
+            req_body = _extract_request_body(
+                request, raw_req_headers, max_bytes=self._max_response_body_bytes
+            )
             record = build_failed_network_record(
-                request=request, raw_url=raw_url, raw_req_headers=raw_req_headers,
-                req_body=req_body, raw_failure_text=raw_failure_text,
-                duration_ms=duration_ms, started_offset_ms=started_offset_ms, redact=True,
+                request=request,
+                raw_url=raw_url,
+                raw_req_headers=raw_req_headers,
+                req_body=req_body,
+                raw_failure_text=raw_failure_text,
+                duration_ms=duration_ms,
+                started_offset_ms=started_offset_ms,
+                redact=True,
             )
         except Exception:
             return
@@ -246,7 +280,9 @@ class AsyncPlaywrightZeroTrustBridge:
         self._harness.record_page_error(redact_inline_secrets(str(error)))
 
     def _handle_websocket(self, ws: Any) -> None:
-        if not _mark_observed_obj(ws, self._observed_websockets, self._observed_websockets_fallback):
+        if not _mark_observed_obj(
+            ws, self._observed_websockets, self._observed_websockets_fallback
+        ):
             return
         ws_url = str(getattr(ws, "url", "") or "")
 
@@ -289,7 +325,9 @@ def attach_async_playwright_page(
 
     if invariants:
         harness.invariants(**dict(invariants))
-    elif default_invariants and callable(ensure_fn := getattr(harness, "ensure_default_invariants", None)):
+    elif default_invariants and callable(
+        ensure_fn := getattr(harness, "ensure_default_invariants", None)
+    ):
         ensure_fn(no_5xx=True, no_page_errors=True, no_console_errors=True)
     return bridge
 

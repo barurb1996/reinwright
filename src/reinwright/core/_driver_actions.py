@@ -53,7 +53,9 @@ def _gen_action_click(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, s
         raise ValueError("CLICK action requires a valid mark_id or (x, y) coordinates")
     _LOGGER.debug(
         "CLICK using controlled coordinate fallback at (%.1f, %.1f) for %s",
-        ctx.target_x, ctx.target_y, ctx.target_desc or "(coordinates)",
+        ctx.target_x,
+        ctx.target_y,
+        ctx.target_desc or "(coordinates)",
     )
     yield from _gen_arm_spa_activity_tracker(driver)
     yield ("call", driver._page.mouse.click, (ctx.target_x, ctx.target_y), {})
@@ -71,7 +73,9 @@ def _gen_action_fill(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, st
         raise ValueError("FILL action requires a valid mark_id or (x, y) coordinates")
     _LOGGER.debug(
         "FILL using controlled coordinate/keyboard fallback at (%.1f, %.1f) for %s",
-        ctx.target_x, ctx.target_y, ctx.target_desc or "(coordinates)",
+        ctx.target_x,
+        ctx.target_y,
+        ctx.target_desc or "(coordinates)",
     )
     yield ("call", driver._page.mouse.click, (ctx.target_x, ctx.target_y), {})
     yield ("call", driver._page.keyboard.press, ("ControlOrMeta+a",), {})
@@ -112,18 +116,31 @@ def _gen_action_select(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, 
     option = "" if ctx.action.text is None else ctx.action.text
     if not option:
         raise ValueError("SELECT action requires `text` specifying the option to select")
-    loc = yield from _gen_resolve_mark_locator(driver, ctx.mark, required_methods=("select_option",))
+    loc = yield from _gen_resolve_mark_locator(
+        driver, ctx.mark, required_methods=("select_option",)
+    )
     if loc is not None:
         yield from _gen_select_option_on_locator(driver, loc, option)
         return None
     if ctx.target_x is not None and ctx.target_y is not None:
         _LOGGER.debug(
             "SELECT using controlled coordinate JS fallback at (%.1f, %.1f) for %s",
-            ctx.target_x, ctx.target_y, ctx.target_desc or "(coordinates)",
+            ctx.target_x,
+            ctx.target_y,
+            ctx.target_desc or "(coordinates)",
         )
-        res = yield ("call", driver._page.evaluate, (_SELECT_BY_POINT_JS, [ctx.target_x, ctx.target_y, option]), {})
+        res = yield (
+            "call",
+            driver._page.evaluate,
+            (_SELECT_BY_POINT_JS, [ctx.target_x, ctx.target_y, option]),
+            {},
+        )
         if not isinstance(res, dict) or not res.get("ok"):
-            err_msg = res.get("error") if isinstance(res, dict) else "Failed to select option at coordinates"
+            err_msg = (
+                res.get("error")
+                if isinstance(res, dict)
+                else "Failed to select option at coordinates"
+            )
             raise ValueError(str(err_msg))
         return None
     raise ValueError("SELECT action requires a valid mark_id or (x, y) coordinates")
@@ -133,7 +150,9 @@ def _gen_action_press(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, s
     key = ctx.action.key or "Enter"
     yield from _gen_arm_spa_activity_tracker(driver)
     if ctx.mark is not None and ctx.mark.selector:
-        loc = yield from _gen_resolve_mark_locator(driver, ctx.mark, required_methods=("press", "click"))
+        loc = yield from _gen_resolve_mark_locator(
+            driver, ctx.mark, required_methods=("press", "click")
+        )
         if loc is not None and callable(press_fn := getattr(loc, "press", None)):
             yield ("locator_call", press_fn, (key,), {}, driver._action_timeout_ms)
             yield from _gen_settle_after_navigation(driver)
@@ -164,7 +183,10 @@ def _gen_action_navigate(driver: Any, ctx: _ActionContext) -> Generator[Any, Any
 
 
 def _gen_action_wait(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
-    ms = min(max(0, int(ctx.action.duration_ms if ctx.action.duration_ms is not None else 500)), driver._action_timeout_ms)
+    ms = min(
+        max(0, int(ctx.action.duration_ms if ctx.action.duration_ms is not None else 500)),
+        driver._action_timeout_ms,
+    )
     wait_fn = getattr(driver._page, "wait_for_timeout", None)
     if callable(wait_fn):
         yield ("call", wait_fn, (ms,), {})
@@ -182,7 +204,9 @@ def _gen_action_hover(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, s
         raise ValueError("HOVER action requires a valid mark_id or (x, y) coordinates")
     _LOGGER.debug(
         "HOVER using controlled coordinate fallback at (%.1f, %.1f) for %s",
-        ctx.target_x, ctx.target_y, ctx.target_desc or "(coordinates)",
+        ctx.target_x,
+        ctx.target_y,
+        ctx.target_desc or "(coordinates)",
     )
     yield ("call", driver._page.mouse.move, (ctx.target_x, ctx.target_y), {})
     return None
@@ -199,7 +223,9 @@ def _gen_action_double_click(driver: Any, ctx: _ActionContext) -> Generator[Any,
         raise ValueError("DOUBLE_CLICK action requires a valid mark_id or (x, y) coordinates")
     _LOGGER.debug(
         "DOUBLE_CLICK using controlled coordinate fallback at (%.1f, %.1f) for %s",
-        ctx.target_x, ctx.target_y, ctx.target_desc or "(coordinates)",
+        ctx.target_x,
+        ctx.target_y,
+        ctx.target_desc or "(coordinates)",
     )
     yield from _gen_arm_spa_activity_tracker(driver)
     yield ("call", driver._page.mouse.dblclick, (ctx.target_x, ctx.target_y), {})
@@ -216,7 +242,9 @@ def _gen_action_right_click(driver: Any, ctx: _ActionContext) -> Generator[Any, 
         raise ValueError("RIGHT_CLICK action requires a valid mark_id or (x, y) coordinates")
     _LOGGER.debug(
         "RIGHT_CLICK using controlled coordinate fallback at (%.1f, %.1f) for %s",
-        ctx.target_x, ctx.target_y, ctx.target_desc or "(coordinates)",
+        ctx.target_x,
+        ctx.target_y,
+        ctx.target_desc or "(coordinates)",
     )
     yield ("call", driver._page.mouse.click, (ctx.target_x, ctx.target_y), {"button": "right"})
     return None
@@ -224,7 +252,9 @@ def _gen_action_right_click(driver: Any, ctx: _ActionContext) -> Generator[Any, 
 
 def _gen_action_drag_and_drop(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
     if ctx.target_x is None or ctx.target_y is None:
-        raise ValueError("DRAG_AND_DROP action requires a valid source mark_id or (x, y) coordinates")
+        raise ValueError(
+            "DRAG_AND_DROP action requires a valid source mark_id or (x, y) coordinates"
+        )
     dest_x, dest_y = resolve_drag_destination(ctx.action, ctx.marks)
     yield ("call", driver._page.mouse.move, (ctx.target_x, ctx.target_y), {})
     yield ("call", driver._page.mouse.down, (), {})
@@ -248,7 +278,9 @@ def _gen_action_upload_file(driver: Any, ctx: _ActionContext) -> Generator[Any, 
 def _gen_action_handle_dialog(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
     dialog_action = (ctx.action.dialog_action or "accept").strip().lower()
     if dialog_action not in ("accept", "dismiss"):
-        raise ValueError(f"Unsupported dialog_action={ctx.action.dialog_action!r}; expected 'accept' or 'dismiss'")
+        raise ValueError(
+            f"Unsupported dialog_action={ctx.action.dialog_action!r}; expected 'accept' or 'dismiss'"
+        )
     yield ("arm_dialog", dialog_action, ctx.action.dialog_prompt_text)
     return ctx.target_desc or f"handle_dialog:{dialog_action}"
 
@@ -306,7 +338,10 @@ def _gen_action_long_press(driver: Any, ctx: _ActionContext) -> Generator[Any, A
 def _gen_action_swipe(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
     viewport = getattr(driver._page, "viewport_size", None)
     sx, sy, ex, ey, direction = compute_swipe_endpoints(
-        ctx.action, ctx.marks, ctx.target_x, ctx.target_y,
+        ctx.action,
+        ctx.marks,
+        ctx.target_x,
+        ctx.target_y,
         viewport if isinstance(viewport, Mapping) else None,
     )
     yield ("call", driver._page.mouse.move, (sx, sy), {})
@@ -337,7 +372,9 @@ def _gen_action_deep_link(driver: Any, ctx: _ActionContext) -> Generator[Any, An
         raise ValueError("DEEP_LINK action requires `url`")
     parsed_dl = urlparse(url)
     if parsed_dl.scheme.lower() not in ("http", "https"):
-        raise ValueError(f"DEEP_LINK action only permits http/https URLs on web driver, got scheme {parsed_dl.scheme!r}")
+        raise ValueError(
+            f"DEEP_LINK action only permits http/https URLs on web driver, got scheme {parsed_dl.scheme!r}"
+        )
     validate_navigate_url(
         url,
         allowed_origins=driver._allowed_navigate_origins,
@@ -363,7 +400,9 @@ def _gen_action_pinch(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, s
 
 
 def _gen_action_background_app(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
-    ms = max(0, min(int(ctx.action.duration_ms if ctx.action.duration_ms is not None else 200), 5000))
+    ms = max(
+        0, min(int(ctx.action.duration_ms if ctx.action.duration_ms is not None else 200), 5000)
+    )
     wait_fn = getattr(driver._page, "wait_for_timeout", None)
     if callable(wait_fn):
         yield ("call", wait_fn, (ms,), {})
@@ -372,7 +411,9 @@ def _gen_action_background_app(driver: Any, ctx: _ActionContext) -> Generator[An
     return ctx.target_desc or f"background_app:{ms}ms"
 
 
-_ACTION_GEN_HANDLERS: dict[ActionType, Callable[[Any, _ActionContext], Generator[Any, Any, str | None]]] = {
+_ACTION_GEN_HANDLERS: dict[
+    ActionType, Callable[[Any, _ActionContext], Generator[Any, Any, str | None]]
+] = {
     ActionType.CLICK: _gen_action_click,
     ActionType.FILL: _gen_action_fill,
     ActionType.TYPE: _gen_action_type,
@@ -414,31 +455,46 @@ def _gen_execute_action(
 
     if action.action == ActionType.DONE:
         return ActionOutcome(
-            success=True, target_description="done", url_after=(yield ("current_url",)),
+            success=True,
+            target_description="done",
+            url_after=(yield ("current_url",)),
             duration_ms=(time.perf_counter() - start) * 1000.0,
         )
     if action.action == ActionType.FAIL:
         return ActionOutcome(
-            success=False, error=action.reason or "AI reported failure", target_description="fail",
-            url_after=(yield ("current_url",)), duration_ms=(time.perf_counter() - start) * 1000.0,
+            success=False,
+            error=action.reason or "AI reported failure",
+            target_description="fail",
+            url_after=(yield ("current_url",)),
+            duration_ms=(time.perf_counter() - start) * 1000.0,
         )
     if resolve_error is not None:
         return ActionOutcome(
-            success=False, error=resolve_error, target_description=target_desc,
-            url_after=(yield ("current_url",)), duration_ms=(time.perf_counter() - start) * 1000.0,
+            success=False,
+            error=resolve_error,
+            target_description=target_desc,
+            url_after=(yield ("current_url",)),
+            duration_ms=(time.perf_counter() - start) * 1000.0,
         )
     if mark is not None and mark.disabled and action.action in _DISABLED_GUARDED_ACTIONS:
         return ActionOutcome(
             success=False,
             error=f"Cannot execute {action.action.value.upper()} on disabled element {target_desc or f'mark_id={mark.mark_id}'}",
-            target_x=target_x, target_y=target_y, target_description=target_desc,
-            url_after=(yield ("current_url",)), duration_ms=(time.perf_counter() - start) * 1000.0,
+            target_x=target_x,
+            target_y=target_y,
+            target_description=target_desc,
+            url_after=(yield ("current_url",)),
+            duration_ms=(time.perf_counter() - start) * 1000.0,
         )
     if timeout_s is not None and timeout_s <= 0.0:
         return ActionOutcome(
-            success=False, error="Action timed out: remaining goal timeout budget exhausted",
-            target_x=target_x, target_y=target_y, target_description=target_desc,
-            url_after=(yield ("current_url",)), duration_ms=(time.perf_counter() - start) * 1000.0,
+            success=False,
+            error="Action timed out: remaining goal timeout budget exhausted",
+            target_x=target_x,
+            target_y=target_y,
+            target_description=target_desc,
+            url_after=(yield ("current_url",)),
+            duration_ms=(time.perf_counter() - start) * 1000.0,
         )
 
     prev_timeout_ms = driver._action_timeout_ms
@@ -459,19 +515,32 @@ def _gen_execute_action(
         if handler is None:
             raise ValueError(f"Unsupported action type: {action.action}")
         ctx = _ActionContext(
-            action=action, marks=marks, mark=mark,
-            target_x=target_x, target_y=target_y, target_desc=target_desc,
+            action=action,
+            marks=marks,
+            mark=mark,
+            target_x=target_x,
+            target_y=target_y,
+            target_desc=target_desc,
         )
         updated_desc = yield from handler(driver, ctx)
         if updated_desc is not None:
             target_desc = updated_desc
     except Exception as exc:
-        shot = None if capture_screenshot is False else (yield ("capture_screenshot", action, target_x, target_y))
+        shot = (
+            None
+            if capture_screenshot is False
+            else (yield ("capture_screenshot", action, target_x, target_y))
+        )
         err_str = redact_inline_secrets(str(exc)) if redact_errors else str(exc)
         return ActionOutcome(
-            success=False, error=err_str, target_x=target_x, target_y=target_y,
-            target_description=target_desc, url_after=(yield ("current_url",)),
-            duration_ms=(time.perf_counter() - start) * 1000.0, screenshot_b64=shot,
+            success=False,
+            error=err_str,
+            target_x=target_x,
+            target_y=target_y,
+            target_description=target_desc,
+            url_after=(yield ("current_url",)),
+            duration_ms=(time.perf_counter() - start) * 1000.0,
+            screenshot_b64=shot,
         )
     finally:
         if timeout_overridden:
@@ -486,10 +555,18 @@ def _gen_execute_action(
         ):
             driver._clear_pending_dialog_listener()
 
-    shot = None if capture_screenshot is False else (yield ("capture_screenshot", action, target_x, target_y))
+    shot = (
+        None
+        if capture_screenshot is False
+        else (yield ("capture_screenshot", action, target_x, target_y))
+    )
     return ActionOutcome(
-        success=True, target_x=target_x, target_y=target_y, target_description=target_desc,
-        url_after=(yield ("current_url",)), duration_ms=(time.perf_counter() - start) * 1000.0,
+        success=True,
+        target_x=target_x,
+        target_y=target_y,
+        target_description=target_desc,
+        url_after=(yield ("current_url",)),
+        duration_ms=(time.perf_counter() - start) * 1000.0,
         screenshot_b64=shot,
     )
 
@@ -534,14 +611,21 @@ def _gen_start_tracing(
     if not callable(start_fn):
         return False
     try:
-        yield ("call", start_fn, (), {"screenshots": screenshots, "snapshots": snapshots, "sources": sources})
+        yield (
+            "call",
+            start_fn,
+            (),
+            {"screenshots": screenshots, "snapshots": snapshots, "sources": sources},
+        )
     except Exception:
         return False
     driver._tracing_active = True
     return True
 
 
-def _gen_stop_tracing(driver: Any, output_path: str | Path | None = None) -> Generator[Any, Any, Path | None]:
+def _gen_stop_tracing(
+    driver: Any, output_path: str | Path | None = None
+) -> Generator[Any, Any, Path | None]:
     if not driver._tracing_active:
         return None
     driver._tracing_active = False

@@ -4,7 +4,7 @@
 > **Measured On:**
 > - **Deterministic Offline `reinwright eject` Quality Suite (`EQ1–EQ5`, Sync + Async):** Measured locally for **`v3.0.0`** (`benchmarks/results/eject_quality_v3_0_0.json`, `0` LLM calls, `$0.00`).
 > - **Historical Live-LLM E2E (`S1–S8` & `browser-use` H2H):** Measured on `v1.0.0` -> `v1.2.0` -> `v1.4.0` (clearly distinguished below; no live-LLM numbers were fabricated for `v3.0.0`).
-> - **Historical Browserless API H2H (`S9` & `S10`):** Measured on `v1.5.0` (`$0.00`, `0` browsers launched). *Current release: `v3.0.0` (2 core deps: `pydantic`, `httpx`; lazy optional extras).*
+> - **Historical Browserless API H2H (`S9` & `S10`):** Measured on `v1.5.0` (`$0.00`, `0` browsers launched). *Current release: `v3.1.0` (2 core deps: `pydantic`, `httpx`; lazy optional extras).*
 > **Historical Wave 4 Live Execution Date:** 2026-12-15 | **Environment:** Windows 11, Python 3.12.13, Playwright 1.66.0, pytest 9.2.0  
 > **Locked LLM Model (identical for Reinwright and Pure-AI in historical live runs):** `anthropic/claude-haiku-4-5-20251001` (`temperature=0.0`, pricing `$1.00 / 1M` input, `$5.00 / 1M` output)  
 > **Wave 4 LLM Cost (targeted `S1 record`/`S1 replay`/`S3 heal` re-benchmark, 7 runs):** **`$0.20803 USD`** (budget cap `<= $0.25 USD` — **0 discrepancy** vs built-in `ev.token_usage.cost_usd`, `max_cost_diff_usd = $0.00000000`; total across all 19 official runs in `reinwright.json`: **`$0.31837 USD`**)
@@ -28,12 +28,12 @@ Each of the 5 recorded ReplayCache v2 scenarios (`EQ1–EQ5`) is compiled via `c
 
 | Metric (`EQ1–EQ5`, Sync + `--async`, Offline `$0.00`) | Measured Result | Notes |
 | :--- | :---: | :--- |
-| **Compiled Test Modules** | **`10`** (`5` sync + `5` async) | `80` total recorded steps compiled (`mean 0.98 ms` / module) |
+| **Compiled Test Modules** | **`10`** (`5` sync + `5` async) | `80` total recorded steps compiled (`mean 0.84 ms` / module) |
 | **Valid Python AST (`ast.parse`)** | **`10/10` (`100.0%`)** | Every sync & async module parses cleanly |
 | **Ruff Lint Clean (`E,F,I,UP,B,SIM`)** | **`10/10` (`100.0%`)** | `0` lint warnings/errors on ejected Python code |
 | **Zero Secret Leakage** | **`10/10` (`100.0%`)** | `0/6` canaries leaked; `TEST_PASSWORD`, `TEST_API_KEY`, `TEST_SESSION_TOKEN` emitted via `os.environ.get(...)` |
 | **Locator-First Hygiene (All 5 Scenarios)** | **`31/33` (`93.9%`) semantic** | `16` `get_by_role`, `9` `get_by_test_id`, `4` `get_by_placeholder`, `2` `get_by_label`, `1` CSS fallback, `1` canvas coordinate fallback (`97.0%` non-coordinate; **`100.0%` semantic** on EQ1–EQ4) |
-| **Offline Execution Pass-Rate (Sync + Async)** | **`10/10` (`100.0%`)** | `5/5` sync (`100%`) + `5/5` async (`100%`), `16` `expect(page).to_have_url(...)` assertions verified, `mean 7.99 ms` exec |
+| **Offline Execution Pass-Rate (Sync + Async)** | **`10/10` (`100.0%`)** | `5/5` sync (`100%`) + `5/5` async (`100%`), `16` `expect(page).to_have_url(...)` assertions verified, `mean 6.92 ms` exec |
 
 | Scenario | Sync / Async Status | Steps (per mode) | Semantic Locators | Secret Leaks | URL Assertions |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -331,11 +331,11 @@ All raw logs are archived in [audit_verification.log](audit_verification.log).
 - **Full explicit control:** Ideal for teams already maintaining their own global `page.on(...)` listener fixtures, `axe-core` integration, and separate load tools (e.g., k6).
 - **Trade-offs:** Selector maintenance on UI refactors (`0/3` in S3), manual listener boilerplate required to catch silent HTTP 500 / `pageerror` failures, and high custom LOC for Shift-Left audits (`381 LOC` in S4).
 
-### Where **Reinwright** Wins (`v1.4.0` E2E / `v1.5.0` API / `v1.8.1` Current)
+### Where **Reinwright** Wins (`v1.4.0` E2E / `v1.5.0` API / `v3.1.0` Current)
 - **Built-in Zero-Trust guardrails (`0/6 FP` in S2, `100%` GT in `v1.4.0`):** Automatic network (`4xx`/`5xx`), console, and `pageerror` invariants paired with deterministic assertions (Pydantic, URL, SQL/Webhook polling, security/a11y rules) — available both natively and as a 1-line Drop-In (`harness.attach(page)`, `+1.5 ms` overhead, `$0.00`) for existing Playwright suites.
 - **Consolidated Shift-Left Audits, API Zero-Trust & Enterprise Reporting:** In one `pytest` framework, with **4x less LOC** in S4 (`96` vs `381`) and `$0.00` LLM cost, Reinwright ships Core Web Vitals, WCAG 2.1 A/AA, security/secret scanning, OpenAPI 3.0/3.1 validation & fuzzing, BOLA/IDOR matrices, concurrency race probes, Load SLA budgets, and **HTML5 v2 + JUnit XML + SARIF 2.1.0** output.
 - **`record -> replay -> heal` CI economics:** Zero explicit selectors, `$0.0367` cold record, **`$0.0000` / `1.54s` CI replay** (including Live-DOM `ai.read()`), and `100%` (`2/2`) S3 DOM-mutation self-healing in `v1.4.0`.
-- **Trade-offs:** Adds `playwright`'s bundled Node.js driver (`~52–155 MB`) on disk even if you only use the API pillar (though it is never spawned in API mode); cold AI recording still incurs LLM latency (`~25s`) and token cost (`~$0.037`).
+- **Trade-offs:** Core `v3.1.0` keeps only **2 direct Python dependencies** (`pydantic`, `httpx`) with zero Node.js/browser binaries; Playwright's bundled Node.js driver (`~52–155 MB`) and Chromium are opt-in via `reinwright[web]` (in the historical `v1.5.0` measurement above, Playwright was bundled on disk but never spawned in API mode); cold AI recording still incurs LLM latency (`~25s`) and token cost (`~$0.037`).
 
 ### Where **Pure-AI ("AI-Stuff" / Autonomous Agents)** Wins
 - **Zero-setup exploratory smoke testing & aggressive UI refactors:** High adaptability to completely redesigned UIs (`2/2` in S3) with minimal upfront setup.

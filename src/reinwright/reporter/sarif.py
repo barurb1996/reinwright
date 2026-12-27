@@ -355,7 +355,9 @@ def render_sarif_report(
                     artifact_uri=artifact_uri,
                     test_name=safe_test_name,
                     discriminator=f"{raw_target}|{safe_selector or safe_msg}",
-                    logical_locations=[{"name": safe_selector, "kind": "element"}] if safe_selector else None,
+                    logical_locations=[{"name": safe_selector, "kind": "element"}]
+                    if safe_selector
+                    else None,
                     properties={
                         "category": "accessibility",
                         "wcag": v.wcag,
@@ -374,7 +376,10 @@ def render_sarif_report(
             for f in sec_rep.findings:
                 if f.category == "headers" or f.rule_id.startswith("missing-header-"):
                     covered_sec_categories.add("headers")
-                if f.category == "transport" or f.rule_id in ("insecure-http-page", "mixed-content"):
+                if f.category == "transport" or f.rule_id in (
+                    "insecure-http-page",
+                    "mixed-content",
+                ):
                     covered_sec_categories.add("transport")
                 if f.category == "cookies" or f.rule_id.startswith("cookie-missing-"):
                     covered_sec_categories.add("cookies")

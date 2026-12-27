@@ -462,7 +462,9 @@ def _apply_context_scope(
                 f".{target_call}"
             )
 
-        sem_matches = _SEMANTIC_CONTAINER_SELECTOR_RE.findall(ancestor_part) if ancestor_part else []
+        sem_matches = (
+            _SEMANTIC_CONTAINER_SELECTOR_RE.findall(ancestor_part) if ancestor_part else []
+        )
         if sem_matches:
             sem_container = sem_matches[-1].strip()
             return (
@@ -471,7 +473,9 @@ def _apply_context_scope(
                 f".{target_call}"
             )
 
-        generic_container = 'article, li, tr, [role="listitem"], [role="row"], [role="article"], section, div'
+        generic_container = (
+            'article, li, tr, [role="listitem"], [role="row"], [role="article"], section, div'
+        )
         return (
             f"{receiver}.locator({_py_str(generic_container)})"
             f".filter(has_text={_py_str(scope_text)})"
@@ -641,7 +645,12 @@ def _format_frame_selector(raw_frame: str) -> str | None:
         return f"iframe >> nth={nth_idx}"
     about_match = _ABOUT_OR_SYNTH_URL_FRAME_RE.match(sel)
     if about_match:
-        zero_based = about_match.group(1) or about_match.group(2) or about_match.group(3) or about_match.group(4)
+        zero_based = (
+            about_match.group(1)
+            or about_match.group(2)
+            or about_match.group(3)
+            or about_match.group(4)
+        )
         one_based = about_match.group(5)
         if zero_based is not None:
             return f"iframe >> nth={int(zero_based)}"
@@ -1006,7 +1015,11 @@ def _build_url_expect_stmt(
     # Relative path (e.g. "/dashboard" from ReplayCacheStore): use regex suffix matcher
     used_imports.add("re")
     escaped_path = re.escape(safe_url)
-    pattern = rf"{escaped_path}(?:\?.*|#.*)?$" if "?" not in safe_url and "#" not in safe_url else rf"{escaped_path}$"
+    pattern = (
+        rf"{escaped_path}(?:\?.*|#.*)?$"
+        if "?" not in safe_url and "#" not in safe_url
+        else rf"{escaped_path}$"
+    )
     return f"{await_prefix}expect(page).to_have_url(re.compile({_py_str(pattern)}))"
 
 
@@ -1022,9 +1035,7 @@ def _build_step_from_step_record(
     meta: dict[str, Any] = {}
     disambiguate_nth: int | None = None
     if mark_lookup is not None:
-        candidate_mark = (
-            mark_lookup.get(action.mark_id) if action.mark_id is not None else None
-        )
+        candidate_mark = mark_lookup.get(action.mark_id) if action.mark_id is not None else None
         if candidate_mark is None:
             fallback_mark = mark_lookup.get(step.step_index)
             if fallback_mark is not None:
@@ -1032,9 +1043,7 @@ def _build_step_from_step_record(
                     fallback_mark.mark_id
                     if isinstance(fallback_mark, ElementMark)
                     else (
-                        fallback_mark.get("mark_id")
-                        if isinstance(fallback_mark, Mapping)
-                        else None
+                        fallback_mark.get("mark_id") if isinstance(fallback_mark, Mapping) else None
                     )
                 )
                 if action.mark_id is None or fb_id is None or fb_id == action.mark_id:
@@ -1205,7 +1214,11 @@ def _step_from_cache_entry(
             "bbox",
             "frame_path",
         }
-        direct = {k: meta_dict[k] for k in direct_keys if k in meta_dict and meta_dict[k] not in (None, "")}
+        direct = {
+            k: meta_dict[k]
+            for k in direct_keys
+            if k in meta_dict and meta_dict[k] not in (None, "")
+        }
         if direct:
             target_meta = direct
 
@@ -1236,13 +1249,27 @@ def _step_from_cache_entry(
     dest_coords = _extract_coords_from_meta(dest_meta, fallback=dest_fallback)
 
     raw_step_idx = meta_dict.get("step_index")
-    step_index = int(raw_step_idx) if isinstance(raw_step_idx, int) and not isinstance(raw_step_idx, bool) else None
+    step_index = (
+        int(raw_step_idx)
+        if isinstance(raw_step_idx, int) and not isinstance(raw_step_idx, bool)
+        else None
+    )
     raw_rec_at = meta_dict.get("recorded_at")
-    recorded_at = float(raw_rec_at) if isinstance(raw_rec_at, (int, float)) and not isinstance(raw_rec_at, bool) else 0.0
+    recorded_at = (
+        float(raw_rec_at)
+        if isinstance(raw_rec_at, (int, float)) and not isinstance(raw_rec_at, bool)
+        else 0.0
+    )
 
-    url_before = str(meta_dict.get("url_before") or meta_dict.get("url") or meta_dict.get("path") or "")
+    url_before = str(
+        meta_dict.get("url_before") or meta_dict.get("url") or meta_dict.get("path") or ""
+    )
     url_after = str(meta_dict.get("url_after") or "")
-    reason = parsed_action.reason if parsed_action is not None else str(action_source.get("reason") or "")
+    reason = (
+        parsed_action.reason
+        if parsed_action is not None
+        else str(action_source.get("reason") or "")
+    )
 
     raw_ctx_hash = meta_dict.get("context_hash")
     context_hash = str(raw_ctx_hash) if raw_ctx_hash is not None else None
@@ -1276,7 +1303,9 @@ _TERMINAL_ACTIONS: frozenset[str] = frozenset(
 )
 
 
-def _order_cache_steps(indexed_steps: list[tuple[str, int, _NormalizedStep]]) -> list[_NormalizedStep]:
+def _order_cache_steps(
+    indexed_steps: list[tuple[str, int, _NormalizedStep]],
+) -> list[_NormalizedStep]:
     """Recover deterministic execution order from unordered dict-keyed ReplayCache entries.
 
     Deduplicates overwritten HEAL entries sharing `(goal, path, step_index, context_hash, session_id)`
@@ -1299,7 +1328,10 @@ def _order_cache_steps(indexed_steps: list[tuple[str, int, _NormalizedStep]]) ->
             continue
         slot = (step.goal, step.cache_path, step.step_index, step.context_hash, step.session_id)
         existing = deduped_by_slot.get(slot)
-        if existing is None or (step.recorded_at, orig_idx) > (existing[2].recorded_at, existing[1]):
+        if existing is None or (step.recorded_at, orig_idx) > (
+            existing[2].recorded_at,
+            existing[1],
+        ):
             deduped_by_slot[slot] = item
 
     deduped_items = [*deduped_by_slot.values(), *passthrough]
@@ -1398,10 +1430,16 @@ def _load_json_file(path: Path) -> list[_TestInput]:
         if all(isinstance(item, Mapping) and "steps" in item for item in payload):
             results: list[_TestInput] = []
             for idx, item in enumerate(payload):
-                results.extend(_parse_test_evidence_or_steps_dict(item, f"{path.stem}_{idx + 1}", source_str))
+                results.extend(
+                    _parse_test_evidence_or_steps_dict(item, f"{path.stem}_{idx + 1}", source_str)
+                )
             return results
         steps = [_parse_list_step_item(item) for item in payload if isinstance(item, Mapping)]
-        return [_TestInput(original_name=path.stem, steps=steps, source_file=source_str)] if steps else []
+        return (
+            [_TestInput(original_name=path.stem, steps=steps, source_file=source_str)]
+            if steps
+            else []
+        )
 
     if not isinstance(payload, Mapping):
         raise ReplayCacheError(f"Unsupported JSON structure in {path}: expected object or array")
@@ -1432,11 +1470,7 @@ def _load_json_file(path: Path) -> list[_TestInput]:
             return [_TestInput(original_name=test_name, steps=ordered, source_file=source_str)]
 
         if isinstance(entries, list):
-            steps = [
-                _step_from_cache_entry(item)
-                for item in entries
-                if isinstance(item, Mapping)
-            ]
+            steps = [_step_from_cache_entry(item) for item in entries if isinstance(item, Mapping)]
             return [_TestInput(original_name=test_name, steps=steps, source_file=source_str)]
 
         raise ReplayCacheError(f"Invalid 'entries' field in {path}: expected object or list")
@@ -1475,7 +1509,13 @@ def _parse_test_evidence_or_steps_dict(
     try:
         evidence = TestEvidence.model_validate(payload)
         steps = [_build_step_from_step_record(s) for s in evidence.steps]
-        return [_TestInput(original_name=evidence.test_name or fallback_name, steps=steps, source_file=source_file)]
+        return [
+            _TestInput(
+                original_name=evidence.test_name or fallback_name,
+                steps=steps,
+                source_file=source_file,
+            )
+        ]
     except ValidationError:
         test_name = str(payload.get("test_name") or fallback_name)
         raw_steps = payload.get("steps") or []
@@ -1484,7 +1524,9 @@ def _parse_test_evidence_or_steps_dict(
 
 
 def _normalize_mark_lookup(
-    marks: Mapping[int, ElementMark | Mapping[str, Any]] | Sequence[ElementMark | Mapping[str, Any]] | None,
+    marks: Mapping[int, ElementMark | Mapping[str, Any]]
+    | Sequence[ElementMark | Mapping[str, Any]]
+    | None,
 ) -> dict[int, ElementMark | Mapping[str, Any]] | None:
     if marks is None:
         return None
@@ -1504,8 +1546,20 @@ def _normalize_mark_lookup(
 _POINTER_ACTION_SPECS: dict[str, tuple[str, str, str, str, str]] = {
     ActionType.CLICK.value: (".click()", "page.mouse.click({x}, {y})", "click", "click", "click"),
     ActionType.TAP.value: (".click()", "page.mouse.click({x}, {y})", "click", "click", "click"),
-    ActionType.DOUBLE_CLICK.value: (".dblclick()", "page.mouse.dblclick({x}, {y})", "double_click", "double-click", "double_click"),
-    ActionType.RIGHT_CLICK.value: ('.click(button="right")', 'page.mouse.click({x}, {y}, button="right")', "right_click", "right-click", "right_click"),
+    ActionType.DOUBLE_CLICK.value: (
+        ".dblclick()",
+        "page.mouse.dblclick({x}, {y})",
+        "double_click",
+        "double-click",
+        "double_click",
+    ),
+    ActionType.RIGHT_CLICK.value: (
+        '.click(button="right")',
+        'page.mouse.click({x}, {y}, button="right")',
+        "right_click",
+        "right-click",
+        "right_click",
+    ),
     ActionType.HOVER.value: (".hover()", "page.mouse.move({x}, {y})", "hover", "hover", "hover"),
 }
 
@@ -1524,7 +1578,9 @@ def _compile_single_test(
     body_lines: list[str] = []
 
     first_step = test_input.steps[0] if test_input.steps else None
-    first_is_navigate = first_step is not None and first_step.action_name == ActionType.NAVIGATE.value
+    first_is_navigate = (
+        first_step is not None and first_step.action_name == ActionType.NAVIGATE.value
+    )
 
     initial_raw_url = ""
     for st in test_input.steps:
@@ -1544,13 +1600,20 @@ def _compile_single_test(
     def _already_asserted(candidate_url: str, *, use_path_only: bool) -> bool:
         if last_asserted_url and _urls_represent_same_location(candidate_url, last_asserted_url):
             return True
-        if last_asserted_path_only and _extract_url_path_only(candidate_url) == last_asserted_path_only:
+        if (
+            last_asserted_path_only
+            and _extract_url_path_only(candidate_url) == last_asserted_path_only
+        ):
             return True
         if use_path_only and last_asserted_url:
-            return _extract_url_path_only(candidate_url) == _extract_url_path_only(last_asserted_url)
+            return _extract_url_path_only(candidate_url) == _extract_url_path_only(
+                last_asserted_url
+            )
         return False
 
-    def _emit_url_expect(candidate_url: str, *, use_path_only: bool = False, force: bool = False) -> None:
+    def _emit_url_expect(
+        candidate_url: str, *, use_path_only: bool = False, force: bool = False
+    ) -> None:
         nonlocal last_asserted_url, last_asserted_path_only
         if not options.emit_expect_assertions or not candidate_url:
             return
@@ -1571,7 +1634,9 @@ def _compile_single_test(
 
     def _maybe_emit_step_url_transition(step: _NormalizedStep) -> None:
         nonlocal current_url, current_url_from_cache_after
-        step_url_before = _rewrite_url(step.url_before, options.base_url) if step.url_before else current_url
+        step_url_before = (
+            _rewrite_url(step.url_before, options.base_url) if step.url_before else current_url
+        )
         step_url_after = _rewrite_url(step.url_after, options.base_url) if step.url_after else ""
         cache_after_only = bool(step.from_cache and step.url_after)
         same_as_before = (
@@ -1592,7 +1657,9 @@ def _compile_single_test(
             body_lines.append(f"{await_prefix}page.goto({_py_str(initial_url)})")
         else:
             used_imports.add("os")
-            body_lines.append('base_url = os.environ.get("BASE_URL", "http://localhost:3000").rstrip("/")')
+            body_lines.append(
+                'base_url = os.environ.get("BASE_URL", "http://localhost:3000").rstrip("/")'
+            )
             rel = initial_url if initial_url.startswith("/") else f"/{initial_url}"
             body_lines.append(f"{await_prefix}page.goto(base_url + {_py_str(rel)})")
             warnings.append(
@@ -1613,20 +1680,31 @@ def _compile_single_test(
         action = step.action
 
         # Detect URL transition observed between previous step and this step (e.g. ReplayCacheStore `path`)
-        if idx > 1 and step.url_before and action_name not in (ActionType.NAVIGATE.value, ActionType.DONE.value):
+        if (
+            idx > 1
+            and step.url_before
+            and action_name not in (ActionType.NAVIGATE.value, ActionType.DONE.value)
+        ):
             observed_before = _rewrite_url(step.url_before, options.base_url)
             if (
                 observed_before
                 and current_url
                 and not _urls_represent_same_location(observed_before, current_url)
-                and not (last_asserted_path_only and _extract_url_path_only(observed_before) == last_asserted_path_only)
+                and not (
+                    last_asserted_path_only
+                    and _extract_url_path_only(observed_before) == last_asserted_path_only
+                )
             ):
                 current_url = observed_before
                 current_url_from_cache_after = False
                 _emit_url_expect(observed_before, use_path_only=False)
 
         if action_name == ActionType.NAVIGATE.value:
-            raw_nav = (action.url if action is not None and action.url else "") or step.url_after or step.url_before
+            raw_nav = (
+                (action.url if action is not None and action.url else "")
+                or step.url_after
+                or step.url_before
+            )
             nav_url = _rewrite_url(raw_nav, options.base_url)
             if nav_url:
                 if _is_full_http_url(nav_url):
@@ -1648,27 +1726,41 @@ def _compile_single_test(
             reason_note = _sanitize_comment(step.reason) if step.reason else "flow completed"
             body_lines.append(f"# Recorded completion: {reason_note}")
             done_from_cache_after = bool(step.from_cache and step.url_after)
-            if done_url := _rewrite_url(step.url_after or step.url_before or current_url, options.base_url):
+            if done_url := _rewrite_url(
+                step.url_after or step.url_before or current_url, options.base_url
+            ):
                 current_url = done_url
                 current_url_from_cache_after = done_from_cache_after
             _emit_url_expect(current_url, use_path_only=done_from_cache_after)
             continue
 
         if action_name in (ActionType.FAIL.value, "abort"):
-            reason_note = _sanitize_comment(step.reason) if step.reason else "recorded failure/abort"
+            reason_note = (
+                _sanitize_comment(step.reason) if step.reason else "recorded failure/abort"
+            )
             body_lines.append(f"# Recorded abort: {reason_note}")
             warnings.append(f"{func_name} step {idx}: recorded {action_name} ({reason_note})")
             continue
 
         if action_name == ActionType.SCROLL.value:
-            direction = (action.direction if action is not None and action.direction else "down").strip().lower()
+            direction = (
+                (action.direction if action is not None and action.direction else "down")
+                .strip()
+                .lower()
+            )
             amount = int(action.amount) if action is not None and action.amount is not None else 500
-            dx, dy = {"up": (0, -amount), "left": (-amount, 0), "right": (amount, 0)}.get(direction, (0, amount))
+            dx, dy = {"up": (0, -amount), "left": (-amount, 0), "right": (amount, 0)}.get(
+                direction, (0, amount)
+            )
             body_lines.append(f"{await_prefix}page.mouse.wheel({dx}, {dy})")
             continue
 
         if action_name == ActionType.WAIT.value:
-            ms = int(action.duration_ms) if action is not None and action.duration_ms is not None else 500
+            ms = (
+                int(action.duration_ms)
+                if action is not None and action.duration_ms is not None
+                else 500
+            )
             body_lines.append(
                 f"{await_prefix}page.wait_for_timeout({ms})  # TODO: replace fixed wait with deterministic assertion"
             )
@@ -1685,19 +1777,33 @@ def _compile_single_test(
             continue
 
         if action_name == ActionType.HANDLE_DIALOG.value:
-            dlg_action = (action.dialog_action if action is not None and action.dialog_action else "accept").strip().lower()
+            dlg_action = (
+                (action.dialog_action if action is not None and action.dialog_action else "accept")
+                .strip()
+                .lower()
+            )
             prompt_text = action.dialog_prompt_text if action is not None else None
             is_dismiss = dlg_action == "dismiss"
-            body_lines.append(f"# Recorded dialog handling: {'dismiss' if is_dismiss else 'accept'}")
+            body_lines.append(
+                f"# Recorded dialog handling: {'dismiss' if is_dismiss else 'accept'}"
+            )
             call_expr = (
                 "dialog.dismiss()"
                 if is_dismiss
-                else (f"dialog.accept({_py_str(prompt_text)})" if prompt_text is not None else "dialog.accept()")
+                else (
+                    f"dialog.accept({_py_str(prompt_text)})"
+                    if prompt_text is not None
+                    else "dialog.accept()"
+                )
             )
             if options.async_mode:
                 handler_name = f"_handle_dialog_{idx}"
                 body_lines.extend(
-                    [f"async def {handler_name}(dialog):", f"    await {call_expr}", f'page.once("dialog", {handler_name})']
+                    [
+                        f"async def {handler_name}(dialog):",
+                        f"    await {call_expr}",
+                        f'page.once("dialog", {handler_name})',
+                    ]
                 )
             else:
                 body_lines.append(f'page.once("dialog", lambda dialog: {call_expr})')
@@ -1707,19 +1813,23 @@ def _compile_single_test(
             raw_tab_idx = action.tab_index if action is not None else None
             tab_idx = int(raw_tab_idx) if raw_tab_idx is not None else 0
             if raw_tab_idx is None:
-                warnings.append(f"{func_name} step {idx}: switch_tab missing tab_index, defaulted to 0")
+                warnings.append(
+                    f"{func_name} step {idx}: switch_tab missing tab_index, defaulted to 0"
+                )
             min_pages = tab_idx + 1 if tab_idx >= 0 else abs(tab_idx)
             cmp_expr = f"> {tab_idx}" if tab_idx >= 0 else f">= {min_pages}"
-            body_lines.extend([
-                "for _ in range(30):",
-                f"    if len(page.context.pages) {cmp_expr}:",
-                "        break",
-                f"    {await_prefix}page.wait_for_timeout(50)",
-                "_pages = page.context.pages",
-                f'assert len(_pages) {cmp_expr}, f"Expected at least {min_pages} open tabs, got {{len(_pages)}}"',
-                f"page = _pages[{tab_idx}]",
-                f"{await_prefix}page.bring_to_front()",
-            ])
+            body_lines.extend(
+                [
+                    "for _ in range(30):",
+                    f"    if len(page.context.pages) {cmp_expr}:",
+                    "        break",
+                    f"    {await_prefix}page.wait_for_timeout(50)",
+                    "_pages = page.context.pages",
+                    f'assert len(_pages) {cmp_expr}, f"Expected at least {min_pages} open tabs, got {{len(_pages)}}"',
+                    f"page = _pages[{tab_idx}]",
+                    f"{await_prefix}page.bring_to_front()",
+                ]
+            )
             _maybe_emit_step_url_transition(step)
             continue
 
@@ -1749,7 +1859,10 @@ def _compile_single_test(
         elif action_name in (ActionType.FILL.value, ActionType.TYPE.value):
             raw_val = action.text if action is not None and action.text is not None else ""
             is_sensitive = options.redact_sensitive_fills and _is_sensitive_fill(
-                raw_val, step.target_meta, target_description=step.target_description, reason=step.reason
+                raw_val,
+                step.target_meta,
+                target_description=step.target_description,
+                reason=step.reason,
             )
             if is_sensitive:
                 used_imports.add("os")
@@ -1768,7 +1881,9 @@ def _compile_single_test(
             elif strategy == "coordinate" and step.target_coords is not None:
                 cx, cy = step.target_coords
                 body_lines.append("# TODO: replace coordinate fallback with semantic locator")
-                body_lines.append(f"{await_prefix}page.mouse.click({_format_coord(cx)}, {_format_coord(cy)})")
+                body_lines.append(
+                    f"{await_prefix}page.mouse.click({_format_coord(cx)}, {_format_coord(cy)})"
+                )
                 body_lines.append(f"{await_prefix}page.keyboard.type({val_expr}){inline_note}")
                 warnings.append(f"{func_name} step {idx}: fell back to coordinate {action_name}")
             elif action_name == ActionType.TYPE.value:
@@ -1781,15 +1896,23 @@ def _compile_single_test(
             key = (action.key if action is not None and action.key else "") or (
                 action.text if action is not None and action.text else "Enter"
             )
-            target = f"{locator_expr}.press" if strategy not in ("coordinate", "none") else "page.keyboard.press"
+            target = (
+                f"{locator_expr}.press"
+                if strategy not in ("coordinate", "none")
+                else "page.keyboard.press"
+            )
             body_lines.append(f"{await_prefix}{target}({_py_str(key)})")
 
         elif action_name == ActionType.SELECT.value:
             option_val = action.text if action is not None and action.text is not None else ""
             if strategy not in ("coordinate", "none"):
-                body_lines.append(f"{await_prefix}{locator_expr}.select_option({_py_str(option_val)})")
+                body_lines.append(
+                    f"{await_prefix}{locator_expr}.select_option({_py_str(option_val)})"
+                )
             else:
-                body_lines.append(f"# Skipped select ({_sanitize_comment(option_val)}): missing target locator")
+                body_lines.append(
+                    f"# Skipped select ({_sanitize_comment(option_val)}): missing target locator"
+                )
                 warnings.append(f"{func_name} step {idx}: select missing target locator")
 
         elif action_name == ActionType.DRAG_AND_DROP.value:
@@ -1798,18 +1921,23 @@ def _compile_single_test(
             )
             if dest_strategy != "none":
                 locator_counts[dest_strategy] += 1
-            if strategy not in ("coordinate", "none") and dest_strategy not in ("coordinate", "none"):
+            if strategy not in ("coordinate", "none") and dest_strategy not in (
+                "coordinate",
+                "none",
+            ):
                 body_lines.append(f"{await_prefix}{locator_expr}.drag_to({dest_expr})")
             elif step.target_coords is not None and step.destination_coords is not None:
                 sx, sy = step.target_coords
                 dx_c, dy_c = step.destination_coords
-                body_lines.extend([
-                    "# TODO: replace coordinate fallback with semantic locator",
-                    f"{await_prefix}page.mouse.move({_format_coord(sx)}, {_format_coord(sy)})",
-                    f"{await_prefix}page.mouse.down()",
-                    f"{await_prefix}page.mouse.move({_format_coord(dx_c)}, {_format_coord(dy_c)})",
-                    f"{await_prefix}page.mouse.up()",
-                ])
+                body_lines.extend(
+                    [
+                        "# TODO: replace coordinate fallback with semantic locator",
+                        f"{await_prefix}page.mouse.move({_format_coord(sx)}, {_format_coord(sy)})",
+                        f"{await_prefix}page.mouse.down()",
+                        f"{await_prefix}page.mouse.move({_format_coord(dx_c)}, {_format_coord(dy_c)})",
+                        f"{await_prefix}page.mouse.up()",
+                    ]
+                )
                 warnings.append(f"{func_name} step {idx}: fell back to coordinate drag_and_drop")
             else:
                 body_lines.append("# Skipped drag_and_drop: missing source or destination locator")
@@ -1822,13 +1950,17 @@ def _compile_single_test(
                 else ([action.text] if action is not None and action.text else [])
             )
             if strategy not in ("coordinate", "none") and files:
-                body_lines.append(f"{await_prefix}{locator_expr}.set_input_files({_py_list(files)})")
+                body_lines.append(
+                    f"{await_prefix}{locator_expr}.set_input_files({_py_list(files)})"
+                )
             else:
                 body_lines.append("# Skipped upload_file: missing locator or file paths")
                 warnings.append(f"{func_name} step {idx}: upload_file missing locator or files")
 
         else:
-            body_lines.append(f"# Unsupported/mobile action {_sanitize_comment(action_name)} — manual review required")
+            body_lines.append(
+                f"# Unsupported/mobile action {_sanitize_comment(action_name)} — manual review required"
+            )
             warnings.append(f"{func_name} step {idx}: action {action_name!r} emitted as comment")
 
         _maybe_emit_step_url_transition(step)
@@ -1841,7 +1973,11 @@ def _compile_single_test(
     # Assemble function definition
     def_kw = "async def" if options.async_mode else "def"
     harness_param = (
-        (", async_harness: AsyncAssertionHarness" if options.async_mode else ", harness: AssertionHarness")
+        (
+            ", async_harness: AsyncAssertionHarness"
+            if options.async_mode
+            else ", harness: AssertionHarness"
+        )
         if options.include_harness
         else ""
     )
@@ -1849,10 +1985,12 @@ def _compile_single_test(
     if options.async_mode:
         used_imports.add("pytest")
         func_lines.append("@pytest.mark.asyncio")
-    func_lines.extend([
-        f"{def_kw} {func_name}(page: Page{harness_param}) -> None:",
-        f'    """Ejected Playwright test compiled from {_sanitize_docstring(test_input.original_name)}."""',
-    ])
+    func_lines.extend(
+        [
+            f"{def_kw} {func_name}(page: Page{harness_param}) -> None:",
+            f'    """Ejected Playwright test compiled from {_sanitize_docstring(test_input.original_name)}."""',
+        ]
+    )
 
     has_executable_stmt = any(line and not line.lstrip().startswith("#") for line in body_lines)
     indent = "        " if options.include_harness else "    "
@@ -1863,22 +2001,26 @@ def _compile_single_test(
             else "with attach_playwright_page("
         )
         h_var = "async_harness" if options.async_mode else "harness"
-        func_lines.extend([
-            f"    {ctx_open}",
-            "        page,",
-            f"        {h_var},",
-            "        invariants={",
-            '            "no_5xx": True,',
-            '            "no_console_errors": True,',
-            '            "no_page_errors": True,',
-            "        },",
-            "    ):",
-        ])
+        func_lines.extend(
+            [
+                f"    {ctx_open}",
+                "        page,",
+                f"        {h_var},",
+                "        invariants={",
+                '            "no_5xx": True,',
+                '            "no_console_errors": True,',
+                '            "no_page_errors": True,',
+                "        },",
+                "    ):",
+            ]
+        )
     func_lines.extend(f"{indent}{line}" for line in body_lines)
     if not has_executable_stmt:
         func_lines.append(f"{indent}pass")
     if options.include_harness:
-        func_lines.append("    await async_harness.afinalize()" if options.async_mode else "    harness.verify()")
+        func_lines.append(
+            "    await async_harness.afinalize()" if options.async_mode else "    harness.verify()"
+        )
 
     spec = CompiledTestSpec(
         test_name=func_name,
@@ -1952,7 +2094,9 @@ def _assemble_module(
             )
         else:
             header_lines.append("from reinwright import AssertionHarness")
-            header_lines.append("from reinwright.harness.playwright_bridge import attach_playwright_page")
+            header_lines.append(
+                "from reinwright.harness.playwright_bridge import attach_playwright_page"
+            )
 
     parts: list[str] = ["\n".join(header_lines)]
     for block in func_blocks:
@@ -2060,12 +2204,18 @@ def compile_cache_to_playwright(
             test_inputs.extend(loaded)
     elif isinstance(source, TestEvidence):
         mark_lookup = _normalize_mark_lookup(marks)
-        normalized = [_build_step_from_step_record(s, mark_lookup=mark_lookup) for s in source.steps]
-        test_inputs.append(_TestInput(original_name=source.test_name or test_name, steps=normalized))
+        normalized = [
+            _build_step_from_step_record(s, mark_lookup=mark_lookup) for s in source.steps
+        ]
+        test_inputs.append(
+            _TestInput(original_name=source.test_name or test_name, steps=normalized)
+        )
     elif isinstance(source, Mapping):
         mark_lookup = _normalize_mark_lookup(marks)
         for name, step_seq in source.items():
-            normalized = [_build_step_from_step_record(s, mark_lookup=mark_lookup) for s in step_seq]
+            normalized = [
+                _build_step_from_step_record(s, mark_lookup=mark_lookup) for s in step_seq
+            ]
             test_inputs.append(_TestInput(original_name=str(name), steps=normalized))
     elif isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
         mark_lookup = _normalize_mark_lookup(marks)

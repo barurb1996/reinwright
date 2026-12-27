@@ -78,7 +78,9 @@ Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_S
 | `target` | `tests` | Pytest target path or nodeid. |
 | `python-version` | `3.12` | Python version configured via `actions/setup-python@v5`. |
 | `extras` | `web` | Comma-separated extras (`web`, `a11y`, `openapi`, `mcp`, `all`, or empty for 2-dep core). |
-| `install-playwright` | `true` | Run `playwright install --with-deps chromium` when `"true"`. |
+| `reinwright-version` | `""` | Optional PEP 440 version constraint for Reinwright (e.g. `==3.1.0` or `>=3.0.0,<4.0.0`). Empty installs latest. |
+| `install-command` | `""` | Optional shell command run before pytest to install your project and test dependencies (e.g. `pip install -e .`). |
+| `install-playwright` | `auto` | Run `playwright install --with-deps chromium`: `auto` (installs when `extras` includes `web`/`a11y`/`all`), `true`, or `false`. |
 | `zero-trust` | `true` | Pass `--reinwright-zero-trust` to auto-attach invariants to Playwright `page` fixtures. |
 | `trace` | `on-failure` | Playwright trace recording mode (`off`, `on-failure`, `all`). |
 | `report-dir` | `.reinwright-report` | Directory for evidence, HTML5 report, SARIF 2.1.0, and summary Markdown. |

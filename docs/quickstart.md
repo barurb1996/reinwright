@@ -1,6 +1,6 @@
 # 30-Second Quickstart & Installation Matrix
 
-Reinwright v3.0.0 keeps a **2-dependency core** (`pydantic`, `httpx`) with **lazy optional extras** so browserless API suites never install or launch Playwright or browser binaries.
+Reinwright v3.1.0 keeps a **2-dependency core** (`pydantic`, `httpx`) with **lazy optional extras** so browserless API suites never install or launch Playwright or browser binaries.
 
 ---
 

@@ -138,6 +138,32 @@ def test_benchmarks_json_reconciles_with_raw_artifacts_and_honest_browser_use_sc
         assert raw_id in raw_by_id
         r = raw_by_id[raw_id]
         assert contender["loc_test"] == r["loc_test"]
+        assert contender["wall_ms"] == r["clean_mean_wall_ms"]
+        assert contender["inner_ms"] == r["clean_mean_inner_ms"]
+
+    # 2b. Reconcile eject_quality_v3_0_0 aggregate metrics 1:1 with raw JSON
+    eject_raw = json.loads(
+        (BENCHMARKS_DIR / "results" / "eject_quality_v3_0_0.json").read_text(encoding="utf-8")
+    )
+    eject_agg = eject_raw["aggregate"]
+    eject_site = site_data["eject_quality_v3_0_0"]
+    for key in (
+        "scenarios",
+        "compiled_artifacts",
+        "total_steps_compiled",
+        "ast_valid_rate",
+        "ruff_clean_rate",
+        "zero_secret_leakage_rate",
+        "semantic_locator_ratio",
+        "non_coordinate_ratio",
+        "execution_pass_rate",
+        "mean_compile_ms",
+        "mean_execution_ms",
+    ):
+        assert eject_site[key] == eject_agg[key], (
+            f"site/data/benchmarks.json eject_quality_v3_0_0.{key} mismatch: "
+            f"{eject_site[key]!r} != {eject_agg[key]!r}"
+        )
 
     # 3. Eject benchmark disclosure must state mocked/fake Playwright page
     env_text = (site_data.get("environment", "") + " " + site_data.get("methodology_note", "")).lower()

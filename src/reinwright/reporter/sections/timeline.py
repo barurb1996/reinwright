@@ -288,8 +288,7 @@ def _render_step_card(
 
         raw_caption_target = step.outcome.target_description or step.goal
         caption = (
-            f"Step #{effective_seq} — {action_upper}: "
-            f"{_redact_inline_secrets(raw_caption_target)}"
+            f"Step #{effective_seq} — {action_upper}: {_redact_inline_secrets(raw_caption_target)}"
         )
         step_dom_id = f"shot-{test_idx}-{effective_seq}"
         screenshot_html = (

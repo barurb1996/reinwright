@@ -41,7 +41,9 @@ class SSEEvent:
 class AsyncStreamingResponse:
     """Wrapper over an open streaming ``httpx.Response`` with SSE parsing support."""
 
-    def __init__(self, response: httpx.Response, *, method: str, headers: dict[str, str], url: str) -> None:
+    def __init__(
+        self, response: httpx.Response, *, method: str, headers: dict[str, str], url: str
+    ) -> None:
         self._response = response
         self.method = method
         self.status_code: int = response.status_code
@@ -71,7 +73,10 @@ class AsyncStreamingResponse:
 
         def _build_event() -> SSEEvent:
             return SSEEvent(
-                event=event_name or "message", data="\n".join(data_lines), id=last_event_id, retry=retry_ms
+                event=event_name or "message",
+                data="\n".join(data_lines),
+                id=last_event_id,
+                retry=retry_ms,
             )
 
         async for raw_line in self._response.aiter_lines():
@@ -137,8 +142,12 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
             raise ValueError("Specify at most one of `asgi_app` or `transport`.")
         resolved_base_url = base_url or ("http://testserver" if asgi_app is not None else "")
         self._init_api_common(
-            base_url=resolved_base_url, auth_headers=auth_headers, redactor=redactor,
-            openapi_validator=openapi_validator, on_record=on_record, on_assertion=on_assertion,
+            base_url=resolved_base_url,
+            auth_headers=auth_headers,
+            redactor=redactor,
+            openapi_validator=openapi_validator,
+            on_record=on_record,
+            on_assertion=on_assertion,
         )
         merged_headers = {**(headers or {}), **(auth_headers or {})}
         self._asgi_app = asgi_app
@@ -148,13 +157,17 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
             else None
         )
         resolved_transport: httpx.AsyncBaseTransport | None = (
-            httpx.ASGITransport(app=asgi_app, raise_app_exceptions=raise_app_exceptions, root_path=root_path)
+            httpx.ASGITransport(
+                app=asgi_app, raise_app_exceptions=raise_app_exceptions, root_path=root_path
+            )
             if asgi_app is not None
             else transport
         )
         client_kwargs: dict[str, Any] = {
-            "base_url": resolved_base_url, "headers": merged_headers,
-            "timeout": timeout_s, "follow_redirects": follow_redirects,
+            "base_url": resolved_base_url,
+            "headers": merged_headers,
+            "timeout": timeout_s,
+            "follow_redirects": follow_redirects,
         }
         if resolved_transport is not None:
             client_kwargs["transport"] = resolved_transport
@@ -182,10 +195,20 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
         on_assertion: Callable[[AssertionResult], Any] | None = None,
     ) -> AsyncReinwrightAPIClient:
         return cls(
-            base_url=base_url, asgi_app=app, raise_app_exceptions=raise_app_exceptions, root_path=root_path,
-            lifespan=lifespan, lifespan_timeout_s=lifespan_timeout_s, headers=headers, auth_headers=auth_headers,
-            timeout_s=timeout_s, follow_redirects=follow_redirects, redactor=redactor,
-            openapi_validator=openapi_validator, on_record=on_record, on_assertion=on_assertion,
+            base_url=base_url,
+            asgi_app=app,
+            raise_app_exceptions=raise_app_exceptions,
+            root_path=root_path,
+            lifespan=lifespan,
+            lifespan_timeout_s=lifespan_timeout_s,
+            headers=headers,
+            auth_headers=auth_headers,
+            timeout_s=timeout_s,
+            follow_redirects=follow_redirects,
+            redactor=redactor,
+            openapi_validator=openapi_validator,
+            on_record=on_record,
+            on_assertion=on_assertion,
         )
 
     @property
@@ -213,7 +236,9 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
         if on_network is not None:
             self._network_observers[:] = [cb for cb in self._network_observers if cb != on_network]
         if on_assertion is not None:
-            self._assertion_observers[:] = [cb for cb in self._assertion_observers if cb != on_assertion]
+            self._assertion_observers[:] = [
+                cb for cb in self._assertion_observers if cb != on_assertion
+            ]
 
     def _emit_assertion(self, result: AssertionResult) -> None:
         for cb in list(self._assertion_observers):
@@ -285,10 +310,19 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
         graphql_operation: str | None,
     ) -> NetworkRecord:
         return self._build_failed_record_common(
-            method=method, path=path, params=params, headers=headers, req_body=req_body, exc=exc,
-            duration_ms=duration_ms, started_offset_ms=started_offset_ms, graphql_operation=graphql_operation,
-            client_headers=_extract_headers(self._client.headers), base_url=self._client.base_url,
-            secret_header_names=self._secret_header_names, is_negative_probe=self._negative_probe_depth > 0,
+            method=method,
+            path=path,
+            params=params,
+            headers=headers,
+            req_body=req_body,
+            exc=exc,
+            duration_ms=duration_ms,
+            started_offset_ms=started_offset_ms,
+            graphql_operation=graphql_operation,
+            client_headers=_extract_headers(self._client.headers),
+            base_url=self._client.base_url,
+            secret_header_names=self._secret_header_names,
+            is_negative_probe=self._negative_probe_depth > 0,
         )
 
     async def request(
@@ -308,7 +342,13 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
         await self._ensure_started()
         upper_method = method.upper()
         req_kwargs = _build_req_kwargs(
-            params=params, headers=headers, json_body=json, data=data, content=content, timeout=timeout, extra=kwargs
+            params=params,
+            headers=headers,
+            json_body=json,
+            data=data,
+            content=content,
+            timeout=timeout,
+            extra=kwargs,
         )
         req_body = _extract_request_body(json_body=json, data=data, content=content)
         start = time.perf_counter()
@@ -319,18 +359,28 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
         except httpx.HTTPError as exc:
             await self._emit_record(
                 self._build_failed_record(
-                    method=upper_method, path=path, params=params, headers=headers, req_body=req_body, exc=exc,
+                    method=upper_method,
+                    path=path,
+                    params=params,
+                    headers=headers,
+                    req_body=req_body,
+                    exc=exc,
                     duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
-                    started_offset_ms=started_offset_ms, graphql_operation=graphql_operation,
+                    started_offset_ms=started_offset_ms,
+                    graphql_operation=graphql_operation,
                 )
             )
             raise
 
         record, api_resp = self._build_success_record_and_response(
-            upper_method=upper_method, response=response, req_body=req_body,
+            upper_method=upper_method,
+            response=response,
+            req_body=req_body,
             duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
-            started_offset_ms=started_offset_ms, graphql_operation=graphql_operation,
-            secret_header_names=self._secret_header_names, is_negative_probe=self._negative_probe_depth > 0,
+            started_offset_ms=started_offset_ms,
+            graphql_operation=graphql_operation,
+            secret_header_names=self._secret_header_names,
+            is_negative_probe=self._negative_probe_depth > 0,
             on_assertion=self._emit_assertion,
         )
         await self._emit_record(record)
@@ -367,7 +417,9 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
         headers: Mapping[str, str] | None = None,
     ) -> APIResponse:
         payload, op_name = self._build_graphql_payload(query, variables, operation_name)
-        return await self.request("POST", path, json=payload, headers=headers, graphql_operation=op_name)
+        return await self.request(
+            "POST", path, json=payload, headers=headers, graphql_operation=op_name
+        )
 
     @contextlib.asynccontextmanager
     async def stream(
@@ -387,7 +439,13 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
         await self._ensure_started()
         upper_method = method.upper()
         req_kwargs = _build_req_kwargs(
-            params=params, headers=headers, json_body=json, data=data, content=content, timeout=timeout, extra=kwargs
+            params=params,
+            headers=headers,
+            json_body=json,
+            data=data,
+            content=content,
+            timeout=timeout,
+            extra=kwargs,
         )
         req_body = _extract_request_body(json_body=json, data=data, content=content)
         start = time.perf_counter()
@@ -418,7 +476,8 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
                         status=response.status_code,
                         resource_type=(
                             "eventsource"
-                            if "text/event-stream" in response.headers.get("content-type", "").lower()
+                            if "text/event-stream"
+                            in response.headers.get("content-type", "").lower()
                             else "fetch"
                         ),
                         request_headers=self._redact_headers_value(raw_req_headers),
@@ -426,16 +485,23 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
                         request_body=self._redact_body_value(req_body),
                         response_body=None,
                         failed=is_http_err,
-                        failure_text=self._redact_text_value(failure_text) if failure_text is not None else None,
+                        failure_text=self._redact_text_value(failure_text)
+                        if failure_text is not None
+                        else None,
                         duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
                         source="api",
                         is_negative_probe=self._negative_probe_depth > 0,
                         started_offset_ms=started_offset_ms,
                     ).with_raw_snapshot(
-                        url=raw_url, request_headers=raw_req_headers, response_headers=raw_resp_headers,
+                        url=raw_url,
+                        request_headers=raw_req_headers,
+                        response_headers=raw_resp_headers,
                         request_body=copy.deepcopy(req_body) if req_body is not None else None,
-                        response_body=None, failure_text=failure_text,
-                        has_request_body=True, has_response_body=True, has_failure_text=is_http_err,
+                        response_body=None,
+                        failure_text=failure_text,
+                        has_request_body=True,
+                        has_response_body=True,
+                        has_failure_text=is_http_err,
                     )
                     streaming.record = record
                     recorded = True
@@ -444,9 +510,15 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
             if not recorded:
                 await self._emit_record(
                     self._build_failed_record(
-                        method=upper_method, path=path, params=params, headers=headers, req_body=req_body, exc=exc,
+                        method=upper_method,
+                        path=path,
+                        params=params,
+                        headers=headers,
+                        req_body=req_body,
+                        exc=exc,
                         duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
-                        started_offset_ms=started_offset_ms, graphql_operation=None,
+                        started_offset_ms=started_offset_ms,
+                        graphql_operation=None,
                     )
                 )
             raise
@@ -468,8 +540,15 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
         if not any(k.lower() == "accept" for k in merged_headers):
             merged_headers["Accept"] = "text/event-stream"
         stream_cm = self.stream(
-            method, path, params=params, headers=merged_headers, json=json, data=data,
-            content=content, timeout=timeout, **kwargs,
+            method,
+            path,
+            params=params,
+            headers=merged_headers,
+            json=json,
+            data=data,
+            content=content,
+            timeout=timeout,
+            **kwargs,
         )
         resp = await stream_cm.__aenter__()
         sse_iter = resp.aiter_sse()

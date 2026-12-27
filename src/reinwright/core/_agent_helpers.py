@@ -38,15 +38,17 @@ from reinwright.types import (
     TokenUsage,
 )
 
-_BATCHABLE_ACTIONS: frozenset[ActionType] = frozenset({
-    ActionType.FILL,
-    ActionType.TYPE,
-    ActionType.SELECT,
-    ActionType.CLICK,
-    ActionType.PRESS,
-    ActionType.HOVER,
-    ActionType.DONE,
-})
+_BATCHABLE_ACTIONS: frozenset[ActionType] = frozenset(
+    {
+        ActionType.FILL,
+        ActionType.TYPE,
+        ActionType.SELECT,
+        ActionType.CLICK,
+        ActionType.PRESS,
+        ActionType.HOVER,
+        ActionType.DONE,
+    }
+)
 _FORBIDDEN_DEEP_LINK_SCHEMES: frozenset[str] = frozenset({"javascript", "data", "vbscript", "file"})
 _IMPLICIT_REGEX_META_RE = re.compile(r"[\^$*+{}\[\]|()\\]")
 _RAF_SETTLE_JS = (
@@ -133,7 +135,9 @@ def _annotate_step_screenshot(
     *,
     config: AgentConfig | None = None,
 ) -> str | None:
-    annotated_b64, _ = _annotate_step_screenshot_with_state(snapshot, action, outcome, config=config)
+    annotated_b64, _ = _annotate_step_screenshot_with_state(
+        snapshot, action, outcome, config=config
+    )
     return annotated_b64
 
 
@@ -153,22 +157,37 @@ def _annotate_step_screenshot_with_state(
     try:
         draw_fn = _resolve_agent_hook_fn("draw_action_marker", draw_action_marker)
         raw_png = base64.b64decode(snapshot_b64)
-        label = f"{action.action.value.upper()} #{action.mark_id}" if action.mark_id is not None else action.action.value.upper()
-        single_pass = config is not None and (config.screenshot_format != "png" or config.screenshot_max_width is not None)
+        label = (
+            f"{action.action.value.upper()} #{action.mark_id}"
+            if action.mark_id is not None
+            else action.action.value.upper()
+        )
+        single_pass = config is not None and (
+            config.screenshot_format != "png" or config.screenshot_max_width is not None
+        )
         if single_pass and config is not None:
             try:
                 marked = draw_fn(
-                    raw_png, outcome.target_x, outcome.target_y, label=label,
-                    viewport_width=snapshot.viewport_width, viewport_height=snapshot.viewport_height,
-                    output_format=config.screenshot_format, quality=config.screenshot_quality,
+                    raw_png,
+                    outcome.target_x,
+                    outcome.target_y,
+                    label=label,
+                    viewport_width=snapshot.viewport_width,
+                    viewport_height=snapshot.viewport_height,
+                    output_format=config.screenshot_format,
+                    quality=config.screenshot_quality,
                     max_width=config.screenshot_max_width,
                 )
                 return base64.b64encode(marked).decode("ascii"), True
             except TypeError:
                 pass
         marked_png = draw_fn(
-            raw_png, outcome.target_x, outcome.target_y, label=label,
-            viewport_width=snapshot.viewport_width, viewport_height=snapshot.viewport_height,
+            raw_png,
+            outcome.target_x,
+            outcome.target_y,
+            label=label,
+            viewport_width=snapshot.viewport_width,
+            viewport_height=snapshot.viewport_height,
         )
         return PageSnapshot.encode_png(marked_png), False
     except Exception:
@@ -209,7 +228,9 @@ def _compress_b64_screenshot(b64_data: str | None, config: AgentConfig) -> str |
     if config.screenshot_format == "png" and config.screenshot_max_width is None:
         return b64_data
     try:
-        enc_fn = _resolve_agent_hook_fn("encode_compressed_screenshot", encode_compressed_screenshot)
+        enc_fn = _resolve_agent_hook_fn(
+            "encode_compressed_screenshot", encode_compressed_screenshot
+        )
         return str(
             enc_fn(
                 base64.b64decode(b64_data),
@@ -232,16 +253,24 @@ def _prepare_step_screenshots(
         ann_b64 = _compress_b64_screenshot(snapshot.annotated_screenshot_b64, config)
         raw_src = snapshot.screenshot_b64
     else:
-        ann_raw, already_compressed = _annotate_step_screenshot_with_state(snapshot, action, outcome, config=config)
+        ann_raw, already_compressed = _annotate_step_screenshot_with_state(
+            snapshot, action, outcome, config=config
+        )
         ann_b64 = ann_raw if already_compressed else _compress_b64_screenshot(ann_raw, config)
         raw_src = snapshot.screenshot_b64 or outcome.screenshot_b64
 
     if ann_b64 is not None and not config.store_raw_step_screenshot:
-        clean_outcome = outcome.model_copy(update={"screenshot_b64": None}) if outcome.screenshot_b64 is not None else outcome
+        clean_outcome = (
+            outcome.model_copy(update={"screenshot_b64": None})
+            if outcome.screenshot_b64 is not None
+            else outcome
+        )
         return None, ann_b64, clean_outcome
     raw_b64 = _compress_b64_screenshot(raw_src, config)
     clean_outcome = (
-        outcome.model_copy(update={"screenshot_b64": _compress_b64_screenshot(outcome.screenshot_b64, config)})
+        outcome.model_copy(
+            update={"screenshot_b64": _compress_b64_screenshot(outcome.screenshot_b64, config)}
+        )
         if outcome.screenshot_b64 is not None
         else outcome
     )
@@ -280,14 +309,20 @@ def _validate_action_guardrails(
                 allowed_domains=allowed_navigate_domains,
             )
         except ValueError as exc:
-            return action, f"NAVIGATE blocked by Zero-Trust guardrail: {redact_inline_secrets(str(exc))}"
+            return (
+                action,
+                f"NAVIGATE blocked by Zero-Trust guardrail: {redact_inline_secrets(str(exc))}",
+            )
         return action, None
 
     if action.action == ActionType.DEEP_LINK:
         raw_url = (action.url or action.text or "").strip()
         scheme = urlparse(raw_url).scheme.lower() if raw_url else ""
         if not raw_url or "\x00" in raw_url or not scheme or scheme in _FORBIDDEN_DEEP_LINK_SCHEMES:
-            return action, f"DEEP_LINK blocked by Zero-Trust guardrail: scheme {scheme!r} is not allowed"
+            return (
+                action,
+                f"DEEP_LINK blocked by Zero-Trust guardrail: scheme {scheme!r} is not allowed",
+            )
         if not driver_supports_open_deep_link and scheme not in ("http", "https"):
             return (
                 action,
@@ -301,7 +336,10 @@ def _validate_action_guardrails(
                     allowed_domains=allowed_navigate_domains,
                 )
             except ValueError as exc:
-                return action, f"DEEP_LINK blocked by Zero-Trust guardrail: {redact_inline_secrets(str(exc))}"
+                return (
+                    action,
+                    f"DEEP_LINK blocked by Zero-Trust guardrail: {redact_inline_secrets(str(exc))}",
+                )
     return action, None
 
 

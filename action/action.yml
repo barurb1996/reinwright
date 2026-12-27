@@ -28,7 +28,7 @@ inputs:
     required: false
     default: ""
   install-playwright:
-    description: "Install Playwright Chromium binary: 'auto' (installs when extras includes web/all), 'true', or 'false'."
+    description: "Install Playwright Chromium binary: 'auto' (installs when extras includes web/a11y/all), 'true', or 'false'."
     required: false
     default: "auto"
   zero-trust:
@@ -107,8 +107,9 @@ runs:
 
         extras = os.environ.get("RW_EXTRAS", "").strip()
         version_spec = os.environ.get("RW_VERSION", "").strip()
-        if version_spec and not re.fullmatch(r"[A-Za-z0-9_.<>=!~,*+-]+", version_spec):
+        if version_spec and not re.fullmatch(r"[A-Za-z0-9_.<>=!~,*+\s-]+", version_spec):
             raise SystemExit(f"Invalid reinwright-version specifier: {version_spec!r}")
+        version_spec = "".join(version_spec.split())
         extra_parts: list[str] = []
         if extras and extras.lower() != "none":
             if not re.fullmatch(r"[A-Za-z0-9_,\s-]+", extras):
@@ -127,7 +128,7 @@ runs:
         if install_pw not in {"auto", "true", "false"}:
             raise SystemExit(f"Invalid install-playwright value: {install_pw!r}; expected auto, true, or false.")
         needs_pw = install_pw == "true" or (
-            install_pw == "auto" and any(p.lower() in {"web", "all"} for p in extra_parts)
+            install_pw == "auto" and any(p.lower() in {"web", "a11y", "all"} for p in extra_parts)
         )
         if needs_pw:
             subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"], check=True)
@@ -168,7 +169,12 @@ runs:
         if trace_mode not in {"off", "on-failure", "all"}:
             raise SystemExit(f"Invalid trace mode: {trace_mode!r}; expected off, on-failure, or all.")
 
-        Path(report_dir).mkdir(parents=True, exist_ok=True)
+        report_path = Path(report_dir)
+        report_path.mkdir(parents=True, exist_ok=True)
+        for stale_pattern in ("evidence.json", "evidence.jsonl", "evidence.*.json", "evidence.*.jsonl"):
+            for stale_file in report_path.glob(stale_pattern):
+                if stale_file.is_file():
+                    stale_file.unlink(missing_ok=True)
         cmd = [
             sys.executable,
             "-m",
@@ -361,7 +367,8 @@ runs:
         RW_EXIT_CODE: ${{ steps.run-pytest.outputs.exit-code }}
       run: |
         set -euo pipefail
-        if [ "${RW_FAIL_ON_ERROR}" = "true" ] && [ "${RW_PASSED}" != "true" ]; then
+        FAIL_NORM=$(printf '%s' "${RW_FAIL_ON_ERROR}" | tr '[:upper:]' '[:lower:]')
+        if [ "${FAIL_NORM}" = "true" ] && [ "${RW_PASSED}" != "true" ]; then
           echo "Reinwright Zero-Trust verification failed (pytest exit code: ${RW_EXIT_CODE:-1})." >&2
           exit "${RW_EXIT_CODE:-1}"
         fi

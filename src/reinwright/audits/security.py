@@ -155,7 +155,7 @@ _STACK_TRACE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _MAX_SCAN_CHARS = 2_000_000
 _SCAN_CHUNK_CHARS = 256_000
-_SCAN_CHUNK_OVERLAP = 1_024
+_SCAN_CHUNK_OVERLAP = 4_096
 
 
 def _is_auth_request(rec: NetworkRecord) -> bool:
@@ -196,7 +196,9 @@ def _is_httponly_exempt_cookie(
     if not lowered:
         return False
     if httponly_exempt_cookies is not None:
-        allowed = {str(item).strip().lower() for item in httponly_exempt_cookies if str(item).strip()}
+        allowed = {
+            str(item).strip().lower() for item in httponly_exempt_cookies if str(item).strip()
+        }
         return lowered in allowed
     if lowered in DEFAULT_HTTPONLY_EXEMPT_COOKIES:
         return True
@@ -272,60 +274,117 @@ def _scan_secrets_chunk(text: str, *, safe_location: str) -> list[SecurityFindin
     def _emit(rule_id: str, severity: SecuritySeverity, message: str, evidence: str) -> None:
         findings.append(
             SecurityFinding(
-                rule_id=rule_id, category="secret", severity=severity,
-                location=safe_location, message=message, redacted_evidence=evidence,
+                rule_id=rule_id,
+                category="secret",
+                severity=severity,
+                location=safe_location,
+                message=message,
+                redacted_evidence=evidence,
             )
         )
 
     for match in _AWS_KEY_RE.finditer(text):
         covered_token_spans.append(match.span(1))
-        _emit("secret-aws-key", SecuritySeverity.CRITICAL, "Potential AWS access key ID exposed.", mask_secret_match(match.group(1)))
+        _emit(
+            "secret-aws-key",
+            SecuritySeverity.CRITICAL,
+            "Potential AWS access key ID exposed.",
+            mask_secret_match(match.group(1)),
+        )
 
     for match in _ANTHROPIC_KEY_RE.finditer(text):
         anthropic_spans.append(match.span(1))
         covered_token_spans.append(match.span(1))
-        _emit("secret-anthropic-key", SecuritySeverity.CRITICAL, "Potential Anthropic API key exposed.", mask_secret_match(match.group(1)))
+        _emit(
+            "secret-anthropic-key",
+            SecuritySeverity.CRITICAL,
+            "Potential Anthropic API key exposed.",
+            mask_secret_match(match.group(1)),
+        )
 
     for match in _OPENAI_KEY_RE.finditer(text):
         start, end = match.span(1)
         if any(a_start <= start and end <= a_end for a_start, a_end in anthropic_spans):
             continue
         covered_token_spans.append((start, end))
-        _emit("secret-openai-key", SecuritySeverity.CRITICAL, "Potential OpenAI API key exposed.", mask_secret_match(match.group(1)))
+        _emit(
+            "secret-openai-key",
+            SecuritySeverity.CRITICAL,
+            "Potential OpenAI API key exposed.",
+            mask_secret_match(match.group(1)),
+        )
 
     for match in _GITHUB_TOKEN_RE.finditer(text):
         covered_token_spans.append(match.span(1))
-        _emit("secret-github-token", SecuritySeverity.CRITICAL, "Potential GitHub personal/app token exposed.", mask_secret_match(match.group(1)))
+        _emit(
+            "secret-github-token",
+            SecuritySeverity.CRITICAL,
+            "Potential GitHub personal/app token exposed.",
+            mask_secret_match(match.group(1)),
+        )
 
     for match in _STRIPE_KEY_RE.finditer(text):
         token_val = match.group(1)
         if token_val.startswith("pk_"):
             continue
         covered_token_spans.append(match.span(1))
-        severity = SecuritySeverity.CRITICAL if token_val.startswith(("sk_live_", "rk_live_")) else SecuritySeverity.HIGH
-        _emit("secret-stripe-key", severity, "Potential Stripe secret/restricted API key exposed.", mask_secret_match(token_val))
+        severity = (
+            SecuritySeverity.CRITICAL
+            if token_val.startswith(("sk_live_", "rk_live_"))
+            else SecuritySeverity.HIGH
+        )
+        _emit(
+            "secret-stripe-key",
+            severity,
+            "Potential Stripe secret/restricted API key exposed.",
+            mask_secret_match(token_val),
+        )
 
     for match in _GOOGLE_API_KEY_RE.finditer(text):
         covered_token_spans.append(match.span(1))
-        _emit("secret-google-api-key", SecuritySeverity.HIGH, "Potential Google API key exposed.", mask_secret_match(match.group(1)))
+        _emit(
+            "secret-google-api-key",
+            SecuritySeverity.HIGH,
+            "Potential Google API key exposed.",
+            mask_secret_match(match.group(1)),
+        )
 
     for match in _SLACK_TOKEN_RE.finditer(text):
         covered_token_spans.append(match.span(1))
-        _emit("secret-slack-token", SecuritySeverity.CRITICAL, "Potential Slack API token exposed.", mask_secret_match(match.group(1)))
+        _emit(
+            "secret-slack-token",
+            SecuritySeverity.CRITICAL,
+            "Potential Slack API token exposed.",
+            mask_secret_match(match.group(1)),
+        )
 
     for match in _JWT_RE.finditer(text):
         covered_token_spans.append(match.span(1))
-        _emit("secret-jwt", SecuritySeverity.HIGH, "Potential JSON Web Token (JWT) exposed.", mask_secret_match(match.group(1)))
+        _emit(
+            "secret-jwt",
+            SecuritySeverity.HIGH,
+            "Potential JSON Web Token (JWT) exposed.",
+            mask_secret_match(match.group(1)),
+        )
 
     for match in _BEARER_BASIC_RE.finditer(text):
         scheme, token_val = match.group(1), match.group(2)
-        if not token_val or _is_placeholder_value(token_val) or _is_plain_english_basic_word(scheme, token_val):
+        if (
+            not token_val
+            or _is_placeholder_value(token_val)
+            or _is_plain_english_basic_word(scheme, token_val)
+        ):
             continue
         start, end = match.span(2)
         if any(c_start <= start and end <= c_end for c_start, c_end in covered_token_spans):
             continue
         rule_id = "secret-basic-auth" if scheme.lower() == "basic" else "secret-bearer-token"
-        _emit(rule_id, SecuritySeverity.HIGH, f"Potential HTTP {scheme} authorization credential exposed.", f"{scheme} {mask_secret_match(token_val)}")
+        _emit(
+            rule_id,
+            SecuritySeverity.HIGH,
+            f"Potential HTTP {scheme} authorization credential exposed.",
+            f"{scheme} {mask_secret_match(token_val)}",
+        )
 
     for match in _URL_USERINFO_RE.finditer(text):
         scheme_prefix = match.group(1)
@@ -737,7 +796,11 @@ def audit_security_headers(
             checked[header] = True
             continue
 
-        if not present and header == "x-frame-options" and _csp_has_safe_frame_ancestors(csp_directives):
+        if (
+            not present
+            and header == "x-frame-options"
+            and _csp_has_safe_frame_ancestors(csp_directives)
+        ):
             checked[header] = True
             continue
 

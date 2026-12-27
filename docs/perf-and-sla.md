@@ -1,6 +1,6 @@
 # Performance, Smoke-SLA Gate & Load Delegation (`k6` & `Locust`)
 
-Reinwright v3.0.0 draws a clean, pragmatic boundary in its performance pillar:
+Reinwright v3.1.0 draws a clean, pragmatic boundary in its performance pillar:
 
 1. **In-Pytest Core Web Vitals & Smoke-SLA Gate (`LoadRunner` + `SLAGate`)**: Fast, deterministic regression checks inside your CI test suite (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`, and lightweight concurrent HTTP smoke bursts).
 2. **Full & Distributed Load Testing Delegated to `k6` and `Locust`**: Convert any captured browser or API journey directly into a secret-redacted **Grafana k6** script (`records_to_k6_script`) or **Locust** Python load file (`records_to_locust_file`).

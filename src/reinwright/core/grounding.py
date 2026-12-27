@@ -34,6 +34,7 @@ def _require_pillow() -> tuple[Any, Any, Any]:
         ) from exc
     return Image, ImageDraw, ImageFont
 
+
 _SOM_PALETTE: tuple[tuple[int, int, int], ...] = (
     (220, 38, 38),  # red
     (37, 99, 235),  # blue
@@ -43,6 +44,7 @@ _SOM_PALETTE: tuple[tuple[int, int, int], ...] = (
     (8, 145, 178),  # cyan
     (219, 39, 119),  # pink
 )
+
 
 @functools.lru_cache(maxsize=1)
 def _load_dom_helpers_js() -> str:
@@ -578,17 +580,20 @@ def _get_sibling_frames(
     return []
 
 
+def _safe_frame_attr(frame: Any, attr: str) -> str:
+    with contextlib.suppress(Exception):
+        return str(getattr(frame, attr, "") or "").strip()
+    return ""
+
+
 def _gen_frame_segment_selector(
     cur: Any, parent: Any, main_frame: Any, fallback_idx: int, all_frames: Sequence[Any] | None
 ) -> Generator[Any, Any, str]:
     siblings = _get_sibling_frames(parent, main_frame, all_frames)
 
-    name = ""
-    with contextlib.suppress(Exception):
-        name = str(getattr(cur, "name", "") or "").strip()
+    name = _safe_frame_attr(cur, "name")
     if name and (
-        not siblings
-        or sum(1 for sib in siblings if str(getattr(sib, "name", "") or "").strip() == name) <= 1
+        not siblings or sum(1 for sib in siblings if _safe_frame_attr(sib, "name") == name) <= 1
     ):
         return name
 
@@ -612,20 +617,19 @@ def _gen_frame_segment_selector(
                 return f"iframe#{el_id}"
             return f'iframe[id="{_escape_css_attr_value(el_id)}"]'
 
-    url = ""
-    with contextlib.suppress(Exception):
-        url = str(getattr(cur, "url", "") or "").strip()
+    url = _safe_frame_attr(cur, "url")
     if (
         url
         and not url.lower().startswith("about:")
-        and (
-            not siblings
-            or sum(1 for sib in siblings if str(getattr(sib, "url", "") or "").strip() == url) <= 1
-        )
+        and (not siblings or sum(1 for sib in siblings if _safe_frame_attr(sib, "url") == url) <= 1)
     ):
         return url
 
-    if parent is not None and frame_el is not None and callable(parent_eval := getattr(parent, "evaluate", None)):
+    if (
+        parent is not None
+        and frame_el is not None
+        and callable(parent_eval := getattr(parent, "evaluate", None))
+    ):
         with contextlib.suppress(Exception):
             dom_idx = yield ("call", parent_eval, (_DOM_IFRAME_INDEX_JS, frame_el))
             if isinstance(dom_idx, int) and not isinstance(dom_idx, bool) and dom_idx >= 0:
@@ -648,7 +652,13 @@ def _gen_compute_frame_path(
         parent = None
         with contextlib.suppress(Exception):
             parent = getattr(cur, "parent_frame", None)
-        segments.append((yield from _gen_frame_segment_selector(cur, parent, main_frame, fallback_idx, all_frames)))
+        segments.append(
+            (
+                yield from _gen_frame_segment_selector(
+                    cur, parent, main_frame, fallback_idx, all_frames
+                )
+            )
+        )
         cur = parent
     segments.reverse()
     return segments
@@ -665,25 +675,37 @@ async def _grounding_async_dispatch(effect: tuple[Any, ...]) -> Any:
 def _frame_segment_selector(
     cur: Any, parent: Any, main_frame: Any, fallback_idx: int, all_frames: Sequence[Any] | None
 ) -> str:
-    return _run_sync(_gen_frame_segment_selector(cur, parent, main_frame, fallback_idx, all_frames), _grounding_sync_dispatch)
+    return _run_sync(
+        _gen_frame_segment_selector(cur, parent, main_frame, fallback_idx, all_frames),
+        _grounding_sync_dispatch,
+    )
 
 
 def _compute_frame_path(
     frame: Any, main_frame: Any, fallback_idx: int = 0, *, all_frames: Sequence[Any] | None = None
 ) -> list[str]:
-    return _run_sync(_gen_compute_frame_path(frame, main_frame, fallback_idx, all_frames=all_frames), _grounding_sync_dispatch)
+    return _run_sync(
+        _gen_compute_frame_path(frame, main_frame, fallback_idx, all_frames=all_frames),
+        _grounding_sync_dispatch,
+    )
 
 
 async def _frame_segment_selector_async(
     cur: Any, parent: Any, main_frame: Any, fallback_idx: int, all_frames: Sequence[Any] | None
 ) -> str:
-    return await _run_async(_gen_frame_segment_selector(cur, parent, main_frame, fallback_idx, all_frames), _grounding_async_dispatch)
+    return await _run_async(
+        _gen_frame_segment_selector(cur, parent, main_frame, fallback_idx, all_frames),
+        _grounding_async_dispatch,
+    )
 
 
 async def _compute_frame_path_async(
     frame: Any, main_frame: Any, fallback_idx: int = 0, *, all_frames: Sequence[Any] | None = None
 ) -> list[str]:
-    return await _run_async(_gen_compute_frame_path(frame, main_frame, fallback_idx, all_frames=all_frames), _grounding_async_dispatch)
+    return await _run_async(
+        _gen_compute_frame_path(frame, main_frame, fallback_idx, all_frames=all_frames),
+        _grounding_async_dispatch,
+    )
 
 
 def _normalize_dedupe_text(text: str) -> str:
@@ -884,8 +906,10 @@ def _gen_extract_page_snapshot(
 
     frames, main_frame, child_frames = _collect_child_frames(page, pierce_iframes=pierce_iframes)
     eval_arg, normalized_hints = _build_dom_eval_arg(
-        max_elements=max_elements, pierce_shadow_dom=pierce_shadow_dom,
-        container_hints=container_hints, has_child_frames=bool(child_frames),
+        max_elements=max_elements,
+        pierce_shadow_dom=pierce_shadow_dom,
+        container_hints=container_hints,
+        has_child_frames=bool(child_frames),
     )
 
     dom_data: dict[str, Any] = {}
@@ -914,7 +938,9 @@ def _gen_extract_page_snapshot(
                         offset_y = float(fbox.get("y", 0.0) or 0.0)
 
         frame_eval_arg: dict[str, Any] = {
-            "maxElements": remaining_marks, "pierceShadowDom": pierce_shadow_dom, "includeIframeText": False,
+            "maxElements": remaining_marks,
+            "pierceShadowDom": pierce_shadow_dom,
+            "includeIframeText": False,
         }
         if normalized_hints:
             frame_eval_arg["containerHints"] = normalized_hints
@@ -924,18 +950,27 @@ def _gen_extract_page_snapshot(
             if isinstance(frame_res, dict):
                 frame_dom = frame_res
         except Exception as exc:
-            logging.getLogger(__name__).debug("Skipping inaccessible child frame #%d during grounding: %s", idx, exc)
+            logging.getLogger(__name__).debug(
+                "Skipping inaccessible child frame #%d during grounding: %s", idx, exc
+            )
             continue
 
         frame_path = yield from _gen_compute_frame_path(frame, main_frame, idx, all_frames=frames)
         if remaining_marks > 0:
             _append_dom_elements(
-                marks, frame_dom.get("elements") or [], max_elements=max_elements,
-                offset_x=offset_x, offset_y=offset_y, frame_path=frame_path,
+                marks,
+                frame_dom.get("elements") or [],
+                max_elements=max_elements,
+                offset_x=offset_x,
+                offset_y=offset_y,
+                frame_path=frame_path,
             )
         _append_iframe_text_if_new(
-            iframe_text_sections, frame_dom, frame_path,
-            norm_main_text=norm_main_text, seen_iframe_norm_texts=seen_iframe_norm_texts,
+            iframe_text_sections,
+            frame_dom,
+            frame_path,
+            norm_main_text=norm_main_text,
+            seen_iframe_norm_texts=seen_iframe_norm_texts,
         )
 
     text_excerpt = _merge_iframe_text_sections(text_excerpt, iframe_text_sections)
@@ -948,49 +983,90 @@ def _gen_extract_page_snapshot(
                 raw_png = bytes(captured)
 
     screenshot_b64, annotated_b64 = _encode_snapshot_screenshots(
-        raw_png, marks, viewport_width=viewport_width, viewport_height=viewport_height,
-        annotate_som=annotate_som, screenshot_format=screenshot_format,
-        screenshot_quality=screenshot_quality, screenshot_max_width=screenshot_max_width,
+        raw_png,
+        marks,
+        viewport_width=viewport_width,
+        viewport_height=viewport_height,
+        annotate_som=annotate_som,
+        screenshot_format=screenshot_format,
+        screenshot_quality=screenshot_quality,
+        screenshot_max_width=screenshot_max_width,
     )
 
     with contextlib.suppress(Exception):
-        if (latest_url := str(page.url or "")):
+        if latest_url := str(page.url or ""):
             raw_url = latest_url
     if callable(title_fn := getattr(page, "title", None)):
         with contextlib.suppress(Exception):
-            if (latest_title := str((yield ("call", title_fn, ())) or "")):
+            if latest_title := str((yield ("call", title_fn, ())) or ""):
                 raw_title = latest_title
 
     return PageSnapshot(
-        url=raw_url, title=raw_title, viewport_width=viewport_width, viewport_height=viewport_height,
-        marks=marks, offscreen_summary=offscreen_summary, text_excerpt=text_excerpt,
-        screenshot_b64=screenshot_b64, annotated_screenshot_b64=annotated_b64,
+        url=raw_url,
+        title=raw_title,
+        viewport_width=viewport_width,
+        viewport_height=viewport_height,
+        marks=marks,
+        offscreen_summary=offscreen_summary,
+        text_excerpt=text_excerpt,
+        screenshot_b64=screenshot_b64,
+        annotated_screenshot_b64=annotated_b64,
     )
 
 
 def extract_page_snapshot(
-    page: Any, *, annotate_som: bool = True, max_elements: int = 120, include_screenshot: bool = True,
-    pierce_shadow_dom: bool = True, pierce_iframes: bool = True, container_hints: Sequence[str] | None = None,
-    screenshot_format: str = "png", screenshot_quality: int = 72, screenshot_max_width: int | None = None,
+    page: Any,
+    *,
+    annotate_som: bool = True,
+    max_elements: int = 120,
+    include_screenshot: bool = True,
+    pierce_shadow_dom: bool = True,
+    pierce_iframes: bool = True,
+    container_hints: Sequence[str] | None = None,
+    screenshot_format: str = "png",
+    screenshot_quality: int = 72,
+    screenshot_max_width: int | None = None,
 ) -> PageSnapshot:
     """Extract interactive DOM/ARIA elements, visible text, and optional SoM screenshots."""
     gen = _gen_extract_page_snapshot(
-        page, annotate_som=annotate_som, max_elements=max_elements, include_screenshot=include_screenshot,
-        pierce_shadow_dom=pierce_shadow_dom, pierce_iframes=pierce_iframes, container_hints=container_hints,
-        screenshot_format=screenshot_format, screenshot_quality=screenshot_quality, screenshot_max_width=screenshot_max_width,
+        page,
+        annotate_som=annotate_som,
+        max_elements=max_elements,
+        include_screenshot=include_screenshot,
+        pierce_shadow_dom=pierce_shadow_dom,
+        pierce_iframes=pierce_iframes,
+        container_hints=container_hints,
+        screenshot_format=screenshot_format,
+        screenshot_quality=screenshot_quality,
+        screenshot_max_width=screenshot_max_width,
     )
     return _run_sync(gen, _grounding_sync_dispatch)
 
 
 async def extract_page_snapshot_async(
-    page: Any, *, annotate_som: bool = True, max_elements: int = 120, include_screenshot: bool = True,
-    pierce_shadow_dom: bool = True, pierce_iframes: bool = True, container_hints: Sequence[str] | None = None,
-    screenshot_format: str = "png", screenshot_quality: int = 72, screenshot_max_width: int | None = None,
+    page: Any,
+    *,
+    annotate_som: bool = True,
+    max_elements: int = 120,
+    include_screenshot: bool = True,
+    pierce_shadow_dom: bool = True,
+    pierce_iframes: bool = True,
+    container_hints: Sequence[str] | None = None,
+    screenshot_format: str = "png",
+    screenshot_quality: int = 72,
+    screenshot_max_width: int | None = None,
 ) -> PageSnapshot:
     """Async counterpart to `extract_page_snapshot` sharing all JS scripts and SoM logic."""
     gen = _gen_extract_page_snapshot(
-        page, annotate_som=annotate_som, max_elements=max_elements, include_screenshot=include_screenshot,
-        pierce_shadow_dom=pierce_shadow_dom, pierce_iframes=pierce_iframes, container_hints=container_hints,
-        screenshot_format=screenshot_format, screenshot_quality=screenshot_quality, screenshot_max_width=screenshot_max_width,
+        page,
+        annotate_som=annotate_som,
+        max_elements=max_elements,
+        include_screenshot=include_screenshot,
+        pierce_shadow_dom=pierce_shadow_dom,
+        pierce_iframes=pierce_iframes,
+        container_hints=container_hints,
+        screenshot_format=screenshot_format,
+        screenshot_quality=screenshot_quality,
+        screenshot_max_width=screenshot_max_width,
     )
     return await _run_async(gen, _grounding_async_dispatch)

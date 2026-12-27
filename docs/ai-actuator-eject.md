@@ -76,4 +76,4 @@ Executed locally via `python benchmarks/eject_quality/run_eject_benchmark.py` ac
 | **Zero Secret Leakage (`TEST_*` env placeholders)** | **`10/10` (`100.0%`, `0/6` canaries leaked)** |
 | **Locator-First Hygiene** | **`31/33` (`93.9%`) semantic `get_by_*`** (`97.0%` non-coordinate; `100.0%` semantic on EQ1–EQ4) |
 | **Offline Execution Pass-Rate (Sync + Async)** | **`10/10` (`100.0%`, `16` URL assertions verified)** |
-| **Mean Compile Time** | **`0.98 ms` / module** |
+| **Mean Compile Time** | **`0.84 ms` / module** |

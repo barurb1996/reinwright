@@ -109,9 +109,7 @@ def _check_security_headers(
         violations.append(
             InvariantViolation(
                 rule="require_security_headers",
-                message=(
-                    f"Missing {len(header_findings)} required security header(s): {summary}"
-                ),
+                message=(f"Missing {len(header_findings)} required security header(s): {summary}"),
                 details={
                     "count": len(header_findings),
                     "missing": [f.rule_id for f in header_findings],
@@ -134,8 +132,7 @@ def _check_secret_leaks(
     secret_findings = [
         f
         for f in existing_findings
-        if f.category in ("secret", "information-disclosure")
-        or f.rule_id.startswith("secret-")
+        if f.category in ("secret", "information-disclosure") or f.rule_id.startswith("secret-")
     ]
     auto_rep = run_security_audit(
         url=current_url,
@@ -160,8 +157,7 @@ def _check_secret_leaks(
             InvariantViolation(
                 rule="no_secret_leaks",
                 message=(
-                    f"Detected {len(secret_findings)} potential secret/stack leak(s): "
-                    f"{summary}"
+                    f"Detected {len(secret_findings)} potential secret/stack leak(s): {summary}"
                 ),
                 details={
                     "count": len(secret_findings),
@@ -169,9 +165,7 @@ def _check_secret_leaks(
                         {
                             "rule_id": f.rule_id,
                             "location": _redact_inline_secrets(f.location),
-                            "redacted_evidence": _redact_inline_secrets(
-                                f.redacted_evidence
-                            ),
+                            "redacted_evidence": _redact_inline_secrets(f.redacted_evidence),
                         }
                         for f in secret_findings
                     ],
@@ -254,8 +248,7 @@ def _check_secure_cookies(
             InvariantViolation(
                 rule="secure_cookies",
                 message=(
-                    f"Detected {len(cookie_findings)} insecure cookie attribute(s): "
-                    f"{summary}"
+                    f"Detected {len(cookie_findings)} insecure cookie attribute(s): {summary}"
                 ),
                 details={
                     "count": len(cookie_findings),

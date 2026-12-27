@@ -243,9 +243,7 @@ def _render_test_card(
     plugin_body_html = "".join(
         section.html for section in plugin_sections if section.placement == "body"
     )
-    plugin_tab_sections = [
-        section for section in plugin_sections if section.placement == "tab"
-    ]
+    plugin_tab_sections = [section for section in plugin_sections if section.placement == "tab"]
     timeline_html = _render_timeline_section(
         ev,
         test_idx,
@@ -283,7 +281,9 @@ def _render_test_card(
     raw_platform = ev.metadata.get("platform")
     platform_pill_html = (
         f'<span class="chip mono">{esc(raw_platform)}</span>'
-        if isinstance(raw_platform, str) and raw_platform.strip() and raw_platform.strip().lower() != "web"
+        if isinstance(raw_platform, str)
+        and raw_platform.strip()
+        and raw_platform.strip().lower() != "web"
         else ""
     )
 

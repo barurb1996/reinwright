@@ -37,6 +37,7 @@ from reinwright.core._driver_common import (
     _safe_headers,
     _safe_parse_json,
     _safe_raw_headers,
+    _should_capture_body,
     _WeakPageIdProxy,
     annotate_action_screenshot_bytes,
     build_failed_network_record,
@@ -65,7 +66,10 @@ from reinwright.core._driver_locators import (
     _segment_to_frame_locator_selector,
     _select_closest_bbox_index,
 )
-from reinwright.core._driver_observers import _PlaywrightObserverMixin
+from reinwright.core._driver_observers import (
+    _PlaywrightObserverMixin,
+    _resolve_observer_secret_scan_and_lock,
+)
 from reinwright.core._driver_security import (
     _DISABLED_GUARDED_ACTIONS,
     _FRAME_INDEX_RE,
@@ -107,7 +111,7 @@ _LOGGER = logging.getLogger(__name__)
 class PlaywrightDriver(_PlaywrightObserverMixin):
     """Synchronous Playwright browser driver implementing `BrowserDriver`."""
 
-    _redact_observed_records: bool = False
+    _redact_observed_records: bool = True
 
     def __init__(
         self,
@@ -219,7 +223,10 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
             if cancelled[0]:
                 return
             cancelled[0] = True
-            if self._pending_dialog_listener is not None and self._pending_dialog_listener[1] is _on_dialog:
+            if (
+                self._pending_dialog_listener is not None
+                and self._pending_dialog_listener[1] is _on_dialog
+            ):
                 self._pending_dialog_listener = None
             if dialog_action == "accept":
                 dialog.accept(prompt_text) if prompt_text is not None else dialog.accept()
@@ -234,7 +241,9 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         if kind == "call":
             return effect[1](*effect[2], **effect[3])
         if kind == "locator_call":
-            return _call_locator_with_timeout(effect[1], *effect[2], timeout_ms=effect[4], **effect[3])
+            return _call_locator_with_timeout(
+                effect[1], *effect[2], timeout_ms=effect[4], **effect[3]
+            )
         if kind == "sleep_ms":
             time.sleep(effect[1] / 1000.0)
             return None
@@ -257,7 +266,9 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] = "load",
         timeout_ms: int | None = None,
     ) -> None:
-        effective_timeout = self._action_timeout_ms if timeout_ms is None else max(1, int(timeout_ms))
+        effective_timeout = (
+            self._action_timeout_ms if timeout_ms is None else max(1, int(timeout_ms))
+        )
         self._page.goto(url, wait_until=wait_until, timeout=effective_timeout)
 
     def snapshot(
@@ -294,7 +305,11 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
             return None
         viewport = getattr(self._page, "viewport_size", None)
         return annotate_action_screenshot_bytes(
-            png_bytes, action, target_x, target_y, viewport if isinstance(viewport, Mapping) else None
+            png_bytes,
+            action,
+            target_x,
+            target_y,
+            viewport if isinstance(viewport, Mapping) else None,
         )
 
     def execute_action(
@@ -317,14 +332,18 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
     def _resolve_target(self, action: AgentAction, marks: Sequence[ElementMark]) -> Any:
         return resolve_action_target(action, marks)
 
-    def _resolve_drag_destination(self, action: AgentAction, marks: Sequence[ElementMark]) -> tuple[float, float]:
+    def _resolve_drag_destination(
+        self, action: AgentAction, marks: Sequence[ElementMark]
+    ) -> tuple[float, float]:
         return resolve_drag_destination(action, marks)
 
     def _direct_child_frames(self, parent_frame: Any) -> list[Any]:
         return _direct_child_frames_of(self._page, parent_frame)
 
     def _match_child_frame_in_tree(self, parent_frame: Any, segment: str) -> Any | None:
-        return _run_sync(_gen_match_child_frame_in_tree(self, parent_frame, segment), self._dispatch)
+        return _run_sync(
+            _gen_match_child_frame_in_tree(self, parent_frame, segment), self._dispatch
+        )
 
     def _resolve_frame_scope(self, frame_path: Sequence[str] | None) -> Any:
         return _run_sync(_gen_resolve_frame_scope(self, frame_path), self._dispatch)
@@ -338,8 +357,12 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
     def _disambiguate_locator_by_bbox(self, raw_locator: Any, mark: ElementMark) -> Any | None:
         return _run_sync(_gen_disambiguate_locator_by_bbox(raw_locator, mark), self._dispatch)
 
-    def _resolve_mark_locator(self, mark: ElementMark | None, *, required_methods: tuple[str, ...]) -> Any | None:
-        return _run_sync(_gen_resolve_mark_locator(self, mark, required_methods=required_methods), self._dispatch)
+    def _resolve_mark_locator(
+        self, mark: ElementMark | None, *, required_methods: tuple[str, ...]
+    ) -> Any | None:
+        return _run_sync(
+            _gen_resolve_mark_locator(self, mark, required_methods=required_methods), self._dispatch
+        )
 
     def _resolve_upload_locator(self, mark: ElementMark | None) -> Any:
         return _run_sync(_gen_resolve_upload_locator(self, mark), self._dispatch)
@@ -347,7 +370,9 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
     def _select_option_on_locator(self, loc: Any, option: str) -> None:
         _run_sync(_gen_select_option_on_locator(self, loc, option), self._dispatch)
 
-    def _select_via_locator(self, selector: str, option: str, *, frame_path: Sequence[str] | None = None) -> None:
+    def _select_via_locator(
+        self, selector: str, option: str, *, frame_path: Sequence[str] | None = None
+    ) -> None:
         self._select_option_on_locator(self._resolve_locator(selector, frame_path), option)
 
     def _arm_spa_activity_tracker(self) -> None:
@@ -432,26 +457,46 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
             if config.abort:
                 route.abort()
                 record = build_failed_network_record(
-                    request=req, raw_url=req_url, raw_req_headers=raw_req_headers, req_body=req_body,
-                    raw_failure_text="Aborted by mock_route", duration_ms=float(config.delay_ms),
-                    started_offset_ms=started_offset_ms, source="mock",
+                    request=req,
+                    raw_url=req_url,
+                    raw_req_headers=raw_req_headers,
+                    req_body=req_body,
+                    raw_failure_text="Aborted by mock_route",
+                    duration_ms=float(config.delay_ms),
+                    started_offset_ms=started_offset_ms,
+                    source="mock",
                     method_override=req_method or desired_method or "GET",
-                    resource_type_override=resource_type, redact=False,
+                    resource_type_override=resource_type,
+                    redact=True,
                 )
             else:
-                resp_headers, body_str, resp_body, redacted_resp_headers = _build_mock_route_fulfillment(config)
+                resp_headers, body_str, resp_body, redacted_resp_headers = (
+                    _build_mock_route_fulfillment(config)
+                )
                 route.fulfill(status=config.status, headers=resp_headers, body=body_str)
-                if body_str and "text/event-stream" in redacted_resp_headers.get("content-type", "").lower():
+                if (
+                    body_str
+                    and "text/event-stream" in redacted_resp_headers.get("content-type", "").lower()
+                ):
                     self._emit_sse_frames(req_url, body_str)
                 record = build_response_network_record(
-                    request=req, raw_url=req_url, status=config.status,
-                    raw_req_headers=raw_req_headers, raw_resp_headers=resp_headers,
-                    req_body=req_body, response_body=resp_body, duration_ms=float(config.delay_ms),
-                    started_offset_ms=started_offset_ms, source="mock", redact=False,
-                ).model_copy(update={
-                    "method": req_method or desired_method or "GET",
-                    "resource_type": resource_type,
-                })
+                    request=req,
+                    raw_url=req_url,
+                    status=config.status,
+                    raw_req_headers=raw_req_headers,
+                    raw_resp_headers=resp_headers,
+                    req_body=req_body,
+                    response_body=resp_body,
+                    duration_ms=float(config.delay_ms),
+                    started_offset_ms=started_offset_ms,
+                    source="mock",
+                    redact=True,
+                ).model_copy(
+                    update={
+                        "method": req_method or desired_method or "GET",
+                        "resource_type": resource_type,
+                    }
+                )
             for cb in list(self._network_callbacks):
                 cb(record)
 
@@ -499,7 +544,9 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
                     self._track_pending_sse_response(request, response)
                 else:
                     sse_raw_text = _read_response_text_safely(
-                        response, resp_headers=raw_resp_headers, max_bytes=self._max_response_body_bytes
+                        response,
+                        resp_headers=raw_resp_headers,
+                        max_bytes=self._max_response_body_bytes,
                     )
                     if sse_raw_text and self._ws_callbacks:
                         self._emit_sse_frames(resp_url, sse_raw_text)
@@ -510,13 +557,18 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
             now = time.perf_counter()
             start = self._pop_request_start(request)
             duration_ms = (now - start) * 1000.0 if start is not None else 0.0
-            started_offset_ms = max(0.0, ((start if start is not None else now) - self._session_start) * 1000.0)
+            started_offset_ms = max(
+                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
+            )
             raw_req_headers = _safe_raw_headers(request) if request is not None else {}
 
+            scan_secrets, _ = _resolve_observer_secret_scan_and_lock(self._network_callbacks)
             response_body: Any = None
             if is_sse:
                 response_body = sse_raw_text[:4000] if sse_raw_text else None
-            elif status not in _NO_BODY_HTTP_STATUSES and ("json" in content_type or "text/plain" in content_type):
+            elif status not in _NO_BODY_HTTP_STATUSES and _should_capture_body(
+                status, content_type, scan_secrets=scan_secrets
+            ):
                 raw_text = _read_response_text_safely(
                     response, resp_headers=raw_resp_headers, max_bytes=self._max_response_body_bytes
                 )
@@ -524,15 +576,23 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
                     response_body = _parse_response_body_text(raw_text, content_type)
 
             req_body = (
-                _extract_request_body(request, raw_req_headers, max_bytes=self._max_response_body_bytes)
+                _extract_request_body(
+                    request, raw_req_headers, max_bytes=self._max_response_body_bytes
+                )
                 if request is not None
                 else None
             )
             record = build_response_network_record(
-                request=request, raw_url=resp_url, status=status,
-                raw_req_headers=raw_req_headers, raw_resp_headers=raw_resp_headers,
-                req_body=req_body, response_body=response_body, duration_ms=duration_ms,
-                started_offset_ms=started_offset_ms, redact=False,
+                request=request,
+                raw_url=resp_url,
+                status=status,
+                raw_req_headers=raw_req_headers,
+                raw_resp_headers=raw_resp_headers,
+                req_body=req_body,
+                response_body=response_body,
+                duration_ms=duration_ms,
+                started_offset_ms=started_offset_ms,
+                redact=True,
             )
         except Exception as exc:
             _LOGGER.debug("Ignoring error while recording Playwright response: %s", exc)
@@ -541,8 +601,13 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         for cb in list(self._network_callbacks):
             cb(record)
 
-    def start_tracing(self, *, screenshots: bool = True, snapshots: bool = True, sources: bool = False) -> bool:
-        return _run_sync(_gen_start_tracing(self, screenshots=screenshots, snapshots=snapshots, sources=sources), self._dispatch)
+    def start_tracing(
+        self, *, screenshots: bool = True, snapshots: bool = True, sources: bool = False
+    ) -> bool:
+        return _run_sync(
+            _gen_start_tracing(self, screenshots=screenshots, snapshots=snapshots, sources=sources),
+            self._dispatch,
+        )
 
     def stop_tracing(self, output_path: str | Path | None = None) -> Path | None:
         return _run_sync(_gen_stop_tracing(self, output_path), self._dispatch)
@@ -552,6 +617,7 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         if self._closed:
             return
         self._closed = True
+        self.detach_listeners()
         self._clear_pending_dialog_listener()
         self._detach_sse_finish_listeners()
         if self._tracing_active:
@@ -567,19 +633,63 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
 
 
 __all__ = [
-    "DEVICE_PROFILES", "MAX_RESPONSE_BODY_BYTES", "MAX_ROUTE_DELAY_MS", "PlaywrightDriver", "SSEFrame",
-    "_ActionContext", "_DISABLED_GUARDED_ACTIONS", "_FRAME_INDEX_RE", "_IFRAME_ATTR_RE", "_IFRAME_ID_RE",
-    "_IFRAME_NTH_OF_TYPE_RE", "_IFRAME_NTH_RE", "_LOCAL_STORAGE_JS", "_NO_BODY_HTTP_STATUSES", "_PAGE_TEXT_JS",
-    "_SELECT_BY_POINT_JS", "_SPA_ACTIVITY_TRACKER_JS", "_SPA_SETTLE_JS", "_SPA_SETTLE_MAX_WAIT_MS",
-    "_SPA_SETTLE_QUIET_MS", "_WeakPageIdProxy", "_build_mock_route_fulfillment", "_call_locator_with_timeout",
-    "_compile_route_pattern", "_decode_ws_frame", "_default_upload_roots", "_direct_child_frames_of",
-    "_exceeds_byte_limit", "_extract_graphql_operation", "_extract_request_body", "_is_open_sse_response",
-    "_is_raw_frame_selector", "_is_single_match_bbox_divergent", "_mark_observed_obj", "_parse_response_body_text",
-    "_parse_sse_payload", "_pop_weak_entry", "_read_response_text_safely", "_record_weak_entry", "_redact_headers",
-    "_remove_event_listener", "_safe_headers", "_safe_parse_json", "_safe_raw_headers",
-    "_segment_to_frame_locator_selector", "_select_closest_bbox_index", "_validate_upload_paths",
-    "annotate_action_screenshot_bytes", "build_device_context_options", "compute_scroll_delta",
-    "compute_swipe_endpoints", "draw_action_marker", "extract_page_snapshot", "parse_sse_frames",
-    "resolve_action_target", "resolve_device_profile", "resolve_drag_destination", "validate_navigate_url",
+    "DEVICE_PROFILES",
+    "MAX_RESPONSE_BODY_BYTES",
+    "MAX_ROUTE_DELAY_MS",
+    "PlaywrightDriver",
+    "SSEFrame",
+    "_ActionContext",
+    "_DISABLED_GUARDED_ACTIONS",
+    "_FRAME_INDEX_RE",
+    "_IFRAME_ATTR_RE",
+    "_IFRAME_ID_RE",
+    "_IFRAME_NTH_OF_TYPE_RE",
+    "_IFRAME_NTH_RE",
+    "_LOCAL_STORAGE_JS",
+    "_NO_BODY_HTTP_STATUSES",
+    "_PAGE_TEXT_JS",
+    "_SELECT_BY_POINT_JS",
+    "_SPA_ACTIVITY_TRACKER_JS",
+    "_SPA_SETTLE_JS",
+    "_SPA_SETTLE_MAX_WAIT_MS",
+    "_SPA_SETTLE_QUIET_MS",
+    "_WeakPageIdProxy",
+    "_build_mock_route_fulfillment",
+    "_call_locator_with_timeout",
+    "_compile_route_pattern",
+    "_decode_ws_frame",
+    "_default_upload_roots",
+    "_direct_child_frames_of",
+    "_exceeds_byte_limit",
+    "_extract_graphql_operation",
+    "_extract_request_body",
+    "_is_open_sse_response",
+    "_is_raw_frame_selector",
+    "_is_single_match_bbox_divergent",
+    "_mark_observed_obj",
+    "_parse_response_body_text",
+    "_parse_sse_payload",
+    "_pop_weak_entry",
+    "_read_response_text_safely",
+    "_record_weak_entry",
+    "_redact_headers",
+    "_remove_event_listener",
+    "_safe_headers",
+    "_safe_parse_json",
+    "_safe_raw_headers",
+    "_segment_to_frame_locator_selector",
+    "_select_closest_bbox_index",
+    "_validate_upload_paths",
+    "annotate_action_screenshot_bytes",
+    "build_device_context_options",
+    "compute_scroll_delta",
+    "compute_swipe_endpoints",
+    "draw_action_marker",
+    "extract_page_snapshot",
+    "parse_sse_frames",
+    "resolve_action_target",
+    "resolve_device_profile",
+    "resolve_drag_destination",
+    "validate_navigate_url",
     "validate_upload_paths",
 ]

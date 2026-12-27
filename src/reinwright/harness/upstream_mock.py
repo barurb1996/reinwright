@@ -295,9 +295,7 @@ class UpstreamMockServer:
         else:
             payload = b""
             content_type = (
-                None
-                if has_content_type or status in (204, 304)
-                else "text/plain; charset=utf-8"
+                None if has_content_type or status in (204, 304) else "text/plain; charset=utf-8"
             )
 
         entry = _MockRoute(

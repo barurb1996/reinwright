@@ -554,9 +554,7 @@ def _write_external_asset(
         (assets_dir / filename).write_bytes(raw)
         return f"{assets_dir.name}/{filename}"
     except Exception as exc:
-        logging.getLogger(__name__).debug(
-            "Failed to write external asset %s: %s", filename, exc
-        )
+        logging.getLogger(__name__).debug("Failed to write external asset %s: %s", filename, exc)
         return None
 
 

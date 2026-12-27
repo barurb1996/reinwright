@@ -55,7 +55,9 @@ def _parse_pricing_pair(raw: Any) -> tuple[float, float] | None:
     if isinstance(raw, Mapping):
         in_raw = raw.get("input", raw.get("input_per_1m", raw.get("in")))
         out_raw = raw.get("output", raw.get("output_per_1m", raw.get("out")))
-    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)) and len(raw) == 2:
+    elif (
+        isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)) and len(raw) == 2
+    ):
         in_raw, out_raw = raw[0], raw[1]
     else:
         return None
@@ -271,6 +273,7 @@ def _parse_retry_after_seconds(
         return None
     return min(seconds, max_delay_s)
 
+
 _OPENAI_HALF_PRICE_CACHE_PREFIXES: tuple[str, ...] = (
     "gpt-4o",
     "gpt-4.1",
@@ -317,7 +320,9 @@ def _resolve_pricing_rates(
     if cfg_file is not None and str(cfg_file).strip():
         merged.update(_load_pricing_file(cfg_file))
     if cfg_overrides:
-        merged.update(_parse_pricing_table(cfg_overrides, source="ProviderConfig.pricing_overrides"))
+        merged.update(
+            _parse_pricing_table(cfg_overrides, source="ProviderConfig.pricing_overrides")
+        )
     return _lookup_model_rates(normalized, merged)
 
 
@@ -519,6 +524,7 @@ def build_action_system_prompt(snapshot: PageSnapshot, *, batch: bool = False) -
         return "\n".join([base, *addenda])
     return base
 
+
 EXTRACT_SYSTEM_PROMPT = """You are Reinwright's typed page data sensor.
 Read the current browser page (screenshot, URL, title, interactive elements, and visible text)
 and extract ONLY the requested structured data.
@@ -684,7 +690,9 @@ def parse_agent_action(
         inner = data[0]
         if "action" not in inner and isinstance(inner.get("arguments"), dict):
             data = inner["arguments"]
-    elif isinstance(data, dict) and "action" not in data and isinstance(data.get("arguments"), dict):
+    elif (
+        isinstance(data, dict) and "action" not in data and isinstance(data.get("arguments"), dict)
+    ):
         data = data["arguments"]
 
     if not isinstance(data, dict):
@@ -806,9 +814,7 @@ def build_action_user_prompt(
 
     sections.append(UNTRUSTED_DATA_INSTRUCTION)
 
-    page_header = _wrap_untrusted_page_data(
-        f"URL: {snapshot.url}\nTitle: {snapshot.title}"
-    )
+    page_header = _wrap_untrusted_page_data(f"URL: {snapshot.url}\nTitle: {snapshot.title}")
     sections.append(
         f"CURRENT PAGE:\n"
         f"{page_header}\n"
@@ -853,8 +859,7 @@ def build_action_user_prompt(
 
     if snapshot.text_excerpt:
         sections.append(
-            "VISIBLE PAGE TEXT EXCERPT:\n"
-            + _wrap_untrusted_page_data(snapshot.text_excerpt[:2500])
+            "VISIBLE PAGE TEXT EXCERPT:\n" + _wrap_untrusted_page_data(snapshot.text_excerpt[:2500])
         )
 
     return "\n\n".join(sections)
@@ -1075,14 +1080,22 @@ class _ProviderCore:
         return usage
 
     def _gen_post_json(
-        self, url: str, *, headers: dict[str, str], payload: dict[str, Any],
-        max_retries: int | None = None, backoff_base_s: float | None = None,
-        backoff_max_s: float | None = None, timeout_s: float | None = None,
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        max_retries: int | None = None,
+        backoff_base_s: float | None = None,
+        backoff_max_s: float | None = None,
+        timeout_s: float | None = None,
     ) -> Generator[tuple[Any, ...], Any, dict[str, Any]]:
         """Sans-I/O JSON POST state machine shared by sync and async HTTP providers."""
         self._clear_last_usage()
         retries = self._max_retries if max_retries is None else max(0, int(max_retries))
-        base_delay = self._backoff_base_s if backoff_base_s is None else max(0.0, float(backoff_base_s))
+        base_delay = (
+            self._backoff_base_s if backoff_base_s is None else max(0.0, float(backoff_base_s))
+        )
         max_delay = self._backoff_max_s if backoff_max_s is None else max(0.0, float(backoff_max_s))
         active_budget = timeout_s if timeout_s is not None else _PROVIDER_TIMEOUT_BUDGET_S.get()
         deadline: float | None = None
@@ -1090,7 +1103,8 @@ class _ProviderCore:
             if active_budget <= 0.0:
                 raise ProviderError(
                     f"{self.provider_name} request timed out: timeout budget exhausted",
-                    provider=self.provider_name, retryable=False,
+                    provider=self.provider_name,
+                    retryable=False,
                 )
             deadline = time.perf_counter() + float(active_budget)
 
@@ -1108,7 +1122,8 @@ class _ProviderCore:
                 if remaining_s <= 0.0:
                     raise ProviderError(
                         f"{self.provider_name} request timed out: timeout budget exhausted",
-                        provider=self.provider_name, retryable=False,
+                        provider=self.provider_name,
+                        retryable=False,
                     )
                 post_kwargs["timeout"] = min(float(self.config.timeout_s), remaining_s)
             try:
@@ -1116,23 +1131,30 @@ class _ProviderCore:
             except httpx.HTTPError as exc:
                 is_retryable = isinstance(exc, _TRANSIENT_HTTPX_ERRORS)
                 if is_retryable and attempt < retries:
-                    delay = _compute_backoff_delay(attempt, base_delay_s=base_delay, max_delay_s=max_delay)
+                    delay = _compute_backoff_delay(
+                        attempt, base_delay_s=base_delay, max_delay_s=max_delay
+                    )
                     if _within_deadline(delay):
                         yield ("sleep", delay)
                         continue
                 raise ProviderError(
                     f"{self.provider_name} request failed: {self._redact_error_text(str(exc))}",
-                    provider=self.provider_name, retryable=is_retryable,
+                    provider=self.provider_name,
+                    retryable=is_retryable,
                 ) from None
 
             if response is not None and response.status_code >= 400:
                 is_retryable = response.status_code in RETRYABLE_HTTP_STATUS_CODES
                 if is_retryable and attempt < retries:
-                    retry_after = _parse_retry_after_seconds(response.headers, max_delay_s=max_delay)
+                    retry_after = _parse_retry_after_seconds(
+                        response.headers, max_delay_s=max_delay
+                    )
                     delay = (
                         retry_after
                         if retry_after is not None
-                        else _compute_backoff_delay(attempt, base_delay_s=base_delay, max_delay_s=max_delay)
+                        else _compute_backoff_delay(
+                            attempt, base_delay_s=base_delay, max_delay_s=max_delay
+                        )
                     )
                     if _within_deadline(delay):
                         yield ("sleep", delay)
@@ -1140,7 +1162,9 @@ class _ProviderCore:
                 body_preview = self._redact_error_text(response.text[:500])
                 raise ProviderError(
                     f"{self.provider_name} API returned HTTP {response.status_code}: {body_preview}",
-                    provider=self.provider_name, status_code=response.status_code, retryable=is_retryable,
+                    provider=self.provider_name,
+                    status_code=response.status_code,
+                    retryable=is_retryable,
                 )
             break
 
@@ -1158,23 +1182,42 @@ class BaseHTTPProvider(_ProviderCore):
     provider_name: str = "base"
 
     def __init__(
-        self, config: ProviderConfig, *, api_key: str, model: str, base_url: str,
-        transport: httpx.BaseTransport | None = None, max_retries: int | None = None,
+        self,
+        config: ProviderConfig,
+        *,
+        api_key: str,
+        model: str,
+        base_url: str,
+        transport: httpx.BaseTransport | None = None,
+        max_retries: int | None = None,
         backoff_base_s: float = DEFAULT_HTTP_BACKOFF_BASE_S,
         backoff_max_s: float = DEFAULT_HTTP_BACKOFF_MAX_S,
-        sleep_fn: Callable[[float], None] | None = None, **kwargs: Any,
+        sleep_fn: Callable[[float], None] | None = None,
+        **kwargs: Any,
     ) -> None:
         super().__init__(
-            config, api_key=api_key, model=model, base_url=base_url,
-            max_retries=max_retries, backoff_base_s=backoff_base_s, backoff_max_s=backoff_max_s, **kwargs,
+            config,
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            max_retries=max_retries,
+            backoff_base_s=backoff_base_s,
+            backoff_max_s=backoff_max_s,
+            **kwargs,
         )
         self._client = httpx.Client(timeout=config.timeout_s, transport=transport)
         self._sleep: Callable[[float], None] = sleep_fn if sleep_fn is not None else time.sleep
 
     def _post_json(
-        self, url: str, *, headers: dict[str, str], payload: dict[str, Any],
-        max_retries: int | None = None, backoff_base_s: float | None = None,
-        backoff_max_s: float | None = None, sleep_fn: Callable[[float], None] | None = None,
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        max_retries: int | None = None,
+        backoff_base_s: float | None = None,
+        backoff_max_s: float | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """POST JSON to an LLM REST endpoint with bounded retry on transient failures."""
@@ -1183,21 +1226,53 @@ class BaseHTTPProvider(_ProviderCore):
         def _dispatch(op: tuple[Any, ...]) -> Any:
             if op[0] == "post":
                 _, req_url, req_headers, req_payload, post_kwargs = op
-                return self._client.post(req_url, headers=req_headers, json=req_payload, **post_kwargs)
+                return self._client.post(
+                    req_url, headers=req_headers, json=req_payload, **post_kwargs
+                )
             sleeper(op[1])
             return None
 
         return _run_sync(
             self._gen_post_json(
-                url, headers=headers, payload=payload, max_retries=max_retries,
-                backoff_base_s=backoff_base_s, backoff_max_s=backoff_max_s, timeout_s=timeout_s,
+                url,
+                headers=headers,
+                payload=payload,
+                max_retries=max_retries,
+                backoff_base_s=backoff_base_s,
+                backoff_max_s=backoff_max_s,
+                timeout_s=timeout_s,
             ),
             _dispatch,
         )
 
     def close(self) -> None:
-        """Close the underlying `httpx.Client`."""
+        """Close the underlying `httpx.Client` (and any lazily created `_async_client`)."""
         self._client.close()
+        async_client = getattr(self, "_async_client", None)
+        if async_client is not None:
+            self.__dict__["_async_client"] = None
+            if not getattr(async_client, "is_closed", True):
+                import asyncio
+
+                from reinwright.core.providers.async_base import (
+                    _PENDING_CLIENT_CLOSE_TASKS,
+                    _close_replaced_async_client,
+                )
+
+                prev_loop = getattr(self, "_async_loop", None)
+                running_loop: asyncio.AbstractEventLoop | None = None
+                with contextlib.suppress(RuntimeError):
+                    running_loop = asyncio.get_running_loop()
+                if running_loop is not None and (prev_loop is None or prev_loop is running_loop):
+                    with contextlib.suppress(Exception):
+                        task = running_loop.create_task(async_client.aclose())
+                        _PENDING_CLIENT_CLOSE_TASKS.add(task)
+                        task.add_done_callback(_PENDING_CLIENT_CLOSE_TASKS.discard)
+                elif running_loop is None and (prev_loop is None or prev_loop.is_closed()):
+                    with contextlib.suppress(Exception):
+                        asyncio.run(async_client.aclose())
+                else:
+                    _close_replaced_async_client(async_client, prev_loop, running_loop)
 
     def __enter__(self) -> BaseHTTPProvider:
         return self

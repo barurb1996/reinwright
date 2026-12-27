@@ -61,9 +61,7 @@ def render_junit_xml(
     testcases: list[ET.Element] = []
     for ev in items:
         tc_time_s = max(0.0, ev.duration_ms) / 1000.0
-        classname = _clean_xml_text(
-            _redact_inline_secrets(_derive_classname(ev, suite_name))
-        )
+        classname = _clean_xml_text(_redact_inline_secrets(_derive_classname(ev, suite_name)))
         tc = ET.Element(
             "testcase",
             attrib={

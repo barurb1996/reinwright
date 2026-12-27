@@ -92,9 +92,7 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
         n for n in non_probe_network if _is_ignored_text(n.url, cfg.ignore_http_urls)
     ]
 
-    status_5xx = sum(
-        1 for n in checked_network if n.status is not None and 500 <= n.status <= 599
-    )
+    status_5xx = sum(1 for n in checked_network if n.status is not None and 500 <= n.status <= 599)
     ignored_5xx = sum(
         1 for n in ignored_url_network if n.status is not None and 500 <= n.status <= 599
     )
@@ -109,9 +107,7 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
         "0 HTTP 5xx responses",
         actual_5xx,
     )
-    status_4xx = sum(
-        1 for n in checked_network if n.status is not None and 400 <= n.status <= 499
-    )
+    status_4xx = sum(1 for n in checked_network if n.status is not None and 400 <= n.status <= 499)
     ignored_4xx = sum(
         1 for n in ignored_url_network if n.status is not None and 400 <= n.status <= 499
     )

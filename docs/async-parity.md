@@ -1,12 +1,12 @@
-# True Async Parity (v3.0.0)
+# True Async Parity (v3.1.0)
 
-Reinwright v3.0.0 achieves **first-class native async parity** across browser driving, LLM providers, AI actuation, Zero-Trust assertion harnesses, API security probes, OpenAPI fuzzing, and modern SQL state oracles — with zero blocking calls on the event loop.
+Reinwright ships **first-class native async parity** (introduced in v3.0.0, hardened in v3.1.0) across browser driving, LLM providers, AI actuation, Zero-Trust assertion harnesses, API security probes, OpenAPI fuzzing, and modern SQL state oracles — with zero blocking calls on the event loop.
 
 ---
 
 ## Sync vs Async Component Map
 
-| Layer | Sync API | Native Async API (v3.0.0) |
+| Layer | Sync API | Native Async API (v3.0.0+) |
 | :--- | :--- | :--- |
 | **Browser Driver** | `PlaywrightDriver` (`playwright.sync_api`) | `AsyncPlaywrightDriver` (`reinwright.core.async_driver`, `playwright.async_api`) |
 | **HTTP Provider Base** | `BaseHTTPProvider` (`httpx.Client`) | `AsyncBaseHTTPProvider` (`httpx.AsyncClient` + async equal-jitter retries) |
@@ -53,7 +53,7 @@ async def test_async_checkout(async_ai: AsyncAIDriver, async_harness: AsyncAsser
     assert summary.item_count >= 1
     assert summary.total > 0
 
-    await async_harness.expect_url("checkout", contains=True, timeout_s=5.0)
+    await async_harness.expect_url("checkout", timeout_s=5.0)
     await async_harness.expect_text("Order Summary", timeout_s=5.0)
     await async_harness.collect_web_vitals()
     assert (await async_harness.audit_security()).passed
@@ -84,8 +84,8 @@ async def run_flow():
 In v3.0.0, `AsyncAssertionHarness` aligns with `AssertionHarness` using standardized `expect_*` method names across both DOM/page checks and runtime/API checks:
 
 - **Async page assertions (with deterministic polling `timeout_s`):**
-  - `await async_harness.expect_url(expected, *, contains=False, timeout_s=0.0)`
-  - `await async_harness.expect_title(expected, *, contains=False, timeout_s=0.0)`
+  - `await async_harness.expect_url(pattern, *, regex=False, exact=False, contains=None, name=None, fail_fast=False, timeout_s=0.0)` *(substring match by default as of v3.1.0, matching `AssertionHarness`; pass `exact=True` for full-string equality)*
+  - `await async_harness.expect_title(expected, *, exact=False, contains=None, name=None, timeout_s=0.0)` *(substring match by default as of v3.1.0; pass `exact=True` for exact title match)*
   - `await async_harness.expect_text(text, *, timeout_s=0.0)`
   - `await async_harness.expect_selector_visible(selector, *, timeout_s=0.0)`
   - `await async_harness.expect_cookie(name, *, value=None, timeout_s=0.0)`
@@ -105,7 +105,7 @@ In v3.0.0, `AsyncAssertionHarness` aligns with `AssertionHarness` using standard
   - Full `HarnessHook` protocol (`on_goal_start`, `on_step_complete`, `on_goal_end`, `on_extraction`, `on_token_usage`, `record_oracle_violation`).
 
 !!! warning "Legacy `assert_*` Aliases Deprecated in v3.0.0"
-    Legacy `assert_url`, `assert_title`, `assert_text_visible`, `assert_selector_visible`, `assert_cookie`, `assert_local_storage`, `assert_session_storage`, `assert_no_5xx`, `assert_no_console_errors`, `assert_no_page_errors`, `assert_network_called`, and `assert_api` remain available as thin wrappers emitting `DeprecationWarning` in v3.0.0. `assert_that(...)` remains non-deprecated on both `AssertionHarness` and `AsyncAssertionHarness`. See [Migration Guide](migration.md).
+    Legacy `assert_url`, `assert_title`, `assert_text_visible`, `assert_selector_visible`, `assert_cookie`, `assert_local_storage`, `assert_session_storage`, `assert_no_5xx`, `assert_no_console_errors`, `assert_no_page_errors`, `assert_network_called`, and `assert_api` remain available as thin wrappers emitting `DeprecationWarning` (scheduled for removal in v4.0.0); `assert_url` and `assert_title` retain their legacy exact-match default for backward compatibility. `assert_that(...)` remains non-deprecated on both `AssertionHarness` and `AsyncAssertionHarness`. See [Migration Guide](migration.md).
 
 ---
 

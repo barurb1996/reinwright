@@ -108,9 +108,7 @@ class SyncASGITransport(httpx.BaseTransport):
                     for task in pending:
                         task.cancel()
                     if pending:
-                        loop.run_until_complete(
-                            asyncio.gather(*pending, return_exceptions=True)
-                        )
+                        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                     loop.run_until_complete(loop.shutdown_asyncgens())
                 finally:
                     loop.close()
@@ -224,17 +222,13 @@ class SyncASGITransport(httpx.BaseTransport):
         shutdown_exc: BaseException | None = None
         if loop is not None and loop.is_running():
             if self._lifespan is not None and self._lifespan.active:
-                shutdown_future = asyncio.run_coroutine_threadsafe(
-                    self._lifespan.shutdown(), loop
-                )
+                shutdown_future = asyncio.run_coroutine_threadsafe(self._lifespan.shutdown(), loop)
                 try:
                     shutdown_future.result(timeout=self._lifespan_timeout_s + 1.0)
                 except BaseException as exc:
                     shutdown_exc = exc
             with contextlib.suppress(Exception):
-                close_future = asyncio.run_coroutine_threadsafe(
-                    self._asgi_transport.aclose(), loop
-                )
+                close_future = asyncio.run_coroutine_threadsafe(self._asgi_transport.aclose(), loop)
                 close_future.result(timeout=5.0)
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(loop.stop)

@@ -1,6 +1,6 @@
 # Reinwright GitHub Action
 
-Reusable composite GitHub Action for running **Reinwright v3.0.0** Zero-Trust tests in CI with automatic HTML5 Evidence Reports, `$GITHUB_STEP_SUMMARY`, deduplicated Pull Request comments, and **SARIF 2.1.0** GitHub Code Scanning uploads.
+Reusable composite GitHub Action for running **Reinwright v3.1.0** Zero-Trust tests in CI with automatic HTML5 Evidence Reports, `$GITHUB_STEP_SUMMARY`, deduplicated Pull Request comments, and **SARIF 2.1.0** GitHub Code Scanning uploads.
 
 ## Quick Usage
 
@@ -52,7 +52,9 @@ jobs:
 | `target` | `tests` | Pytest target path or nodeid. |
 | `python-version` | `3.12` | Python version passed to `actions/setup-python@v5`. |
 | `extras` | `web` | Reinwright extras (`web`, `a11y`, `openapi`, `mcp`, `all`, or empty for 2-dep core). |
-| `install-playwright` | `true` | Install Chromium with OS dependencies (`playwright install --with-deps chromium`). |
+| `reinwright-version` | `""` | Optional PEP 440 version constraint for Reinwright (e.g. `==3.1.0` or `>=3.0.0,<4.0.0`). Empty installs latest. |
+| `install-command` | `""` | Optional shell command run before pytest to install your project and test dependencies (e.g. `pip install -e .`). |
+| `install-playwright` | `auto` | Install Chromium with OS dependencies (`playwright install --with-deps chromium`): `auto` (installs when `extras` includes `web`/`a11y`/`all`), `true`, or `false`. |
 | `zero-trust` | `true` | Pass `--reinwright-zero-trust` to auto-attach runtime invariants to Playwright `page` fixtures. |
 | `trace` | `on-failure` | Playwright trace recording mode (`off`, `on-failure`, `all`). |
 | `report-dir` | `.reinwright-report` | Directory for evidence, HTML5 report, SARIF, and Markdown summary. |

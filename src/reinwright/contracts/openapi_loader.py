@@ -291,7 +291,9 @@ def _compile_path_entry(template: str) -> _CompiledPathTemplate:
             literal_chars += len(seg)
             continue
 
-        is_whole_param = len(matches) == 1 and matches[0].start() == 0 and matches[0].end() == len(seg)
+        is_whole_param = (
+            len(matches) == 1 and matches[0].start() == 0 and matches[0].end() == len(seg)
+        )
         if is_whole_param:
             whole_param_segments += 1
             group_name = f"p{param_count}"

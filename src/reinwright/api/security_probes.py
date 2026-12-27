@@ -90,7 +90,11 @@ def extract_id_by_path(payload: Any, path: str) -> str | None:
     if payload is None or not path:
         return None
     resolved = _resolve_json_path(payload, path)
-    if resolved is _MISSING or resolved is None or isinstance(resolved, (dict, list, tuple, set, frozenset)):
+    if (
+        resolved is _MISSING
+        or resolved is None
+        or isinstance(resolved, (dict, list, tuple, set, frozenset))
+    ):
         return None
     return str(resolved)
 
@@ -129,7 +133,7 @@ def _scoped_client_headers(
 ) -> Iterator[None]:
     """Temporarily scope client auth headers, cookies, redaction keys, and negative-probe flag."""
     lock = getattr(client, "_lock", None) if acquire_lock else None
-    with (lock if lock is not None else nullcontext()):
+    with lock if lock is not None else nullcontext():
         has_secret_attr = hasattr(client, "_secret_header_names")
         original_secret_names: frozenset[str] = (
             getattr(client, "_secret_header_names", frozenset()) if has_secret_attr else frozenset()
@@ -147,7 +151,9 @@ def _scoped_client_headers(
         if strip_default_auth and inner_client is not None and hasattr(inner_client, "headers"):
             raw_client_headers = inner_client.headers
             keys_to_remove = [
-                k for k in list(raw_client_headers.keys()) if _is_sensitive_header_name(k, combined_secrets)
+                k
+                for k in list(raw_client_headers.keys())
+                if _is_sensitive_header_name(k, combined_secrets)
             ]
             if keys_to_remove:
                 original_headers = raw_client_headers.copy()
@@ -187,7 +193,10 @@ def _count_positional_params(fn: Callable[..., Any]) -> tuple[int, bool] | None:
     for param in sig.parameters.values():
         if param.kind == inspect.Parameter.VAR_POSITIONAL:
             has_var_positional = True
-        elif param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+        elif param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
             positional_count += 1
     return positional_count, has_var_positional
 
@@ -240,7 +249,12 @@ def _resolve_body_predicates(
 
 
 def _call_body_predicate_raw(
-    predicate: Callable[..., Any], *, case: AuthMatrixCase, role: str, response: Any, from_mapping: bool
+    predicate: Callable[..., Any],
+    *,
+    case: AuthMatrixCase,
+    role: str,
+    response: Any,
+    from_mapping: bool,
 ) -> Any:
     sig_info = _count_positional_params(predicate)
     if sig_info is None or sig_info[1]:
@@ -267,7 +281,9 @@ def _gen_auth_matrix(
     sync_mode: bool,
 ) -> Generator[Any, Any, AuthMatrixReport]:
     start = time.perf_counter()
-    all_role_header_keys: frozenset[str] = frozenset(k.lower() for hdrs in roles.values() for k in hdrs)
+    all_role_header_keys: frozenset[str] = frozenset(
+        k.lower() for hdrs in roles.values() for k in hdrs
+    )
     all_secret_values: list[str] = sorted(
         {val for hdrs in roles.values() for val in hdrs.values() if val}, key=len, reverse=True
     )
@@ -295,18 +311,27 @@ def _gen_auth_matrix(
 
                 if is_factory:
                     if role not in role_clients:
-                        created_client, role_aware = yield ("factory", client_factory_or_client, role, role_headers)
+                        created_client, role_aware = yield (
+                            "factory",
+                            client_factory_or_client,
+                            role,
+                            role_headers,
+                        )
                         created_clients.append(created_client)
                         role_clients[role] = (created_client, role_aware)
                         client_id_roles.setdefault(id(created_client), set()).add(role)
                     client, role_aware = role_clients[role]
-                    isolate_cookies = (not role_aware) or len(client_id_roles.get(id(client), set())) > 1
+                    isolate_cookies = (not role_aware) or len(
+                        client_id_roles.get(id(client), set())
+                    ) > 1
                 else:
                     if sync_mode and not isinstance(client_factory_or_client, ReinwrightAPIClient):
                         raise TypeError(
                             "client_factory_or_client must be a ReinwrightAPIClient or callable factory."
                         )
-                    if not sync_mode and not callable(getattr(client_factory_or_client, "request", None)):
+                    if not sync_mode and not callable(
+                        getattr(client_factory_or_client, "request", None)
+                    ):
                         raise TypeError(
                             "client_factory_or_client must be an AsyncReinwrightAPIClient, "
                             "an API client exposing .request(), or a callable factory."
@@ -316,7 +341,9 @@ def _gen_auth_matrix(
                 actual_status: int | None = None
                 passed = False
                 predicate_failure_detail: str | None = None
-                redacted_req_headers = redact_headers(merged_headers, extra_secret_names=all_role_header_keys)
+                redacted_req_headers = redact_headers(
+                    merged_headers, extra_secret_names=all_role_header_keys
+                )
 
                 with _scoped_client_headers(
                     client,
@@ -327,8 +354,13 @@ def _gen_auth_matrix(
                 ):
                     try:
                         response = yield (
-                            "request", client, method, case.path,
-                            case.params or None, merged_headers or None, case.json_body,
+                            "request",
+                            client,
+                            method,
+                            case.path,
+                            case.params or None,
+                            merged_headers or None,
+                            case.json_body,
                         )
                     except httpx.HTTPError as exc:
                         safe_err = redact_text(_scrub_secret_values(str(exc), all_secret_values))
@@ -355,11 +387,20 @@ def _gen_auth_matrix(
                                 case, case_name=case_name, role=role, body_predicate=body_predicate
                             )
                             for pred_fn, from_mapping in predicates:
-                                pred_ok, pred_reason = yield ("predicate", pred_fn, case, role, response, from_mapping)
+                                pred_ok, pred_reason = yield (
+                                    "predicate",
+                                    pred_fn,
+                                    case,
+                                    role,
+                                    response,
+                                    from_mapping,
+                                )
                                 if not pred_ok:
                                     passed = False
                                     safe_reason = (
-                                        redact_text(_scrub_secret_values(pred_reason, all_secret_values))
+                                        redact_text(
+                                            _scrub_secret_values(pred_reason, all_secret_values)
+                                        )
                                         if pred_reason
                                         else "body_predicate returned False"
                                     )
@@ -381,9 +422,15 @@ def _gen_auth_matrix(
                             )
 
                 finding = AuthMatrixFinding(
-                    case_name=case_name, method=method, path=safe_case_path, role=role,
-                    expected_statuses=expected_sorted, actual_status=actual_status, passed=passed,
-                    message=message, redacted_request_headers=redacted_req_headers,
+                    case_name=case_name,
+                    method=method,
+                    path=safe_case_path,
+                    role=role,
+                    expected_statuses=expected_sorted,
+                    actual_status=actual_status,
+                    passed=passed,
+                    message=message,
+                    redacted_request_headers=redacted_req_headers,
                 )
                 results.append(finding)
                 if not passed:
@@ -393,7 +440,9 @@ def _gen_auth_matrix(
                         f"headers={json.dumps(redacted_req_headers, sort_keys=True)}"
                     )
                     if predicate_failure_detail:
-                        redacted_evidence = f"{redacted_evidence}; body_predicate={predicate_failure_detail}"
+                        redacted_evidence = (
+                            f"{redacted_evidence}; body_predicate={predicate_failure_detail}"
+                        )
                     security_findings.append(
                         SecurityFinding(
                             rule_id="bola-idor-access-violation",
@@ -415,9 +464,13 @@ def _gen_auth_matrix(
     duration_ms = max(0.0, (time.perf_counter() - start) * 1000.0)
     total_checks, failed_checks = len(results), len(violations)
     return AuthMatrixReport(
-        total_checks=total_checks, passed_checks=total_checks - failed_checks,
-        failed_checks=failed_checks, passed=(failed_checks == 0),
-        results=results, violations=violations, security_findings=security_findings,
+        total_checks=total_checks,
+        passed_checks=total_checks - failed_checks,
+        failed_checks=failed_checks,
+        passed=(failed_checks == 0),
+        results=results,
+        violations=violations,
+        security_findings=security_findings,
         duration_ms=duration_ms,
     )
 
@@ -429,7 +482,11 @@ def run_auth_matrix(
     cases: Sequence[AuthMatrixCase],
     body_predicate: (
         Callable[..., bool | tuple[bool, str]]
-        | Mapping[Any, Callable[..., bool | tuple[bool, str]] | Mapping[str, Callable[..., bool | tuple[bool, str]]]]
+        | Mapping[
+            Any,
+            Callable[..., bool | tuple[bool, str]]
+            | Mapping[str, Callable[..., bool | tuple[bool, str]]],
+        ]
         | None
     ) = None,
 ) -> AuthMatrixReport:
@@ -445,7 +502,9 @@ def run_auth_matrix(
         if kind == "predicate":
             _, pred_fn, case, role, response, from_mapping = effect
             return _normalize_predicate_outcome(
-                _call_body_predicate_raw(pred_fn, case=case, role=role, response=response, from_mapping=from_mapping)
+                _call_body_predicate_raw(
+                    pred_fn, case=case, role=role, response=response, from_mapping=from_mapping
+                )
             )
         if kind == "close":
             if callable(close_fn := getattr(effect[1], "close", None)):
@@ -455,7 +514,13 @@ def run_auth_matrix(
         raise AssertionError(f"Unknown auth matrix effect: {kind!r}")  # pragma: no cover
 
     return _run_gen_sync(
-        _gen_auth_matrix(client_factory_or_client, roles=roles, cases=cases, body_predicate=body_predicate, sync_mode=True),
+        _gen_auth_matrix(
+            client_factory_or_client,
+            roles=roles,
+            cases=cases,
+            body_predicate=body_predicate,
+            sync_mode=True,
+        ),
         _dispatch,
     )
 
@@ -483,11 +548,15 @@ async def arun_auth_matrix(
             req_fn = client.request
             if inspect.iscoroutinefunction(req_fn) or isinstance(client, AsyncReinwrightAPIClient):
                 return await req_fn(method, path, params=params, headers=headers, json=json_body)
-            raw_resp = await asyncio.to_thread(req_fn, method, path, params=params, headers=headers, json=json_body)
+            raw_resp = await asyncio.to_thread(
+                req_fn, method, path, params=params, headers=headers, json=json_body
+            )
             return await _maybe_await(raw_resp)
         if kind == "predicate":
             _, pred_fn, case, role, response, from_mapping = effect
-            raw = _call_body_predicate_raw(pred_fn, case=case, role=role, response=response, from_mapping=from_mapping)
+            raw = _call_body_predicate_raw(
+                pred_fn, case=case, role=role, response=response, from_mapping=from_mapping
+            )
             return _normalize_predicate_outcome(await _maybe_await(raw))
         if kind == "close":
             if callable(aclose_fn := getattr(effect[1], "aclose", None)):
@@ -500,12 +569,20 @@ async def arun_auth_matrix(
         raise AssertionError(f"Unknown async auth matrix effect: {kind!r}")  # pragma: no cover
 
     return await _run_gen_async(
-        _gen_auth_matrix(client_factory_or_client, roles=roles, cases=cases, body_predicate=body_predicate, sync_mode=False),
+        _gen_auth_matrix(
+            client_factory_or_client,
+            roles=roles,
+            cases=cases,
+            body_predicate=body_predicate,
+            sync_mode=False,
+        ),
         _adispatch,
     )
 
 
-def _extract_idempotency_outcome(response: Any, id_json_path: str | None) -> tuple[int, str | None, None]:
+def _extract_idempotency_outcome(
+    response: Any, id_json_path: str | None
+) -> tuple[int, str | None, None]:
     rec = getattr(response, "record", None)
     if isinstance(rec, NetworkRecord):
         rec.is_negative_probe = True
@@ -536,7 +613,11 @@ def _build_idempotency_report(
     success_count = sum(1 for s in statuses if s is not None and 200 <= s < 300)
     conflict_or_error_count = sum(1 for s in statuses if s is None or s >= 400)
     duplicate_ids_detected = len(unique_ids) > 1
-    disallowed = [s for s in statuses if s is None or s not in allowed_statuses] if allowed_statuses is not None else []
+    disallowed = (
+        [s for s in statuses if s is None or s not in allowed_statuses]
+        if allowed_statuses is not None
+        else []
+    )
 
     failure_reasons: list[str] = []
     if any(s is None for s in statuses):
@@ -546,9 +627,13 @@ def _build_idempotency_report(
             else "Transport errors observed during concurrent probe."
         )
     if any(s is not None and s >= 500 for s in statuses):
-        failure_reasons.append(f"5xx server errors observed: {[s for s in statuses if s is not None and s >= 500]}")
+        failure_reasons.append(
+            f"5xx server errors observed: {[s for s in statuses if s is not None and s >= 500]}"
+        )
     if duplicate_ids_detected:
-        failure_reasons.append(f"Duplicate resource IDs created across {concurrency} concurrent requests: {unique_ids}")
+        failure_reasons.append(
+            f"Duplicate resource IDs created across {concurrency} concurrent requests: {unique_ids}"
+        )
     if success_count > 1 and not unique_ids and (bool(id_json_path) or state_check is None):
         if id_json_path:
             failure_reasons.append(
@@ -563,20 +648,32 @@ def _build_idempotency_report(
     if state_check_passed is False:
         failure_reasons.append("Post-probe state_check returned False.")
     if disallowed and allowed_statuses is not None:
-        failure_reasons.append(f"Disallowed HTTP statuses {disallowed} (allowed: {sorted(allowed_statuses)}).")
+        failure_reasons.append(
+            f"Disallowed HTTP statuses {disallowed} (allowed: {sorted(allowed_statuses)})."
+        )
 
     safe_path = redact_text(redact_url(path))
     passed = not failure_reasons
     message = (
         f"Idempotency probe passed for {upper_method} {safe_path} (concurrency={concurrency}, statuses={statuses}, unique_ids={unique_ids})."
         if passed
-        else f"Idempotency probe failed for {upper_method} {safe_path}: " + "; ".join(failure_reasons)
+        else f"Idempotency probe failed for {upper_method} {safe_path}: "
+        + "; ".join(failure_reasons)
     )
     return IdempotencyReport(
-        method=upper_method, path=safe_path, concurrency=concurrency, idempotency_key=idempotency_key,
-        statuses=statuses, success_count=success_count, conflict_or_error_count=conflict_or_error_count,
-        unique_ids=unique_ids, duplicate_ids_detected=duplicate_ids_detected,
-        state_check_passed=state_check_passed, passed=passed, message=message, duration_ms=duration_ms,
+        method=upper_method,
+        path=safe_path,
+        concurrency=concurrency,
+        idempotency_key=idempotency_key,
+        statuses=statuses,
+        success_count=success_count,
+        conflict_or_error_count=conflict_or_error_count,
+        unique_ids=unique_ids,
+        duplicate_ids_detected=duplicate_ids_detected,
+        state_check_passed=state_check_passed,
+        passed=passed,
+        message=message,
+        duration_ms=duration_ms,
     )
 
 
@@ -619,7 +716,9 @@ def run_idempotency_probe(
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
     upper_method = method.upper()
-    req_headers = _merge_headers(headers, {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None)
+    req_headers = _merge_headers(
+        headers, {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
+    )
     barrier = threading.Barrier(concurrency)
     start = time.perf_counter()
     worker_clients: list[ReinwrightAPIClient] = []
@@ -637,24 +736,35 @@ def run_idempotency_probe(
                 return None, None, f"BrokenBarrierError: {exc}"
             try:
                 response = target_client.request(
-                    upper_method, path, headers=dict(req_headers) if req_headers else None, json=json_body
+                    upper_method,
+                    path,
+                    headers=dict(req_headers) if req_headers else None,
+                    json=json_body,
                 )
             except Exception as exc:
                 return None, None, f"{type(exc).__name__}: {redact_text(str(exc))}"
             return _extract_idempotency_outcome(response, id_json_path)
 
         with ThreadPoolExecutor(max_workers=concurrency) as executor:
-            outcomes = [f.result() for f in [executor.submit(_worker, i) for i in range(concurrency)]]
+            outcomes = [
+                f.result() for f in [executor.submit(_worker, i) for i in range(concurrency)]
+            ]
     finally:
         if has_probe_depth:
             client._negative_probe_depth = max(0, client._negative_probe_depth - 1)
         _cleanup_isolated_sync_workers(worker_clients)
 
     return _build_idempotency_report(
-        upper_method=upper_method, path=path, concurrency=concurrency, idempotency_key=idempotency_key,
-        id_json_path=id_json_path, outcomes=outcomes, state_check=state_check,
+        upper_method=upper_method,
+        path=path,
+        concurrency=concurrency,
+        idempotency_key=idempotency_key,
+        id_json_path=id_json_path,
+        outcomes=outcomes,
+        state_check=state_check,
         state_check_passed=bool(state_check()) if state_check is not None else None,
-        allowed_statuses=allowed_statuses, duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
+        allowed_statuses=allowed_statuses,
+        duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
     )
 
 
@@ -675,7 +785,9 @@ async def arun_idempotency_probe(
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
     upper_method = method.upper()
-    req_headers = _merge_headers(headers, {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None)
+    req_headers = _merge_headers(
+        headers, {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
+    )
     if callable(astart_fn := getattr(client, "astart", None)):
         await _maybe_await(astart_fn())
     barrier = asyncio.Barrier(concurrency)
@@ -683,8 +795,10 @@ async def arun_idempotency_probe(
     has_probe_depth = hasattr(client, "_negative_probe_depth")
     if has_probe_depth:
         client._negative_probe_depth += 1
-    isolated_sync = _prepare_isolated_sync_workers(client, concurrency)
+    isolated_sync: list[Any] = []
     try:
+        isolated_sync = _prepare_isolated_sync_workers(client, concurrency)
+
         async def _worker(idx: int) -> tuple[int | None, str | None, str | None]:
             target_client: Any = isolated_sync[idx] if isolated_sync else client
             try:
@@ -694,11 +808,17 @@ async def arun_idempotency_probe(
             try:
                 req_fn = target_client.request
                 hdrs = dict(req_headers) if req_headers else None
-                if inspect.iscoroutinefunction(req_fn) or isinstance(target_client, AsyncReinwrightAPIClient):
-                    response = await _maybe_await(req_fn(upper_method, path, headers=hdrs, json=json_body))
+                if inspect.iscoroutinefunction(req_fn) or isinstance(
+                    target_client, AsyncReinwrightAPIClient
+                ):
+                    response = await _maybe_await(
+                        req_fn(upper_method, path, headers=hdrs, json=json_body)
+                    )
                 else:
                     response = await _maybe_await(
-                        await asyncio.to_thread(req_fn, upper_method, path, headers=hdrs, json=json_body)
+                        await asyncio.to_thread(
+                            req_fn, upper_method, path, headers=hdrs, json=json_body
+                        )
                     )
             except Exception as exc:
                 return None, None, f"{type(exc).__name__}: {redact_text(str(exc))}"
@@ -710,11 +830,19 @@ async def arun_idempotency_probe(
             client._negative_probe_depth = max(0, client._negative_probe_depth - 1)
         _cleanup_isolated_sync_workers(isolated_sync)
 
-    state_check_passed = bool(await _maybe_await(state_check())) if state_check is not None else None
+    state_check_passed = (
+        bool(await _maybe_await(state_check())) if state_check is not None else None
+    )
     return _build_idempotency_report(
-        upper_method=upper_method, path=path, concurrency=concurrency, idempotency_key=idempotency_key,
-        id_json_path=id_json_path, outcomes=outcomes, state_check=state_check,
-        state_check_passed=state_check_passed, allowed_statuses=allowed_statuses,
+        upper_method=upper_method,
+        path=path,
+        concurrency=concurrency,
+        idempotency_key=idempotency_key,
+        id_json_path=id_json_path,
+        outcomes=outcomes,
+        state_check=state_check,
+        state_check_passed=state_check_passed,
+        allowed_statuses=allowed_statuses,
         duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
     )
 

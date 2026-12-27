@@ -36,18 +36,31 @@ def _close_replaced_async_client(
     client: httpx.AsyncClient,
     prev_loop: asyncio.AbstractEventLoop | None,
     running_loop: asyncio.AbstractEventLoop | None,
+    *,
+    shared_transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """Close or schedule closure of a replaced ``httpx.AsyncClient`` when event loops switch."""
     if client.is_closed:
         return
+    if shared_transport is not None and getattr(client, "_transport", None) is shared_transport:
+        # Detach the caller-owned transport before closing the old client wrapper
+        # so the replacement client on the new event loop can keep reusing it.
+        client._transport = httpx.AsyncBaseTransport()
     if prev_loop is not None and not prev_loop.is_closed():
         if prev_loop.is_running():
+
+            def _schedule_on_prev() -> None:
+                task = prev_loop.create_task(client.aclose())
+                _PENDING_CLIENT_CLOSE_TASKS.add(task)
+                task.add_done_callback(_PENDING_CLIENT_CLOSE_TASKS.discard)
+
             with contextlib.suppress(Exception):
-                prev_loop.call_soon_threadsafe(prev_loop.create_task, client.aclose())
+                prev_loop.call_soon_threadsafe(_schedule_on_prev)
             return
-        with contextlib.suppress(Exception):
-            prev_loop.run_until_complete(client.aclose())
-            return
+        if running_loop is None:
+            with contextlib.suppress(Exception):
+                prev_loop.run_until_complete(client.aclose())
+                return
     if running_loop is not None and not running_loop.is_closed():
         with contextlib.suppress(Exception):
             task = running_loop.create_task(client.aclose())
@@ -109,7 +122,12 @@ class AsyncBaseHTTPProvider(_ProviderCore):
         if self._async_client is None or self._async_client.is_closed or loop_changed:
             prev_client, prev_loop = self._async_client, self._async_loop
             if prev_client is not None and not prev_client.is_closed:
-                _close_replaced_async_client(prev_client, prev_loop, running_loop)
+                _close_replaced_async_client(
+                    prev_client,
+                    prev_loop,
+                    running_loop,
+                    shared_transport=self._async_transport,
+                )
             self._async_client = httpx.AsyncClient(
                 timeout=self.config.timeout_s,
                 transport=self._async_transport,
@@ -259,9 +277,7 @@ class _StructuredHTTPProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
     ) -> Any:
         raise NotImplementedError
 
-    def _finalize_extract(
-        self, raw: Any, postprocess: Callable[[Any], Any] | None
-    ) -> Any:
+    def _finalize_extract(self, raw: Any, postprocess: Callable[[Any], Any] | None) -> Any:
         parsed = (
             parse_json_payload(raw, provider=self.provider_name, secret=self._api_key or None)
             if isinstance(raw, str)
@@ -375,7 +391,9 @@ class _StructuredHTTPProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
             user_prompt=build_extract_user_prompt(
                 prompt=prompt, json_schema=json_schema, snapshot=snapshot
             ),
-            screenshot_b64=self._extract_screenshot(snapshot, include_screenshot=include_screenshot),
+            screenshot_b64=self._extract_screenshot(
+                snapshot, include_screenshot=include_screenshot
+            ),
             **extra,
         )
         return self._finalize_extract(raw, postprocess)
@@ -394,7 +412,9 @@ class _StructuredHTTPProvider(BaseHTTPProvider, AsyncBaseHTTPProvider):
             user_prompt=build_extract_user_prompt(
                 prompt=prompt, json_schema=json_schema, snapshot=snapshot
             ),
-            screenshot_b64=self._extract_screenshot(snapshot, include_screenshot=include_screenshot),
+            screenshot_b64=self._extract_screenshot(
+                snapshot, include_screenshot=include_screenshot
+            ),
             **extra,
         )
         return self._finalize_extract(raw, postprocess)

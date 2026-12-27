@@ -103,11 +103,19 @@ class _ASGILifespanManager:
                 with contextlib.suppress(BaseException):
                     task.exception()
             detail = startup_failed_msg[0]
-            raise RuntimeError(f"ASGI lifespan startup failed: {detail}" if detail else "ASGI lifespan startup failed.")
+            raise RuntimeError(
+                f"ASGI lifespan startup failed: {detail}"
+                if detail
+                else "ASGI lifespan startup failed."
+            )
 
         if startup_complete.is_set():
             self._active = True
-            self._task, self._receive_queue, self._shutdown_event = task, receive_queue, shutdown_complete
+            self._task, self._receive_queue, self._shutdown_event = (
+                task,
+                receive_queue,
+                shutdown_complete,
+            )
             return
 
         if task in done:
@@ -124,12 +132,27 @@ class _ASGILifespanManager:
 
     async def shutdown(self) -> None:
         """Shut down ASGI lifespan cleanly if active (idempotent), propagating errors."""
+        running_loop = asyncio.get_running_loop()
+        if self._loop is not None and self._loop is not running_loop:
+            prev_loop, task = self._loop, self._task
+            self._reset_sync()
+            if task is not None and not task.done() and not prev_loop.is_closed():
+                with contextlib.suppress(Exception):
+                    if prev_loop.is_running():
+                        prev_loop.call_soon_threadsafe(task.cancel)
+                    else:
+                        task.cancel()
+            return
         async with self._get_lock():
             if not self._active:
                 self._started = False
                 return
             self._active = self._started = False
-            task, receive_queue, shutdown_event = self._task, self._receive_queue, self._shutdown_event
+            task, receive_queue, shutdown_event = (
+                self._task,
+                self._receive_queue,
+                self._shutdown_event,
+            )
             self._task = self._receive_queue = self._shutdown_event = None
             if task is None or receive_queue is None or shutdown_event is None:
                 return
@@ -137,7 +160,11 @@ class _ASGILifespanManager:
                 exc = task.exception() if not task.cancelled() else None
                 if self._shutdown_error is not None:
                     detail, self._shutdown_error = self._shutdown_error, None
-                    raise RuntimeError(f"ASGI lifespan shutdown failed: {detail}" if detail else "ASGI lifespan shutdown failed.")
+                    raise RuntimeError(
+                        f"ASGI lifespan shutdown failed: {detail}"
+                        if detail
+                        else "ASGI lifespan shutdown failed."
+                    )
                 if exc is not None:
                     raise exc
                 return
@@ -146,7 +173,9 @@ class _ASGILifespanManager:
             shutdown_waiter = asyncio.create_task(shutdown_event.wait())
             try:
                 await asyncio.wait(
-                    {task, shutdown_waiter}, timeout=self._timeout_s, return_when=asyncio.FIRST_COMPLETED
+                    {task, shutdown_waiter},
+                    timeout=self._timeout_s,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
                 if not shutdown_waiter.done():
@@ -156,10 +185,17 @@ class _ASGILifespanManager:
 
             timed_out = False
             if not task.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(task), timeout=min(1.0, self._timeout_s))
-                except TimeoutError:
-                    timed_out = not shutdown_event.is_set()
+                if shutdown_event.is_set():
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(task), timeout=min(1.0, self._timeout_s)
+                        )
+                    except TimeoutError:
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+                else:
+                    timed_out = True
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
@@ -169,7 +205,11 @@ class _ASGILifespanManager:
                     with contextlib.suppress(BaseException):
                         task.exception()
                 detail, self._shutdown_error = self._shutdown_error, None
-                raise RuntimeError(f"ASGI lifespan shutdown failed: {detail}" if detail else "ASGI lifespan shutdown failed.")
+                raise RuntimeError(
+                    f"ASGI lifespan shutdown failed: {detail}"
+                    if detail
+                    else "ASGI lifespan shutdown failed."
+                )
             if task.done() and not task.cancelled() and (exc := task.exception()) is not None:
                 raise exc
             if timed_out:

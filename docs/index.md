@@ -17,7 +17,7 @@ Reinwright separates **untrusted AI actuation** from **deterministic human verif
 
 ## What's New in v3.1.0 & v3.0.0
 
-- **`v3.1.0` Stabilization, Security Hardening & Zero-Bloat Ratchet:** Unified sync/async twins via Sans-I/O generators (`-17.1%` / `-11,420 LOC` net in `src/reinwright/`), closed binary/chunked secret-redaction and MCP SSRF redirect/peer-IP gaps, aligned `AsyncAssertionHarness.expect_url`/`expect_title` with sync, made `SQLOracle` `rollback_on_retry=False` opt-in, added real `pytest-asyncio` + headless Chromium async & `eject --async` E2E tests, and enforced an automated CI LOC/parity/async-blocking ratchet.
+- **`v3.1.0` Stabilization, Security Hardening & Zero-Bloat Ratchet:** Unified sync/async twins via Sans-I/O generators (`-11.8%` AST statements: `31,869 → 28,107`; `-9.3%` `ruff`-formatted LOC: `68,328 → 61,959`; `>1,000`-LOC monoliths `20 → 11`), closed binary/chunked secret-redaction and MCP SSRF redirect/peer-IP gaps, aligned `AsyncAssertionHarness.expect_url`/`expect_title` with sync, made `SQLOracle` `rollback_on_retry=False` opt-in, added real `pytest-asyncio` + headless Chromium async & `eject --async` E2E tests, and enforced an automated CI formatting/LOC/AST/parity/async-blocking ratchet.
 
 1. **True Async Parity Across the Entire Stack:**
    - Native `AsyncPlaywrightDriver` (`playwright.async_api`), `AsyncBaseHTTPProvider` (`httpx.AsyncClient` with async equal-jitter retries), and `AsyncAIDriver` (`await ai.achieve(...)`, `await ai.read(...)`) plus `async_driver` and `async_ai` pytest fixtures.

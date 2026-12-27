@@ -191,11 +191,20 @@ class ChaosSubsystem:
 
         with self._harness._negative_probe_scope(url_pattern=path, cross_thread=True):
             report = run_idempotency_probe(
-                client, method, path, concurrency=concurrency, json_body=json_body,
-                headers=headers, idempotency_key=idempotency_key, id_json_path=id_json_path,
-                state_check=state_check, allowed_statuses=allowed_statuses,
+                client,
+                method,
+                path,
+                concurrency=concurrency,
+                json_body=json_body,
+                headers=headers,
+                idempotency_key=idempotency_key,
+                id_json_path=id_json_path,
+                state_check=state_check,
+                allowed_statuses=allowed_statuses,
             )
-        return self._record_idempotency_report(report, method=method, path=path, concurrency=concurrency, name=name)
+        return self._record_idempotency_report(
+            report, method=method, path=path, concurrency=concurrency, name=name
+        )
 
 
 __all__ = ["ChaosSubsystem"]

@@ -126,18 +126,18 @@ reinwright api-diff contracts/baseline.json .reinwright-report/evidence.json --f
 
 ---
 
-## Modern `SQLOracle` (v3.0.0 — Zero New Core Deps)
+## Modern `SQLOracle` (v3.0.0+ — Zero New Core Deps)
 
-In v3.0.0, `SQLOracle` supports modern Python database libraries purely via **duck-typing / structural protocols** (zero `sqlalchemy`, `asyncpg`, or `psycopg` dependencies added to core):
+Reinwright's `SQLOracle` supports modern Python database libraries purely via **duck-typing / structural protocols** (zero `sqlalchemy`, `asyncpg`, or `psycopg` dependencies added to core). As of `v3.1.0`, polling retries never silently roll back a caller's uncommitted transaction by default (`rollback_on_retry=False`; pass `rollback_on_retry=True` to opt in):
 
 | Handle Type | Sync (`harness.expect_sql_row` / `SQLOracle.expect_row`) | Async (`await async_harness.expect_sql_row` / `SQLOracle.aexpect_row`) |
 | :--- | :---: | :---: |
 | SQLite file path (`Path` / `str`, read-only URI) | Supported | Supported (offloaded cleanly via `asyncio.to_thread`) |
 | `sqlite3.Connection` & DB-API 2.0 connections | Supported | Supported |
 | **SQLAlchemy Sync** (`Engine`, `Connection`, `Session`) | Supported | Supported |
-| **SQLAlchemy Async** (`AsyncEngine`, `AsyncConnection`, `AsyncSession`) | — | Native `await` (`async with engine.connect()`, `exec_driver_sql`/`execute`, `await rollback()` on retry) |
+| **SQLAlchemy Async** (`AsyncEngine`, `AsyncConnection`, `AsyncSession`) | — | Native `await` (`async with engine.connect()`, `exec_driver_sql`/`execute`, opt-in `rollback_on_retry=True`) |
 | **`asyncpg`** (`Connection` & `Pool`) | — | Native `await` (`pool.acquire()` + `conn.fetch(...)`) |
-| **`psycopg` v3** (sync `Connection` & `AsyncConnection`) | Supported | Native `await` (`async with conn.cursor()` + `await rollback()` on retry) |
+| **`psycopg` v3** (sync `Connection` & `AsyncConnection`) | Supported | Native `await` (`async with conn.cursor()`, opt-in `rollback_on_retry=True`) |
 
 ```python
 # Works with SQLite path, SQLAlchemy AsyncSession/AsyncEngine, asyncpg pool, or psycopg AsyncConnection

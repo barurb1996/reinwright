@@ -56,11 +56,21 @@ class _AsyncBodyTaskQueue:
         return task
 
     def spawn_awaitable(self, awaitable: Any) -> asyncio.Task[Any] | None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if callable(close_fn := getattr(awaitable, "close", None)):
+                close_fn()
+            return None
+
         async def _runner() -> None:
             with contextlib.suppress(Exception):
                 await awaitable
 
-        return self.spawn_task(_runner())
+        task = loop.create_task(_runner())
+        self.pending_tasks.add(task)
+        task.add_done_callback(self.pending_tasks.discard)
+        return task
 
     async def adrain(self, *, timeout_s: float = 0.5) -> None:
         if not self.pending_tasks:
@@ -136,8 +146,13 @@ class _AsyncBodyTaskQueue:
         def _handle_raw(raw_val: Any) -> None:
             if record is not None:
                 self.apply_body_to_record(
-                    raw_val, record, content_type,
-                    is_sse=is_sse, sse_url=sse_url, on_sse_text=on_sse_text, lock=lock,
+                    raw_val,
+                    record,
+                    content_type,
+                    is_sse=is_sse,
+                    sse_url=sse_url,
+                    on_sse_text=on_sse_text,
+                    lock=lock,
                 )
             elif (
                 is_sse
@@ -152,6 +167,12 @@ class _AsyncBodyTaskQueue:
             except Exception:
                 return
             if inspect.isawaitable(raw_val):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    if callable(close_fn := getattr(raw_val, "close", None)):
+                        close_fn()
+                    return
 
                 async def _consume() -> None:
                     try:
@@ -160,7 +181,9 @@ class _AsyncBodyTaskQueue:
                         return
                     _handle_raw(resolved)
 
-                self.spawn_task(_consume())
+                task = loop.create_task(_consume())
+                self.pending_tasks.add(task)
+                task.add_done_callback(self.pending_tasks.discard)
                 return
             _handle_raw(raw_val)
             return
@@ -175,10 +198,29 @@ class _AsyncBodyTaskQueue:
         self.spawn_task(_read_body())
 
 
+def _resolve_observer_secret_scan_and_lock(
+    callbacks: Sequence[Callable[..., Any]],
+) -> tuple[bool, Any]:
+    """Inspect attached harness callbacks for `no_secret_leaks` and an optional record lock."""
+    scan_secrets = False
+    record_lock: Any = None
+    for cb in list(callbacks):
+        owner = getattr(cb, "__self__", None)
+        if owner is None:
+            continue
+        inv = getattr(owner, "invariant_config", None)
+        if inv is not None and getattr(inv, "no_secret_leaks", False):
+            scan_secrets = True
+        if record_lock is None:
+            sync_inner = getattr(owner, "_sync", owner)
+            record_lock = getattr(sync_inner, "_lock", None)
+    return scan_secrets, record_lock
+
+
 class _PlaywrightObserverMixin:
     """Shared config, observer registry, listener lifecycle, and event handlers for Playwright drivers."""
 
-    _redact_observed_records: bool = False
+    _redact_observed_records: bool = True
 
     def _init_driver_common(
         self,
@@ -235,15 +277,21 @@ class _PlaywrightObserverMixin:
 
         self._observed_pages: weakref.WeakSet[Any] = weakref.WeakSet()
         self._observed_pages_fallback: dict[int, Any] = {}
-        self._observed_page_ids = _WeakPageIdProxy(self._observed_pages, self._observed_pages_fallback)
+        self._observed_page_ids = _WeakPageIdProxy(
+            self._observed_pages, self._observed_pages_fallback
+        )
         self._observed_websockets: weakref.WeakSet[Any] = weakref.WeakSet()
         self._observed_websockets_fallback: dict[int, Any] = {}
         self._ws_listeners: list[tuple[Any, bool, str, Callable[[Any], None]]] = []
-        self._request_start_times: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
+        self._request_start_times: weakref.WeakKeyDictionary[Any, float] = (
+            weakref.WeakKeyDictionary()
+        )
         self._request_start_times_fallback: dict[int, tuple[Any, float]] = {}
         self._mocked_requests: weakref.WeakSet[Any] = weakref.WeakSet()
         self._mocked_requests_fallback: dict[int, Any] = {}
-        self._pending_sse_responses: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+        self._pending_sse_responses: weakref.WeakKeyDictionary[Any, Any] = (
+            weakref.WeakKeyDictionary()
+        )
         self._pending_sse_responses_fallback: dict[int, tuple[Any, Any]] = {}
         self._sse_finish_listener_pages: weakref.WeakSet[Any] = weakref.WeakSet()
         self._sse_finish_listener_pages_fallback: dict[int, Any] = {}
@@ -271,7 +319,9 @@ class _PlaywrightObserverMixin:
         pierce_iframes: bool | None,
         screenshot_mode: str | None,
     ) -> dict[str, Any]:
-        resolved_screenshot = self._include_screenshots if include_screenshot is None else include_screenshot
+        resolved_screenshot = (
+            self._include_screenshots if include_screenshot is None else include_screenshot
+        )
         if screenshot_mode in ("none", "off") and include_screenshot is None:
             resolved_screenshot = False
         resolved_som = self._annotate_som if annotate_som is None else annotate_som
@@ -279,10 +329,16 @@ class _PlaywrightObserverMixin:
             resolved_som = False
         return {
             "annotate_som": resolved_som,
-            "max_elements": self._max_elements if max_elements is None else max(1, int(max_elements)),
+            "max_elements": self._max_elements
+            if max_elements is None
+            else max(1, int(max_elements)),
             "include_screenshot": resolved_screenshot,
-            "pierce_shadow_dom": self._pierce_shadow_dom if pierce_shadow_dom is None else bool(pierce_shadow_dom),
-            "pierce_iframes": self._pierce_iframes if pierce_iframes is None else bool(pierce_iframes),
+            "pierce_shadow_dom": self._pierce_shadow_dom
+            if pierce_shadow_dom is None
+            else bool(pierce_shadow_dom),
+            "pierce_iframes": self._pierce_iframes
+            if pierce_iframes is None
+            else bool(pierce_iframes),
         }
 
     def attach_observer(
@@ -321,9 +377,13 @@ class _PlaywrightObserverMixin:
         if on_network is not None:
             self._network_callbacks[:] = [cb for cb in self._network_callbacks if cb != on_network]
         if on_console_error is not None:
-            self._console_callbacks[:] = [cb for cb in self._console_callbacks if cb != on_console_error]
+            self._console_callbacks[:] = [
+                cb for cb in self._console_callbacks if cb != on_console_error
+            ]
         if on_page_error is not None:
-            self._page_error_callbacks[:] = [cb for cb in self._page_error_callbacks if cb != on_page_error]
+            self._page_error_callbacks[:] = [
+                cb for cb in self._page_error_callbacks if cb != on_page_error
+            ]
         if on_ws_message is not None:
             self._ws_callbacks[:] = [cb for cb in self._ws_callbacks if cb != on_ws_message]
         if remove_listeners:
@@ -342,7 +402,11 @@ class _PlaywrightObserverMixin:
         """Idempotently detach all page, WebSocket, SSE, and dialog listeners cleanly."""
         pages: list[Any] = []
         seen_ids: set[int] = set()
-        for cand in (self._page, *list(self._observed_pages), *list(self._observed_pages_fallback.values())):
+        for cand in (
+            self._page,
+            *list(self._observed_pages),
+            *list(self._observed_pages_fallback.values()),
+        ):
             if cand is not None and id(cand) not in seen_ids:
                 seen_ids.add(id(cand))
                 pages.append(cand)
@@ -382,14 +446,20 @@ class _PlaywrightObserverMixin:
         self._mocked_requests.clear()
         self._mocked_requests_fallback.clear()
 
-    def _mark_observed(self, obj: Any, weak_set: weakref.WeakSet[Any], fallback: dict[int, Any]) -> bool:
+    def _mark_observed(
+        self, obj: Any, weak_set: weakref.WeakSet[Any], fallback: dict[int, Any]
+    ) -> bool:
         return _mark_observed_obj(obj, weak_set, fallback)
 
     def _record_request_start(self, request: Any, ts: float) -> None:
-        _record_weak_entry(request, ts, self._request_start_times, self._request_start_times_fallback)
+        _record_weak_entry(
+            request, ts, self._request_start_times, self._request_start_times_fallback
+        )
 
     def _pop_request_start(self, request: Any) -> float | None:
-        return _pop_weak_entry(request, self._request_start_times, self._request_start_times_fallback)
+        return _pop_weak_entry(
+            request, self._request_start_times, self._request_start_times_fallback
+        )
 
     def _mark_request_mocked(self, request: Any) -> None:
         if request is not None:
@@ -421,11 +491,15 @@ class _PlaywrightObserverMixin:
     def _ensure_sse_finish_listener(self, page: Any) -> None:
         if page is None or not callable(getattr(page, "on", None)):
             return
-        if _mark_observed_obj(page, self._sse_finish_listener_pages, self._sse_finish_listener_pages_fallback):
+        if _mark_observed_obj(
+            page, self._sse_finish_listener_pages, self._sse_finish_listener_pages_fallback
+        ):
             page.on("requestfinished", self._handle_request_finished)
 
     def _detach_sse_finish_listeners(self) -> None:
-        pages = list(self._sse_finish_listener_pages) + list(self._sse_finish_listener_pages_fallback.values())
+        pages = list(self._sse_finish_listener_pages) + list(
+            self._sse_finish_listener_pages_fallback.values()
+        )
         self._sse_finish_listener_pages.clear()
         self._sse_finish_listener_pages_fallback.clear()
         for page in pages:
@@ -449,11 +523,15 @@ class _PlaywrightObserverMixin:
     def _track_pending_sse_response(self, request: Any, response: Any) -> None:
         if request is None or not self._ws_callbacks:
             return
-        _record_weak_entry(request, response, self._pending_sse_responses, self._pending_sse_responses_fallback)
+        _record_weak_entry(
+            request, response, self._pending_sse_responses, self._pending_sse_responses_fallback
+        )
         self._ensure_sse_finish_listener(self._resolve_response_page(response, request))
 
     def _pop_pending_sse_response(self, request: Any) -> Any | None:
-        res = _pop_weak_entry(request, self._pending_sse_responses, self._pending_sse_responses_fallback)
+        res = _pop_weak_entry(
+            request, self._pending_sse_responses, self._pending_sse_responses_fallback
+        )
         if not self._pending_sse_responses and not self._pending_sse_responses_fallback:
             self._detach_sse_finish_listeners()
         return res
@@ -502,16 +580,24 @@ class _PlaywrightObserverMixin:
             now = time.perf_counter()
             start = self._pop_request_start(request)
             duration_ms = (now - start) * 1000.0 if start is not None else 0.0
-            started_offset_ms = max(0.0, ((start if start is not None else now) - self._session_start) * 1000.0)
+            started_offset_ms = max(
+                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
+            )
             failure = getattr(request, "failure", None)
             raw_failure_text = str(failure) if failure else "request failed"
             raw_url = str(getattr(request, "url", "") or "")
             raw_req_headers = _safe_raw_headers(request)
-            req_body = _extract_request_body(request, raw_req_headers, max_bytes=self._max_response_body_bytes)
+            req_body = _extract_request_body(
+                request, raw_req_headers, max_bytes=self._max_response_body_bytes
+            )
             record = build_failed_network_record(
-                request=request, raw_url=raw_url, raw_req_headers=raw_req_headers,
-                req_body=req_body, raw_failure_text=raw_failure_text,
-                duration_ms=duration_ms, started_offset_ms=started_offset_ms,
+                request=request,
+                raw_url=raw_url,
+                raw_req_headers=raw_req_headers,
+                req_body=req_body,
+                raw_failure_text=raw_failure_text,
+                duration_ms=duration_ms,
+                started_offset_ms=started_offset_ms,
                 redact=self._redact_observed_records,
             )
         except Exception as exc:
@@ -532,7 +618,9 @@ class _PlaywrightObserverMixin:
     def _handle_page_error(self, error: Any) -> None:
         if not self._page_error_callbacks:
             return
-        rendered = redact_inline_secrets(str(error)) if self._redact_observed_records else str(error)
+        rendered = (
+            redact_inline_secrets(str(error)) if self._redact_observed_records else str(error)
+        )
         for cb in list(self._page_error_callbacks):
             cb(rendered)
 
@@ -545,14 +633,18 @@ class _PlaywrightObserverMixin:
             self._ws_listeners.append((ws, False, event_name, handler))
 
     def _handle_websocket(self, ws: Any) -> None:
-        if not _mark_observed_obj(ws, self._observed_websockets, self._observed_websockets_fallback):
+        if not _mark_observed_obj(
+            ws, self._observed_websockets, self._observed_websockets_fallback
+        ):
             return
         ws_url = str(getattr(ws, "url", "") or "")
 
         def _emit(direction: str, raw_frame: Any) -> None:
             if not self._ws_callbacks:
                 return
-            record = build_ws_message_record(ws_url, direction, raw_frame, redact=self._redact_observed_records)
+            record = build_ws_message_record(
+                ws_url, direction, raw_frame, redact=self._redact_observed_records
+            )
             for cb in list(self._ws_callbacks):
                 cb(record)
 

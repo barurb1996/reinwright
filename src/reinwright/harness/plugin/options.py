@@ -173,38 +173,230 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     available_platforms = _allowed_platforms()
 
     flag_specs: tuple[tuple[str, dict[str, Any]], ...] = (
-        ("--reinwright-provider", {"action": "store", "default": None, "help": "LLM provider: openai, anthropic, gemini, ollama, mock (env: REINWRIGHT_PROVIDER, default: openai)."}),
-        ("--reinwright-model", {"action": "store", "default": None, "help": "LLM model override (env: REINWRIGHT_MODEL)."}),
-        ("--reinwright-api-key", {"action": "store", "default": None, "help": "Explicit API key override for the selected LLM provider."}),
-        ("--reinwright-base-url", {"action": "store", "default": None, "help": "Custom REST base URL for the selected LLM provider."}),
-        ("--reinwright-api-base-url", {"action": "store", "default": None, "help": "Base URL for the `api` (ReinwrightAPIClient) fixture (env: REINWRIGHT_API_BASE_URL)."}),
-        ("--reinwright-browser", {"action": "store", "default": None, "choices": ["chromium", "firefox", "webkit"], "help": "Playwright browser engine (default: chromium)."}),
-        ("--reinwright-headed", {"action": "store_true", "default": False, "help": "Run Playwright browser in headed (visible) mode."}),
-        ("--reinwright-max-steps", {"action": "store", "type": int, "default": None, "help": "Maximum AI driving steps per ai.achieve() goal (default: 15)."}),
-        ("--reinwright-timeout", {"action": "store", "type": float, "default": None, "help": "Wall-clock timeout in seconds per ai.achieve() goal (default: 90.0)."}),
-        ("--reinwright-cache", {"action": "store", "default": None, "choices": ["off", "record", "replay", "heal"], "help": "Replay cache mode for ai.achieve(): off, record, replay, heal (env: REINWRIGHT_CACHE)."}),
-        ("--reinwright-cache-dir", {"action": "store", "default": None, "help": "Directory for AI replay cache files (env: REINWRIGHT_CACHE_DIR, default: .reinwright-cache)."}),
-        ("--reinwright-update-baselines", {"action": "store_true", "default": False, "help": "Update visual regression baseline screenshots instead of failing on diff/missing."}),
-        ("--reinwright-update-contracts", {"action": "store_true", "default": False, "help": "Update API traffic schema snapshot baselines instead of failing on breaking drift."}),
-        ("--reinwright-screenshots", {"action": "store", "default": None, "choices": ["all", "on-failure", "none", "external", "off"], "help": "Screenshot retention mode: all, on-failure, none, external, off (env: REINWRIGHT_SCREENSHOTS, default: all)."}),
-        ("--reinwright-no-screenshots", {"action": "store_true", "default": False, "help": "Disable screenshot capture in AgentConfig (DOM-only grounding mode)."}),
-        ("--reinwright-trace", {"action": "store", "default": None, "choices": ["off", "on-failure", "all"], "help": "Playwright trace recording mode: off, on-failure, all (env: REINWRIGHT_TRACE, default: off)."}),
-        ("--reinwright-report-dir", {"action": "store", "default": None, "help": "Directory for evidence.json and standalone HTML report (default: .reinwright-report)."}),
-        ("--reinwright-report", {"action": "store", "default": None, "help": "Optional output path for standalone HTML report (e.g. report.html); complements --reinwright-report-dir."}),
-        ("--reinwright-zero-trust", {"action": "store_true", "default": False, "help": "Automatically attach Zero-Trust runtime invariants (no 5xx, no console.error, no pageerror) to any test using the standard `page` fixture without modifying test code (env: REINWRIGHT_ZERO_TRUST=1)."}),
-        ("--reinwright-junit", {"action": "store", "default": None, "help": "Optional output path for JUnit XML test report."}),
-        ("--reinwright-sarif", {"action": "store", "default": None, "help": "Optional output path for SARIF 2.1.0 report."}),
-        ("--reinwright-no-auto-verify", {"action": "store_true", "default": False, "help": "Disable automatic Zero-Trust verification at test completion."}),
-        ("--reinwright-oracle-guard", {"action": "store", "default": None, "choices": ("strict", "warn", "off"), "help": "Zero-Trust AI Oracle Guard mode: strict, warn, off (env: REINWRIGHT_ORACLE_GUARD, default: strict)."}),
-        ("--reinwright-platform", {"action": "store", "default": None, "help": f"Target execution platform: {', '.join(available_platforms)} (plus any platform registered via reinwright.plugins; env: REINWRIGHT_PLATFORM, default: web)."}),
-        ("--reinwright-device", {"action": "store", "default": None, "help": "Device preset for Playwright mobile web emulation (e.g. 'iPhone 15', 'Pixel 8'; env: REINWRIGHT_DEVICE)."}),
-        ("--reinwright-no-dotenv", {"action": "store_true", "default": False, "help": "Disable automatic loading of local .env file (env: REINWRIGHT_NO_DOTENV=1)."}),
+        (
+            "--reinwright-provider",
+            {
+                "action": "store",
+                "default": None,
+                "help": "LLM provider: openai, anthropic, gemini, ollama, mock (env: REINWRIGHT_PROVIDER, default: openai).",
+            },
+        ),
+        (
+            "--reinwright-model",
+            {
+                "action": "store",
+                "default": None,
+                "help": "LLM model override (env: REINWRIGHT_MODEL).",
+            },
+        ),
+        (
+            "--reinwright-api-key",
+            {
+                "action": "store",
+                "default": None,
+                "help": "Explicit API key override for the selected LLM provider.",
+            },
+        ),
+        (
+            "--reinwright-base-url",
+            {
+                "action": "store",
+                "default": None,
+                "help": "Custom REST base URL for the selected LLM provider.",
+            },
+        ),
+        (
+            "--reinwright-api-base-url",
+            {
+                "action": "store",
+                "default": None,
+                "help": "Base URL for the `api` (ReinwrightAPIClient) fixture (env: REINWRIGHT_API_BASE_URL).",
+            },
+        ),
+        (
+            "--reinwright-browser",
+            {
+                "action": "store",
+                "default": None,
+                "choices": ["chromium", "firefox", "webkit"],
+                "help": "Playwright browser engine (default: chromium).",
+            },
+        ),
+        (
+            "--reinwright-headed",
+            {
+                "action": "store_true",
+                "default": False,
+                "help": "Run Playwright browser in headed (visible) mode.",
+            },
+        ),
+        (
+            "--reinwright-max-steps",
+            {
+                "action": "store",
+                "type": int,
+                "default": None,
+                "help": "Maximum AI driving steps per ai.achieve() goal (default: 15).",
+            },
+        ),
+        (
+            "--reinwright-timeout",
+            {
+                "action": "store",
+                "type": float,
+                "default": None,
+                "help": "Wall-clock timeout in seconds per ai.achieve() goal (default: 90.0).",
+            },
+        ),
+        (
+            "--reinwright-cache",
+            {
+                "action": "store",
+                "default": None,
+                "choices": ["off", "record", "replay", "heal"],
+                "help": "Replay cache mode for ai.achieve(): off, record, replay, heal (env: REINWRIGHT_CACHE).",
+            },
+        ),
+        (
+            "--reinwright-cache-dir",
+            {
+                "action": "store",
+                "default": None,
+                "help": "Directory for AI replay cache files (env: REINWRIGHT_CACHE_DIR, default: .reinwright-cache).",
+            },
+        ),
+        (
+            "--reinwright-update-baselines",
+            {
+                "action": "store_true",
+                "default": False,
+                "help": "Update visual regression baseline screenshots instead of failing on diff/missing.",
+            },
+        ),
+        (
+            "--reinwright-update-contracts",
+            {
+                "action": "store_true",
+                "default": False,
+                "help": "Update API traffic schema snapshot baselines instead of failing on breaking drift.",
+            },
+        ),
+        (
+            "--reinwright-screenshots",
+            {
+                "action": "store",
+                "default": None,
+                "choices": ["all", "on-failure", "none", "external", "off"],
+                "help": "Screenshot retention mode: all, on-failure, none, external, off (env: REINWRIGHT_SCREENSHOTS, default: all).",
+            },
+        ),
+        (
+            "--reinwright-no-screenshots",
+            {
+                "action": "store_true",
+                "default": False,
+                "help": "Disable screenshot capture in AgentConfig (DOM-only grounding mode).",
+            },
+        ),
+        (
+            "--reinwright-trace",
+            {
+                "action": "store",
+                "default": None,
+                "choices": ["off", "on-failure", "all"],
+                "help": "Playwright trace recording mode: off, on-failure, all (env: REINWRIGHT_TRACE, default: off).",
+            },
+        ),
+        (
+            "--reinwright-report-dir",
+            {
+                "action": "store",
+                "default": None,
+                "help": "Directory for evidence.json and standalone HTML report (default: .reinwright-report).",
+            },
+        ),
+        (
+            "--reinwright-report",
+            {
+                "action": "store",
+                "default": None,
+                "help": "Optional output path for standalone HTML report (e.g. report.html); complements --reinwright-report-dir.",
+            },
+        ),
+        (
+            "--reinwright-zero-trust",
+            {
+                "action": "store_true",
+                "default": False,
+                "help": "Automatically attach Zero-Trust runtime invariants (no 5xx, no console.error, no pageerror) to any test using the standard `page` fixture without modifying test code (env: REINWRIGHT_ZERO_TRUST=1).",
+            },
+        ),
+        (
+            "--reinwright-junit",
+            {
+                "action": "store",
+                "default": None,
+                "help": "Optional output path for JUnit XML test report.",
+            },
+        ),
+        (
+            "--reinwright-sarif",
+            {
+                "action": "store",
+                "default": None,
+                "help": "Optional output path for SARIF 2.1.0 report.",
+            },
+        ),
+        (
+            "--reinwright-no-auto-verify",
+            {
+                "action": "store_true",
+                "default": False,
+                "help": "Disable automatic Zero-Trust verification at test completion.",
+            },
+        ),
+        (
+            "--reinwright-oracle-guard",
+            {
+                "action": "store",
+                "default": None,
+                "choices": ("strict", "warn", "off"),
+                "help": "Zero-Trust AI Oracle Guard mode: strict, warn, off (env: REINWRIGHT_ORACLE_GUARD, default: strict).",
+            },
+        ),
+        (
+            "--reinwright-platform",
+            {
+                "action": "store",
+                "default": None,
+                "help": f"Target execution platform: {', '.join(available_platforms)} (plus any platform registered via reinwright.plugins; env: REINWRIGHT_PLATFORM, default: web).",
+            },
+        ),
+        (
+            "--reinwright-device",
+            {
+                "action": "store",
+                "default": None,
+                "help": "Device preset for Playwright mobile web emulation (e.g. 'iPhone 15', 'Pixel 8'; env: REINWRIGHT_DEVICE).",
+            },
+        ),
+        (
+            "--reinwright-no-dotenv",
+            {
+                "action": "store_true",
+                "default": False,
+                "help": "Disable automatic loading of local .env file (env: REINWRIGHT_NO_DOTENV=1).",
+            },
+        ),
     )
     for flag, kwargs in flag_specs:
         group.addoption(flag, **kwargs)
 
     ini_specs: tuple[tuple[str, str], ...] = (
-        ("reinwright_provider", "Default Reinwright LLM provider (openai, anthropic, gemini, ollama, mock)."),
+        (
+            "reinwright_provider",
+            "Default Reinwright LLM provider (openai, anthropic, gemini, ollama, mock).",
+        ),
         ("reinwright_model", "Default Reinwright LLM model."),
         ("reinwright_api_base_url", "Default base URL for ReinwrightAPIClient fixture."),
         ("reinwright_browser", "Default Playwright browser engine (chromium, firefox, webkit)."),
@@ -212,15 +404,24 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         ("reinwright_timeout", "Default timeout in seconds per ai.achieve() call."),
         ("reinwright_cache", "Default replay cache mode (off, record, replay, heal)."),
         ("reinwright_cache_dir", "Default directory for AI replay cache files."),
-        ("reinwright_screenshots", "Default screenshot retention mode (all, on-failure, none, external, off)."),
+        (
+            "reinwright_screenshots",
+            "Default screenshot retention mode (all, on-failure, none, external, off).",
+        ),
         ("reinwright_trace", "Default Playwright trace recording mode (off, on-failure, all)."),
         ("reinwright_report_dir", "Default output directory for Reinwright evidence reports."),
         ("reinwright_junit", "Default output path for JUnit XML report."),
         ("reinwright_sarif", "Default output path for SARIF 2.1.0 report."),
         ("reinwright_oracle_guard", "Default Zero-Trust AI Oracle Guard mode (strict, warn, off)."),
-        ("reinwright_platform", "Default execution platform ('web' or any platform registered via reinwright.plugins)."),
+        (
+            "reinwright_platform",
+            "Default execution platform ('web' or any platform registered via reinwright.plugins).",
+        ),
         ("reinwright_device", "Default mobile web emulation preset name."),
-        ("reinwright_zero_trust", "Enable automatic Zero-Trust drop-in monitoring for all `page` fixture tests."),
+        (
+            "reinwright_zero_trust",
+            "Enable automatic Zero-Trust drop-in monitoring for all `page` fixture tests.",
+        ),
     )
     for ini_name, ini_help in ini_specs:
         parser.addini(ini_name, ini_help, default="")
@@ -373,9 +574,8 @@ def _resolve_report_html_path(config: pytest.Config) -> Any:
 def _resolve_report_dir(config: pytest.Config) -> Any:
     from pathlib import Path
 
-    raw = (
-        config.getoption("--reinwright-report-dir")
-        or _get_ini_str(config, "reinwright_report_dir")
+    raw = config.getoption("--reinwright-report-dir") or _get_ini_str(
+        config, "reinwright_report_dir"
     )
     if isinstance(raw, (str, Path)) and str(raw).strip():
         return Path(str(raw))

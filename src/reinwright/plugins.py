@@ -293,7 +293,11 @@ def collect_plugin_extensions(
                 plugin.name,
                 exc,
             )
-            err_map = dict(merged.get("_plugin_errors") or {}) if isinstance(merged.get("_plugin_errors"), Mapping) else {}
+            err_map = (
+                dict(merged.get("_plugin_errors") or {})
+                if isinstance(merged.get("_plugin_errors"), Mapping)
+                else {}
+            )
             err_map[str(plugin.name)] = f"{type(exc).__name__}: {exc}"
             merged["_plugin_errors"] = err_map
             continue

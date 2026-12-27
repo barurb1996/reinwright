@@ -66,7 +66,9 @@ class AuditsSubsystem:
     def _resolve_visual_params(
         self, name: str, baseline_dir: str | Path, update_baseline: bool | None
     ) -> tuple[Path, bool]:
-        resolved_update = self._harness._update_visual_baselines if update_baseline is None else update_baseline
+        resolved_update = (
+            self._harness._update_visual_baselines if update_baseline is None else update_baseline
+        )
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "visual"
         filename = safe_name if safe_name.lower().endswith(".png") else f"{safe_name}.png"
         return Path(baseline_dir) / filename, resolved_update
@@ -92,12 +94,20 @@ class AuditsSubsystem:
                 if isinstance(raw, (bytes, bytearray)):
                     png_bytes = bytes(raw)
         if png_bytes is None:
-            raise ReinwrightError("BrowserDriver did not produce screenshot bytes for expect_visual_match().")
+            raise ReinwrightError(
+                "BrowserDriver did not produce screenshot bytes for expect_visual_match()."
+            )
 
-        baseline_path, resolved_update = self._resolve_visual_params(name, baseline_dir, update_baseline)
+        baseline_path, resolved_update = self._resolve_visual_params(
+            name, baseline_dir, update_baseline
+        )
         result = compare_screenshots(
-            png_bytes, baseline_path, name=name, threshold=threshold,
-            mask_regions=list(mask_regions), update_baseline=resolved_update,
+            png_bytes,
+            baseline_path,
+            name=name,
+            threshold=threshold,
+            mask_regions=list(mask_regions),
+            update_baseline=resolved_update,
         )
         with self._harness._lock:
             self._harness._visual_diffs.append(result)
@@ -204,7 +214,9 @@ class AuditsSubsystem:
             f"BOLA/IDOR violation(s): {'; '.join(v.message for v in report.violations[:3])}"
         )
         self._harness.record_assertion(
-            label, passed=report.passed, message=msg,
+            label,
+            passed=report.passed,
+            message=msg,
             expected={"failed_checks": 0},
             actual={"total_checks": report.total_checks, "failed_checks": report.failed_checks},
             category="security",
@@ -233,7 +245,9 @@ class AuditsSubsystem:
 
         with self._harness._negative_probe_scope():
             report = run_auth_matrix(client, roles=roles, cases=cases)
-        return self._record_auth_matrix_report(report, client=client, cases=cases, roles=roles, name=name)
+        return self._record_auth_matrix_report(
+            report, client=client, cases=cases, roles=roles, name=name
+        )
 
 
 __all__ = ["AuditsSubsystem"]

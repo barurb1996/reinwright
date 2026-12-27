@@ -138,7 +138,8 @@ def build_device_context_options(
     """Build Playwright `browser.new_context(...)` kwargs from a `DeviceProfile`."""
     profile = resolve_device_profile(device)
     options: dict[str, Any] = {
-        "viewport": viewport or {"width": profile.viewport_width, "height": profile.viewport_height},
+        "viewport": viewport
+        or {"width": profile.viewport_width, "height": profile.viewport_height},
         "device_scale_factor": profile.device_scale_factor,
         "is_mobile": profile.is_mobile,
         "has_touch": profile.has_touch,
@@ -240,11 +241,21 @@ _IFRAME_NTH_OF_TYPE_RE = re.compile(r"^iframe:nth-of-type\((\d+)\)$", re.IGNOREC
 _IFRAME_ID_RE = re.compile(r"^iframe#(.+)$", re.IGNORECASE)
 _IFRAME_ATTR_RE = re.compile(r"""^iframe\[([A-Za-z0-9_-]+)=["']([^"']+)["']\]$""", re.IGNORECASE)
 
-_DISABLED_GUARDED_ACTIONS: frozenset[ActionType] = frozenset({
-    ActionType.CLICK, ActionType.FILL, ActionType.TYPE, ActionType.DOUBLE_CLICK,
-    ActionType.RIGHT_CLICK, ActionType.SELECT, ActionType.DRAG_AND_DROP,
-    ActionType.TAP, ActionType.LONG_PRESS, ActionType.PRESS, ActionType.UPLOAD_FILE,
-})
+_DISABLED_GUARDED_ACTIONS: frozenset[ActionType] = frozenset(
+    {
+        ActionType.CLICK,
+        ActionType.FILL,
+        ActionType.TYPE,
+        ActionType.DOUBLE_CLICK,
+        ActionType.RIGHT_CLICK,
+        ActionType.SELECT,
+        ActionType.DRAG_AND_DROP,
+        ActionType.TAP,
+        ActionType.LONG_PRESS,
+        ActionType.PRESS,
+        ActionType.UPLOAD_FILE,
+    }
+)
 
 _LOCAL_STORAGE_JS = """() => {
   const out = {};
@@ -260,8 +271,12 @@ _LOCAL_STORAGE_JS = """() => {
 _PAGE_TEXT_JS = "() => (document.body && document.body.innerText) ? document.body.innerText : ''"
 
 _SENSITIVE_UPLOAD_PARTS: frozenset[str] = frozenset({".ssh", ".aws", ".gnupg", ".kube"})
-_SENSITIVE_UPLOAD_FILENAMES: frozenset[str] = frozenset({"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"})
-_DEFAULT_BLOCKED_UPLOAD_EXTENSIONS: frozenset[str] = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks"})
+_SENSITIVE_UPLOAD_FILENAMES: frozenset[str] = frozenset(
+    {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
+)
+_DEFAULT_BLOCKED_UPLOAD_EXTENSIONS: frozenset[str] = frozenset(
+    {".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks"}
+)
 
 
 def _default_upload_roots() -> tuple[Path, ...]:
@@ -353,11 +368,17 @@ def validate_upload_paths(
             raise ValueError(f"UPLOAD_FILE blocked: path traversal ('..') is forbidden in {raw!r}")
         resolved = p.resolve()
         if not any(resolved.is_relative_to(root) for root in resolved_roots):
-            raise ValueError(f"UPLOAD_FILE blocked: {raw!r} is outside configured allowed_upload_dirs")
+            raise ValueError(
+                f"UPLOAD_FILE blocked: {raw!r} is outside configured allowed_upload_dirs"
+            )
         if _is_sensitive_default_upload_path(resolved):
-            raise ValueError(f"UPLOAD_FILE blocked: {raw!r} points to a sensitive credential file or directory")
+            raise ValueError(
+                f"UPLOAD_FILE blocked: {raw!r} points to a sensitive credential file or directory"
+            )
         if not resolved.exists() or not resolved.is_file():
-            raise ValueError(f"UPLOAD_FILE blocked: {raw!r} does not exist or is not a regular file")
+            raise ValueError(
+                f"UPLOAD_FILE blocked: {raw!r} does not exist or is not a regular file"
+            )
         suffix = resolved.suffix.lower()
         if normalized_allowed_exts is not None:
             if suffix not in normalized_allowed_exts:
@@ -442,8 +463,12 @@ def validate_navigate_url(
             norm for item in allowed_origins if (norm := _normalize_origin_tuple(item)) is not None
         }
         if target_origin not in normalized_origins:
-            raise ValueError(f"origin '{scheme}://{host}:{effective_port}' is not in allowed_navigate_origins")
+            raise ValueError(
+                f"origin '{scheme}://{host}:{effective_port}' is not in allowed_navigate_origins"
+            )
 
-    if allowed_domains is not None and not any(_domain_matches(host, dom) for dom in allowed_domains):
+    if allowed_domains is not None and not any(
+        _domain_matches(host, dom) for dom in allowed_domains
+    ):
         raise ValueError(f"domain {host!r} is not in allowed_navigate_domains")
     return raw

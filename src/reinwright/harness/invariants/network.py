@@ -62,8 +62,7 @@ def _is_expected_error_status(
         if exp.method is not None and rec.method.upper() != exp.method.upper():
             continue
         if not (
-            matches_pattern(rec.url, exp.url_pattern)
-            or matches_pattern(raw_url, exp.url_pattern)
+            matches_pattern(rec.url, exp.url_pattern) or matches_pattern(raw_url, exp.url_pattern)
         ):
             continue
         if exp.status is not None and rec.status == exp.status:
@@ -116,9 +115,7 @@ def check_console_and_page_errors(
         ]
         preview = "; ".join(display_console_errors[:3])
         suffix = (
-            f" (+{len(display_console_errors) - 3} more)"
-            if len(display_console_errors) > 3
-            else ""
+            f" (+{len(display_console_errors) - 3} more)" if len(display_console_errors) > 3 else ""
         )
         violations.append(
             InvariantViolation(
@@ -138,15 +135,12 @@ def check_console_and_page_errors(
     if invariants.no_page_errors and page_errors:
         display_page_errors = [_maybe_redact(msg, redact=redact_secrets) for msg in page_errors]
         preview = "; ".join(display_page_errors[:3])
-        suffix = (
-            f" (+{len(display_page_errors) - 3} more)" if len(display_page_errors) > 3 else ""
-        )
+        suffix = f" (+{len(display_page_errors) - 3} more)" if len(display_page_errors) > 3 else ""
         violations.append(
             InvariantViolation(
                 rule="no_page_errors",
                 message=(
-                    f"Detected {len(display_page_errors)} uncaught page error(s): "
-                    f"{preview}{suffix}"
+                    f"Detected {len(display_page_errors)} uncaught page error(s): {preview}{suffix}"
                 ),
                 details={"count": len(display_page_errors), "errors": display_page_errors},
             )
@@ -297,9 +291,7 @@ def check_network_invariants(
             ):
                 disallowed_urls.append(url)
         if disallowed_urls:
-            display_disallowed = [
-                _maybe_redact(u, redact=redact_secrets) for u in disallowed_urls
-            ]
+            display_disallowed = [_maybe_redact(u, redact=redact_secrets) for u in disallowed_urls]
             violations.append(
                 InvariantViolation(
                     rule="allowed_domains",

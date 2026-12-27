@@ -63,7 +63,11 @@ def _has_unsafe_path_syntax(raw_path: str) -> bool:
         return True
     stripped = raw_path.strip()
     decoded_path = _unquote_fully(urlparse(stripped).path)
-    if "\\" in decoded_path or "\x00" in decoded_path or any(seg == ".." for seg in decoded_path.split("/")):
+    if (
+        "\\" in decoded_path
+        or "\x00" in decoded_path
+        or any(seg == ".." for seg in decoded_path.split("/"))
+    ):
         return True
     decoded_raw = _unquote_fully(stripped)
     if "\\" in decoded_raw or "\x00" in decoded_raw:
@@ -140,7 +144,9 @@ def _is_path_allowed(raw_path: str, allowed_paths: Sequence[str]) -> bool:
     return False
 
 
-def _merge_query_params(url_query: str, proposal_query: dict[str, Any] | None) -> dict[str, Any] | None:
+def _merge_query_params(
+    url_query: str, proposal_query: dict[str, Any] | None
+) -> dict[str, Any] | None:
     merged: dict[str, Any] = {}
     if url_query:
         for key, value in parse_qsl(url_query, keep_blank_values=True):
@@ -160,8 +166,12 @@ def _merge_query_params(url_query: str, proposal_query: dict[str, Any] | None) -
 
 
 def _format_probe_snapshot(
-    *, base_url: str, config: APIExploreConfig, requests_sent: int,
-    history_lines: Sequence[str], seed_context: str | None,
+    *,
+    base_url: str,
+    config: APIExploreConfig,
+    requests_sent: int,
+    history_lines: Sequence[str],
+    seed_context: str | None,
 ) -> PageSnapshot:
     safe_base = redact_url(base_url) if base_url else ""
     lines = [
@@ -205,11 +215,16 @@ class _BaseAPIExplorer:
         usage = getattr(self._provider, "last_token_usage", None)
         return usage if isinstance(usage, TokenUsage) else None
 
-    def _enforce_oracle_guard(self, prompt: str, *, entrypoint: str = "ai_api.explore") -> OracleGuardEvent | None:
+    def _enforce_oracle_guard(
+        self, prompt: str, *, entrypoint: str = "ai_api.explore"
+    ) -> OracleGuardEvent | None:
         if self.oracle_guard_mode == "off":
             return None
         return validate_no_ai_oracle(
-            prompt, entrypoint=entrypoint, mode=self.oracle_guard_mode, on_violation=self._on_oracle_event
+            prompt,
+            entrypoint=entrypoint,
+            mode=self.oracle_guard_mode,
+            on_violation=self._on_oracle_event,
         )
 
     def _gen_explore(
@@ -252,7 +267,11 @@ class _BaseAPIExplorer:
         stopped_reason = "max_requests_reached"
         last_rejection: str | None = None
         rejection_limit = max(1, int(max_rejections)) if max_rejections > 0 else 1
-        llm_call_limit = int(max_llm_calls) if max_llm_calls is not None else config.max_requests + rejection_limit
+        llm_call_limit = (
+            int(max_llm_calls)
+            if max_llm_calls is not None
+            else config.max_requests + rejection_limit
+        )
 
         def _handle_rejection(reason: str, detail: str) -> bool:
             nonlocal consecutive_rejections, last_rejection, stopped_reason
@@ -274,8 +293,11 @@ class _BaseAPIExplorer:
                 break
             llm_calls += 1
             snapshot = _format_probe_snapshot(
-                base_url=base_url, config=config, requests_sent=requests_sent,
-                history_lines=history_lines, seed_context=seed_context,
+                base_url=base_url,
+                config=config,
+                requests_sent=requests_sent,
+                history_lines=history_lines,
+                seed_context=seed_context,
             )
             prompt = (
                 f"Propose the next HTTP API probe for goal: {config.goal}. "
@@ -313,10 +335,14 @@ class _BaseAPIExplorer:
                 continue
 
             if proposal.done:
-                stopped_reason = _redact_preview_text(proposal.reason) if proposal.reason else "completed"
+                stopped_reason = (
+                    _redact_preview_text(proposal.reason) if proposal.reason else "completed"
+                )
                 break
             if not proposal.method or not proposal.path:
-                if _handle_rejection("invalid_proposal: missing method or path", "proposal omitted method or path"):
+                if _handle_rejection(
+                    "invalid_proposal: missing method or path", "proposal omitted method or path"
+                ):
                     break
                 continue
 
@@ -324,18 +350,29 @@ class _BaseAPIExplorer:
             safe_path = redact_url(raw_path)
 
             if method not in allowed_methods_set:
-                if _handle_rejection(f"disallowed_method:{method}", f"method {method} for {safe_path} is not allowed"):
+                if _handle_rejection(
+                    f"disallowed_method:{method}", f"method {method} for {safe_path} is not allowed"
+                ):
                     break
                 continue
 
             parsed_target = urlparse(raw_path)
             if parsed_target.scheme or parsed_target.netloc:
                 if not base_netloc or parsed_target.netloc != base_netloc:
-                    safe_host = urlparse(safe_path).netloc or redact_url(parsed_target.netloc or raw_path)
-                    if _handle_rejection(f"disallowed_host:{safe_host}", f"target host in {safe_path} is outside base URL"):
+                    safe_host = urlparse(safe_path).netloc or redact_url(
+                        parsed_target.netloc or raw_path
+                    )
+                    if _handle_rejection(
+                        f"disallowed_host:{safe_host}",
+                        f"target host in {safe_path} is outside base URL",
+                    ):
                         break
                     continue
-                if parsed_target.scheme and base_scheme and parsed_target.scheme.lower() != base_scheme:
+                if (
+                    parsed_target.scheme
+                    and base_scheme
+                    and parsed_target.scheme.lower() != base_scheme
+                ):
                     if _handle_rejection(
                         f"disallowed_scheme:{parsed_target.scheme.lower()}",
                         f"scheme in {safe_path} does not match base URL scheme",
@@ -354,7 +391,10 @@ class _BaseAPIExplorer:
             norm_path = _normalize_path(raw_path)
             safe_norm_path = redact_url(norm_path)
             if not _is_path_allowed(norm_path, config.allowed_paths):
-                if _handle_rejection(f"disallowed_path:{safe_norm_path}", f"path {safe_norm_path} is outside allowed_paths"):
+                if _handle_rejection(
+                    f"disallowed_path:{safe_norm_path}",
+                    f"path {safe_norm_path} is outside allowed_paths",
+                ):
                     break
                 continue
 
@@ -367,9 +407,11 @@ class _BaseAPIExplorer:
             try:
                 response = yield ("request", method, norm_path, merged_params, proposal.json_body)
             except httpx.HTTPError as exc:
-                if (client_records := getattr(self._client, "records", None)):
+                if client_records := getattr(self._client, "records", None):
                     records.append(client_records[-1])
-                history_lines.append(f"{method} {safe_path} -> ERROR ({_redact_preview_text(str(exc))})")
+                history_lines.append(
+                    f"{method} {safe_path} -> ERROR ({_redact_preview_text(str(exc))})"
+                )
                 continue
 
             records.append(response.record)
@@ -377,8 +419,11 @@ class _BaseAPIExplorer:
             history_lines.append(f"{method} {safe_path} -> {response.status_code} ({body_preview})")
 
         return APIExploreReport(
-            goal=config.goal, requests_sent=requests_sent, endpoints_probed=endpoints_probed,
-            stopped_reason=_redact_preview_text(stopped_reason), records=records,
+            goal=config.goal,
+            requests_sent=requests_sent,
+            endpoints_probed=endpoints_probed,
+            stopped_reason=_redact_preview_text(stopped_reason),
+            records=records,
             token_usage=_aggregate_token_usages(step_usages),
         )
 
@@ -394,12 +439,17 @@ class AIAPIExplorer(_BaseAPIExplorer):
         oracle_guard_mode: OracleGuardMode = "strict",
         on_oracle_event: Callable[[OracleGuardEvent], None] | None = None,
     ) -> None:
-        super().__init__(client, provider, oracle_guard_mode=oracle_guard_mode, on_oracle_event=on_oracle_event)
+        super().__init__(
+            client, provider, oracle_guard_mode=oracle_guard_mode, on_oracle_event=on_oracle_event
+        )
 
     def _dispatch(self, effect: tuple[Any, ...]) -> Any:
         if effect[0] == "extract":
             return self._provider.extract(
-                prompt=effect[1], json_schema=effect[2], snapshot=effect[3], include_screenshot=False
+                prompt=effect[1],
+                json_schema=effect[2],
+                snapshot=effect[3],
+                include_screenshot=False,
             )
         if effect[0] == "request":
             return self._client.request(effect[1], effect[2], params=effect[3], json=effect[4])
@@ -419,9 +469,13 @@ class AIAPIExplorer(_BaseAPIExplorer):
         """Probe API endpoints toward *goal* within deterministic safety guardrails."""
         return _run_gen_sync(
             self._gen_explore(
-                goal, allowed_methods=allowed_methods, allowed_paths=allowed_paths,
-                max_requests=max_requests, seed_context=seed_context,
-                max_rejections=max_rejections, max_llm_calls=max_llm_calls,
+                goal,
+                allowed_methods=allowed_methods,
+                allowed_paths=allowed_paths,
+                max_requests=max_requests,
+                seed_context=seed_context,
+                max_rejections=max_rejections,
+                max_llm_calls=max_llm_calls,
             ),
             self._dispatch,
         )
@@ -438,25 +492,37 @@ class AsyncAIAPIExplorer(_BaseAPIExplorer):
         oracle_guard_mode: OracleGuardMode = "strict",
         on_oracle_event: Callable[[OracleGuardEvent], Any] | None = None,
     ) -> None:
-        super().__init__(client, provider, oracle_guard_mode=oracle_guard_mode, on_oracle_event=on_oracle_event)
+        super().__init__(
+            client, provider, oracle_guard_mode=oracle_guard_mode, on_oracle_event=on_oracle_event
+        )
 
     async def _adispatch(self, effect: tuple[Any, ...]) -> Any:
         if effect[0] == "extract":
             aextract_fn = getattr(self._provider, "aextract", None)
             if callable(aextract_fn):
                 res = aextract_fn(
-                    prompt=effect[1], json_schema=effect[2], snapshot=effect[3], include_screenshot=False
+                    prompt=effect[1],
+                    json_schema=effect[2],
+                    snapshot=effect[3],
+                    include_screenshot=False,
                 )
                 return (await res) if inspect.isawaitable(res) else res
             return await asyncio.to_thread(
                 self._provider.extract,
-                prompt=effect[1], json_schema=effect[2], snapshot=effect[3], include_screenshot=False,
+                prompt=effect[1],
+                json_schema=effect[2],
+                snapshot=effect[3],
+                include_screenshot=False,
             )
         if effect[0] == "request":
             req_fn: Any = self._client.request
-            if inspect.iscoroutinefunction(req_fn) or isinstance(self._client, AsyncReinwrightAPIClient):
+            if inspect.iscoroutinefunction(req_fn) or isinstance(
+                self._client, AsyncReinwrightAPIClient
+            ):
                 return await req_fn(effect[1], effect[2], params=effect[3], json=effect[4])
-            raw = await asyncio.to_thread(req_fn, effect[1], effect[2], params=effect[3], json=effect[4])
+            raw = await asyncio.to_thread(
+                req_fn, effect[1], effect[2], params=effect[3], json=effect[4]
+            )
             return (await raw) if inspect.isawaitable(raw) else raw
         raise AssertionError(f"Unknown async explorer effect: {effect[0]!r}")  # pragma: no cover
 
@@ -474,10 +540,13 @@ class AsyncAIAPIExplorer(_BaseAPIExplorer):
         """Asynchronously probe API endpoints toward *goal* within deterministic guardrails."""
         return await _run_gen_async(
             self._gen_explore(
-                goal, allowed_methods=allowed_methods, allowed_paths=allowed_paths,
-                max_requests=max_requests, seed_context=seed_context,
-                max_rejections=max_rejections, max_llm_calls=max_llm_calls,
-                guard_prompt_per_step=True,
+                goal,
+                allowed_methods=allowed_methods,
+                allowed_paths=allowed_paths,
+                max_requests=max_requests,
+                seed_context=seed_context,
+                max_rejections=max_rejections,
+                max_llm_calls=max_llm_calls,
             ),
             self._adispatch,
         )
@@ -495,9 +564,13 @@ class AsyncAIAPIExplorer(_BaseAPIExplorer):
     ) -> APIExploreReport:
         """Alias for :meth:`explore` for explicit async naming parity."""
         return await self.explore(
-            goal, allowed_methods=allowed_methods, allowed_paths=allowed_paths,
-            max_requests=max_requests, seed_context=seed_context,
-            max_rejections=max_rejections, max_llm_calls=max_llm_calls,
+            goal,
+            allowed_methods=allowed_methods,
+            allowed_paths=allowed_paths,
+            max_requests=max_requests,
+            seed_context=seed_context,
+            max_rejections=max_rejections,
+            max_llm_calls=max_llm_calls,
         )
 
 

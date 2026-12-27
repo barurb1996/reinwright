@@ -530,12 +530,7 @@ def format_terminal_summary(
 def _md_escape(text: str) -> str:
     """Escape Markdown control characters (pipes, backticks, HTML brackets, newlines)."""
     cleaned = " ".join(str(text).splitlines()).strip()
-    return (
-        cleaned.replace("|", "\\|")
-        .replace("`", "\\`")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
+    return cleaned.replace("|", "\\|").replace("`", "\\`").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _md_code(text: str) -> str:
@@ -578,13 +573,19 @@ def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
             if not res.passed:
                 _add(res.category or "assertion", res.name, res.message or "Assertion failed")
 
-    for c in _dedup_items(ev.contract_violations, ver.contract_violations if ver is not None else ()):
+    for c in _dedup_items(
+        ev.contract_violations, ver.contract_violations if ver is not None else ()
+    ):
         prefix = " ".join(p for p in (c.method, c.endpoint) if p).strip()
         _add("contract", c.kind, f"{prefix}: {c.message}" if prefix else c.message)
 
     for v in _dedup_items(ev.visual_diffs, ver.visual_diffs if ver is not None else ()):
         if not v.passed:
-            _add("visual", v.name, v.message or f"mismatch {v.mismatch_ratio:.2%} > {v.threshold:.2%}")
+            _add(
+                "visual",
+                v.name,
+                v.message or f"mismatch {v.mismatch_ratio:.2%} > {v.threshold:.2%}",
+            )
 
     for s in _dedup_items(ev.load_results, ver.sla_results if ver is not None else ()):
         if not s.sla_passed:
@@ -597,7 +598,9 @@ def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
                 continue
             seen_a11y.add(dedup_key)
             loc = f" (`{viol.selector}`)" if viol.selector else ""
-            _add("a11y", viol.rule_id, f"({viol.impact.value}, WCAG {viol.wcag}) {viol.message}{loc}")
+            _add(
+                "a11y", viol.rule_id, f"({viol.impact.value}, WCAG {viol.wcag}) {viol.message}{loc}"
+            )
 
     for event in ev.oracle_violations:
         _add(
@@ -608,7 +611,9 @@ def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
         )
 
     seen_sec: set[str] = set()
-    for report in _dedup_items(ev.security_reports, ver.security_reports if ver is not None else ()):
+    for report in _dedup_items(
+        ev.security_reports, ver.security_reports if ver is not None else ()
+    ):
         for sec in report.findings:
             if (dedup_key := sec.model_dump_json()) in seen_sec:
                 continue
@@ -622,7 +627,9 @@ def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
             )
 
     if ev.error_message and (ev.status in (TestStatus.FAILED, TestStatus.ERROR) or not findings):
-        first_line = ev.error_message.splitlines()[0] if ev.error_message.splitlines() else ev.error_message
+        first_line = (
+            ev.error_message.splitlines()[0] if ev.error_message.splitlines() else ev.error_message
+        )
         if not any(first_line in f["message"] for f in findings):
             _add("error", ev.status.value, first_line)
 

@@ -312,9 +312,7 @@ def _finalize_item_evidence(
     )
 
     if request is not None and trace_mode is not None:
-        verification_failed = (
-            evidence.verification is not None and not evidence.verification.passed
-        )
+        verification_failed = evidence.verification is not None and not evidence.verification.passed
         test_failed = (
             status in (TestStatus.FAILED, TestStatus.ERROR)
             or teardown_error is not None
@@ -434,10 +432,11 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
         funcargs = getattr(item, "funcargs", None)
         async_arg = funcargs.get("async_harness") if isinstance(funcargs, Mapping) else None
         is_bound_async = (
-            async_arg is not None
-            and getattr(async_arg, "sync_harness", None) is active_harness
+            async_arg is not None and getattr(async_arg, "sync_harness", None) is active_harness
         )
-        has_fresh_fn = getattr(async_arg, "has_fresh_async_report", None) if is_bound_async else None
+        has_fresh_fn = (
+            getattr(async_arg, "has_fresh_async_report", None) if is_bound_async else None
+        )
         async_report = (
             getattr(async_arg, "_last_async_report", None)
             if callable(has_fresh_fn) and has_fresh_fn()
@@ -452,6 +451,36 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
                 else None
             )
             needs_async_browser_eval = callable(has_invariants_fn) and bool(has_invariants_fn())
+            if not needs_async_browser_eval:
+                # Also catch --reinwright-zero-trust drop-in on an async `page` without `async_harness`
+                auto_bridge = _stash_get(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, None)
+                active_bridge = active_harness.get_playwright_bridge()
+                for bridge_cand in (auto_bridge, active_bridge):
+                    if bridge_cand is None or not callable(getattr(bridge_cand, "adrain", None)):
+                        continue
+                    queue = getattr(bridge_cand, "_body_queue", None)
+                    pending = getattr(queue, "pending_tasks", None) if queue is not None else None
+                    if pending and any(not t.done() for t in list(pending)):
+                        needs_async_browser_eval = True
+                        break
+                    inv = active_harness.invariant_config
+                    with active_harness._lock:
+                        has_openapi = bool(active_harness._openapi_validators)
+                        needs_auto_a11y = (
+                            inv.no_a11y_violations and not active_harness._a11y_reports
+                        )
+                    if bool(
+                        inv.https_only
+                        or inv.secure_cookies
+                        or inv.no_secret_leaks
+                        or inv.no_graphql_errors
+                        or inv.allowed_domains is not None
+                        or inv.forbidden_url_patterns
+                        or needs_auto_a11y
+                        or has_openapi
+                    ):
+                        needs_async_browser_eval = True
+                        break
             if needs_async_browser_eval:
                 # First run sync verification so any already-captured network/console/assertion failures surface cleanly
                 active_harness.verify()
@@ -651,9 +680,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
     if streamed_local:
         streamed_keys = {(ev.test_name, ev.started_at) for ev in streamed_local}
-        extra_local = [
-            ev for ev in evidences if (ev.test_name, ev.started_at) not in streamed_keys
-        ]
+        extra_local = [ev for ev in evidences if (ev.test_name, ev.started_at) not in streamed_keys]
         effective_local = [*streamed_local, *extra_local]
     else:
         effective_local = list(evidences)

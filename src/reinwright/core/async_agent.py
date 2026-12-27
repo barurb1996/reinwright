@@ -27,6 +27,8 @@ T = TypeVar("T")
 class AsyncAIDriver(_BaseAIDriver):
     """Native async bounded browser actuator (``achieve``) and typed data sensor (``read``)."""
 
+    _is_async: bool = True
+
     def __init__(
         self,
         driver: AsyncBrowserDriver,
@@ -59,16 +61,24 @@ class AsyncAIDriver(_BaseAIDriver):
     async def _adispatch(self, op: tuple[Any, ...]) -> Any:
         kind = op[0]
         if kind == "snapshot":
-            return await _maybe_await(self.driver.snapshot(**op[1]) if op[1] else self.driver.snapshot())
+            return await _maybe_await(
+                self.driver.snapshot(**op[1]) if op[1] else self.driver.snapshot()
+            )
         if kind == "current_url":
             return await _maybe_await(self.driver.current_url())
         if kind == "execute_action":
             _, action, marks, kwargs = op
-            res = self.driver.execute_action(action, marks, **kwargs) if kwargs else self.driver.execute_action(action, marks)
+            res = (
+                self.driver.execute_action(action, marks, **kwargs)
+                if kwargs
+                else self.driver.execute_action(action, marks)
+            )
             return await _maybe_await(res)
         if kind == "goto":
             _, url, kwargs = op
-            return await _maybe_await(self.driver.goto(url, **kwargs) if kwargs else self.driver.goto(url))
+            return await _maybe_await(
+                self.driver.goto(url, **kwargs) if kwargs else self.driver.goto(url)
+            )
         if kind == "wait_for_paint":
             page = getattr(self.driver, "page", None)
             if callable(eval_fn := getattr(page, "evaluate", None)):
@@ -129,8 +139,14 @@ class AsyncAIDriver(_BaseAIDriver):
         """Asynchronously drive the browser UI toward ``goal`` within strict bounds."""
         return await _run_async(
             _gen_achieve(
-                self, goal, max_steps=max_steps, timeout_s=timeout_s,
-                context=context, data=data, until_url=until_url, cache_key=cache_key,
+                self,
+                goal,
+                max_steps=max_steps,
+                timeout_s=timeout_s,
+                context=context,
+                data=data,
+                until_url=until_url,
+                cache_key=cache_key,
             ),
             self._adispatch,
         )
@@ -145,7 +161,9 @@ class AsyncAIDriver(_BaseAIDriver):
     ) -> T:
         """Asynchronously extract typed data from the page and validate via Pydantic v2."""
         return await _run_async(
-            _gen_read(self, prompt, schema, include_screenshot=include_screenshot, cache_key=cache_key),
+            _gen_read(
+                self, prompt, schema, include_screenshot=include_screenshot, cache_key=cache_key
+            ),
             self._adispatch,
         )
 

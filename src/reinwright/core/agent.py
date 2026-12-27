@@ -169,7 +169,11 @@ class AIDriver(_BaseAIDriver):
             return self.driver.current_url()
         if kind == "execute_action":
             _, action, marks, kwargs = op
-            return self.driver.execute_action(action, marks, **kwargs) if kwargs else self.driver.execute_action(action, marks)
+            return (
+                self.driver.execute_action(action, marks, **kwargs)
+                if kwargs
+                else self.driver.execute_action(action, marks)
+            )
         if kind == "goto":
             _, url, kwargs = op
             return self.driver.goto(url, **kwargs) if kwargs else self.driver.goto(url)
@@ -226,8 +230,14 @@ class AIDriver(_BaseAIDriver):
         """Drive the browser UI toward ``goal`` within strict step and timeout bounds."""
         return _run_sync(
             _gen_achieve(
-                self, goal, max_steps=max_steps, timeout_s=timeout_s,
-                context=context, data=data, until_url=until_url, cache_key=cache_key,
+                self,
+                goal,
+                max_steps=max_steps,
+                timeout_s=timeout_s,
+                context=context,
+                data=data,
+                until_url=until_url,
+                cache_key=cache_key,
             ),
             self._dispatch,
         )
@@ -242,7 +252,9 @@ class AIDriver(_BaseAIDriver):
     ) -> T:
         """Extract typed data from the current page and validate strictly via Pydantic v2."""
         return _run_sync(
-            _gen_read(self, prompt, schema, include_screenshot=include_screenshot, cache_key=cache_key),
+            _gen_read(
+                self, prompt, schema, include_screenshot=include_screenshot, cache_key=cache_key
+            ),
             self._dispatch,
         )
 

@@ -154,9 +154,7 @@ def _convert_openai_strict_node(
         raw_props = node.get("properties")
         if not isinstance(raw_props, dict) or not raw_props:
             return None
-        orig_required = (
-            set(node["required"]) if isinstance(node.get("required"), list) else set()
-        )
+        orig_required = set(node["required"]) if isinstance(node.get("required"), list) else set()
         props: dict[str, Any] = {}
         for prop_name, prop_schema in raw_props.items():
             conv_prop = _convert_openai_strict_node(prop_schema, defs, seen_refs=seen_refs)

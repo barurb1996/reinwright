@@ -197,9 +197,7 @@ def _render_network_section(ev: TestEvidence) -> str:
             f"<tbody>{ws_rows}</tbody></table></div>"
         )
 
-    err_records = [
-        n for n in ev.network if n.failed or (n.status is not None and n.status >= 400)
-    ]
+    err_records = [n for n in ev.network if n.failed or (n.status is not None and n.status >= 400)]
     ignored_err_count = sum(1 for n in err_records if _is_ignored_network_error(n, ev.invariants))
     active_err_count = len(err_records) - ignored_err_count
     if active_err_count and ignored_err_count:

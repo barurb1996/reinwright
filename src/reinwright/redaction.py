@@ -16,44 +16,137 @@ from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 REDACTED = "[REDACTED]"
 
-SECRET_HEADER_NAMES: frozenset[str] = frozenset({
-    "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key",
-    "api-key", "apikey", "x-auth-token", "x-access-token", "x-session-token",
-    "x-csrf-token", "x-xsrf-token", "x-goog-api-key", "x-webhook-secret",
-    "x-hub-signature", "x-hub-signature-256", "stripe-signature",
-})
-
-SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
-    "auth", "token", "secret", "api-key", "apikey", "cookie",
-    "password", "passwd", "credential", "signature", "session", "private-key",
+SECRET_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "api-key",
+        "apikey",
+        "x-auth-token",
+        "x-access-token",
+        "x-session-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "x-goog-api-key",
+        "x-webhook-secret",
+        "x-hub-signature",
+        "x-hub-signature-256",
+        "stripe-signature",
+    }
 )
 
-SENSITIVE_QUERY_EXACT: frozenset[str] = frozenset({
-    "api_key", "apikey", "token", "access_token", "refresh_token", "id_token",
-    "secret", "client_secret", "password", "passwd", "pwd", "passcode", "pin",
-    "cvc", "cvv", "key", "auth", "sig", "signature", "private_key",
-    "authorization", "credential", "session", "session_id",
-})
+SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
+    "auth",
+    "token",
+    "secret",
+    "api-key",
+    "apikey",
+    "cookie",
+    "password",
+    "passwd",
+    "credential",
+    "signature",
+    "session",
+    "private-key",
+)
+
+SENSITIVE_QUERY_EXACT: frozenset[str] = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "secret",
+        "client_secret",
+        "password",
+        "passwd",
+        "pwd",
+        "passcode",
+        "pin",
+        "cvc",
+        "cvv",
+        "key",
+        "auth",
+        "sig",
+        "signature",
+        "private_key",
+        "authorization",
+        "credential",
+        "session",
+        "session_id",
+    }
+)
 
 SENSITIVE_QUERY_SUBSTRINGS: tuple[str, ...] = (
-    "api_key", "apikey", "token", "secret", "password", "passwd", "passcode",
-    "private_key", "privatekey", "signature", "credential",
+    "api_key",
+    "apikey",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passcode",
+    "private_key",
+    "privatekey",
+    "signature",
+    "credential",
 )
 
 SENSITIVE_BODY_KEY_SUBSTRINGS: tuple[str, ...] = (
-    "password", "passwd", "pwd", "passcode", "pin", "cvc", "cvv", "ssn", "secret",
-    "client_secret", "api_key", "apikey", "access_token", "refresh_token", "id_token",
-    "auth_token", "private_key", "privatekey", "token", "authorization",
+    "password",
+    "passwd",
+    "pwd",
+    "passcode",
+    "pin",
+    "cvc",
+    "cvv",
+    "ssn",
+    "secret",
+    "client_secret",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "private_key",
+    "privatekey",
+    "token",
+    "authorization",
 )
 
-_SENSITIVE_KEY_EXACT_TOKENS: frozenset[str] = frozenset({
-    "password", "passwd", "pwd", "passcode", "pin", "cvc", "cvv", "ssn",
-    "secret", "apikey", "token", "tokens", "authorization",
-})
+_SENSITIVE_KEY_EXACT_TOKENS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "passcode",
+        "pin",
+        "cvc",
+        "cvv",
+        "ssn",
+        "secret",
+        "apikey",
+        "token",
+        "tokens",
+        "authorization",
+    }
+)
 
 _SENSITIVE_KEY_LONG_SUBSTRINGS: tuple[str, ...] = (
-    "password", "passwd", "passcode", "secret", "api_key", "apikey",
-    "private_key", "privatekey", "authorization",
+    "password",
+    "passwd",
+    "passcode",
+    "secret",
+    "api_key",
+    "apikey",
+    "private_key",
+    "privatekey",
+    "authorization",
 )
 
 NON_SENSITIVE_TOKEN_KEYS: frozenset[str] = frozenset(
@@ -155,21 +248,13 @@ DB_URI_SCHEMES: tuple[str, ...] = (
     "amqp",
     "amqps",
 )
-_URI_SCHEME_PATTERN = (
-    r"https?|wss?|ftp|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?"
-)
+_URI_SCHEME_PATTERN = r"https?|wss?|ftp|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?"
 URL_USERINFO_PAIR_RE = re.compile(
     rf"(?i)((?:{_URI_SCHEME_PATTERN})://)([^/@?#\s:'\"<>]*):([^/@?#\s'\"<>]+)@"
 )
-URL_USERINFO_USER_RE = re.compile(
-    rf"(?i)((?:{_URI_SCHEME_PATTERN})://)([^/@?#\s:'\"<>]+)@"
-)
-BEARER_BASIC_RE = re.compile(
-    r"(?i)\b(Bearer|Basic|Token|ApiKey)\s+([A-Za-z0-9._~+/=-]{4,})"
-)
-_MASKED_SECRET_OUTPUT_RE = re.compile(
-    r"^[A-Za-z0-9._~+/=-]{2,4}\*{3}[A-Za-z0-9._~+/=-]{2,4}$"
-)
+URL_USERINFO_USER_RE = re.compile(rf"(?i)((?:{_URI_SCHEME_PATTERN})://)([^/@?#\s:'\"<>]+)@")
+BEARER_BASIC_RE = re.compile(r"(?i)\b(Bearer|Basic|Token|ApiKey)\s+([A-Za-z0-9._~+/=-]{4,})")
+_MASKED_SECRET_OUTPUT_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{2,4}\*{3}[A-Za-z0-9._~+/=-]{2,4}$")
 BEARER_BASIC_SCAN_RE = re.compile(r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})")
 QUERY_SECRET_SCAN_RE = re.compile(
     r"(?i)([?&](?:api[_-]?key|apikey|token|access_token|refresh_token|id_token|auth|"
@@ -217,9 +302,14 @@ _NON_SENSITIVE_FIELD_PHRASE_RE = re.compile(
 _FORM_URLENCODED_PAIR_RE = re.compile(
     r"^[A-Za-z0-9_.%\-+]+(?:=[^\s&]*)?(?:&[A-Za-z0-9_.%\-+]+(?:=[^\s&]*)?)*&?$"
 )
+_MULTIPART_BOUNDARY_RE = re.compile(r"^[ \t]*--([^\r\n \t]{1,120})[ \t]*\r?$", re.MULTILINE)
+_MULTIPART_DISP_NAME_RE = re.compile(
+    r"""^Content-Disposition:\s*form-data;[^\r\n]*?\bname=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;\r\n]+))""",
+    re.IGNORECASE | re.MULTILINE,
+)
 _MULTIPART_PART_RE = re.compile(
-    r"""(Content-Disposition:\s*form-data;[^\r\n]*?\bname=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;\r\n]+))[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([\s\S]*?)(?=\r?\n--|\Z)""",
-    re.IGNORECASE,
+    r"""^(Content-Disposition:\s*form-data;[^\r\n]*?\bname=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;\r\n]+))[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([\s\S]*?)(?=\r?\n--|\Z)""",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 AWS_KEY_INLINE_RE = re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16,})(?![A-Za-z0-9])")
@@ -327,11 +417,7 @@ def is_sensitive_query_param(name: str) -> bool:
         return True
     if is_sensitive_key(name):
         return True
-    return any(
-        sub in norm
-        for sub in SENSITIVE_QUERY_SUBSTRINGS
-        if sub != "token"
-    )
+    return any(sub in norm for sub in SENSITIVE_QUERY_SUBSTRINGS if sub != "token")
 
 
 def is_placeholder_value(raw: str) -> bool:
@@ -583,9 +669,7 @@ def _scrub_inline_secrets(
     out = URL_USERINFO_PAIR_RE.sub(_replace_url_userinfo_pair, out)
     out = URL_USERINFO_USER_RE.sub(rf"\1{REDACTED}@", out)
     out = TEXT_QUERY_SECRET_RE.sub(
-        lambda m: _replace_text_query_secret(
-            m, masker=masker, skip_placeholders=skip_placeholders
-        ),
+        lambda m: _replace_text_query_secret(m, masker=masker, skip_placeholders=skip_placeholders),
         out,
     )
     out = BEARER_BASIC_RE.sub(lambda m: _replace_bearer_basic(m, masker=masker), out)
@@ -612,22 +696,82 @@ def mask_inline_secrets(snippet: str) -> str:
     return _scrub_inline_secrets(snippet, masker=mask_secret_match, skip_placeholders=True)
 
 
+def _scrub_multipart_part(header_block: str, field_name: str, part_body: str) -> str:
+    """Scrub headers and value of one parsed `multipart/form-data` part."""
+    safe_headers = redact_inline_secrets(header_block)
+    if is_sensitive_key(field_name) or is_sensitive_field(field_name):
+        return f"{safe_headers}{REDACTED}"
+    if "filename=" in header_block.lower():
+        return f"{safe_headers}{part_body}"
+    return f"{safe_headers}{redact_inline_secrets(part_body)}"
+
+
+def _scrub_multipart_segment(segment: str) -> str:
+    """Scrub one raw segment between multipart boundary delimiters (any header order)."""
+    lead_nl = "\r\n" if segment.startswith("\r\n") else ("\n" if segment.startswith("\n") else "")
+    body_seg = segment[len(lead_nl) :]
+    split = re.split(r"(\r?\n\r?\n)", body_seg, maxsplit=1)
+    if len(split) == 3:
+        raw_headers, blank_sep, part_body = split
+        if (dm := _MULTIPART_DISP_NAME_RE.search(raw_headers)) is not None:
+            field_name = dm.group(1) or dm.group(2) or dm.group(3) or ""
+            return lead_nl + _scrub_multipart_part(raw_headers + blank_sep, field_name, part_body)
+    return redact_inline_secrets(segment)
+
+
 def _redact_multipart_text(text: str) -> str:
-    """Redact sensitive form fields and inline secrets inside multipart/form-data payloads."""
-    if "content-disposition:" not in text.lower():
+    """Redact sensitive form fields, headers, and inline secrets inside multipart payloads."""
+    lower = text.lower()
+    disp_idx = lower.find("content-disposition:")
+    if disp_idx < 0 or "form-data;" not in lower:
         return redact_inline_secrets(text)
 
-    def _replace_part(match: re.Match[str]) -> str:
-        header_block = match.group(1)
-        field_name = match.group(2) or match.group(3) or match.group(4) or ""
-        part_body = match.group(5)
-        if is_sensitive_key(field_name) or is_sensitive_field(field_name):
-            return f"{header_block}{REDACTED}"
-        if "filename=" in header_block.lower():
-            return match.group(0)
-        return f"{header_block}{redact_inline_secrets(part_body)}"
+    bound_matches = list(_MULTIPART_BOUNDARY_RE.finditer(text, 0, disp_idx))
+    bound_match = bound_matches[-1] if bound_matches else None
+    if bound_match is not None:
+        boundary = bound_match.group(1)
+        closing_token = f"--{boundary}--"
+        delim_re = re.compile(
+            rf"(?:\A|\r?\n)[ \t]*--{re.escape(boundary)}(?:--)?(?=[ \t]*(?:\r?\n|\Z))"
+        )
+        chunks: list[str] = []
+        cursor = 0
+        prev_was_open_boundary = False
+        for delim in delim_re.finditer(text):
+            segment = text[cursor : delim.start()]
+            if segment:
+                chunks.append(
+                    _scrub_multipart_segment(segment)
+                    if prev_was_open_boundary
+                    else redact_inline_secrets(segment)
+                )
+            delim_text = delim.group(0)
+            chunks.append(delim_text)
+            prev_was_open_boundary = delim_text.strip() != closing_token
+            cursor = delim.end()
+        if cursor < len(text):
+            tail = text[cursor:]
+            chunks.append(
+                _scrub_multipart_segment(tail)
+                if prev_was_open_boundary
+                else redact_inline_secrets(tail)
+            )
+        return "".join(chunks)
 
-    return _MULTIPART_PART_RE.sub(_replace_part, text)
+    matches = list(_MULTIPART_PART_RE.finditer(text))
+    if not matches:
+        return redact_inline_secrets(text)
+    out_parts: list[str] = []
+    pos = 0
+    for match in matches:
+        if match.start() > pos:
+            out_parts.append(redact_inline_secrets(text[pos : match.start()]))
+        field_name = match.group(2) or match.group(3) or match.group(4) or ""
+        out_parts.append(_scrub_multipart_part(match.group(1), field_name, match.group(5)))
+        pos = match.end()
+    if pos < len(text):
+        out_parts.append(redact_inline_secrets(text[pos:]))
+    return "".join(out_parts)
 
 
 def redact_body(body: Any) -> Any:
@@ -644,7 +788,12 @@ def redact_body(body: Any) -> Any:
     if isinstance(body, list):
         return [
             (item[0], REDACTED)
-            if (isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) and is_sensitive_key(item[0]))
+            if (
+                isinstance(item, tuple)
+                and len(item) == 2
+                and isinstance(item[0], str)
+                and is_sensitive_key(item[0])
+            )
             else redact_body(item)
             for item in body
         ]

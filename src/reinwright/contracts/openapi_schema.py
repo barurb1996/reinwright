@@ -26,9 +26,13 @@ from reinwright.types import ContractViolation
 
 _MAX_VALIDATION_DEPTH = 128
 _EMAIL_FORMAT_RE = re.compile(r"^[^@\s]+@[^@\s@]+\.[^@\s@]+$")
-_UUID_FORMAT_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_UUID_FORMAT_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 _DATE_FORMAT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_DATETIME_FORMAT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$")
+_DATETIME_FORMAT_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
+)
 _TIME_FORMAT_RE = re.compile(
     r"^(?P<h>\d{2}):(?P<m>\d{2}):(?P<s>\d{2})(?:\.\d+)?(?P<tz>[Zz]|[+-](?P<tzh>\d{2}):(?P<tzm>\d{2}))$"
 )
@@ -40,9 +44,21 @@ _SYNTHETIC_SPEC_PREFIX = "http://reinwright-local.invalid/__spec__/"
 # Container keys whose direct children are user-defined names rather than schema keywords.
 _SCHEMA_MAP_CONTAINER_KEYS = frozenset(
     {
-        "properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
-        "schemas", "paths", "headers", "parameters", "responses", "content",
-        "requestBodies", "callbacks", "links", "examples",
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "schemas",
+        "paths",
+        "headers",
+        "parameters",
+        "responses",
+        "content",
+        "requestBodies",
+        "callbacks",
+        "links",
+        "examples",
     }
 )
 # Schema keywords whose values are literal JSON data and must never be normalized.
@@ -116,25 +132,39 @@ def _check_email(value: str) -> bool:
     if len(value) > 254 or _EMAIL_FORMAT_RE.match(value) is None:
         return False
     local, domain = value.rsplit("@", 1)
-    return 1 <= len(local) <= 64 and not (domain.startswith(".") or domain.endswith(".") or ".." in domain)
+    return 1 <= len(local) <= 64 and not (
+        domain.startswith(".") or domain.endswith(".") or ".." in domain
+    )
 
 
 def _check_time(value: str) -> bool:
     m = _TIME_FORMAT_RE.match(value)
-    if m is None or not (0 <= int(m.group("h")) <= 23 and 0 <= int(m.group("m")) <= 59 and 0 <= int(m.group("s")) <= 60):
+    if m is None or not (
+        0 <= int(m.group("h")) <= 23
+        and 0 <= int(m.group("m")) <= 59
+        and 0 <= int(m.group("s")) <= 60
+    ):
         return False
     tzh, tzm = m.group("tzh"), m.group("tzm")
     return True if tzh is None or tzm is None else (0 <= int(tzh) <= 23 and 0 <= int(tzm) <= 59)
 
 
 def _check_uri(value: str) -> bool:
-    if not value or any(ch.isspace() or ord(ch) < 32 for ch in value) or _URI_SCHEME_RE.match(value) is None:
+    if (
+        not value
+        or any(ch.isspace() or ord(ch) < 32 for ch in value)
+        or _URI_SCHEME_RE.match(value) is None
+    ):
         return False
     parsed = urlsplit(value)
     scheme = parsed.scheme.lower()
     if not scheme:
         return False
-    return bool(parsed.netloc and parsed.hostname) if scheme in _HIERARCHICAL_NET_SCHEMES else bool(parsed.netloc or parsed.path)
+    return (
+        bool(parsed.netloc and parsed.hostname)
+        if scheme in _HIERARCHICAL_NET_SCHEMES
+        else bool(parsed.netloc or parsed.path)
+    )
 
 
 def _check_ipv6(value: str) -> bool:
@@ -146,23 +176,35 @@ def _check_ipv6(value: str) -> bool:
 
 def _check_hostname(value: str) -> bool:
     host = value[:-1] if value.endswith(".") else value
-    return bool(host) and len(host) <= 253 and all(_HOSTNAME_LABEL_RE.match(lbl) is not None for lbl in host.split("."))
+    return (
+        bool(host)
+        and len(host) <= 253
+        and all(_HOSTNAME_LABEL_RE.match(lbl) is not None for lbl in host.split("."))
+    )
 
 
 _STR_FORMAT_CHECKERS: dict[str, Callable[[str], bool]] = {
     "email": _check_email,
     "idn-email": _check_email,
     "uuid": lambda v: _UUID_FORMAT_RE.match(v) is not None and _try_parse(uuid.UUID, ValueError)(v),
-    "date": lambda v: _DATE_FORMAT_RE.match(v) is not None and _try_parse(date.fromisoformat, ValueError)(v),
-    "date-time": lambda v: _DATETIME_FORMAT_RE.match(v) is not None and _try_parse(
-        lambda s: datetime.fromisoformat(s.replace("z", "+00:00").replace("Z", "+00:00")), ValueError
-    )(v),
+    "date": lambda v: (
+        _DATE_FORMAT_RE.match(v) is not None and _try_parse(date.fromisoformat, ValueError)(v)
+    ),
+    "date-time": lambda v: (
+        _DATETIME_FORMAT_RE.match(v) is not None
+        and _try_parse(
+            lambda s: datetime.fromisoformat(s.replace("z", "+00:00").replace("Z", "+00:00")),
+            ValueError,
+        )(v)
+    ),
     "time": _check_time,
     "uri": _check_uri,
     "ipv4": _try_parse(ipaddress.IPv4Address, ValueError),
     "ipv6": _check_ipv6,
     "hostname": _check_hostname,
-    "byte": _try_parse(lambda s: base64.b64decode(s.encode("ascii"), validate=True), UnicodeEncodeError, ValueError),
+    "byte": _try_parse(
+        lambda s: base64.b64decode(s.encode("ascii"), validate=True), UnicodeEncodeError, ValueError
+    ),
     "regex": _try_parse(re.compile, re.error),
 }
 
@@ -174,8 +216,14 @@ def _build_format_checker(format_checker_cls: Any) -> Any:
         checker.checks(fmt_name)(lambda inst, _fn=fn: not isinstance(inst, str) or _fn(inst))
     checker.checks("int32")(lambda inst: not _is_int_like(inst) or _INT32_MIN <= inst <= _INT32_MAX)
     checker.checks("int64")(lambda inst: not _is_int_like(inst) or _INT64_MIN <= inst <= _INT64_MAX)
-    checker.checks("float")(lambda inst: not _is_number_like(inst) or abs(float(inst)) <= _FLOAT32_MAX)
-    checker.checks("double")(lambda inst: isinstance(inst, bool) or not isinstance(inst, (int, float)) or _is_number_like(inst))
+    checker.checks("float")(
+        lambda inst: not _is_number_like(inst) or abs(float(inst)) <= _FLOAT32_MAX
+    )
+    checker.checks("double")(
+        lambda inst: (
+            isinstance(inst, bool) or not isinstance(inst, (int, float)) or _is_number_like(inst)
+        )
+    )
     return checker
 
 
@@ -228,7 +276,9 @@ def _normalize_openapi_schema(node: Any, *, _is_map_container: bool = False) -> 
     return normalized
 
 
-def _check_value_depth(value: Any, *, max_depth: int, depth: int = 0, active_ids: set[int] | None = None) -> int | None:
+def _check_value_depth(
+    value: Any, *, max_depth: int, depth: int = 0, active_ids: set[int] | None = None
+) -> int | None:
     """Return the offending depth if *value* is cyclic or exceeds *max_depth*, else None."""
     if depth > max_depth:
         return depth
@@ -240,9 +290,11 @@ def _check_value_depth(value: Any, *, max_depth: int, depth: int = 0, active_ids
         return max_depth + 1
     seen.add(obj_id)
     try:
-        for item in (value.values() if isinstance(value, dict) else value):
+        for item in value.values() if isinstance(value, dict) else value:
             if isinstance(item, (dict, list)):
-                exceeded = _check_value_depth(item, max_depth=max_depth, depth=depth + 1, active_ids=seen)
+                exceeded = _check_value_depth(
+                    item, max_depth=max_depth, depth=depth + 1, active_ids=seen
+                )
                 if exceeded is not None:
                     return exceeded
     finally:
@@ -250,7 +302,9 @@ def _check_value_depth(value: Any, *, max_depth: int, depth: int = 0, active_ids
     return None
 
 
-def _find_additional_properties_safe(instance: Mapping[str, Any], schema: Mapping[str, Any]) -> list[str]:
+def _find_additional_properties_safe(
+    instance: Mapping[str, Any], schema: Mapping[str, Any]
+) -> list[str]:
     """Safely find object keys unmatched by `properties` or valid `patternProperties`."""
     prop_keys = schema["properties"] if isinstance(schema.get("properties"), dict) else {}
     compiled: list[re.Pattern[str]] = []
@@ -260,7 +314,10 @@ def _find_additional_properties_safe(instance: Mapping[str, Any], schema: Mappin
                 compiled.append(re.compile(pat))
             except re.error:
                 continue
-    return sorted((k for k in instance if k not in prop_keys and not any(cp.search(k) for cp in compiled)), key=str)
+    return sorted(
+        (k for k in instance if k not in prop_keys and not any(cp.search(k) for cp in compiled)),
+        key=str,
+    )
 
 
 def _lookup_ref(validator: Any, ref: str, state: _ValidationRunState | None) -> tuple[Any, Any]:
@@ -283,7 +340,9 @@ def _lookup_ref(validator: Any, ref: str, state: _ValidationRunState | None) -> 
         raise
 
 
-def _has_schema_flag(validator: Any, schema: Any, flag: str, prop: str | None = None, seen: set[int] | None = None) -> bool:
+def _has_schema_flag(
+    validator: Any, schema: Any, flag: str, prop: str | None = None, seen: set[int] | None = None
+) -> bool:
     """Return True if *schema* (or its property *prop*) inherits *flag* via `$ref` or `allOf`."""
     if not isinstance(schema, dict):
         return False
@@ -297,7 +356,11 @@ def _has_schema_flag(validator: Any, schema: Any, flag: str, prop: str | None = 
             return True
     else:
         props = schema.get("properties")
-        if isinstance(props, dict) and prop in props and _has_schema_flag(validator, props[prop], flag):
+        if (
+            isinstance(props, dict)
+            and prop in props
+            and _has_schema_flag(validator, props[prop], flag)
+        ):
             return True
 
     ref = schema.get("$ref")
@@ -309,11 +372,17 @@ def _has_schema_flag(validator: Any, schema: Any, flag: str, prop: str | None = 
         except Exception:
             pass
     all_of = schema.get("allOf")
-    return isinstance(all_of, list) and any(_has_schema_flag(validator, sub, flag, prop, seen_ids) for sub in all_of)
+    return isinstance(all_of, list) and any(
+        _has_schema_flag(validator, sub, flag, prop, seen_ids) for sub in all_of
+    )
 
 
 def _build_validator_class(
-    draft202012_cls: Any, format_checker_cls: Any, validation_error_cls: Any, validators_mod: Any, unresolvable_cls: Any
+    draft202012_cls: Any,
+    format_checker_cls: Any,
+    validation_error_cls: Any,
+    validators_mod: Any,
+    unresolvable_cls: Any,
 ) -> tuple[type[Any], Any]:
     """Build and cache our extended Draft 2020-12 validator class and format checker."""
     cached = _VALIDATOR_CLASS_CACHE.get(draft202012_cls)
@@ -348,10 +417,15 @@ def _build_validator_class(
         except re.error as exc:
             yield validation_error_cls(
                 f"Invalid OpenAPI regex pattern {patrn!r}: {exc}",
-                validator="invalid_pattern", validator_value=patrn, instance=instance, schema=schema,
+                validator="invalid_pattern",
+                validator_value=patrn,
+                instance=instance,
+                schema=schema,
             )
 
-    def _validate_pattern_properties(validator: Any, pattern_props: Any, instance: Any, schema: Any) -> Any:
+    def _validate_pattern_properties(
+        validator: Any, pattern_props: Any, instance: Any, schema: Any
+    ) -> Any:
         if not validator.is_type(instance, "object") or not isinstance(pattern_props, dict):
             return
         for patrn, subschema in pattern_props.items():
@@ -360,7 +434,10 @@ def _build_validator_class(
             except re.error as exc:
                 yield validation_error_cls(
                     f"Invalid OpenAPI regex pattern {patrn!r}: {exc}",
-                    validator="invalid_pattern", validator_value=patrn, instance=instance, schema=schema,
+                    validator="invalid_pattern",
+                    validator_value=patrn,
+                    instance=instance,
+                    schema=schema,
                 )
                 continue
             for key, val in instance.items():
@@ -386,7 +463,11 @@ def _build_validator_class(
             return
         state = _VALIDATION_STATE.get()
         direction = state.direction if state is not None else None
-        skip_flag = "readOnly" if direction == "request" else ("writeOnly" if direction == "response" else None)
+        skip_flag = (
+            "readOnly"
+            if direction == "request"
+            else ("writeOnly" if direction == "response" else None)
+        )
         enclosing = (
             [s for inst_id, s in state.enclosing_schemas if inst_id == id(instance)]
             if (state is not None and skip_flag is not None)
@@ -401,11 +482,17 @@ def _build_validator_class(
             ):
                 continue
             yield validation_error_cls(
-                f"Missing required property {prop!r}.", validator="required",
-                validator_value=prop, path=[prop], instance=sorted(instance.keys()), schema=schema,
+                f"Missing required property {prop!r}.",
+                validator="required",
+                validator_value=prop,
+                path=[prop],
+                instance=sorted(instance.keys()),
+                schema=schema,
             )
 
-    def _validate_additional_properties(validator: Any, a_p: Any, instance: Any, schema: Any) -> Any:
+    def _validate_additional_properties(
+        validator: Any, a_p: Any, instance: Any, schema: Any
+    ) -> Any:
         if not validator.is_type(instance, "object"):
             return
         extras = _find_additional_properties_safe(instance, schema)
@@ -415,15 +502,21 @@ def _build_validator_class(
         elif not a_p:
             for extra in extras:
                 yield validation_error_cls(
-                    f"Additional property {extra!r} is not allowed.", validator="additionalProperties",
-                    validator_value=False, path=[extra], instance=extra, schema=schema,
+                    f"Additional property {extra!r} is not allowed.",
+                    validator="additionalProperties",
+                    validator_value=False,
+                    path=[extra],
+                    instance=extra,
+                    schema=schema,
                 )
 
     def _make_dir_validator(target_dir: Literal["request", "response"], kw: str, msg: str) -> Any:
         def _validate(validator: Any, flag: Any, instance: Any, schema: Any) -> Any:
             state = _VALIDATION_STATE.get()
             if flag is True and state is not None and state.direction == target_dir:
-                yield validation_error_cls(msg, validator=kw, validator_value=True, instance=instance, schema=schema)
+                yield validation_error_cls(
+                    msg, validator=kw, validator_value=True, instance=instance, schema=schema
+                )
 
         return _validate
 
@@ -440,13 +533,18 @@ def _build_validator_class(
             return
 
         def _unresolved(msg: str) -> Any:
-            return validation_error_cls(msg, validator="unresolved_ref", validator_value=ref, instance=ref, schema=schema)
+            return validation_error_cls(
+                msg, validator="unresolved_ref", validator_value=ref, instance=ref, schema=schema
+            )
 
         if not ref or ref == "#":
             yield _unresolved(f"Invalid or unresolvable OpenAPI $ref pointer: {ref!r}.")
             return
         file_part, _, _ = ref.partition("#")
-        if file_part and (Path(file_part).is_absolute() or (len(file_part) >= 2 and file_part[1] == ":" and file_part[0].isalpha())):
+        if file_part and (
+            Path(file_part).is_absolute()
+            or (len(file_part) >= 2 and file_part[1] == ":" and file_part[0].isalpha())
+        ):
             yield _unresolved(f"Absolute external OpenAPI $ref path is not permitted: {ref!r}.")
             return
 
@@ -462,7 +560,11 @@ def _build_validator_class(
             try:
                 contents, next_resolver = _lookup_ref(validator, ref, state)
             except (unresolvable_cls, _WrappedReferencingError, LookupError) as exc:
-                detail = state.retrieve_errors.get(canonical_ref.partition("#")[0]) if state is not None else None
+                detail = (
+                    state.retrieve_errors.get(canonical_ref.partition("#")[0])
+                    if state is not None
+                    else None
+                )
                 yield _unresolved(detail or f"Unresolvable OpenAPI $ref {ref!r}: {exc}")
                 return
             yield from validator.descend(instance, contents, resolver=next_resolver)
@@ -470,29 +572,52 @@ def _build_validator_class(
             if state is not None:
                 state.active_refs.discard(cycle_key)
 
-    def _validate_discriminator(validator: Any, discriminator: Any, instance: Any, schema: Any) -> Any:
+    def _validate_discriminator(
+        validator: Any, discriminator: Any, instance: Any, schema: Any
+    ) -> Any:
         if not isinstance(discriminator, dict) or not isinstance(instance, dict):
             return
         prop_name, mapping = discriminator.get("propertyName"), discriminator.get("mapping")
-        if not isinstance(prop_name, str) or prop_name not in instance or not isinstance(mapping, dict):
+        if (
+            not isinstance(prop_name, str)
+            or prop_name not in instance
+            or not isinstance(mapping, dict)
+        ):
             return
         disc_val = instance[prop_name]
         target_ref = mapping.get(disc_val) if isinstance(disc_val, str) else None
         if isinstance(target_ref, str):
-            if "#" not in target_ref and "/" not in target_ref and not target_ref.endswith((".json", ".yaml", ".yml")):
+            if (
+                "#" not in target_ref
+                and "/" not in target_ref
+                and not target_ref.endswith((".json", ".yaml", ".yml"))
+            ):
                 target_ref = f"#/components/schemas/{target_ref}"
             yield from _validate_ref(validator, target_ref, instance, schema)
 
-    type_checker = draft202012_cls.TYPE_CHECKER.redefine("number", lambda _c, inst: _is_number_like(inst))
+    type_checker = draft202012_cls.TYPE_CHECKER.redefine(
+        "number", lambda _c, inst: _is_number_like(inst)
+    )
     extended_cls = validators_mod.extend(
         draft202012_cls,
         validators={
-            "$ref": _validate_ref, "allOf": _validate_all_of, "multipleOf": _validate_multiple_of,
-            "pattern": _validate_pattern, "patternProperties": _validate_pattern_properties,
-            "required": _validate_required, "additionalProperties": _validate_additional_properties,
-            "not": _validate_not, "discriminator": _validate_discriminator,
-            "readOnly": _make_dir_validator("request", "readOnly", "Property is readOnly and must not be sent in requests."),
-            "writeOnly": _make_dir_validator("response", "writeOnly", "Property is writeOnly and must not be returned in responses."),
+            "$ref": _validate_ref,
+            "allOf": _validate_all_of,
+            "multipleOf": _validate_multiple_of,
+            "pattern": _validate_pattern,
+            "patternProperties": _validate_pattern_properties,
+            "required": _validate_required,
+            "additionalProperties": _validate_additional_properties,
+            "not": _validate_not,
+            "discriminator": _validate_discriminator,
+            "readOnly": _make_dir_validator(
+                "request", "readOnly", "Property is readOnly and must not be sent in requests."
+            ),
+            "writeOnly": _make_dir_validator(
+                "response",
+                "writeOnly",
+                "Property is writeOnly and must not be returned in responses.",
+            ),
         },
         type_checker=type_checker,
     )
@@ -520,9 +645,16 @@ _ErrorSpec = Callable[[Any, str], tuple[str, str, Any, Any]]
 
 
 def _type_spec(err: Any, path: str) -> tuple[str, str, Any, Any]:
-    exp = [err.validator_value] if isinstance(err.validator_value, str) else list(err.validator_value)
+    exp = (
+        [err.validator_value] if isinstance(err.validator_value, str) else list(err.validator_value)
+    )
     act = type(err.instance).__name__
-    return ("openapi_type_mismatch", f"Type mismatch at {path}: expected {exp}, got {act}.", exp, act)
+    return (
+        "openapi_type_mismatch",
+        f"Type mismatch at {path}: expected {exp}, got {act}.",
+        exp,
+        act,
+    )
 
 
 def _len_spec(kind: str, label: str, op: str, kw: str, coll_type: type[Any]) -> _ErrorSpec:
@@ -536,41 +668,145 @@ def _len_spec(kind: str, label: str, op: str, kw: str, coll_type: type[Any]) -> 
 
 
 _ERROR_SPECS: dict[str, _ErrorSpec] = {
-    "unresolved_ref": lambda e, _p: ("openapi_unresolved_ref", str(e.message), "resolvable $ref", e.validator_value),
+    "unresolved_ref": lambda e, _p: (
+        "openapi_unresolved_ref",
+        str(e.message),
+        "resolvable $ref",
+        e.validator_value,
+    ),
     "type": _type_spec,
-    "required": lambda e, p: ("openapi_missing_required", f"Missing required property {e.validator_value!r} at {p}.", e.validator_value, e.instance),
-    "additionalProperties": lambda e, p: ("openapi_additional_property", f"Additional property {e.instance!r} is not allowed at {p}.", "no additional properties", e.instance),
-    "unevaluatedProperties": lambda e, p: ("openapi_unevaluated_property", f"Unevaluated property violation at {p}: {e.message}", "no unevaluated properties", e.instance),
-    "enum": lambda e, p: ("openapi_enum_mismatch", f"Value at {p} is not in enum {e.validator_value!r}.", e.validator_value, e.instance),
-    "const": lambda e, p: ("openapi_const_mismatch", f"Value at {p} does not equal const {e.validator_value!r}.", e.validator_value, e.instance),
+    "required": lambda e, p: (
+        "openapi_missing_required",
+        f"Missing required property {e.validator_value!r} at {p}.",
+        e.validator_value,
+        e.instance,
+    ),
+    "additionalProperties": lambda e, p: (
+        "openapi_additional_property",
+        f"Additional property {e.instance!r} is not allowed at {p}.",
+        "no additional properties",
+        e.instance,
+    ),
+    "unevaluatedProperties": lambda e, p: (
+        "openapi_unevaluated_property",
+        f"Unevaluated property violation at {p}: {e.message}",
+        "no unevaluated properties",
+        e.instance,
+    ),
+    "enum": lambda e, p: (
+        "openapi_enum_mismatch",
+        f"Value at {p} is not in enum {e.validator_value!r}.",
+        e.validator_value,
+        e.instance,
+    ),
+    "const": lambda e, p: (
+        "openapi_const_mismatch",
+        f"Value at {p} does not equal const {e.validator_value!r}.",
+        e.validator_value,
+        e.instance,
+    ),
     "minLength": _len_spec("openapi_min_length", "String", "<", "minLength", str),
     "maxLength": _len_spec("openapi_max_length", "String", ">", "maxLength", str),
-    "invalid_pattern": lambda e, _p: ("openapi_invalid_pattern", str(e.message), e.validator_value, e.instance),
-    "pattern": lambda e, p: ("openapi_pattern_mismatch", f"String at {p} does not match pattern {e.validator_value!r}.", e.validator_value, e.instance),
-    "format": lambda e, p: ("openapi_format_mismatch", f"Value at {p} does not match format {e.validator_value!r}.", e.validator_value, e.instance),
-    "minimum": lambda e, p: ("openapi_minimum", f"Value at {p} ({e.instance}) must be >= {e.validator_value}.", f">= {e.validator_value}", e.instance),
-    "exclusiveMinimum": lambda e, p: ("openapi_minimum", f"Value at {p} ({e.instance}) must be > {e.validator_value}.", f"> {e.validator_value}", e.instance),
-    "maximum": lambda e, p: ("openapi_maximum", f"Value at {p} ({e.instance}) must be <= {e.validator_value}.", f"<= {e.validator_value}", e.instance),
-    "exclusiveMaximum": lambda e, p: ("openapi_maximum", f"Value at {p} ({e.instance}) must be < {e.validator_value}.", f"< {e.validator_value}", e.instance),
-    "multipleOf": lambda e, p: ("openapi_multiple_of", f"Value at {p} ({e.instance}) is not a multiple of {e.validator_value}.", f"multiple of {e.validator_value}", e.instance),
+    "invalid_pattern": lambda e, _p: (
+        "openapi_invalid_pattern",
+        str(e.message),
+        e.validator_value,
+        e.instance,
+    ),
+    "pattern": lambda e, p: (
+        "openapi_pattern_mismatch",
+        f"String at {p} does not match pattern {e.validator_value!r}.",
+        e.validator_value,
+        e.instance,
+    ),
+    "format": lambda e, p: (
+        "openapi_format_mismatch",
+        f"Value at {p} does not match format {e.validator_value!r}.",
+        e.validator_value,
+        e.instance,
+    ),
+    "minimum": lambda e, p: (
+        "openapi_minimum",
+        f"Value at {p} ({e.instance}) must be >= {e.validator_value}.",
+        f">= {e.validator_value}",
+        e.instance,
+    ),
+    "exclusiveMinimum": lambda e, p: (
+        "openapi_minimum",
+        f"Value at {p} ({e.instance}) must be > {e.validator_value}.",
+        f"> {e.validator_value}",
+        e.instance,
+    ),
+    "maximum": lambda e, p: (
+        "openapi_maximum",
+        f"Value at {p} ({e.instance}) must be <= {e.validator_value}.",
+        f"<= {e.validator_value}",
+        e.instance,
+    ),
+    "exclusiveMaximum": lambda e, p: (
+        "openapi_maximum",
+        f"Value at {p} ({e.instance}) must be < {e.validator_value}.",
+        f"< {e.validator_value}",
+        e.instance,
+    ),
+    "multipleOf": lambda e, p: (
+        "openapi_multiple_of",
+        f"Value at {p} ({e.instance}) is not a multiple of {e.validator_value}.",
+        f"multiple of {e.validator_value}",
+        e.instance,
+    ),
     "minItems": _len_spec("openapi_min_items", "Array", "<", "minItems", list),
     "maxItems": _len_spec("openapi_max_items", "Array", ">", "maxItems", list),
-    "uniqueItems": lambda e, p: ("openapi_unique_items", f"Array at {p} contains duplicate items (uniqueItems=true).", "unique items", e.instance),
+    "uniqueItems": lambda e, p: (
+        "openapi_unique_items",
+        f"Array at {p} contains duplicate items (uniqueItems=true).",
+        "unique items",
+        e.instance,
+    ),
     "minProperties": _len_spec("openapi_min_properties", "Object", "<", "minProperties", dict),
     "maxProperties": _len_spec("openapi_max_properties", "Object", ">", "maxProperties", dict),
     "dependentRequired": lambda e, p: (
-        "openapi_dependent_required", f"Dependent required property missing at {p}: {e.message}",
-        e.validator_value, sorted(e.instance.keys()) if isinstance(e.instance, dict) else e.instance,
+        "openapi_dependent_required",
+        f"Dependent required property missing at {p}: {e.message}",
+        e.validator_value,
+        sorted(e.instance.keys()) if isinstance(e.instance, dict) else e.instance,
     ),
-    "contains": lambda e, p: ("openapi_contains", f"Array contains constraint failed at {p}: {e.message}", e.validator_value, e.instance),
-    "minContains": lambda e, p: ("openapi_contains", f"Array contains constraint failed at {p}: {e.message}", e.validator_value, e.instance),
-    "maxContains": lambda e, p: ("openapi_contains", f"Array contains constraint failed at {p}: {e.message}", e.validator_value, e.instance),
-    "readOnly": lambda e, p: ("openapi_read_only", f"Read-only property at {p} must not be sent in requests.", "omitted in request", e.instance),
-    "writeOnly": lambda e, p: ("openapi_write_only", f"Write-only property at {p} must not be returned in responses.", "omitted in response", e.instance),
+    "contains": lambda e, p: (
+        "openapi_contains",
+        f"Array contains constraint failed at {p}: {e.message}",
+        e.validator_value,
+        e.instance,
+    ),
+    "minContains": lambda e, p: (
+        "openapi_contains",
+        f"Array contains constraint failed at {p}: {e.message}",
+        e.validator_value,
+        e.instance,
+    ),
+    "maxContains": lambda e, p: (
+        "openapi_contains",
+        f"Array contains constraint failed at {p}: {e.message}",
+        e.validator_value,
+        e.instance,
+    ),
+    "readOnly": lambda e, p: (
+        "openapi_read_only",
+        f"Read-only property at {p} must not be sent in requests.",
+        "omitted in request",
+        e.instance,
+    ),
+    "writeOnly": lambda e, p: (
+        "openapi_write_only",
+        f"Write-only property at {p} must not be returned in responses.",
+        "omitted in response",
+        e.instance,
+    ),
 }
 
 
-def _error_to_violations(error: Any, *, endpoint: str, method: str, root_path: str) -> list[ContractViolation]:
+def _error_to_violations(
+    error: Any, *, endpoint: str, method: str, root_path: str
+) -> list[ContractViolation]:
     """Convert a `jsonschema.ValidationError` into one or more Reinwright `ContractViolation`s."""
     validator_name = getattr(error, "validator", None)
     full_path = _format_json_path(root_path, error.absolute_path)
@@ -578,7 +814,17 @@ def _error_to_violations(error: Any, *, endpoint: str, method: str, root_path: s
     spec_fn = _ERROR_SPECS.get(validator_name) if isinstance(validator_name, str) else None
     if spec_fn is not None:
         kind, msg, expected, actual = spec_fn(error, full_path)
-        return [ContractViolation(kind=kind, endpoint=endpoint, method=method, path=full_path, message=msg, expected=expected, actual=actual)]
+        return [
+            ContractViolation(
+                kind=kind,
+                endpoint=endpoint,
+                method=method,
+                path=full_path,
+                message=msg,
+                expected=expected,
+                actual=actual,
+            )
+        ]
 
     results: list[ContractViolation] = []
     if validator_name in {"anyOf", "oneOf"}:
@@ -588,15 +834,28 @@ def _error_to_violations(error: Any, *, endpoint: str, method: str, root_path: s
             key = (sub_path, str(sub.validator_value))
             if key not in emitted:
                 emitted.add(key)
-                results.append(ContractViolation(
-                    kind="openapi_unresolved_ref", endpoint=endpoint, method=method,
-                    path=sub_path, message=str(sub.message), expected="resolvable $ref", actual=sub.validator_value,
-                ))
-    results.append(ContractViolation(
-        kind="openapi_schema_violation", endpoint=endpoint, method=method, path=full_path,
-        message=f"Schema violation at {full_path}: {error.message}",
-        expected=validator_name or "valid schema", actual=error.instance,
-    ))
+                results.append(
+                    ContractViolation(
+                        kind="openapi_unresolved_ref",
+                        endpoint=endpoint,
+                        method=method,
+                        path=sub_path,
+                        message=str(sub.message),
+                        expected="resolvable $ref",
+                        actual=sub.validator_value,
+                    )
+                )
+    results.append(
+        ContractViolation(
+            kind="openapi_schema_violation",
+            endpoint=endpoint,
+            method=method,
+            path=full_path,
+            message=f"Schema violation at {full_path}: {error.message}",
+            expected=validator_name or "valid schema",
+            actual=error.instance,
+        )
+    )
     return results
 
 
@@ -634,7 +893,9 @@ def _register_component_resources(
             return
         sub_id = node.get("$id")
         if isinstance(sub_id, str) and sub_id:
-            registry = registry.with_resource(sub_id, resource_cls.from_contents(node, default_specification=draft202012_spec))
+            registry = registry.with_resource(
+                sub_id, resource_cls.from_contents(node, default_specification=draft202012_spec)
+            )
             return
         anchor = node.get("$anchor")
         if isinstance(anchor, str) and anchor:
@@ -670,16 +931,33 @@ def validate_schema(
     """Validate *value* against an OpenAPI 3.0/3.1 (JSON Schema Draft 2020-12) schema."""
     exceeded = _check_value_depth(value, max_depth=_MAX_VALIDATION_DEPTH, depth=depth)
     if exceeded is not None:
-        return [ContractViolation(
-            kind="openapi_max_depth_exceeded", endpoint=endpoint, method=method, path=json_path,
-            message=f"Maximum OpenAPI validation recursion depth ({_MAX_VALIDATION_DEPTH}) exceeded at {json_path}.",
-            expected=f"depth <= {_MAX_VALIDATION_DEPTH}", actual=exceeded,
-        )]
+        return [
+            ContractViolation(
+                kind="openapi_max_depth_exceeded",
+                endpoint=endpoint,
+                method=method,
+                path=json_path,
+                message=f"Maximum OpenAPI validation recursion depth ({_MAX_VALIDATION_DEPTH}) exceeded at {json_path}.",
+                expected=f"depth <= {_MAX_VALIDATION_DEPTH}",
+                actual=exceeded,
+            )
+        ]
     if isinstance(schema, bool):
-        return [] if schema else [ContractViolation(
-            kind="openapi_schema_violation", endpoint=endpoint, method=method, path=json_path,
-            message=f"Value at {json_path} disallowed by boolean false schema.", expected="nothing", actual=value,
-        )]
+        return (
+            []
+            if schema
+            else [
+                ContractViolation(
+                    kind="openapi_schema_violation",
+                    endpoint=endpoint,
+                    method=method,
+                    path=json_path,
+                    message=f"Value at {json_path} disallowed by boolean false schema.",
+                    expected="nothing",
+                    actual=value,
+                )
+            ]
+        )
     if not isinstance(schema, dict):
         return []
 
@@ -693,12 +971,17 @@ def validate_schema(
     active_doc = resolver.spec if doc is None else doc
     active_dir = resolver.spec_base_dir if doc is None and doc_dir is None else doc_dir
     doc_uri = _build_doc_uri(resolver, active_doc, active_dir)
-    norm_doc, norm_schema = _get_normalized_doc(resolver, active_doc), _normalize_openapi_schema(schema)
+    norm_doc, norm_schema = (
+        _get_normalized_doc(resolver, active_doc),
+        _normalize_openapi_schema(schema),
+    )
     state = _ValidationRunState(direction=direction)
 
     def _retrieve(uri: str) -> Any:
         if not uri.startswith(_SYNTHETIC_SPEC_PREFIX):
-            is_remote = ("://" in uri and not uri.startswith("http://reinwright-local.invalid/")) or uri.lower().startswith(_EXTERNAL_SCHEME_PREFIXES)
+            is_remote = (
+                "://" in uri and not uri.startswith("http://reinwright-local.invalid/")
+            ) or uri.lower().startswith(_EXTERNAL_SCHEME_PREFIXES)
             err = (
                 f"Remote or URI-scheme external OpenAPI $ref is not resolvable offline: {uri!r}."
                 if is_remote
@@ -706,31 +989,50 @@ def validate_schema(
             )
             state.retrieve_errors[uri] = err
             raise LookupError(err)
-        ext_doc, _ext_dir, load_err = resolver.load_external_doc(uri[len(_SYNTHETIC_SPEC_PREFIX) :], resolver.spec_base_dir)
+        ext_doc, _ext_dir, load_err = resolver.load_external_doc(
+            uri[len(_SYNTHETIC_SPEC_PREFIX) :], resolver.spec_base_dir
+        )
         if load_err is not None:
             state.retrieve_errors[uri] = load_err
             raise LookupError(load_err)
-        return resource_cls.from_contents(_get_normalized_doc(resolver, ext_doc), default_specification=draft202012_spec)
+        return resource_cls.from_contents(
+            _get_normalized_doc(resolver, ext_doc), default_specification=draft202012_spec
+        )
 
     schema_id = norm_schema.get("$id")
-    schema_uri = schema_id if isinstance(schema_id, str) and schema_id else f"{doc_uri[:-5]}__schema_{id(norm_schema)}__.json"
+    schema_uri = (
+        schema_id
+        if isinstance(schema_id, str) and schema_id
+        else f"{doc_uri[:-5]}__schema_{id(norm_schema)}__.json"
+    )
     registry = (
         registry_cls(retrieve=_retrieve)
-        .with_resource(doc_uri, resource_cls.from_contents(norm_doc, default_specification=draft202012_spec))
-        .with_resource(schema_uri, resource_cls.from_contents(norm_schema, default_specification=draft202012_spec))
+        .with_resource(
+            doc_uri, resource_cls.from_contents(norm_doc, default_specification=draft202012_spec)
+        )
+        .with_resource(
+            schema_uri,
+            resource_cls.from_contents(norm_schema, default_specification=draft202012_spec),
+        )
     )
-    registry, state.doc_anchors = _register_component_resources(norm_doc, registry, resource_cls, draft202012_spec)
+    registry, state.doc_anchors = _register_component_resources(
+        norm_doc, registry, resource_cls, draft202012_spec
+    )
     state.schema_resolver = registry.resolver(base_uri=schema_uri)
     state.doc_resolver = registry.resolver(base_uri=doc_uri)
     validator = validator_cls(norm_schema, registry=registry, format_checker=format_checker).evolve(
-        _resolver=registry.resolver(base_uri=schema_id if isinstance(schema_id, str) and schema_id else doc_uri)
+        _resolver=registry.resolver(
+            base_uri=schema_id if isinstance(schema_id, str) and schema_id else doc_uri
+        )
     )
 
     token = _VALIDATION_STATE.set(state)
     violations: list[ContractViolation] = []
     try:
         for err in validator.iter_errors(value):
-            violations.extend(_error_to_violations(err, endpoint=endpoint, method=method, root_path=json_path))
+            violations.extend(
+                _error_to_violations(err, endpoint=endpoint, method=method, root_path=json_path)
+            )
     finally:
         _VALIDATION_STATE.reset(token)
     return violations

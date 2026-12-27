@@ -314,7 +314,11 @@ class AnthropicProvider(_StructuredHTTPProvider):
             tool_schema,
         )
         post = (
-            (lambda parsed: parsed["value"] if isinstance(parsed, dict) and "value" in parsed else parsed)
+            (
+                lambda parsed: (
+                    parsed["value"] if isinstance(parsed, dict) and "value" in parsed else parsed
+                )
+            )
             if wrapped
             else None
         )

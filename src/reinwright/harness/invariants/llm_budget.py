@@ -41,9 +41,7 @@ def check_llm_and_step_budget_invariants(
             if effective_duration > invariants.max_step_duration_ms:
                 slow_steps.append((step, effective_duration))
         if slow_steps:
-            summary = ", ".join(
-                f"step #{s.step_index} ({dur:.1f}ms)" for s, dur in slow_steps[:3]
-            )
+            summary = ", ".join(f"step #{s.step_index} ({dur:.1f}ms)" for s, dur in slow_steps[:3])
             violations.append(
                 InvariantViolation(
                     rule="max_step_duration_ms",
@@ -64,10 +62,7 @@ def check_llm_and_step_budget_invariants(
     # 9. LLM cost & token budgets
     if invariants.max_llm_cost_usd is not None or invariants.max_llm_tokens is not None:
         total_cost_usd, total_tokens = _resolve_token_totals(token_usage, steps)
-        if (
-            invariants.max_llm_cost_usd is not None
-            and total_cost_usd > invariants.max_llm_cost_usd
-        ):
+        if invariants.max_llm_cost_usd is not None and total_cost_usd > invariants.max_llm_cost_usd:
             violations.append(
                 InvariantViolation(
                     rule="max_llm_cost_usd",

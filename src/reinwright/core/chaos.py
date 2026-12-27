@@ -19,6 +19,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from reinwright.core._sans_io import _maybe_await
+
 _LOGGER = logging.getLogger(__name__)
 
 MAX_CHAOS_DELAY_MS: int = 30_000
@@ -83,16 +85,19 @@ def _resolve_playwright_page(target: Any) -> Any:
     )
 
 
-async def _maybe_await(value: Any) -> Any:
-    return (await value) if inspect.isawaitable(value) else value
-
-
 class _BaseChaosController:
     """Shared seeded decision state and CDP configuration for sync/async chaos controllers."""
 
-    def __init__(self, target: Any, config: ChaosConfig) -> None:
+    def __init__(
+        self,
+        target: Any,
+        config: ChaosConfig,
+        *,
+        sleep_fn: Callable[[float], Any] | None = None,
+    ) -> None:
         self._page = _resolve_playwright_page(target)
         self._config = config
+        self._sleep: Callable[[float], Any] | None = sleep_fn
         self._pattern: str | re.Pattern[str] = _compile_route_pattern(config.url_pattern)
         self._rng: random.Random = random.Random(config.seed)
         self._handler: Callable[..., Any] | None = None
@@ -147,24 +152,35 @@ class _BaseChaosController:
 
         if cfg.profile == "offline":
             self.aborted_count += 1
-            self.decisions.append({"url": req_url, "action": "abort", "status": None, "delay_ms": 0})
+            self.decisions.append(
+                {"url": req_url, "action": "abort", "status": None, "delay_ms": 0}
+            )
             return "abort", 0
 
         if cfg.profile == "flaky_503":
             if self._rng.random() < cfg.failure_rate:
                 self.failed_count += 1
                 self.decisions.append(
-                    {"url": req_url, "action": "fulfill_error", "status": cfg.status_code, "delay_ms": 0}
+                    {
+                        "url": req_url,
+                        "action": "fulfill_error",
+                        "status": cfg.status_code,
+                        "delay_ms": 0,
+                    }
                 )
                 return "fulfill_error", 0
-            self.decisions.append({"url": req_url, "action": "continue", "status": None, "delay_ms": 0})
+            self.decisions.append(
+                {"url": req_url, "action": "continue", "status": None, "delay_ms": 0}
+            )
             return "continue", 0
 
         if cfg.profile == "jitter":
             delay_ms = self._rng.randint(cfg.min_ms, cfg.max_ms)
             if delay_ms > 0:
                 self.delayed_count += 1
-            self.decisions.append({"url": req_url, "action": "delay", "status": None, "delay_ms": delay_ms})
+            self.decisions.append(
+                {"url": req_url, "action": "delay", "status": None, "delay_ms": delay_ms}
+            )
             return "delay_jitter", delay_ms
 
         # cfg.profile == "slow_3g"
@@ -172,36 +188,30 @@ class _BaseChaosController:
             delay_ms = cfg.latency_ms
             if delay_ms > 0:
                 self.delayed_count += 1
-            self.decisions.append({"url": req_url, "action": "delay", "status": None, "delay_ms": delay_ms})
+            self.decisions.append(
+                {"url": req_url, "action": "delay", "status": None, "delay_ms": delay_ms}
+            )
             return "delay_slow_3g", delay_ms
 
-        self.decisions.append({"url": req_url, "action": "cdp_throttle", "status": None, "delay_ms": 0})
+        self.decisions.append(
+            {"url": req_url, "action": "cdp_throttle", "status": None, "delay_ms": 0}
+        )
         return "continue", 0
-
-
-class NetworkChaosController(_BaseChaosController):
-    """Context-managed controller for seeded sync Playwright network chaos simulation."""
-
-    def __init__(
-        self,
-        target: Any,
-        config: ChaosConfig,
-        *,
-        sleep_fn: Callable[[float], None] | None = None,
-    ) -> None:
-        super().__init__(target, config)
-        self._sleep: Callable[[float], None] | None = sleep_fn
 
     def _attach_slow_3g_cdp(self) -> None:
         context = getattr(self._page, "context", None)
         new_cdp = getattr(context, "new_cdp_session", None)
-        if not callable(new_cdp):
+        if not callable(new_cdp) or inspect.iscoroutinefunction(new_cdp):
             return
         session: Any | None = None
         try:
             session = new_cdp(self._page)
+            if inspect.isawaitable(session):
+                if inspect.iscoroutine(session):
+                    session.close()
+                return
             send = getattr(session, "send", None)
-            if not callable(send):
+            if not callable(send) or inspect.iscoroutinefunction(send):
                 return
             send("Network.emulateNetworkConditions", self._slow_3g_cdp_params())
             self._cdp_session = session
@@ -219,10 +229,14 @@ class NetworkChaosController(_BaseChaosController):
         self._cdp_attached = False
         if session is None:
             return
-        if callable(send := getattr(session, "send", None)):
+        if callable(send := getattr(session, "send", None)) and not inspect.iscoroutinefunction(
+            send
+        ):
             with contextlib.suppress(Exception):
                 send("Network.emulateNetworkConditions", _CDP_RESET_PARAMS)
-        if callable(detach := getattr(session, "detach", None)):
+        if callable(detach := getattr(session, "detach", None)) and not inspect.iscoroutinefunction(
+            detach
+        ):
             with contextlib.suppress(Exception):
                 detach()
 
@@ -230,14 +244,16 @@ class NetworkChaosController(_BaseChaosController):
         if delay_ms <= 0:
             return
         capped_ms = min(int(delay_ms), MAX_CHAOS_DELAY_MS)
-        if self._sleep is not None:
+        if self._sleep is not None and not inspect.iscoroutinefunction(self._sleep):
             self._sleep(capped_ms / 1000.0)
             return
         if callable(is_closed_fn := getattr(self._page, "is_closed", None)):
             with contextlib.suppress(Exception):
                 if is_closed_fn():
                     return
-        if callable(wait_fn := getattr(self._page, "wait_for_timeout", None)):
+        if callable(
+            wait_fn := getattr(self._page, "wait_for_timeout", None)
+        ) and not inspect.iscoroutinefunction(wait_fn):
             try:
                 wait_fn(capped_ms)
                 return
@@ -267,11 +283,28 @@ class NetworkChaosController(_BaseChaosController):
             else:
                 if delay_ms > 0:
                     self._delay_route_ms(delay_ms)
-                elif action == "delay_jitter" and self._sleep is not None:
+                elif (
+                    action == "delay_jitter"
+                    and self._sleep is not None
+                    and not inspect.iscoroutinefunction(self._sleep)
+                ):
                     self._sleep(0.0)
                 route.continue_()
 
         return _handle_route
+
+
+class NetworkChaosController(_BaseChaosController):
+    """Context-managed controller for seeded sync Playwright network chaos simulation."""
+
+    def __init__(
+        self,
+        target: Any,
+        config: ChaosConfig,
+        *,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> None:
+        super().__init__(target, config, sleep_fn=sleep_fn)
 
     def activate(self) -> NetworkChaosController:
         """Install chaos route handlers (and optional CDP throttling) on the target page."""
@@ -300,7 +333,9 @@ class NetworkChaosController(_BaseChaosController):
             try:
                 unroute(self._pattern, handler)
             except Exception as exc:
-                _LOGGER.debug("Ignoring error while unrouting chaos handler for %r: %s", self._pattern, exc)
+                _LOGGER.debug(
+                    "Ignoring error while unrouting chaos handler for %r: %s", self._pattern, exc
+                )
         self._detach_cdp()
 
     def __enter__(self) -> NetworkChaosController:
@@ -322,11 +357,9 @@ class AsyncNetworkChaosController(_BaseChaosController):
         harness: Any | None = None,
         sleep_fn: Callable[[float], Any] | None = None,
     ) -> None:
-        super().__init__(target, config)
+        super().__init__(target, config, sleep_fn=sleep_fn)
         self._harness = harness
-        self._sleep = sleep_fn
         self._probe_rule_token: int | None = None
-        self._sync_delegate: NetworkChaosController | None = None
 
     def _push_probe_rule(self) -> None:
         if self._harness is None:
@@ -443,7 +476,12 @@ class AsyncNetworkChaosController(_BaseChaosController):
 
     async def adeactivate(self) -> None:
         """Asynchronously remove chaos route handlers and restore normal network conditions."""
-        if not self.active and self._handler is None and self._cdp_session is None and self._probe_rule_token is None:
+        if (
+            not self.active
+            and self._handler is None
+            and self._cdp_session is None
+            and self._probe_rule_token is None
+        ):
             return
         self.active = False
         handler, self._handler = self._handler, None
@@ -452,7 +490,11 @@ class AsyncNetworkChaosController(_BaseChaosController):
                 try:
                     await _maybe_await(unroute(self._pattern, handler))
                 except Exception as exc:
-                    _LOGGER.debug("Ignoring error while unrouting async chaos handler for %r: %s", self._pattern, exc)
+                    _LOGGER.debug(
+                        "Ignoring error while unrouting async chaos handler for %r: %s",
+                        self._pattern,
+                        exc,
+                    )
             await self._adetach_cdp()
         finally:
             self._pop_probe_rule()
@@ -461,45 +503,52 @@ class AsyncNetworkChaosController(_BaseChaosController):
         """Synchronously activate chaos on a sync-compatible page/mock."""
         if self.active:
             return self
-        sync_ctrl = NetworkChaosController(
-            self._page,
-            self._config,
-            sleep_fn=self._sleep if not inspect.iscoroutinefunction(self._sleep) else None,
-        )
-        self._rng = random.Random(self._config.seed)
         route_fn = self._page.route
         if inspect.iscoroutinefunction(route_fn):
-            raise TypeError("Async Playwright page requires `async with harness.simulate_network(...):`.")
-        handler = sync_ctrl._build_route_handler()
-        res = route_fn(self._pattern, handler)
-        if inspect.isawaitable(res):
-            if inspect.iscoroutine(res):
-                res.close()
-            raise TypeError("Async Playwright page requires `async with harness.simulate_network(...):`.")
+            raise TypeError(
+                "Async Playwright page requires `async with harness.simulate_network(...):`."
+            )
+        self._rng = random.Random(self._config.seed)
+        if self._config.profile == "slow_3g":
+            self._attach_slow_3g_cdp()
+        handler = self._build_route_handler()
+        try:
+            res = route_fn(self._pattern, handler)
+            if inspect.isawaitable(res):
+                if inspect.iscoroutine(res):
+                    res.close()
+                raise TypeError(
+                    "Async Playwright page requires `async with harness.simulate_network(...):`."
+                )
+        except Exception:
+            self._detach_cdp()
+            raise
         self._handler = handler
-        self._sync_delegate = sync_ctrl
-        sync_ctrl.active = True
         self.active = True
         self._push_probe_rule()
         return self
 
     def deactivate(self) -> None:
         """Synchronously deactivate chaos installed via :meth:`activate`."""
-        if self._sync_delegate is not None:
-            sync_ctrl, self._sync_delegate = self._sync_delegate, None
-            sync_ctrl.active = False
-            self.intercepted_count += sync_ctrl.intercepted_count
-            self.aborted_count += sync_ctrl.aborted_count
-            self.failed_count += sync_ctrl.failed_count
-            self.delayed_count += sync_ctrl.delayed_count
-            self.decisions.extend(sync_ctrl.decisions)
+        if (
+            not self.active
+            and self._handler is None
+            and self._cdp_session is None
+            and self._probe_rule_token is None
+        ):
+            return
         self.active = False
         handler, self._handler = self._handler, None
         try:
-            if handler is not None and callable(unroute := getattr(self._page, "unroute", None)) and not inspect.iscoroutinefunction(unroute):
+            if (
+                handler is not None
+                and callable(unroute := getattr(self._page, "unroute", None))
+                and not inspect.iscoroutinefunction(unroute)
+            ):
                 with contextlib.suppress(Exception):
                     if inspect.iscoroutine(res := unroute(self._pattern, handler)):
                         res.close()
+            self._detach_cdp()
         finally:
             self._pop_probe_rule()
 

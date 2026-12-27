@@ -278,9 +278,7 @@ def evaluate_axe_results(
 
         raw_nodes = raw_violation.get("nodes")
         node_entries: list[Mapping[str, Any] | None] = []
-        if isinstance(raw_nodes, Sequence) and not isinstance(
-            raw_nodes, (str, bytes, bytearray)
-        ):
+        if isinstance(raw_nodes, Sequence) and not isinstance(raw_nodes, (str, bytes, bytearray)):
             node_entries = [n for n in raw_nodes if isinstance(n, Mapping)]
         if not node_entries:
             node_entries = [None]

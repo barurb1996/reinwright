@@ -77,7 +77,9 @@ def _exceeds_byte_limit(raw: str | bytes | bytearray, max_bytes: int) -> bool:
         return True
     if isinstance(raw, (bytes, bytearray)):
         return len(raw) > max_bytes
-    return len(raw) > max_bytes or (len(raw) * 4 > max_bytes and len(raw.encode("utf-8")) > max_bytes)
+    return len(raw) > max_bytes or (
+        len(raw) * 4 > max_bytes and len(raw.encode("utf-8")) > max_bytes
+    )
 
 
 def decode_body_text(raw_val: Any, max_bytes: int) -> str | None:
@@ -234,7 +236,9 @@ def _is_open_sse_response(response: Any, resp_headers: Mapping[str, str]) -> boo
         return False
     if getattr(response, "is_open", False) or getattr(response, "streaming", False):
         return True
-    if callable(getattr(response, "finished", None)) and not getattr(response, "_reinwright_finished", False):
+    if callable(getattr(response, "finished", None)) and not getattr(
+        response, "_reinwright_finished", False
+    ):
         return True
     transfer_encoding = resp_headers.get("transfer-encoding", "").lower()
     return "chunked" in transfer_encoding and "content-length" not in resp_headers
@@ -245,7 +249,9 @@ def _should_capture_body(status: int, content_type: str, *, scan_secrets: bool =
         return False
     if "json" in content_type or "text/plain" in content_type:
         return True
-    return (status >= 400 or scan_secrets) and any(tok in content_type for tok in _EXTENDED_TEXT_CONTENT_TYPES)
+    return (status >= 400 or scan_secrets) and any(
+        tok in content_type for tok in _EXTENDED_TEXT_CONTENT_TYPES
+    )
 
 
 def _parse_response_body_text(raw_text: str, content_type: str) -> Any:
@@ -316,18 +322,36 @@ def build_response_network_record(
     red_resp_h = _redact_headers(raw_resp_headers)
     if not redact:
         return NetworkRecord(
-            method=method, url=raw_url, status=status, resource_type=resource_type,
-            request_headers=red_req_h, response_headers=red_resp_h,
-            request_body=req_body, response_body=response_body,
-            failed=False, failure_text=None, duration_ms=duration_ms,
-            started_offset_ms=started_offset_ms, graphql_operation=gql_op, source=source,
+            method=method,
+            url=raw_url,
+            status=status,
+            resource_type=resource_type,
+            request_headers=red_req_h,
+            response_headers=red_resp_h,
+            request_body=req_body,
+            response_body=response_body,
+            failed=False,
+            failure_text=None,
+            duration_ms=duration_ms,
+            started_offset_ms=started_offset_ms,
+            graphql_operation=gql_op,
+            source=source,
         )
     return NetworkRecord(
-        method=method, url=redact_url(raw_url), status=status, resource_type=resource_type,
-        request_headers=red_req_h, response_headers=red_resp_h,
-        request_body=redact_body(req_body), response_body=redact_body(response_body),
-        failed=False, failure_text=None, duration_ms=duration_ms,
-        started_offset_ms=started_offset_ms, graphql_operation=gql_op, source=source,
+        method=method,
+        url=redact_url(raw_url),
+        status=status,
+        resource_type=resource_type,
+        request_headers=red_req_h,
+        response_headers=red_resp_h,
+        request_body=redact_body(req_body),
+        response_body=redact_body(response_body),
+        failed=False,
+        failure_text=None,
+        duration_ms=duration_ms,
+        started_offset_ms=started_offset_ms,
+        graphql_operation=gql_op,
+        source=source,
     ).with_raw_snapshot(
         url=raw_url,
         request_headers=dict(raw_req_headers),
@@ -364,18 +388,36 @@ def build_failed_network_record(
     red_req_h = _redact_headers(raw_req_headers)
     if not redact:
         return NetworkRecord(
-            method=method, url=raw_url, status=None, resource_type=resource_type,
-            request_headers=red_req_h, response_headers={}, request_body=req_body,
-            response_body=None, failed=True, failure_text=raw_failure_text,
-            duration_ms=duration_ms, started_offset_ms=started_offset_ms,
-            graphql_operation=gql_op, source=source,
+            method=method,
+            url=raw_url,
+            status=None,
+            resource_type=resource_type,
+            request_headers=red_req_h,
+            response_headers={},
+            request_body=req_body,
+            response_body=None,
+            failed=True,
+            failure_text=raw_failure_text,
+            duration_ms=duration_ms,
+            started_offset_ms=started_offset_ms,
+            graphql_operation=gql_op,
+            source=source,
         )
     return NetworkRecord(
-        method=method, url=redact_url(raw_url), status=None, resource_type=resource_type,
-        request_headers=red_req_h, response_headers={}, request_body=redact_body(req_body),
-        response_body=None, failed=True, failure_text=redact_text(raw_failure_text),
-        duration_ms=duration_ms, started_offset_ms=started_offset_ms,
-        graphql_operation=gql_op, source=source,
+        method=method,
+        url=redact_url(raw_url),
+        status=None,
+        resource_type=resource_type,
+        request_headers=red_req_h,
+        response_headers={},
+        request_body=redact_body(req_body),
+        response_body=None,
+        failed=True,
+        failure_text=redact_text(raw_failure_text),
+        duration_ms=duration_ms,
+        started_offset_ms=started_offset_ms,
+        graphql_operation=gql_op,
+        source=source,
     ).with_raw_snapshot(
         url=raw_url,
         request_headers=dict(raw_req_headers),
@@ -426,34 +468,55 @@ def resolve_action_target(
         for mark in marks:
             if mark.mark_id == action.mark_id:
                 label = mark.name or mark.text or mark.placeholder or mark.tag
-                return mark, mark.bbox.center_x, mark.bbox.center_y, f"[{mark.mark_id}] <{mark.tag}> {label}".strip(), None
+                return (
+                    mark,
+                    mark.bbox.center_x,
+                    mark.bbox.center_y,
+                    f"[{mark.mark_id}] <{mark.tag}> {label}".strip(),
+                    None,
+                )
         if action.x is not None and action.y is not None:
             return None, action.x, action.y, f"({action.x:.0f}, {action.y:.0f})", None
-        return None, None, None, f"[{action.mark_id}]", f"Element mark_id={action.mark_id} not found in current snapshot"
+        return (
+            None,
+            None,
+            None,
+            f"[{action.mark_id}]",
+            f"Element mark_id={action.mark_id} not found in current snapshot",
+        )
     if action.x is not None and action.y is not None:
         return None, action.x, action.y, f"({action.x:.0f}, {action.y:.0f})", None
     return None, None, None, "", None
 
 
-def resolve_drag_destination(action: AgentAction, marks: Sequence[ElementMark]) -> tuple[float, float]:
+def resolve_drag_destination(
+    action: AgentAction, marks: Sequence[ElementMark]
+) -> tuple[float, float]:
     if action.target_mark_id is not None:
         for mark in marks:
             if mark.mark_id == action.target_mark_id:
                 return mark.bbox.center_x, mark.bbox.center_y
         if action.target_x is not None and action.target_y is not None:
             return action.target_x, action.target_y
-        raise ValueError(f"Destination target_mark_id={action.target_mark_id} not found in current snapshot")
+        raise ValueError(
+            f"Destination target_mark_id={action.target_mark_id} not found in current snapshot"
+        )
     if action.target_x is not None and action.target_y is not None:
         return action.target_x, action.target_y
-    raise ValueError("DRAG_AND_DROP action requires `target_mark_id` or `(target_x, target_y)` destination")
+    raise ValueError(
+        "DRAG_AND_DROP action requires `target_mark_id` or `(target_x, target_y)` destination"
+    )
 
 
 def compute_scroll_delta(action: AgentAction) -> tuple[int, int]:
     direction = (action.direction or "down").lower()
     amount = int(action.amount if action.amount is not None else 400)
-    return {"down": (0, amount), "up": (0, -amount), "right": (amount, 0), "left": (-amount, 0)}.get(
-        direction, (0, amount)
-    )
+    return {
+        "down": (0, amount),
+        "up": (0, -amount),
+        "right": (amount, 0),
+        "left": (-amount, 0),
+    }.get(direction, (0, amount))
 
 
 def compute_swipe_endpoints(
@@ -498,7 +561,10 @@ def annotate_action_screenshot_bytes(
             label = f"{label} #{action.mark_id}"
         with contextlib.suppress(Exception):
             png_bytes = draw_action_marker(
-                png_bytes, target_x, target_y, label=label,
+                png_bytes,
+                target_x,
+                target_y,
+                label=label,
                 viewport_width=viewport.get("width") if isinstance(viewport, Mapping) else None,
                 viewport_height=viewport.get("height") if isinstance(viewport, Mapping) else None,
             )
@@ -530,7 +596,10 @@ def _mark_observed_obj(obj: Any, weak_set: weakref.WeakSet[Any], fallback: dict[
 
 
 def _record_weak_entry(
-    key: Any, value: Any, weak_map: weakref.WeakKeyDictionary[Any, Any], fallback: dict[int, tuple[Any, Any]]
+    key: Any,
+    value: Any,
+    weak_map: weakref.WeakKeyDictionary[Any, Any],
+    fallback: dict[int, tuple[Any, Any]],
 ) -> None:
     if key is None:
         return
@@ -576,7 +645,9 @@ class _WeakPageIdProxy:
 
     def __contains__(self, page_id: object) -> bool:
         if isinstance(page_id, int):
-            return page_id in self._fallback_pages or any(id(p) == page_id for p in list(self._weak_pages))
+            return page_id in self._fallback_pages or any(
+                id(p) == page_id for p in list(self._weak_pages)
+            )
         return False
 
     def __len__(self) -> int:

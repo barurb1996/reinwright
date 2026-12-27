@@ -91,9 +91,7 @@ class ContractsSubsystem:
         from reinwright.contracts.snapshot import compare_traffic_against_snapshot
 
         resolved_update = (
-            self._harness._update_contract_baselines
-            if update_baseline is None
-            else update_baseline
+            self._harness._update_contract_baselines if update_baseline is None else update_baseline
         )
         if records is not None:
             source_records = list(records)
@@ -211,24 +209,38 @@ class ContractsSubsystem:
 
         extra_headers = dict(headers) if headers else {}
 
-        def _request_fn(method: str, path: str, req_headers: dict[str, str], json_body: Any) -> NetworkRecord:
+        def _request_fn(
+            method: str, path: str, req_headers: dict[str, str], json_body: Any
+        ) -> NetworkRecord:
             try:
-                return client.request(method, path, headers={**extra_headers, **req_headers} or None, json=json_body).record
+                return client.request(
+                    method, path, headers={**extra_headers, **req_headers} or None, json=json_body
+                ).record
             except Exception as exc:
                 return NetworkRecord(
                     method=method.upper(),
-                    url=redact_inline_secrets(redact_url(f"{getattr(client, 'base_url', '')}{path}")),
-                    status=None, failed=True,
+                    url=redact_inline_secrets(
+                        redact_url(f"{getattr(client, 'base_url', '')}{path}")
+                    ),
+                    status=None,
+                    failed=True,
                     failure_text=redact_inline_secrets(f"{type(exc).__name__}: {exc}"),
-                    source="api", is_negative_probe=True,
+                    source="api",
+                    is_negative_probe=True,
                 )
 
         with self._harness._negative_probe_scope():
             report = run_openapi_fuzz(
-                _request_fn, spec, seed=seed, max_cases_per_endpoint=max_cases_per_endpoint,
-                include_methods=include_methods, fail_on_5xx=fail_on_5xx,
-                fail_on_secret_leak=fail_on_secret_leak, validate_responses=validate_responses,
-                fail_on_schema_violation=fail_on_schema_violation, spec_base_dir=spec_base_dir,
+                _request_fn,
+                spec,
+                seed=seed,
+                max_cases_per_endpoint=max_cases_per_endpoint,
+                include_methods=include_methods,
+                fail_on_5xx=fail_on_5xx,
+                fail_on_secret_leak=fail_on_secret_leak,
+                validate_responses=validate_responses,
+                fail_on_schema_violation=fail_on_schema_violation,
+                spec_base_dir=spec_base_dir,
             )
         return self._record_fuzz_report(report, client=client, seed=seed, name=name)
 

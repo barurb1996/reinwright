@@ -1,4 +1,4 @@
-# Reinwright Architecture Specification (v3.0.0)
+# Reinwright Architecture Specification (v3.1.0)
 
 > **Philosophy: "AI Drives & Probes, Human Judges" (Zero-Trust Toward AI)**
 >
@@ -136,7 +136,7 @@ External Plugin Packages (entry point group: `reinwright.plugins`):
    - `collect_web_vitals`: W3C CLS session window, W3C INP p98, `activationStart`-adjusted TTFB, LCP, FCP, DOM nodes, JS heap, and transfer KB.
    - `LoadRunner`: thread-safe concurrent `ThreadPoolExecutor` + `httpx.Client` load generator supporting `constant_vus`, `ramp_up`, `spike`, `fixed_iterations`, configurable `expected_statuses`, `error_buckets`, and exact percentiles (`p50`, `p90`, `p95`, `p99`).
    - `SLAGate`, `evaluate_web_vitals`, & `compare_perf_baselines`: deterministic SLA enforcement (rejecting empty runs by default) and regression detection with `absolute_floor_ms`.
-   - `records_to_load_targets` & `records_to_k6_script`: converts captured UI/API `NetworkRecord`s into in-process `LoadTarget`s or idiomatic, secret-redacted **Grafana k6** JavaScript load scripts (`records_to_k6_script()`).
+   - `records_to_load_targets`, `records_to_k6_script`, & `records_to_locust_file`: converts captured UI/API `NetworkRecord`s into in-process `LoadTarget`s or idiomatic, secret-redacted **Grafana k6** / **Locust** load scripts.
 5. **`audits/`** (`a11y.py`, `security.py`):
    - `a11y.py`: deterministic `axe-core` WCAG 2.0/2.1/2.2 auditor via `axe-playwright-python` (lazy `reinwright[a11y]` / `reinwright[web]`, 90+ rules, modern CSS colors, Shadow DOM & same-origin `<iframe>` traversal), filtered by `A11yImpact`.
    - `security.py`: strict security header/CSP/HSTS/`nosniff` checks, CORS misconfiguration auditing (`audit_cors_headers`), cookie flag audits, mixed-content detection, and `scan_secrets` (AWS, OpenAI, Anthropic, GitHub, JWT, Bearer/Basic, URL userinfo/query params, PEM keys, hardcoded passwords, stack traces) with mandatory `mask_secret_match` redaction.
@@ -150,10 +150,10 @@ External Plugin Packages (entry point group: `reinwright.plugins`):
 - **`reinwright-mobile`** (`dependencies = ["reinwright>=2.3.0,<4.0.0"]`): standalone package implementing `MobilePlugin` (`reinwright.plugins` entry point `mobile`) and `reinwright_mobile.pytest_plugin` (`pytest11`). Contains `AppiumW3CDriver`, `MobileGrounding`, XXE-safe XML parsing (`xml_safe.py`), `MobileA11yAuditor`, crash/ANR invariants, mobile HTML/SARIF sections, mobile `doctor` checks (`adb`, `xcrun simctl`, Appium), and `FakeMobileDriver`. Core never imports it.
 
 ### Wiring Layer (`src/reinwright/harness/`)
-- `assertions.py`, `async_harness.py` & `subsystems.py`: `AssertionHarness` and `AsyncAssertionHarness` connecting all 6 pillars via lazy subsystems (`net`, `audits`, `oracles`, `chaos`, `contracts`), tagging negative probes with `is_negative_probe=True`, plugin `extensions` storage (`set_extension()`), and Oracle Guard hooks.
+- `assertions.py`, `async_harness.py`, & `subsystems/`: `AssertionHarness` and `AsyncAssertionHarness` connecting all 6 pillars via lazy subsystems (`net`, `audits`, `oracles`, `chaos`, `contracts`), tagging negative probes with `is_negative_probe=True`, plugin `extensions` storage (`set_extension()`), and Oracle Guard hooks.
 - `evaluator.py` + `invariants/` (`network.py`, `web_vitals.py`, `security_a11y.py`, `llm_budget.py`): unified `ZeroTrustEvaluator` evaluating all core invariants, `evaluate_plugin_invariants()`, network contracts (two-phase unredacted in-memory views with redacted violation output), pillar results, and state assertions.
 - `dotenv.py`: Zero-dependency stdlib `.env` parser & `setdefault` auto-loader.
-- `oracles.py`: Deterministic duck-typed `SQLOracle` (read-only SQLite URIs, DB-API 2.0, SQLAlchemy sync/async `Engine`/`Connection`/`Session`, `asyncpg`, and `psycopg` v3 with sync/async polling, rollback-on-retry, and non-transient fail-fast) and `WebhookCaptureServer` (`with` / `async with`, `Transfer-Encoding: chunked` with `max_body_bytes` cap, constant-time `WebhookCall.verify_hmac()` with redacted persisted headers).
+- `oracles.py`: Deterministic duck-typed `SQLOracle` (read-only SQLite URIs, DB-API 2.0, SQLAlchemy sync/async `Engine`/`Connection`/`Session`, `asyncpg`, and `psycopg` v3 with sync/async polling, opt-in `rollback_on_retry=True` [default `False`], and non-transient fail-fast) and `WebhookCaptureServer` (`with` / `async with`, `Transfer-Encoding: chunked` with `max_body_bytes` cap, constant-time `WebhookCall.verify_hmac()` with redacted persisted headers).
 - `upstream_mock.py`: Zero-dependency stdlib `UpstreamMockServer` with 6 seeded chaos profiles.
 - `playwright_bridge.py` & `async_playwright_bridge.py`: Drop-in `PlaywrightZeroTrustBridge` / `AsyncPlaywrightZeroTrustBridge` (`$0.00`, zero browser ownership, public protocol detachment).
 - `xdist_merge.py`: Atomic `evidence.<worker_id>.jsonl` / `.json` shard persistence (respecting `screenshot_mode`), `StreamingEvidenceSession` / `flush_test_evidence()` for immediate RAM flush on teardown, rerun deduplication keeping final attempt, and controller merge.

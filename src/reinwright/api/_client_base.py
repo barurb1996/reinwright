@@ -93,7 +93,9 @@ def _extract_request_body(
     if data is not None:
         return data
     if content is not None:
-        decoded = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content
+        decoded = (
+            content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content
+        )
         if decoded.lstrip().startswith(("{", "[")):
             try:
                 return json.loads(decoded)
@@ -143,7 +145,9 @@ class _BaseAPIClient:
         on_assertion: Callable[[AssertionResult], Any] | None,
     ) -> None:
         self.base_url = base_url
-        self._secret_header_names: frozenset[str] = frozenset(k.lower() for k in (auth_headers or {}))
+        self._secret_header_names: frozenset[str] = frozenset(
+            k.lower() for k in (auth_headers or {})
+        )
         self._redactor = redactor
         self._openapi_validator = openapi_validator
         self._on_record = on_record
@@ -162,7 +166,9 @@ class _BaseAPIClient:
 
     def _redact_url_value(self, url: str) -> str:
         safe = redact_url(url)
-        return str(fn(safe)) if callable(fn := getattr(self._redactor, "redact_url", None)) else safe
+        return (
+            str(fn(safe)) if callable(fn := getattr(self._redactor, "redact_url", None)) else safe
+        )
 
     def _redact_headers_value(
         self, headers: Mapping[str, str], *, extra_secret_names: frozenset[str] | None = None
@@ -182,7 +188,9 @@ class _BaseAPIClient:
 
     def _redact_text_value(self, text: str) -> str:
         safe = redact_text(text)
-        return str(fn(safe)) if callable(fn := getattr(self._redactor, "redact_text", None)) else safe
+        return (
+            str(fn(safe)) if callable(fn := getattr(self._redactor, "redact_text", None)) else safe
+        )
 
     def _apply_record_redactor(self, record: NetworkRecord) -> NetworkRecord:
         if callable(self._redactor) and isinstance(res := self._redactor(record), NetworkRecord):
@@ -221,7 +229,9 @@ class _BaseAPIClient:
             url=self._redact_url_value(raw_failed_url),
             status=None,
             resource_type="fetch",
-            request_headers=self._redact_headers_value(merged_req_headers, extra_secret_names=secret_header_names),
+            request_headers=self._redact_headers_value(
+                merged_req_headers, extra_secret_names=secret_header_names
+            ),
             response_headers={},
             request_body=self._redact_body_value(req_body),
             response_body=None,
@@ -266,8 +276,12 @@ class _BaseAPIClient:
             url=self._redact_url_value(raw_url),
             status=response.status_code,
             resource_type="fetch",
-            request_headers=self._redact_headers_value(raw_req_headers, extra_secret_names=secret_header_names),
-            response_headers=self._redact_headers_value(raw_resp_headers, extra_secret_names=secret_header_names),
+            request_headers=self._redact_headers_value(
+                raw_req_headers, extra_secret_names=secret_header_names
+            ),
+            response_headers=self._redact_headers_value(
+                raw_resp_headers, extra_secret_names=secret_header_names
+            ),
             request_body=self._redact_body_value(req_body),
             response_body=self._redact_body_value(parsed_body),
             failed=False,

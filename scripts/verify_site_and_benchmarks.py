@@ -145,6 +145,40 @@ def validate_all() -> list[str]:
                     f"API contender {contender['id']} loc_test mismatch: "
                     f"{contender['loc_test']} vs {raw_c['loc_test']}"
                 )
+            if contender["wall_ms"] != raw_c["clean_mean_wall_ms"]:
+                errors.append(
+                    f"API contender {contender['id']} wall_ms mismatch: "
+                    f"{contender['wall_ms']} vs {raw_c['clean_mean_wall_ms']}"
+                )
+            if contender["inner_ms"] != raw_c["clean_mean_inner_ms"]:
+                errors.append(
+                    f"API contender {contender['id']} inner_ms mismatch: "
+                    f"{contender['inner_ms']} vs {raw_c['clean_mean_inner_ms']}"
+                )
+
+    eject_raw = json.loads(
+        (BENCHMARKS_DIR / "results" / "eject_quality_v3_0_0.json").read_text(encoding="utf-8")
+    )
+    eject_agg = eject_raw.get("aggregate", {})
+    eject_site = site_data.get("eject_quality_v3_0_0", {})
+    for key in (
+        "scenarios",
+        "compiled_artifacts",
+        "total_steps_compiled",
+        "ast_valid_rate",
+        "ruff_clean_rate",
+        "zero_secret_leakage_rate",
+        "semantic_locator_ratio",
+        "non_coordinate_ratio",
+        "execution_pass_rate",
+        "mean_compile_ms",
+        "mean_execution_ms",
+    ):
+        if eject_site.get(key) != eject_agg.get(key):
+            errors.append(
+                f"eject_quality_v3_0_0.{key} mismatch: "
+                f"site={eject_site.get(key)!r} vs raw={eject_agg.get(key)!r}"
+            )
 
     for doc_path in (
         REPO_ROOT / "README.md",

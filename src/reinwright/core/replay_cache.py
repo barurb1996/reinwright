@@ -231,7 +231,9 @@ def _cleanup_dead_thread_lock_entries() -> None:
     live_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
     dead_keys = [
         owner_key
-        for owner_key in set(_HELD_LOCK_DEPTHS) | set(_HELD_LOCK_TOKENS) | set(_HELD_LOCK_IDENTITIES)
+        for owner_key in set(_HELD_LOCK_DEPTHS)
+        | set(_HELD_LOCK_TOKENS)
+        | set(_HELD_LOCK_IDENTITIES)
         if owner_key[1] not in live_tids
     ]
     for owner_key in dead_keys:
@@ -271,9 +273,17 @@ def _parse_lock_metadata(raw: str) -> tuple[int | None, str | None]:
             parsed = json.loads(text)
             if isinstance(parsed, Mapping):
                 raw_pid = parsed.get("pid")
-                pid = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+                pid = (
+                    int(raw_pid)
+                    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool)
+                    else None
+                )
                 raw_host = parsed.get("host")
-                host = str(raw_host).strip() if isinstance(raw_host, str) and raw_host.strip() else None
+                host = (
+                    str(raw_host).strip()
+                    if isinstance(raw_host, str) and raw_host.strip()
+                    else None
+                )
                 return pid, host
         except ValueError:
             return None, None
@@ -716,7 +726,11 @@ def is_sensitive_fill_target(
         "resource_id",
     ):
         raw_val = fp.get(field)
-        if isinstance(raw_val, str) and raw_val.strip() and _text_indicates_sensitive_field(raw_val):
+        if (
+            isinstance(raw_val, str)
+            and raw_val.strip()
+            and _text_indicates_sensitive_field(raw_val)
+        ):
             return True
     return False
 
@@ -861,7 +875,9 @@ def resolve_cached_action_secrets(
     if action.action not in (ActionType.FILL, ActionType.TYPE):
         return action, None
 
-    meta_redacted = bool(entry_meta.get("secret_redacted")) if isinstance(entry_meta, Mapping) else False
+    meta_redacted = (
+        bool(entry_meta.get("secret_redacted")) if isinstance(entry_meta, Mapping) else False
+    )
     env_var = (
         str(entry_meta.get("secret_env_var") or "").strip()
         if isinstance(entry_meta, Mapping)
@@ -897,7 +913,8 @@ def resolve_cached_action_secrets(
 
     target_fp = (
         entry_meta.get("target_fingerprint")
-        if isinstance(entry_meta, Mapping) and isinstance(entry_meta.get("target_fingerprint"), Mapping)
+        if isinstance(entry_meta, Mapping)
+        and isinstance(entry_meta.get("target_fingerprint"), Mapping)
         else None
     )
     if meta_redacted or (text_val == REDACTED and is_sensitive_fill_target(target_fp)):
@@ -1010,9 +1027,7 @@ def _compute_context_hash(
 ) -> str | None:
     """Return a stable SHA-256 digest of optional `context` and `data`, or `None` if empty."""
     norm_ctx = (
-        " ".join(context.strip().split())
-        if isinstance(context, str) and context.strip()
-        else None
+        " ".join(context.strip().split()) if isinstance(context, str) and context.strip() else None
     )
     has_data = data is not None and (not isinstance(data, Mapping) or len(data) > 0)
     if norm_ctx is None and not has_data:
@@ -1051,7 +1066,9 @@ def _sanitize_url_for_meta(url: str) -> str:
     try:
         parsed = urlsplit(raw)
         safe_netloc = _strip_netloc_userinfo(parsed.netloc)
-        safe_path = redact_inline_secrets(parsed.path or ("/" if parsed.scheme and safe_netloc else ""))
+        safe_path = redact_inline_secrets(
+            parsed.path or ("/" if parsed.scheme and safe_netloc else "")
+        )
         norm_query = _normalize_query_string(parsed.query)
         norm_frag = _normalize_fragment(parsed.fragment)
         if parsed.scheme and safe_netloc:
@@ -1330,15 +1347,14 @@ def compute_mark_similarity(
         (a["accessibility_id"] and a["accessibility_id"] == b["accessibility_id"])
         or (a["resource_id"] and a["resource_id"] == b["resource_id"])
         or (tid_a is not None and tid_a == tid_b)
-        or (a["selector"] and a["selector"] == b["selector"] and _is_specific_selector(a["selector"]))
+        or (
+            a["selector"]
+            and a["selector"] == b["selector"]
+            and _is_specific_selector(a["selector"])
+        )
     )
 
-    if (
-        a["context"]
-        and b["context"]
-        and a["context"] != b["context"]
-        and not strong_identity_match
-    ):
+    if a["context"] and b["context"] and a["context"] != b["context"] and not strong_identity_match:
         return 0.0
 
     weighted_fields: tuple[tuple[str, float], ...] = (

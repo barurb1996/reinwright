@@ -343,7 +343,9 @@ class ZeroTrustEvaluator:
             )
 
         # 14. Plugin-contributed deterministic invariants (skip synthetic view if no plugins/errors)
-        has_plugin_errors = isinstance(extensions, Mapping) and bool(extensions.get("_plugin_errors"))
+        has_plugin_errors = isinstance(extensions, Mapping) and bool(
+            extensions.get("_plugin_errors")
+        )
         if get_plugins() or has_plugin_errors:
             evidence_view = TestEvidence(
                 test_name="evaluator_view",

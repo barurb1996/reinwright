@@ -149,7 +149,11 @@ class WebhookCall(BaseModel):
             return False
 
         key_bytes = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
-        payload_bytes = self._raw_body_bytes if self._raw_body_bytes is not None else self.raw_body.encode("utf-8")
+        payload_bytes = (
+            self._raw_body_bytes
+            if self._raw_body_bytes is not None
+            else self.raw_body.encode("utf-8")
+        )
         try:
             expected_hex = hmac.new(key_bytes, payload_bytes, alg_name).hexdigest().lower()
         except (TypeError, ValueError) as exc:
@@ -157,7 +161,9 @@ class WebhookCall(BaseModel):
 
         sig_value = provided.strip()
         if prefix is not None:
-            return sig_value.startswith(prefix) and hmac.compare_digest(sig_value[len(prefix) :].strip().lower(), expected_hex)
+            return sig_value.startswith(prefix) and hmac.compare_digest(
+                sig_value[len(prefix) :].strip().lower(), expected_hex
+            )
         alg_prefix = f"{alg_name}="
         if sig_value.lower().startswith(alg_prefix):
             return hmac.compare_digest(sig_value[len(alg_prefix) :].strip().lower(), expected_hex)
@@ -180,7 +186,11 @@ class WebhookCaptureServer:
     ) -> None:
         if isinstance(max_body_bytes, bool) or max_body_bytes < 0:
             raise ValueError("max_body_bytes must be a non-negative integer.")
-        if isinstance(socket_timeout, bool) or not math.isfinite(socket_timeout) or socket_timeout <= 0.0:
+        if (
+            isinstance(socket_timeout, bool)
+            or not math.isfinite(socket_timeout)
+            or socket_timeout <= 0.0
+        ):
             raise ValueError("socket_timeout must be a finite number > 0.0.")
         self._host = host
         self._requested_port = port
@@ -231,9 +241,15 @@ class WebhookCaptureServer:
 
     def _encode_response(self) -> tuple[bytes, str]:
         if isinstance(self._response_body, Mapping):
-            return json.dumps(dict(self._response_body)).encode("utf-8"), "application/json; charset=utf-8"
+            return json.dumps(dict(self._response_body)).encode(
+                "utf-8"
+            ), "application/json; charset=utf-8"
         text = str(self._response_body)
-        ct = "application/json; charset=utf-8" if text.lstrip().startswith(("{", "[")) else "text/plain; charset=utf-8"
+        ct = (
+            "application/json; charset=utf-8"
+            if text.lstrip().startswith(("{", "["))
+            else "text/plain; charset=utf-8"
+        )
         return text.encode("utf-8"), ct
 
     def start(self) -> WebhookCaptureServer:
@@ -247,7 +263,9 @@ class WebhookCaptureServer:
 
                 def _handle_request(self) -> None:
                     try:
-                        raw_bytes = read_http_request_body(self.rfile, self.headers, owner._max_body_bytes)
+                        raw_bytes = read_http_request_body(
+                            self.rfile, self.headers, owner._max_body_bytes
+                        )
                     except PayloadTooLargeError:
                         send_json_error(self, 413, b'{"error": "payload too large"}')
                         return
@@ -259,13 +277,21 @@ class WebhookCaptureServer:
                     redacted_body = redact_body(body)
                     if raw_body:
                         redacted_raw = redact_body(raw_body)
-                        safe_raw = redacted_raw if isinstance(redacted_raw, str) else redact_inline_secrets(str(redacted_raw))
+                        safe_raw = (
+                            redacted_raw
+                            if isinstance(redacted_raw, str)
+                            else redact_inline_secrets(str(redacted_raw))
+                        )
                     else:
                         safe_raw = ""
                     safe_parsed = urlsplit(redact_inline_secrets(redact_url(self.path)))
                     call = WebhookCall(
-                        method=self.command.upper(), path=safe_parsed.path, query=safe_parsed.query,
-                        headers=_redact_webhook_headers(self.headers), body=redacted_body, raw_body=safe_raw,
+                        method=self.command.upper(),
+                        path=safe_parsed.path,
+                        query=safe_parsed.query,
+                        headers=_redact_webhook_headers(self.headers),
+                        body=redacted_body,
+                        raw_body=safe_raw,
                     )
                     call._raw_headers = {str(k).lower(): str(v) for k, v in self.headers.items()}
                     call._raw_body_bytes = raw_bytes
@@ -276,14 +302,21 @@ class WebhookCaptureServer:
                         send_http_response(self, status_code, b"")
                     else:
                         payload_bytes, content_type = owner._encode_response()
-                        send_http_response(self, status_code, payload_bytes, headers=(("Content-Type", content_type),))
+                        send_http_response(
+                            self,
+                            status_code,
+                            payload_bytes,
+                            headers=(("Content-Type", content_type),),
+                        )
 
             server = create_silent_http_server(self._host, self._requested_port, _WebhookHandler)
             self._bound_port = int(server.server_address[1])
             self._server = server
             self._thread = threading.Thread(
-                target=server.serve_forever, kwargs={"poll_interval": 0.05},
-                daemon=True, name=f"reinwright-webhook-{self._bound_port}",
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+                name=f"reinwright-webhook-{self._bound_port}",
             )
             self._thread.start()
         return self
@@ -339,8 +372,14 @@ class WebhookCaptureServer:
         _validate_polling_options(timeout_s, poll_interval_ms)
         if timeout_s == 0.0:
             result = expect_webhook(
-                self.calls, path_pattern, method=method, schema=schema, predicate=predicate,
-                min_calls=min_calls, max_calls=max_calls, name=name,
+                self.calls,
+                path_pattern,
+                method=method,
+                schema=schema,
+                predicate=predicate,
+                min_calls=min_calls,
+                max_calls=max_calls,
+                name=name,
             )
             if self._on_assertion is not None:
                 self._on_assertion(result)
@@ -355,8 +394,14 @@ class WebhookCaptureServer:
             with self._condition:
                 snapshot, seen_version = list(self._calls), self._calls_version
             result = expect_webhook(
-                snapshot, path_pattern, method=method, schema=schema, predicate=predicate,
-                min_calls=min_calls, max_calls=max_calls, name=name,
+                snapshot,
+                path_pattern,
+                method=method,
+                schema=schema,
+                predicate=predicate,
+                min_calls=min_calls,
+                max_calls=max_calls,
+                name=name,
             )
             now = time.monotonic()
             elapsed = max(0.0, now - start)
@@ -364,7 +409,10 @@ class WebhookCaptureServer:
                 final_result = _with_polling_metadata(result, attempts=attempts, elapsed_s=elapsed)
                 break
             with self._condition:
-                if self._calls_version == seen_version and (wait_rem := deadline - time.monotonic()) > 0.0:
+                if (
+                    self._calls_version == seen_version
+                    and (wait_rem := deadline - time.monotonic()) > 0.0
+                ):
                     self._condition.wait(timeout=min(interval_s, wait_rem))
 
         if self._on_assertion is not None:
@@ -393,8 +441,10 @@ def expect_webhook(
     method_prefix = f"{expected_method} " if expected_method else ""
     label = name or f"webhook:{method_prefix}{path_pattern}"
     route_matched = [
-        call for call in calls
-        if _matches_pattern(call.path, path_pattern) and (expected_method is None or call.method.upper() == expected_method)
+        call
+        for call in calls
+        if _matches_pattern(call.path, path_pattern)
+        and (expected_method is None or call.method.upper() == expected_method)
     ]
 
     valid_calls: list[WebhookCall] = []
@@ -412,7 +462,9 @@ def expect_webhook(
                 ok = bool(predicate(call))
             except Exception as exc:
                 call_valid = False
-                predicate_errors.append(f"{prefix}: predicate raised {type(exc).__name__}: {redact_inline_secrets(str(exc))}")
+                predicate_errors.append(
+                    f"{prefix}: predicate raised {type(exc).__name__}: {redact_inline_secrets(str(exc))}"
+                )
             else:
                 if not ok:
                     call_valid = False

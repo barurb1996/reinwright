@@ -242,7 +242,9 @@ def create_silent_http_server(
 ) -> ThreadingHTTPServer:
     """Create a bound IPv4 or IPv6 :class:`SilentThreadingHTTPServer`."""
     bind_host = normalize_bind_host(host)
-    server_cls = SilentThreadingHTTPServerV6 if is_ipv6_host(bind_host) else SilentThreadingHTTPServer
+    server_cls = (
+        SilentThreadingHTTPServerV6 if is_ipv6_host(bind_host) else SilentThreadingHTTPServer
+    )
     return server_cls((bind_host, port), handler_cls)
 
 

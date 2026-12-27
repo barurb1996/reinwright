@@ -7,6 +7,7 @@ OpenAPI response schema violations, unhandled stack traces, and leaked secrets.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import re
@@ -72,12 +73,17 @@ _STACK_TRACE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("python_traceback", re.compile(r"Traceback \(most recent call last\):?")),
     (
         "jvm_exception",
-        re.compile(r"(?:\bNullPointerException\b|\bException in thread\b|\bat\s+java\.[A-Za-z0-9_.$]+\([^)\r\n]*\))"),
+        re.compile(
+            r"(?:\bNullPointerException\b|\bException in thread\b|\bat\s+java\.[A-Za-z0-9_.$]+\([^)\r\n]*\))"
+        ),
     ),
     ("js_error", re.compile(r"\b(?:ReferenceError|TypeError|SyntaxError):\s*[^\r\n]{1,200}")),
     (
         "sql_error",
-        re.compile(r"(?:sqlite3\.OperationalError|psycopg2\.[A-Za-z0-9_]+|SQL syntax|ORA-\d{4,5}|PG::SyntaxError)", re.IGNORECASE),
+        re.compile(
+            r"(?:sqlite3\.OperationalError|psycopg2\.[A-Za-z0-9_]+|SQL syntax|ORA-\d{4,5}|PG::SyntaxError)",
+            re.IGNORECASE,
+        ),
     ),
 )
 
@@ -121,14 +127,23 @@ def _detect_secrets(text: str) -> list[str]:
 def _detect_stack_trace(text: str) -> tuple[str, str] | None:
     for label, pattern in _STACK_TRACE_PATTERNS:
         if (match := pattern.search(text)) is not None:
-            snippet = _redact_secrets_in_text(text[max(0, match.start() - 40) : min(len(text), match.end() + 260)].strip())
-            return label, f"{snippet[:_MAX_EXCERPT_CHARS]}..." if len(snippet) > _MAX_EXCERPT_CHARS else snippet
+            snippet = _redact_secrets_in_text(
+                text[max(0, match.start() - 40) : min(len(text), match.end() + 260)].strip()
+            )
+            return label, f"{snippet[:_MAX_EXCERPT_CHARS]}..." if len(
+                snippet
+            ) > _MAX_EXCERPT_CHARS else snippet
     return None
 
 
 def _is_sensitive_key(key: str) -> bool:
     lower = key.lower()
-    return is_sensitive_key(key) or is_sensitive_header_name(key) or "access_key" in lower or "pwd" in lower
+    return (
+        is_sensitive_key(key)
+        or is_sensitive_header_name(key)
+        or "access_key" in lower
+        or "pwd" in lower
+    )
 
 
 def _redact_and_truncate_payload(value: Any, *, depth: int = 0) -> Any:
@@ -138,7 +153,11 @@ def _redact_and_truncate_payload(value: Any, *, depth: int = 0) -> Any:
         return value
     if isinstance(value, str):
         redacted = _redact_secrets_in_text(value)
-        return f"{redacted[:160]}... (len={len(value)})" if len(redacted) > _MAX_PAYLOAD_STRING_CHARS else redacted
+        return (
+            f"{redacted[:160]}... (len={len(value)})"
+            if len(redacted) > _MAX_PAYLOAD_STRING_CHARS
+            else redacted
+        )
     if isinstance(value, list):
         items = [_redact_and_truncate_payload(item, depth=depth + 1) for item in value[:20]]
         if len(value) > 20:
@@ -146,7 +165,11 @@ def _redact_and_truncate_payload(value: Any, *, depth: int = 0) -> Any:
         return items
     if isinstance(value, dict):
         return {
-            str(k): ("[REDACTED]" if _is_sensitive_key(str(k)) else _redact_and_truncate_payload(v, depth=depth + 1))
+            str(k): (
+                "[REDACTED]"
+                if _is_sensitive_key(str(k))
+                else _redact_and_truncate_payload(v, depth=depth + 1)
+            )
             for k, v in value.items()
         }
     return _redact_and_truncate_payload(str(value), depth=depth + 1)
@@ -166,12 +189,36 @@ def _evaluate_fuzz_case_record(
     validator: OpenAPIValidator | None,
     findings: list[FuzzFinding],
     security_findings: list[SecurityFinding],
-) -> tuple[int, int, int, int]:
-    """Evaluate a single fuzz *record* and append findings; returns ``(5xx, stack, secret, schema)``."""
-    server_errors = stack_trace_leaks = secret_leaks = schema_violations = 0
+) -> tuple[int, int, int, int, int]:
+    """Evaluate a single fuzz *record* and append findings; returns ``(5xx, req_err, stack, secret, schema)``."""
+    server_errors = request_errors = stack_trace_leaks = secret_leaks = schema_violations = 0
     scan_record = record.unredacted_record(keep_redacted_headers=True)
     response_text = _response_body_to_text(scan_record.response_body)
     safe_excerpt = _make_safe_excerpt(response_text)
+
+    if record.failed or record.status is None:
+        request_errors += 1
+        err_detail = _make_safe_excerpt(record.failure_text or "transport request failed")
+        msg = (
+            f"Request error on {case.method} {case.path} "
+            f"(mutation={case.mutation}, field={case.field_path or '$'}): {err_detail}"
+        )
+        findings.append(
+            FuzzFinding(
+                case_id=case.case_id,
+                method=case.method,
+                path=case.path,
+                mutation=case.mutation,
+                field_path=case.field_path,
+                status=record.status,
+                kind="request_error",
+                severity=SecuritySeverity.HIGH,
+                message=msg,
+                redacted_payload=safe_payload,
+                response_excerpt=err_detail,
+            )
+        )
+        return server_errors, request_errors, stack_trace_leaks, secret_leaks, schema_violations
 
     if record.status is not None and record.status >= 500:
         server_errors += 1
@@ -181,24 +228,40 @@ def _evaluate_fuzz_case_record(
         )
         findings.append(
             FuzzFinding(
-                case_id=case.case_id, method=case.method, path=case.path, mutation=case.mutation,
-                field_path=case.field_path, status=record.status, kind="server_error",
-                severity=SecuritySeverity.HIGH, message=msg, redacted_payload=safe_payload, response_excerpt=safe_excerpt,
+                case_id=case.case_id,
+                method=case.method,
+                path=case.path,
+                mutation=case.mutation,
+                field_path=case.field_path,
+                status=record.status,
+                kind="server_error",
+                severity=SecuritySeverity.HIGH,
+                message=msg,
+                redacted_payload=safe_payload,
+                response_excerpt=safe_excerpt,
             )
         )
         security_findings.append(
             SecurityFinding(
-                rule_id="openapi-fuzz-5xx", category="resilience", severity=SecuritySeverity.HIGH,
-                location=endpoint_key, message=msg, redacted_evidence=safe_excerpt,
+                rule_id="openapi-fuzz-5xx",
+                category="resilience",
+                severity=SecuritySeverity.HIGH,
+                location=endpoint_key,
+                message=msg,
+                redacted_evidence=safe_excerpt,
             )
         )
 
     if validator is not None and record.status is not None and record.status < 500:
         raw_record = record.unredacted_record()
         for violation in validator.validate_response(
-            method=case.method, url_or_path=raw_record.url or case.path, status=record.status,
-            response_body=raw_record.response_body, response_headers=raw_record.response_headers,
-            allow_undocumented_status=not (200 <= record.status < 300), allow_default_fallback=True,
+            method=case.method,
+            url_or_path=raw_record.url or case.path,
+            status=record.status,
+            response_body=raw_record.response_body,
+            response_headers=raw_record.response_headers,
+            allow_undocumented_status=not (200 <= record.status < 300),
+            allow_default_fallback=True,
         ):
             schema_violations += 1
             msg = (
@@ -207,9 +270,17 @@ def _evaluate_fuzz_case_record(
             )
             findings.append(
                 FuzzFinding(
-                    case_id=case.case_id, method=case.method, path=case.path, mutation=case.mutation,
-                    field_path=violation.path or case.field_path, status=record.status, kind="schema_violation",
-                    severity=SecuritySeverity.HIGH, message=msg, redacted_payload=safe_payload, response_excerpt=safe_excerpt,
+                    case_id=case.case_id,
+                    method=case.method,
+                    path=case.path,
+                    mutation=case.mutation,
+                    field_path=violation.path or case.field_path,
+                    status=record.status,
+                    kind="schema_violation",
+                    severity=SecuritySeverity.HIGH,
+                    message=msg,
+                    redacted_payload=safe_payload,
+                    response_excerpt=safe_excerpt,
                 )
             )
 
@@ -222,15 +293,27 @@ def _evaluate_fuzz_case_record(
         )
         findings.append(
             FuzzFinding(
-                case_id=case.case_id, method=case.method, path=case.path, mutation=case.mutation,
-                field_path=case.field_path, status=record.status, kind="stack_trace",
-                severity=SecuritySeverity.HIGH, message=msg, redacted_payload=safe_payload, response_excerpt=trace_excerpt,
+                case_id=case.case_id,
+                method=case.method,
+                path=case.path,
+                mutation=case.mutation,
+                field_path=case.field_path,
+                status=record.status,
+                kind="stack_trace",
+                severity=SecuritySeverity.HIGH,
+                message=msg,
+                redacted_payload=safe_payload,
+                response_excerpt=trace_excerpt,
             )
         )
         security_findings.append(
             SecurityFinding(
-                rule_id="openapi-fuzz-stack-trace", category="information-disclosure",
-                severity=SecuritySeverity.HIGH, location=endpoint_key, message=msg, redacted_evidence=trace_excerpt,
+                rule_id="openapi-fuzz-stack-trace",
+                category="information-disclosure",
+                severity=SecuritySeverity.HIGH,
+                location=endpoint_key,
+                message=msg,
+                redacted_evidence=trace_excerpt,
             )
         )
 
@@ -240,19 +323,31 @@ def _evaluate_fuzz_case_record(
             msg = f"Potential {secret_label} secret leaked in response for {case.method} {case.path} (mutation={case.mutation})."
             findings.append(
                 FuzzFinding(
-                    case_id=case.case_id, method=case.method, path=case.path, mutation=case.mutation,
-                    field_path=case.field_path, status=record.status, kind="secret_leak",
-                    severity=SecuritySeverity.CRITICAL, message=msg, redacted_payload=safe_payload, response_excerpt=safe_excerpt,
+                    case_id=case.case_id,
+                    method=case.method,
+                    path=case.path,
+                    mutation=case.mutation,
+                    field_path=case.field_path,
+                    status=record.status,
+                    kind="secret_leak",
+                    severity=SecuritySeverity.CRITICAL,
+                    message=msg,
+                    redacted_payload=safe_payload,
+                    response_excerpt=safe_excerpt,
                 )
             )
             security_findings.append(
                 SecurityFinding(
-                    rule_id="openapi-fuzz-secret-leak", category="secret-leak", severity=SecuritySeverity.CRITICAL,
-                    location=endpoint_key, message=msg, redacted_evidence=f"{secret_label}: [REDACTED]",
+                    rule_id="openapi-fuzz-secret-leak",
+                    category="secret-leak",
+                    severity=SecuritySeverity.CRITICAL,
+                    location=endpoint_key,
+                    message=msg,
+                    redacted_evidence=f"{secret_label}: [REDACTED]",
                 )
             )
 
-    return server_errors, stack_trace_leaks, secret_leaks, schema_violations
+    return server_errors, request_errors, stack_trace_leaks, secret_leaks, schema_violations
 
 
 def _gen_run_openapi_fuzz(
@@ -270,10 +365,17 @@ def _gen_run_openapi_fuzz(
     started = time.perf_counter()
     loaded_spec = load_openapi_spec(spec)
     resolved_base_dir = resolve_spec_base_dir(spec, spec_base_dir)
-    validator = OpenAPIValidator(loaded_spec, spec_base_dir=resolved_base_dir) if validate_responses else None
+    validator = (
+        OpenAPIValidator(loaded_spec, spec_base_dir=resolved_base_dir)
+        if validate_responses
+        else None
+    )
     cases = generate_fuzz_cases(
-        loaded_spec, seed=seed, max_cases_per_endpoint=max_cases_per_endpoint,
-        include_methods=include_methods, spec_base_dir=resolved_base_dir,
+        loaded_spec,
+        seed=seed,
+        max_cases_per_endpoint=max_cases_per_endpoint,
+        include_methods=include_methods,
+        spec_base_dir=resolved_base_dir,
     )
 
     endpoints_tested: list[str] = []
@@ -296,38 +398,57 @@ def _gen_run_openapi_fuzz(
             safe_err = _make_safe_excerpt(f"{type(exc).__name__}: {exc}")
             findings.append(
                 FuzzFinding(
-                    case_id=case.case_id, method=case.method, path=case.path, mutation=case.mutation,
-                    field_path=case.field_path, status=None, kind="request_error",
+                    case_id=case.case_id,
+                    method=case.method,
+                    path=case.path,
+                    mutation=case.mutation,
+                    field_path=case.field_path,
+                    status=None,
+                    kind="request_error",
                     severity=SecuritySeverity.HIGH,
                     message=(
                         f"Request error ({type(exc).__name__}) on {case.method} {case.path} "
                         f"(mutation={case.mutation}, field={case.field_path or '$'}): {safe_err}"
                     ),
-                    redacted_payload=safe_payload, response_excerpt=safe_err,
+                    redacted_payload=safe_payload,
+                    response_excerpt=safe_err,
                 )
             )
             continue
 
-        s_err, st_leak, sec_leak, sch_viol = _evaluate_fuzz_case_record(
-            case=case, endpoint_key=endpoint_key, safe_payload=safe_payload, record=record,
-            validator=validator, findings=findings, security_findings=security_findings,
+        s_err, r_err, st_leak, sec_leak, sch_viol = _evaluate_fuzz_case_record(
+            case=case,
+            endpoint_key=endpoint_key,
+            safe_payload=safe_payload,
+            record=record,
+            validator=validator,
+            findings=findings,
+            security_findings=security_findings,
         )
         server_errors += s_err
+        request_errors += r_err
         stack_trace_leaks += st_leak
         secret_leaks += sec_leak
         schema_violations += sch_viol
 
     failed = (
-        (fail_on_5xx and (server_errors > 0 or request_errors > 0))
+        request_errors > 0
+        or (fail_on_5xx and server_errors > 0)
         or stack_trace_leaks > 0
         or (fail_on_secret_leak and secret_leaks > 0)
         or (fail_on_schema_violation and schema_violations > 0)
     )
     return FuzzReport(
-        seed=seed, total_cases=len(cases), endpoints_tested=endpoints_tested,
-        server_errors=server_errors, stack_trace_leaks=stack_trace_leaks,
-        secret_leaks=secret_leaks, schema_violations=schema_violations,
-        passed=not failed, findings=findings, security_findings=security_findings,
+        seed=seed,
+        total_cases=len(cases),
+        endpoints_tested=endpoints_tested,
+        server_errors=server_errors,
+        stack_trace_leaks=stack_trace_leaks,
+        secret_leaks=secret_leaks,
+        schema_violations=schema_violations,
+        passed=not failed,
+        findings=findings,
+        security_findings=security_findings,
         duration_ms=round((time.perf_counter() - started) * 1000.0, 2),
     )
 
@@ -347,9 +468,14 @@ def run_openapi_fuzz(
 ) -> FuzzReport:
     """Execute deterministic OpenAPI fuzz cases via an injected `request_fn` callback."""
     gen = _gen_run_openapi_fuzz(
-        spec, seed=seed, max_cases_per_endpoint=max_cases_per_endpoint, include_methods=include_methods,
-        fail_on_5xx=fail_on_5xx, fail_on_secret_leak=fail_on_secret_leak,
-        validate_responses=validate_responses, fail_on_schema_violation=fail_on_schema_violation,
+        spec,
+        seed=seed,
+        max_cases_per_endpoint=max_cases_per_endpoint,
+        include_methods=include_methods,
+        fail_on_5xx=fail_on_5xx,
+        fail_on_secret_leak=fail_on_secret_leak,
+        validate_responses=validate_responses,
+        fail_on_schema_violation=fail_on_schema_violation,
         spec_base_dir=spec_base_dir,
     )
     try:
@@ -399,9 +525,14 @@ async def arun_openapi_fuzz(
         target_any._negative_probe_depth += 1
 
     gen = _gen_run_openapi_fuzz(
-        spec, seed=seed, max_cases_per_endpoint=max_cases_per_endpoint, include_methods=include_methods,
-        fail_on_5xx=fail_on_5xx, fail_on_secret_leak=fail_on_secret_leak,
-        validate_responses=validate_responses, fail_on_schema_violation=fail_on_schema_violation,
+        spec,
+        seed=seed,
+        max_cases_per_endpoint=max_cases_per_endpoint,
+        include_methods=include_methods,
+        fail_on_5xx=fail_on_5xx,
+        fail_on_secret_leak=fail_on_secret_leak,
+        validate_responses=validate_responses,
+        fail_on_schema_violation=fail_on_schema_violation,
         spec_base_dir=spec_base_dir,
     )
     try:
@@ -412,11 +543,34 @@ async def arun_openapi_fuzz(
         while True:
             try:
                 if is_callable_fn:
-                    raw_res = request_fn_or_client(case.method, case.path, dict(case.headers), case.json_body)
+                    if inspect.iscoroutinefunction(request_fn_or_client):
+                        raw_res = await request_fn_or_client(
+                            case.method, case.path, dict(case.headers), case.json_body
+                        )
+                    else:
+                        raw_res = await asyncio.to_thread(
+                            request_fn_or_client,
+                            case.method,
+                            case.path,
+                            dict(case.headers),
+                            case.json_body,
+                        )
                 elif callable(client_req_fn):
-                    raw_res = client_req_fn(
-                        case.method, case.path, headers=dict(case.headers) or None, json=case.json_body
-                    )
+                    if inspect.iscoroutinefunction(client_req_fn):
+                        raw_res = await client_req_fn(
+                            case.method,
+                            case.path,
+                            headers=dict(case.headers) or None,
+                            json=case.json_body,
+                        )
+                    else:
+                        raw_res = await asyncio.to_thread(
+                            client_req_fn,
+                            case.method,
+                            case.path,
+                            headers=dict(case.headers) or None,
+                            json=case.json_body,
+                        )
                 else:  # pragma: no cover - validated above
                     raise TypeError("request_fn_or_client must be callable or expose .request()")
                 if inspect.isawaitable(raw_res):
@@ -447,9 +601,25 @@ async def arun_openapi_fuzz(
 
 
 __all__ = [
-    "FuzzCase", "_LONG_STRING_LEN", "_MUTATION_PRIORITY", "_PATH_PARAM_RE", "_SQLI_CANARY",
-    "_SUPPORTED_HTTP_METHODS", "_XSS_CANARY", "_attach_query_params", "_build_sample_value",
-    "_is_num", "_join_server_prefix", "_normalize_schema", "_primary_type", "_sample_numeric_value",
-    "_sample_scalar_param_value", "_select_endpoint_candidates", "_substitute_path", "_wrong_type_value",
-    "arun_openapi_fuzz", "generate_fuzz_cases", "run_openapi_fuzz",
+    "FuzzCase",
+    "_LONG_STRING_LEN",
+    "_MUTATION_PRIORITY",
+    "_PATH_PARAM_RE",
+    "_SQLI_CANARY",
+    "_SUPPORTED_HTTP_METHODS",
+    "_XSS_CANARY",
+    "_attach_query_params",
+    "_build_sample_value",
+    "_is_num",
+    "_join_server_prefix",
+    "_normalize_schema",
+    "_primary_type",
+    "_sample_numeric_value",
+    "_sample_scalar_param_value",
+    "_select_endpoint_candidates",
+    "_substitute_path",
+    "_wrong_type_value",
+    "arun_openapi_fuzz",
+    "generate_fuzz_cases",
+    "run_openapi_fuzz",
 ]

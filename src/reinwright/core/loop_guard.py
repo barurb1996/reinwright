@@ -74,10 +74,10 @@ def normalize_target_description(desc: str) -> str:
 def step_repeat_signature(step: StepRecord) -> tuple[Any, ...]:
     """Return a canonical signature used by the consecutive-repeat loop detector."""
     sig_text = None if step.action.action in _NON_TEXT_ACTIONS else step.action.text
-    file_paths_sig = (
-        tuple(step.action.file_paths) if step.action.file_paths is not None else None
+    file_paths_sig = tuple(step.action.file_paths) if step.action.file_paths is not None else None
+    action_url_sig = (
+        _normalize_url_for_loop(step.action.url) if step.action.url else step.action.url
     )
-    action_url_sig = _normalize_url_for_loop(step.action.url) if step.action.url else step.action.url
     return (
         _normalize_url_for_loop(step.url_before),
         step.action.action,

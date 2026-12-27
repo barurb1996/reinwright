@@ -278,9 +278,7 @@ def _validate_tool_arguments(tool_name: str, arguments: dict[str, Any]) -> dict[
 
     for key, val in arguments.items():
         if key not in properties:
-            raise _InvalidParamsError(
-                f"Unexpected argument {key!r} for tool {tool_name!r}."
-            )
+            raise _InvalidParamsError(f"Unexpected argument {key!r} for tool {tool_name!r}.")
         if val is None and key not in required_set:
             continue
         _assert_no_nonfinite_floats(val, key=key, tool_name=tool_name)

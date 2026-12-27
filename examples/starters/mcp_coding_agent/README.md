@@ -1,6 +1,6 @@
 # Starter: MCP Coding-Agent Verification Gate (`reinwright mcp`)
 
-Connect **Reinwright v3.0.0** to **Claude Code**, **Cursor**, or **Antigravity** over stdio using the official Python `mcp` SDK so your coding agent verifies changes deterministically at **`$0.00` LLM cost**.
+Connect **Reinwright v3.1.0** to **Claude Code**, **Cursor**, or **Antigravity** over stdio using the official Python `mcp` SDK so your coding agent verifies changes deterministically at **`$0.00` LLM cost**.
 
 ## 1. Install the Official MCP Extra
 
@@ -10,7 +10,7 @@ pip install "reinwright[mcp]"
 pip install "reinwright[mcp,web]" && playwright install chromium
 ```
 
-> In Reinwright v3.0.0, `reinwright mcp` relies exclusively on the official `mcp` SDK and exposes **4 focused Verification Gate tools** (`verify_url`, `verify_flow`, `diff_api_contract`, `inspect_failure`).
+> In Reinwright v3.1.0, `reinwright mcp` relies exclusively on the official `mcp` SDK and exposes **4 focused Verification Gate tools** (`verify_url`, `verify_flow`, `diff_api_contract`, `inspect_failure`).
 
 ## 2. Copy a Client Configuration
 

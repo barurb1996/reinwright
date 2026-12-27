@@ -501,15 +501,21 @@ def compute_trends(
 
         first_p95 = p95s[0] if p95s else None
         latest_p95 = p95s[-1] if p95s else None
-        p95_delta = (latest_p95 - first_p95) if (first_p95 is not None and latest_p95 is not None) else None
+        p95_delta = (
+            (latest_p95 - first_p95) if (first_p95 is not None and latest_p95 is not None) else None
+        )
 
         first_lcp = lcps[0] if lcps else None
         latest_lcp = lcps[-1] if lcps else None
-        lcp_delta = (latest_lcp - first_lcp) if (first_lcp is not None and latest_lcp is not None) else None
+        lcp_delta = (
+            (latest_lcp - first_lcp) if (first_lcp is not None and latest_lcp is not None) else None
+        )
 
         first_cls = clss[0] if clss else None
         latest_cls = clss[-1] if clss else None
-        cls_delta = (latest_cls - first_cls) if (first_cls is not None and latest_cls is not None) else None
+        cls_delta = (
+            (latest_cls - first_cls) if (first_cls is not None and latest_cls is not None) else None
+        )
 
         test_summaries.append(
             TestTrendSummary(
@@ -594,9 +600,7 @@ def evaluate_trend_gates(
             f"{_redact_inline_secrets(name)} (score={score_by_name.get(name, 0.0):.2f})"
             for name in report.flaky_tests
         )
-        failures.append(
-            f"Flaky tests detected ({len(report.flaky_tests)}): {details}"
-        )
+        failures.append(f"Flaky tests detected ({len(report.flaky_tests)}): {details}")
 
     below_zero_baseline_floor = (
         report.first_total_cost_usd <= 0.0 and report.cost_delta_usd < min_cost_delta_usd
@@ -647,9 +651,7 @@ def _fmt_lcp_cls_delta(t: TestTrendSummary) -> str:
 def format_trends_markdown(report: TrendReport) -> str:
     """Format a `TrendReport` as a clean GitHub-Flavored Markdown report."""
     cost_pct_str = (
-        f" ({report.cost_increase_pct:+.1f}%)"
-        if report.cost_increase_pct is not None
-        else ""
+        f" ({report.cost_increase_pct:+.1f}%)" if report.cost_increase_pct is not None else ""
     )
     lines: list[str] = [
         f"# {_md_inline(report.title)}",
@@ -957,9 +959,7 @@ def render_trends_html(report: TrendReport) -> str:
     escaped via `html.escape(..., quote=True)`.
     """
     cost_pct_label = (
-        f"{report.cost_increase_pct:+.1f}%"
-        if report.cost_increase_pct is not None
-        else "n/a"
+        f"{report.cost_increase_pct:+.1f}%" if report.cost_increase_pct is not None else "n/a"
     )
     flaky_count = len(report.flaky_tests)
     pass_cls = (
@@ -1051,7 +1051,7 @@ def render_trends_html(report: TrendReport) -> str:
         '<div class="kpi-label">Flaky Tests</div>'
         f'<div class="kpi-value mono">{flaky_count}</div>'
         f'<div class="kpi-sub"><span class="badge {flaky_cls}">'
-        f'{"Action Required" if flaky_count > 0 else "Zero Flakiness"}</span></div>'
+        f"{'Action Required' if flaky_count > 0 else 'Zero Flakiness'}</span></div>"
         "</div>\n"
         '<div class="kpi-card">'
         '<div class="kpi-label">Latest Run LLM Cost</div>'

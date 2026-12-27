@@ -14,6 +14,7 @@ from reinwright.types import WebVitalsReport
 _CLS_MAX_GAP_MS = 1000.0
 _CLS_MAX_WINDOW_MS = 5000.0
 
+
 @functools.lru_cache(maxsize=1)
 def _load_web_vitals_js() -> str:
     """Load the Core Web Vitals collection script from package assets."""

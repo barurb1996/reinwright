@@ -121,9 +121,7 @@ class APIResponse:
         self.method = method
         self.duration_ms = duration_ms
         self.text = text
-        self.content: bytes = (
-            bytes(content) if content is not None else text.encode("utf-8")
-        )
+        self.content: bytes = bytes(content) if content is not None else text.encode("utf-8")
         self.body = body
         self.record = record
         self._on_assertion = on_assertion

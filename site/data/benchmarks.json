@@ -31,8 +31,8 @@
     "sync_pass_rate": 1.0,
     "async_pass_rate": 1.0,
     "total_url_assertions_verified": 16,
-    "mean_compile_ms": 0.977,
-    "mean_execution_ms": 7.993
+    "mean_compile_ms": 0.839,
+    "mean_execution_ms": 6.915
   },
   "api_defects": [
     {
@@ -141,7 +141,7 @@
       "loc_test": 1,
       "loc_config": 0,
       "wall_ms": 2251.18,
-      "inner_ms": 1370.0,
+      "inner_ms": 266.67,
       "bugs_caught": 2,
       "suite_scope": "partial",
       "gates_status": "2/5 built-in",
@@ -228,7 +228,7 @@
       "loc_test": 61,
       "loc_config": 0,
       "wall_ms": 816.26,
-      "inner_ms": 420.0,
+      "inner_ms": 816.26,
       "bugs_caught": null,
       "suite_scope": "happy_path",
       "gates_status": "N/A (not tested in happy-path suite)",
@@ -257,7 +257,7 @@
       "loc_test": 57,
       "loc_config": 0,
       "wall_ms": 470.66,
-      "inner_ms": 45.0,
+      "inner_ms": 470.66,
       "bugs_caught": null,
       "suite_scope": "happy_path",
       "gates_status": "N/A (not tested in happy-path suite)",

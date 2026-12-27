@@ -39,6 +39,9 @@ jobs:
       - name: Lint with Ruff
         run: ruff check src tests examples benchmarks
 
+      - name: Check source formatting with Ruff
+        run: ruff format --check src/reinwright
+
       - name: Type-check with Mypy
         run: mypy src/reinwright
 

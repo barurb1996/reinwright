@@ -107,9 +107,7 @@ def _convert_gemini_schema_node(
         branches = node.get("anyOf") or node.get("oneOf")
         if not isinstance(branches, list) or not branches:
             return None
-        non_null = [
-            b for b in branches if not (isinstance(b, dict) and b.get("type") == "null")
-        ]
+        non_null = [b for b in branches if not (isinstance(b, dict) and b.get("type") == "null")]
         has_null = len(non_null) < len(branches)
         if len(non_null) != 1:
             return None

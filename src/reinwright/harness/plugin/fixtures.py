@@ -726,9 +726,7 @@ def async_ai(
                     on_page_error=async_harness.record_page_error,
                 )
 
-    hooks: list[Any] = (
-        [async_harness] if hasattr(async_harness, "on_goal_start") else [harness]
-    )
+    hooks: list[Any] = [async_harness] if hasattr(async_harness, "on_goal_start") else [harness]
     return AsyncAIDriver(
         async_driver,
         reinwright_provider,

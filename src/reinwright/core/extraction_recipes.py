@@ -106,12 +106,7 @@ def coerce_float_string(raw_text: str, *, decimal_sep: str | None = None) -> flo
     3 trailing digits (such as ``"1,234"`` in EU decimal format or ``"1.234"`` in EU
     thousands format) are disambiguated deterministically without 1000x corruption.
     """
-    cleaned = (
-        raw_text.replace("\u00a0", " ")
-        .replace("\u202f", " ")
-        .replace("\u2009", " ")
-        .strip()
-    )
+    cleaned = raw_text.replace("\u00a0", " ").replace("\u202f", " ").replace("\u2009", " ").strip()
     if not cleaned:
         raise ValueError(f"Cannot coerce {raw_text!r} to float")
 
@@ -233,8 +228,10 @@ def _infer_float_decimal_sep(matched_text: str, expected_val: float) -> str | No
             us_val = coerce_float_string(matched_text, decimal_sep=".")
         except ValueError:
             us_val = None
-        if eu_val is not None and abs(eu_val - expected_val) <= 1e-9 and not (
-            us_val is not None and abs(us_val - expected_val) <= 1e-9
+        if (
+            eu_val is not None
+            and abs(eu_val - expected_val) <= 1e-9
+            and not (us_val is not None and abs(us_val - expected_val) <= 1e-9)
         ):
             return ","
         return "."
@@ -282,9 +279,7 @@ def anchor_in_text(
             if kind in ("int", "float"):
                 prev_is_digit = idx > 0 and norm[idx - 1].isdigit()
                 next_is_digit = end < len(norm) and norm[end].isdigit()
-                prev_is_sep_digit = (
-                    idx >= 2 and norm[idx - 1] in ".," and norm[idx - 2].isdigit()
-                )
+                prev_is_sep_digit = idx >= 2 and norm[idx - 1] in ".," and norm[idx - 2].isdigit()
                 next_is_sep_digit = (
                     end + 1 < len(norm) and norm[end] in ".," and norm[end + 1].isdigit()
                 )
@@ -335,7 +330,10 @@ def anchor_in_text(
                     "suffix": cand_suffix,
                     "pattern": cand_pattern,
                 }
-                if cand_has_label and match_anchored_text(norm, {**cand_spec, "kind": kind}) == needle:
+                if (
+                    cand_has_label
+                    and match_anchored_text(norm, {**cand_spec, "kind": kind}) == needle
+                ):
                     return cand_spec
 
             if match_anchored_text(norm, {**spec, "kind": kind}) == needle:
@@ -459,9 +457,7 @@ def check_schema_field_complexity(
         if not isinstance(branches, list):
             continue
         non_null_branches = [
-            b
-            for b in branches
-            if isinstance(b, Mapping) and b.get("type") != "null"
+            b for b in branches if isinstance(b, Mapping) and b.get("type") != "null"
         ]
         for branch in non_null_branches:
             branch_reason = check_schema_field_complexity(
@@ -836,16 +832,12 @@ def execute_extraction_recipe(
                         dom_error
                         or f"Live page text did not match anchored pattern for field {field_name!r}"
                     )
-                coerced = coerce_extracted_scalar(
-                    text_captured, kind, decimal_sep=decimal_sep
-                )
+                coerced = coerce_extracted_scalar(text_captured, kind, decimal_sep=decimal_sep)
                 has_value = True
             elif dom_error is not None:
                 raise ValueError(dom_error)
             else:
-                raise ValueError(
-                    f"No live text fallback anchor available for field {field_name!r}"
-                )
+                raise ValueError(f"No live text fallback anchor available for field {field_name!r}")
 
         extracted[field_name] = coerced
 

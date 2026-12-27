@@ -121,9 +121,7 @@ def compare_screenshots(
 ) -> VisualDiffResult:
     """Compare `actual_png` bytes against `baseline_path` deterministically using Pillow."""
     if channel_tolerance < 0 or channel_tolerance > 255:
-        raise ValueError(
-            f"channel_tolerance must be between 0 and 255, got {channel_tolerance}"
-        )
+        raise ValueError(f"channel_tolerance must be between 0 and 255, got {channel_tolerance}")
 
     Image, ImageChops, _ = _require_pillow()
     baseline = Path(baseline_path)
