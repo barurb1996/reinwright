@@ -25,6 +25,7 @@ from reinwright.reporter.sections import (
     _is_zero_trust_violation,
     _normalize_evidences,
     _render_test_card,
+    _total_evidence_screenshot_bytes,
     esc,
 )
 from reinwright.reporter.sections import (
@@ -89,6 +90,9 @@ from reinwright.types import TestEvidence, TestStatus
 
 _CSS = REPORT_CSS
 _JS = REPORT_JS
+
+AUTO_DIRECTORY_TEST_THRESHOLD = 25
+AUTO_DIRECTORY_BYTES_THRESHOLD = 10 * 1024 * 1024
 
 
 def render_html_report(
@@ -229,15 +233,36 @@ def generate_html_report(
     *,
     title: str = "Reinwright Evidence Report",
     external_assets: bool = False,
+    single_file: bool | None = None,
     compress_screenshots: bool | Literal["auto"] = "auto",
     jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
     max_width: int = _DEFAULT_MAX_WIDTH,
     screenshot_mode: Literal["all", "on-failure", "none", "off", "external"] = "all",
 ) -> Path:
-    """Render and write a standalone HTML5 Evidence Report to `output_path`."""
+    """Render and write a standalone HTML5 Evidence Report to `output_path`.
+
+    - ``single_file=True``: embed screenshots inline as base64 (unless already
+      externalized via ``step.screenshot_path``).
+    - ``single_file=False`` (or ``external_assets=True`` or
+      ``screenshot_mode="external"``): write screenshots under ``assets/``.
+    - ``single_file=None`` (auto, default): single-file for small suites and
+      automatically switches to ``assets/`` directory mode for large suites
+      (>= 25 tests or >= 10 MiB of raw screenshot bytes).
+    """
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    use_external = external_assets or screenshot_mode == "external"
+    if single_file is True:
+        use_external = False
+    elif single_file is False or external_assets or screenshot_mode == "external":
+        use_external = True
+    else:
+        prepared = [
+            _apply_screenshot_mode(ev, screenshot_mode) for ev in _normalize_evidences(evidences)
+        ]
+        use_external = (
+            len(prepared) >= AUTO_DIRECTORY_TEST_THRESHOLD
+            or _total_evidence_screenshot_bytes(prepared) >= AUTO_DIRECTORY_BYTES_THRESHOLD
+        )
     assets_dir = out.parent / "assets" if use_external else None
     if assets_dir is not None:
         assets_dir.mkdir(parents=True, exist_ok=True)
@@ -262,6 +287,7 @@ class HTMLReportSink(EvidenceSink):
         *,
         title: str = "Reinwright Evidence Report",
         external_assets: bool = False,
+        single_file: bool | None = None,
         compress_screenshots: bool | Literal["auto"] = "auto",
         jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
         max_width: int = _DEFAULT_MAX_WIDTH,
@@ -269,6 +295,7 @@ class HTMLReportSink(EvidenceSink):
     ) -> None:
         self.title = title
         self.external_assets = external_assets
+        self.single_file = single_file
         self.compress_screenshots = compress_screenshots
         self.jpeg_quality = jpeg_quality
         self.max_width = max_width
@@ -284,6 +311,7 @@ class HTMLReportSink(EvidenceSink):
             output_path,
             title=self.title,
             external_assets=self.external_assets,
+            single_file=self.single_file,
             compress_screenshots=self.compress_screenshots,
             jpeg_quality=self.jpeg_quality,
             max_width=self.max_width,
@@ -292,6 +320,8 @@ class HTMLReportSink(EvidenceSink):
 
 
 __all__ = [
+    "AUTO_DIRECTORY_BYTES_THRESHOLD",
+    "AUTO_DIRECTORY_TEST_THRESHOLD",
     "HTMLReportSink",
     "generate_html_report",
     "render_html_report",

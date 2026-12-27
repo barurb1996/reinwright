@@ -331,7 +331,7 @@ class TestScreenshotModes:
                     assert step.screenshot_b64 is None
                     assert step.outcome.screenshot_b64 is None
 
-        # 4. mode="external": writes external compressed .jpg files via generate_html_report & sink
+        # 4. mode="external": writes external compressed .webp (or .jpg) files via generate_html_report & sink
         out_html = generate_html_report(
             [passing_ev],
             tmp_path / "ext" / "report.html",
@@ -339,8 +339,11 @@ class TestScreenshotModes:
         )
         assets_dir = out_html.parent / "assets"
         assert assets_dir.is_dir()
-        jpg_files = list(assets_dir.glob("*.jpg"))
-        assert len(jpg_files) == 1
+        asset_files = [
+            *assets_dir.glob("*.webp"),
+            *assets_dir.glob("*.jpg"),
+        ]
+        assert len(asset_files) == 1
         ext_doc = out_html.read_text(encoding="utf-8")
         assert 'src="assets/' in ext_doc
         assert "data:image/" not in ext_doc

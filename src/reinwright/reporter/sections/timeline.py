@@ -20,6 +20,7 @@ from reinwright.reporter.sections.common import (
     _redact_inline_secrets,
     _redact_url,
     _resolve_image_src,
+    _sanitize_asset_rel_path,
     _sanitize_b64,
     esc,
 )
@@ -208,7 +209,8 @@ def _render_step_card(
         else ""
     )
 
-    # Collect screenshots (annotated, post-action, raw)
+    # Collect screenshots (external path, annotated, post-action, raw)
+    external_path = _sanitize_asset_rel_path(step.screenshot_path)
     views: list[tuple[str, str]] = []
     annotated_b64 = _sanitize_b64(step.annotated_screenshot_b64)
     outcome_b64 = _sanitize_b64(step.outcome.screenshot_b64)
@@ -222,13 +224,17 @@ def _render_step_card(
         views.append(("Raw", raw_b64))
 
     screenshot_html = ""
-    if views:
+    if external_path or views:
         default_vw = int(metadata.get("viewport_width", 1280) or 1280)
         default_vh = int(metadata.get("viewport_height", 720) or 720)
-        primary_label, primary_b64 = views[0]
-        img_w, img_h = _image_dimensions(primary_b64, default=(default_vw, default_vh))
         raw_vw = metadata.get("viewport_width")
         raw_vh = metadata.get("viewport_height")
+        if views:
+            primary_label = views[0][0]
+            img_w, img_h = _image_dimensions(views[0][1], default=(default_vw, default_vh))
+        else:
+            primary_label = "Annotated"
+            img_w, img_h = default_vw, default_vh
         if raw_vw is not None and raw_vh is not None:
             vw_int = int(raw_vw)
             vh_int = int(raw_vh)
@@ -245,6 +251,9 @@ def _render_step_card(
 
         view_srcs: list[tuple[str, str]] = []
         seen_srcs: set[str] = set()
+        if external_path:
+            seen_srcs.add(external_path)
+            view_srcs.append((primary_label, external_path))
         for v_idx, (v_label, v_b64) in enumerate(views):
             stem = f"test_{test_idx}_step_{effective_seq}_{v_idx}_{v_label.lower()}"
             resolved_src = _resolve_image_src(
@@ -259,7 +268,7 @@ def _render_step_card(
                 continue
             seen_srcs.add(resolved_src)
             view_srcs.append((v_label, resolved_src))
-        primary_src = view_srcs[0][1]
+        primary_label, primary_src = view_srcs[0]
 
         switcher_html = ""
         if len(view_srcs) > 1:

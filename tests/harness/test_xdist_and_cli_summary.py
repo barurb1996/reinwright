@@ -56,7 +56,7 @@ from reinwright.types import (
     VerificationReport,
 )
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 def _make_rich_evidences() -> list[TestEvidence]:
