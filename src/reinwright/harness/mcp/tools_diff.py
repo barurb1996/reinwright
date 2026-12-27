@@ -347,7 +347,12 @@ def _openapi_spec_to_traffic_snapshot(validator: OpenAPIValidator) -> dict[str, 
 
 
 def _load_records_for_contract_diff(evidence_path: str | None, records: Sequence[dict[str, Any]] | None) -> list[NetworkRecord]:
-    from reinwright.harness.cli import _load_summary_evidences
+    try:
+        from reinwright.reporter.summary import (  # type: ignore[attr-defined]
+            _load_summary_evidences,
+        )
+    except ImportError:
+        from reinwright.harness.cli import _load_summary_evidences
     from reinwright.types import NetworkRecord
 
     loaded: list[NetworkRecord] = []

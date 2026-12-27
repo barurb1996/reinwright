@@ -111,54 +111,7 @@ _PRIVATE_HOSTS_DESC = (
     "--allow-private-network; cloud metadata always remains blocked)."
 )
 
-TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
-    _tool_def(
-        "probe_url_zero_trust",
-        "Run a live headless Chromium Zero-Trust probe against an HTTP/HTTPS URL at $0.00 "
-        "LLM cost (0 LLM calls). Reports HTTP 5xx/4xx responses, failed requests, console "
-        "and uncaught page errors, Core Web Vitals, WCAG 2.1 A/AA accessibility violations, "
-        "and security hygiene findings (headers, cookies, redacted secret leaks).",
-        {
-            "url": _prop("string", "Target HTTP or HTTPS URL to probe."),
-            "check_a11y": _prop("boolean", "Run WCAG 2.1 Level A/AA accessibility audit (axe-core; requires reinwright[a11y]).", default=True),
-            "check_security": _prop("boolean", "Run deterministic security headers, cookies, and secret leak audit.", default=True),
-            "check_web_vitals": _prop("boolean", "Collect Core Web Vitals and page resource telemetry.", default=True),
-            "timeout_ms": _prop("integer", "Navigation and browser timeout in milliseconds.", default=15000, minimum=1),
-            "allow_private_hosts": _prop("boolean", _PRIVATE_HOSTS_DESC, default=False),
-        },
-        required=["url"],
-    ),
-    _tool_def(
-        "run_zero_trust_tests",
-        "Execute Reinwright pytest Zero-Trust tests with strict argument allowlisting and "
-        "replay-first defaults (--reinwright-cache=replay).",
-        {
-            "target": _prop("string", "Pytest file, directory, or nodeid target (e.g. 'tests/test_app.py')."),
-            "cache_mode": _prop("string", "Reinwright replay cache mode (default: 'replay').", default="replay", enum=_CACHE_MODES),
-            "report_dir": _prop("string", "Output directory for evidence.json and report.html.", default=".reinwright-report"),
-            "extra_args": _prop("array", "Optional allowlisted pytest flags only.", items={"type": "string"}),
-        },
-        required=["target"],
-    ),
-    _tool_def(
-        "inspect_evidence",
-        "Inspect anonymized and secret-redacted Reinwright evidence.json records including "
-        "Zero-Trust invariant violations, failed HTTP requests, WCAG 2.1 A11y violations, "
-        "redacted security findings, LLM token/cost telemetry, healed steps, and trace paths.",
-        {
-            "path": _prop("string", "Path to evidence.json or report directory.", default=".reinwright-report/evidence.json"),
-            "only_failed": _prop("boolean", "When true, return only failed, errored, or Zero-Trust-violated tests.", default=False),
-        },
-    ),
-    _tool_def(
-        "summarize_evidence",
-        "Generate a ready-to-paste Markdown, JSON, or terminal text summary from Reinwright "
-        "evidence artifacts.",
-        {
-            "path": _prop("string", "Path to evidence.json or report directory.", default=".reinwright-report/evidence.json"),
-            "format": _prop("string", "Rendered summary format: 'markdown', 'json', or 'text'.", default="markdown", enum=["markdown", "json", "text"]),
-        },
-    ),
+CORE_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     _tool_def(
         "verify_url",
         "Fast deterministic verification gate for coding agents at $0.00 LLM cost. "
@@ -221,7 +174,70 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     ),
 )
 
-_TOOL_SCHEMAS_BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t["inputSchema"] for t in TOOL_DEFINITIONS}
+LEGACY_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    _tool_def(
+        "probe_url_zero_trust",
+        "[DEPRECATED: use verify_url instead] Run a live headless Chromium Zero-Trust probe "
+        "against an HTTP/HTTPS URL at $0.00 LLM cost (0 LLM calls). Reports HTTP 5xx/4xx "
+        "responses, failed requests, console and uncaught page errors, Core Web Vitals, "
+        "WCAG 2.1 A/AA accessibility violations, and security hygiene findings (headers, "
+        "cookies, redacted secret leaks).",
+        {
+            "url": _prop("string", "Target HTTP or HTTPS URL to probe."),
+            "check_a11y": _prop("boolean", "Run WCAG 2.1 Level A/AA accessibility audit (axe-core; requires reinwright[a11y]).", default=True),
+            "check_security": _prop("boolean", "Run deterministic security headers, cookies, and secret leak audit.", default=True),
+            "check_web_vitals": _prop("boolean", "Collect Core Web Vitals and page resource telemetry.", default=True),
+            "timeout_ms": _prop("integer", "Navigation and browser timeout in milliseconds.", default=15000, minimum=1),
+            "allow_private_hosts": _prop("boolean", _PRIVATE_HOSTS_DESC, default=False),
+        },
+        required=["url"],
+    ),
+    _tool_def(
+        "run_zero_trust_tests",
+        "[DEPRECATED: use verify_flow instead] Execute Reinwright pytest Zero-Trust tests "
+        "with strict argument allowlisting and replay-first defaults (--reinwright-cache=replay).",
+        {
+            "target": _prop("string", "Pytest file, directory, or nodeid target (e.g. 'tests/test_app.py')."),
+            "cache_mode": _prop("string", "Reinwright replay cache mode (default: 'replay').", default="replay", enum=_CACHE_MODES),
+            "report_dir": _prop("string", "Output directory for evidence.json and report.html.", default=".reinwright-report"),
+            "extra_args": _prop("array", "Optional allowlisted pytest flags only.", items={"type": "string"}),
+        },
+        required=["target"],
+    ),
+    _tool_def(
+        "inspect_evidence",
+        "[DEPRECATED: use inspect_failure instead] Inspect anonymized and secret-redacted "
+        "Reinwright evidence.json records including Zero-Trust invariant violations, failed "
+        "HTTP requests, WCAG 2.1 A11y violations, redacted security findings, LLM token/cost "
+        "telemetry, healed steps, and trace paths.",
+        {
+            "path": _prop("string", "Path to evidence.json or report directory.", default=".reinwright-report/evidence.json"),
+            "only_failed": _prop("boolean", "When true, return only failed, errored, or Zero-Trust-violated tests.", default=False),
+        },
+    ),
+    _tool_def(
+        "summarize_evidence",
+        "[DEPRECATED: use inspect_failure instead] Generate a ready-to-paste Markdown, JSON, "
+        "or terminal text summary from Reinwright evidence artifacts.",
+        {
+            "path": _prop("string", "Path to evidence.json or report directory.", default=".reinwright-report/evidence.json"),
+            "format": _prop("string", "Rendered summary format: 'markdown', 'json', or 'text'.", default="markdown", enum=["markdown", "json", "text"]),
+        },
+    ),
+)
+
+TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = CORE_TOOL_DEFINITIONS
+ALL_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    *CORE_TOOL_DEFINITIONS,
+    *LEGACY_TOOL_DEFINITIONS,
+)
+_LEGACY_TOOL_REPLACEMENTS: dict[str, str] = {
+    "probe_url_zero_trust": "verify_url",
+    "run_zero_trust_tests": "verify_flow",
+    "inspect_evidence": "inspect_failure",
+    "summarize_evidence": "inspect_failure",
+}
+_TOOL_SCHEMAS_BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t["inputSchema"] for t in ALL_TOOL_DEFINITIONS}
 
 
 def _is_finite_number(value: Any) -> bool:

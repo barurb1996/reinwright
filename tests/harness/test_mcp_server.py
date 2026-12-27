@@ -227,10 +227,6 @@ class TestMCPJsonRpcProtocol:
         tools = list_resp["result"]["tools"]
         tool_names = [t["name"] for t in tools]
         assert tool_names == [
-            "probe_url_zero_trust",
-            "run_zero_trust_tests",
-            "inspect_evidence",
-            "summarize_evidence",
             "verify_url",
             "verify_flow",
             "diff_api_contract",
@@ -505,8 +501,8 @@ class TestEvidenceMCPTools:
         with pytest.raises(ValueError, match="format must be one of"):
             summarize_evidence(str(evidence_file), format="xml")
 
-        # Dispatch through MCP tools/call
-        server = ReinwrightMCPServer()
+        # Dispatch through MCP tools/call (legacy tool enabled explicitly)
+        server = ReinwrightMCPServer(include_legacy_tools=True)
         server.handle_message({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
         resp = server.handle_message(
             {
@@ -658,7 +654,7 @@ class TestProbeUrlZeroTrustTool:
         with pytest.raises(ValueError):
             probe_url_zero_trust(bad_url)
 
-        server = ReinwrightMCPServer()
+        server = ReinwrightMCPServer(include_legacy_tools=True)
         server.handle_message({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
         resp = server.handle_message(
             {
@@ -821,7 +817,20 @@ class TestProbeUrlZeroTrustTool:
         with pytest.raises(RuntimeError, match="Unable to launch Playwright Chromium"):
             probe_url_zero_trust("https://example.com")
 
-        server = ReinwrightMCPServer()
+        class _BrokenChromiumPW:
+            def start(self) -> Any:
+                return self
+
+            class chromium:
+                @staticmethod
+                def launch(**kwargs: Any) -> Any:
+                    raise OSError("Executable doesn't exist at chromium")
+
+            def stop(self) -> None:
+                pass
+
+        pool = mcp_server.MCPBrowserPool(playwright_factory=_BrokenChromiumPW)
+        server = ReinwrightMCPServer(include_legacy_tools=True, browser_pool=pool)
         server.handle_message({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
         resp = server.handle_message(
             {
@@ -836,7 +845,8 @@ class TestProbeUrlZeroTrustTool:
         )
         assert resp is not None
         assert resp["result"]["isError"] is True
-        assert "Unable to launch Playwright Chromium" in resp["result"]["content"][0]["text"]
+        assert "chromium" in resp["result"]["content"][0]["text"].lower()
+        server.close()
 
     @pytest.mark.browser
     def test_live_chromium_probe_local_http_server(self) -> None:

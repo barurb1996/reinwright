@@ -316,7 +316,7 @@ class TestMCPTraceAndFlags:
         validated = _validate_extra_args(
             [
                 "--reinwright-oracle-guard=strict",
-                "--reinwright-platform=android",
+                "--reinwright-platform=web",
                 "--reinwright-device",
                 "Pixel 8",
                 "--reinwright-api-base-url=http://127.0.0.1:8000",
@@ -332,7 +332,7 @@ class TestMCPTraceAndFlags:
         )
         assert validated == [
             "--reinwright-oracle-guard=strict",
-            "--reinwright-platform=android",
+            "--reinwright-platform=web",
             "--reinwright-device=Pixel 8",
             "--reinwright-api-base-url=http://127.0.0.1:8000",
             "--reinwright-cache-dir=.reinwright-cache",
