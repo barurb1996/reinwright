@@ -7,7 +7,12 @@ from reinwright.contracts.drift import (
     infer_json_schema,
     snapshot_traffic_schemas,
 )
-from reinwright.contracts.fuzzer import FuzzCase, generate_fuzz_cases, run_openapi_fuzz
+from reinwright.contracts.fuzzer import (
+    FuzzCase,
+    arun_openapi_fuzz,
+    generate_fuzz_cases,
+    run_openapi_fuzz,
+)
 from reinwright.contracts.openapi import OpenAPIValidator, load_openapi_spec
 from reinwright.contracts.realtime import RealtimeContractMatcher, RealtimeContractRule
 from reinwright.contracts.snapshot import (
@@ -25,6 +30,7 @@ __all__ = [
     "infer_json_schema",
     "snapshot_traffic_schemas",
     "FuzzCase",
+    "arun_openapi_fuzz",
     "generate_fuzz_cases",
     "run_openapi_fuzz",
     "build_traffic_snapshot",

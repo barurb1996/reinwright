@@ -9,6 +9,7 @@ OpenAPI response schema violations, unhandled stack traces, and leaked secrets
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import math
 import random
@@ -1105,6 +1106,167 @@ def _make_safe_excerpt(text: str) -> str:
     return redacted
 
 
+def _evaluate_fuzz_case_record(
+    *,
+    case: FuzzCase,
+    endpoint_key: str,
+    safe_payload: Any,
+    record: NetworkRecord,
+    validator: OpenAPIValidator | None,
+    findings: list[FuzzFinding],
+    security_findings: list[SecurityFinding],
+) -> tuple[int, int, int, int]:
+    """Evaluate a single fuzz *record* and append findings; returns ``(5xx, stack, secret, schema)`` counts."""
+    server_errors = 0
+    stack_trace_leaks = 0
+    secret_leaks = 0
+    schema_violations = 0
+
+    scan_record = record.unredacted_record(keep_redacted_headers=True)
+    response_text = _response_body_to_text(scan_record.response_body)
+    safe_excerpt = _make_safe_excerpt(response_text)
+
+    # 1. HTTP 5xx detection
+    if record.status is not None and record.status >= 500:
+        server_errors += 1
+        msg = (
+            f"HTTP {record.status} server error on {case.method} {case.path} "
+            f"(mutation={case.mutation}, field={case.field_path or '$'})."
+        )
+        findings.append(
+            FuzzFinding(
+                case_id=case.case_id,
+                method=case.method,
+                path=case.path,
+                mutation=case.mutation,
+                field_path=case.field_path,
+                status=record.status,
+                kind="server_error",
+                severity=SecuritySeverity.HIGH,
+                message=msg,
+                redacted_payload=safe_payload,
+                response_excerpt=safe_excerpt,
+            )
+        )
+        security_findings.append(
+            SecurityFinding(
+                rule_id="openapi-fuzz-5xx",
+                category="resilience",
+                severity=SecuritySeverity.HIGH,
+                location=endpoint_key,
+                message=msg,
+                redacted_evidence=safe_excerpt,
+            )
+        )
+
+    # 2. OpenAPI response schema / header / status conformance validation (for non-5xx responses)
+    if validator is not None and record.status is not None and record.status < 500:
+        raw_record = record.unredacted_record()
+        is_2xx = 200 <= record.status < 300
+        resp_violations = validator.validate_response(
+            method=case.method,
+            url_or_path=raw_record.url or case.path,
+            status=record.status,
+            response_body=raw_record.response_body,
+            response_headers=raw_record.response_headers,
+            allow_undocumented_status=not is_2xx,
+            allow_default_fallback=True,
+        )
+        for violation in resp_violations:
+            schema_violations += 1
+            safe_v_msg = _redact_secrets_in_text(violation.message)
+            msg = (
+                f"OpenAPI response schema violation on {case.method} {case.path} "
+                f"(status={record.status}, mutation={case.mutation}): {safe_v_msg}"
+            )
+            findings.append(
+                FuzzFinding(
+                    case_id=case.case_id,
+                    method=case.method,
+                    path=case.path,
+                    mutation=case.mutation,
+                    field_path=violation.path or case.field_path,
+                    status=record.status,
+                    kind="schema_violation",
+                    severity=SecuritySeverity.HIGH,
+                    message=msg,
+                    redacted_payload=safe_payload,
+                    response_excerpt=safe_excerpt,
+                )
+            )
+
+    # 3. Unhandled stack trace detection
+    trace_hit = _detect_stack_trace(response_text)
+    if trace_hit is not None:
+        trace_kind, trace_excerpt = trace_hit
+        stack_trace_leaks += 1
+        msg = (
+            f"Unhandled stack trace ({trace_kind}) leaked on {case.method} {case.path} "
+            f"(mutation={case.mutation}, field={case.field_path or '$'})."
+        )
+        findings.append(
+            FuzzFinding(
+                case_id=case.case_id,
+                method=case.method,
+                path=case.path,
+                mutation=case.mutation,
+                field_path=case.field_path,
+                status=record.status,
+                kind="stack_trace",
+                severity=SecuritySeverity.HIGH,
+                message=msg,
+                redacted_payload=safe_payload,
+                response_excerpt=trace_excerpt,
+            )
+        )
+        security_findings.append(
+            SecurityFinding(
+                rule_id="openapi-fuzz-stack-trace",
+                category="information-disclosure",
+                severity=SecuritySeverity.HIGH,
+                location=endpoint_key,
+                message=msg,
+                redacted_evidence=trace_excerpt,
+            )
+        )
+
+    # 4. Secret leak detection (always detected & redacted; fail_on_secret_leak only gates pass/fail)
+    if response_text:
+        for secret_label in _detect_secrets(response_text):
+            secret_leaks += 1
+            msg = (
+                f"Potential {secret_label} secret leaked in response for "
+                f"{case.method} {case.path} (mutation={case.mutation})."
+            )
+            findings.append(
+                FuzzFinding(
+                    case_id=case.case_id,
+                    method=case.method,
+                    path=case.path,
+                    mutation=case.mutation,
+                    field_path=case.field_path,
+                    status=record.status,
+                    kind="secret_leak",
+                    severity=SecuritySeverity.CRITICAL,
+                    message=msg,
+                    redacted_payload=safe_payload,
+                    response_excerpt=safe_excerpt,
+                )
+            )
+            security_findings.append(
+                SecurityFinding(
+                    rule_id="openapi-fuzz-secret-leak",
+                    category="secret-leak",
+                    severity=SecuritySeverity.CRITICAL,
+                    location=endpoint_key,
+                    message=msg,
+                    redacted_evidence=f"{secret_label}: [REDACTED]",
+                )
+            )
+
+    return server_errors, stack_trace_leaks, secret_leaks, schema_violations
+
+
 def run_openapi_fuzz(
     request_fn: Callable[[str, str, dict[str, str], Any], NetworkRecord],
     spec: dict[str, Any] | str | Path,
@@ -1183,121 +1345,148 @@ def run_openapi_fuzz(
             )
             continue
 
-        scan_record = record.unredacted_record(keep_redacted_headers=True)
-        response_text = _response_body_to_text(scan_record.response_body)
-        safe_excerpt = _make_safe_excerpt(response_text)
+        s_err, st_leak, sec_leak, sch_viol = _evaluate_fuzz_case_record(
+            case=case,
+            endpoint_key=endpoint_key,
+            safe_payload=safe_payload,
+            record=record,
+            validator=validator,
+            findings=findings,
+            security_findings=security_findings,
+        )
+        server_errors += s_err
+        stack_trace_leaks += st_leak
+        secret_leaks += sec_leak
+        schema_violations += sch_viol
 
-        # 1. HTTP 5xx detection
-        if record.status is not None and record.status >= 500:
-            server_errors += 1
-            msg = (
-                f"HTTP {record.status} server error on {case.method} {case.path} "
-                f"(mutation={case.mutation}, field={case.field_path or '$'})."
-            )
-            findings.append(
-                FuzzFinding(
-                    case_id=case.case_id,
-                    method=case.method,
-                    path=case.path,
-                    mutation=case.mutation,
-                    field_path=case.field_path,
-                    status=record.status,
-                    kind="server_error",
-                    severity=SecuritySeverity.HIGH,
-                    message=msg,
-                    redacted_payload=safe_payload,
-                    response_excerpt=safe_excerpt,
-                )
-            )
-            security_findings.append(
-                SecurityFinding(
-                    rule_id="openapi-fuzz-5xx",
-                    category="resilience",
-                    severity=SecuritySeverity.HIGH,
-                    location=endpoint_key,
-                    message=msg,
-                    redacted_evidence=safe_excerpt,
-                )
-            )
+    failed = (
+        (fail_on_5xx and (server_errors > 0 or request_errors > 0))
+        or stack_trace_leaks > 0
+        or (fail_on_secret_leak and secret_leaks > 0)
+        or (fail_on_schema_violation and schema_violations > 0)
+    )
+    duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
-        # 2. OpenAPI response schema / header / status conformance validation (for non-5xx responses)
-        if validator is not None and record.status is not None and record.status < 500:
-            raw_record = record.unredacted_record()
-            is_2xx = 200 <= record.status < 300
-            resp_violations = validator.validate_response(
-                method=case.method,
-                url_or_path=raw_record.url or case.path,
-                status=record.status,
-                response_body=raw_record.response_body,
-                response_headers=raw_record.response_headers,
-                allow_undocumented_status=not is_2xx,
-                allow_default_fallback=True,
-            )
-            for violation in resp_violations:
-                schema_violations += 1
-                safe_v_msg = _redact_secrets_in_text(violation.message)
-                msg = (
-                    f"OpenAPI response schema violation on {case.method} {case.path} "
-                    f"(status={record.status}, mutation={case.mutation}): {safe_v_msg}"
-                )
-                findings.append(
-                    FuzzFinding(
-                        case_id=case.case_id,
-                        method=case.method,
-                        path=case.path,
-                        mutation=case.mutation,
-                        field_path=violation.path or case.field_path,
-                        status=record.status,
-                        kind="schema_violation",
-                        severity=SecuritySeverity.HIGH,
-                        message=msg,
-                        redacted_payload=safe_payload,
-                        response_excerpt=safe_excerpt,
+    return FuzzReport(
+        seed=seed,
+        total_cases=len(cases),
+        endpoints_tested=endpoints_tested,
+        server_errors=server_errors,
+        stack_trace_leaks=stack_trace_leaks,
+        secret_leaks=secret_leaks,
+        schema_violations=schema_violations,
+        passed=not failed,
+        findings=findings,
+        security_findings=security_findings,
+        duration_ms=duration_ms,
+    )
+
+
+async def arun_openapi_fuzz(
+    request_fn_or_client: Callable[[str, str, dict[str, str], Any], Any] | Any,
+    spec: dict[str, Any] | str | Path,
+    *,
+    seed: int = 42,
+    max_cases_per_endpoint: int = 12,
+    include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
+    fail_on_5xx: bool = True,
+    fail_on_secret_leak: bool = True,
+    validate_responses: bool = True,
+    fail_on_schema_violation: bool = True,
+    spec_base_dir: str | Path | None = None,
+) -> FuzzReport:
+    """Asynchronously execute deterministic OpenAPI fuzz cases (100% deterministic, zero-LLM).
+
+    Accepts either an async/sync callback ``(method, path, headers, json_body) -> NetworkRecord``
+    or any duck-typed API client exposing ``.request(method, path, headers=..., json=...)``.
+    Every dispatched ``NetworkRecord`` is marked with ``is_negative_probe=True``.
+    """
+    started = time.perf_counter()
+    loaded_spec = load_openapi_spec(spec)
+    resolved_base_dir = resolve_spec_base_dir(spec, spec_base_dir)
+    validator = (
+        OpenAPIValidator(loaded_spec, spec_base_dir=resolved_base_dir)
+        if validate_responses
+        else None
+    )
+    cases = generate_fuzz_cases(
+        loaded_spec,
+        seed=seed,
+        max_cases_per_endpoint=max_cases_per_endpoint,
+        include_methods=include_methods,
+        spec_base_dir=resolved_base_dir,
+    )
+
+    is_callable_fn = callable(request_fn_or_client)
+    client_req_fn = (
+        None if is_callable_fn else getattr(request_fn_or_client, "request", None)
+    )
+    if not is_callable_fn and not callable(client_req_fn):
+        raise TypeError(
+            "request_fn_or_client must be a callable (method, path, headers, json_body) "
+            "or a client exposing .request(...)."
+        )
+
+    target_any: Any = request_fn_or_client
+    has_probe_depth = hasattr(target_any, "_negative_probe_depth")
+    if has_probe_depth:
+        target_any._negative_probe_depth += 1
+
+    endpoints_tested: list[str] = []
+    seen_endpoints: set[str] = set()
+    findings: list[FuzzFinding] = []
+    security_findings: list[SecurityFinding] = []
+    server_errors = 0
+    request_errors = 0
+    stack_trace_leaks = 0
+    secret_leaks = 0
+    schema_violations = 0
+
+    try:
+        for case in cases:
+            endpoint_key = f"{case.method.upper()} {case.path}"
+            if endpoint_key not in seen_endpoints:
+                seen_endpoints.add(endpoint_key)
+                endpoints_tested.append(endpoint_key)
+
+            safe_payload = _redact_and_truncate_payload(case.json_body)
+            try:
+                if is_callable_fn:
+                    raw_res = request_fn_or_client(
+                        case.method,
+                        case.path,
+                        dict(case.headers),
+                        case.json_body,
                     )
-                )
-
-        # 3. Unhandled stack trace detection
-        trace_hit = _detect_stack_trace(response_text)
-        if trace_hit is not None:
-            trace_kind, trace_excerpt = trace_hit
-            stack_trace_leaks += 1
-            msg = (
-                f"Unhandled stack trace ({trace_kind}) leaked on {case.method} {case.path} "
-                f"(mutation={case.mutation}, field={case.field_path or '$'})."
-            )
-            findings.append(
-                FuzzFinding(
-                    case_id=case.case_id,
-                    method=case.method,
-                    path=case.path,
-                    mutation=case.mutation,
-                    field_path=case.field_path,
-                    status=record.status,
-                    kind="stack_trace",
-                    severity=SecuritySeverity.HIGH,
-                    message=msg,
-                    redacted_payload=safe_payload,
-                    response_excerpt=trace_excerpt,
-                )
-            )
-            security_findings.append(
-                SecurityFinding(
-                    rule_id="openapi-fuzz-stack-trace",
-                    category="information-disclosure",
-                    severity=SecuritySeverity.HIGH,
-                    location=endpoint_key,
-                    message=msg,
-                    redacted_evidence=trace_excerpt,
-                )
-            )
-
-        # 4. Secret leak detection (always detected & redacted; fail_on_secret_leak only gates pass/fail)
-        if response_text:
-            for secret_label in _detect_secrets(response_text):
-                secret_leaks += 1
+                elif callable(client_req_fn):
+                    raw_res = client_req_fn(
+                        case.method,
+                        case.path,
+                        headers=dict(case.headers) or None,
+                        json=case.json_body,
+                    )
+                else:  # pragma: no cover - validated above
+                    raise TypeError("request_fn_or_client must be callable or expose .request()")
+                if inspect.isawaitable(raw_res):
+                    raw_res = await raw_res
+                if isinstance(raw_res, NetworkRecord):
+                    record = raw_res
+                else:
+                    inner_rec = getattr(raw_res, "record", None)
+                    if isinstance(inner_rec, NetworkRecord):
+                        record = inner_rec
+                    else:
+                        raise TypeError(
+                            "arun_openapi_fuzz request target must return a NetworkRecord "
+                            f"or response exposing .record; got {type(raw_res).__name__}"
+                        )
+                record.is_negative_probe = True
+            except Exception as exc:
+                request_errors += 1
+                safe_err = _make_safe_excerpt(f"{type(exc).__name__}: {exc}")
                 msg = (
-                    f"Potential {secret_label} secret leaked in response for "
-                    f"{case.method} {case.path} (mutation={case.mutation})."
+                    f"Request error ({type(exc).__name__}) on {case.method} {case.path} "
+                    f"(mutation={case.mutation}, field={case.field_path or '$'}): {safe_err}"
                 )
                 findings.append(
                     FuzzFinding(
@@ -1306,24 +1495,32 @@ def run_openapi_fuzz(
                         path=case.path,
                         mutation=case.mutation,
                         field_path=case.field_path,
-                        status=record.status,
-                        kind="secret_leak",
-                        severity=SecuritySeverity.CRITICAL,
+                        status=None,
+                        kind="request_error",
+                        severity=SecuritySeverity.HIGH,
                         message=msg,
                         redacted_payload=safe_payload,
-                        response_excerpt=safe_excerpt,
+                        response_excerpt=safe_err,
                     )
                 )
-                security_findings.append(
-                    SecurityFinding(
-                        rule_id="openapi-fuzz-secret-leak",
-                        category="secret-leak",
-                        severity=SecuritySeverity.CRITICAL,
-                        location=endpoint_key,
-                        message=msg,
-                        redacted_evidence=f"{secret_label}: [REDACTED]",
-                    )
-                )
+                continue
+
+            s_err, st_leak, sec_leak, sch_viol = _evaluate_fuzz_case_record(
+                case=case,
+                endpoint_key=endpoint_key,
+                safe_payload=safe_payload,
+                record=record,
+                validator=validator,
+                findings=findings,
+                security_findings=security_findings,
+            )
+            server_errors += s_err
+            stack_trace_leaks += st_leak
+            secret_leaks += sec_leak
+            schema_violations += sch_viol
+    finally:
+        if has_probe_depth:
+            target_any._negative_probe_depth = max(0, target_any._negative_probe_depth - 1)
 
     failed = (
         (fail_on_5xx and (server_errors > 0 or request_errors > 0))

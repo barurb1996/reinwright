@@ -15,8 +15,10 @@ from reinwright.api.client import (
     bearer_auth,
     redact_headers,
 )
-from reinwright.api.explorer import AIAPIExplorer
+from reinwright.api.explorer import AIAPIExplorer, AsyncAIAPIExplorer
 from reinwright.api.security_probes import (
+    arun_auth_matrix,
+    arun_idempotency_probe,
     extract_id_by_path,
     run_auth_matrix,
     run_idempotency_probe,
@@ -26,12 +28,15 @@ from reinwright.api.transports import SyncASGITransport, build_wsgi_transport
 __all__ = [
     "AIAPIExplorer",
     "APIResponse",
+    "AsyncAIAPIExplorer",
     "AsyncReinwrightAPIClient",
     "AsyncStreamingResponse",
     "ReinwrightAPIClient",
     "SSEEvent",
     "SyncASGITransport",
     "api_key_auth",
+    "arun_auth_matrix",
+    "arun_idempotency_probe",
     "basic_auth",
     "bearer_auth",
     "build_wsgi_transport",
