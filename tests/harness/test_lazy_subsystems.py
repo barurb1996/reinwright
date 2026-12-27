@@ -811,27 +811,20 @@ class TestSwarm55HarnessHardening:
 
         assert harness2.network_records[0].is_negative_probe is False
 
-    def test_fail_closed_device_logs_current_url_and_session_storage_secret_leaks(self) -> None:
+    def test_fail_closed_current_url_and_session_storage_secret_leaks(self) -> None:
         class _FailingDriver(FakeBrowserDriver):
-            def device_logs(self, clear: bool = False) -> list[Any]:
-                raise RuntimeError("adb disconnected")
-
             def current_url(self) -> str:
                 raise RuntimeError("page closed")
 
         h_fail = AssertionHarness(_FailingDriver(), test_name="fail_closed")
         h_fail.invariants(
-            no_app_crashes=True,
-            no_anr=True,
             allowed_domains=["app.test"],
             forbidden_url_patterns=["*/admin*"],
         )
         rep = h_fail.evaluate()
         assert rep.passed is False
         rules = {v.rule for v in rep.invariant_violations}
-        assert {"no_app_crashes", "no_anr", "allowed_domains", "forbidden_url_patterns"}.issubset(
-            rules
-        )
+        assert {"allowed_domains", "forbidden_url_patterns"}.issubset(rules)
 
         class _SessionSecretDriver(FakeBrowserDriver):
             def session_storage(self) -> dict[str, str]:

@@ -7,9 +7,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from reinwright_mobile import FakeMobileDriver, default_mobile_marks
+from reinwright_mobile.types import (
+    MobilePlatform,
+)
 
 from reinwright.core.agent import AIDriver
-from reinwright.core.mobile import FakeMobileDriver, default_mobile_marks
 from reinwright.core.providers import MockProvider
 from reinwright.core.replay_cache import (
     ReplayCacheStore,
@@ -25,7 +28,6 @@ from reinwright.types import (
     BoundingBox,
     CacheMode,
     ElementMark,
-    MobilePlatform,
 )
 
 

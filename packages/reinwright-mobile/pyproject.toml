@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reinwright-mobile"
+version = "2.3.0"
+description = "Native Android & iOS (Appium W3C) plugin for Reinwright Zero-Trust AI Testing."
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Reinwright Contributors" },
+]
+dependencies = [
+    "reinwright>=2.3.0,<3.0.0",
+]
+
+[project.entry-points."reinwright.plugins"]
+mobile = "reinwright_mobile.plugin:MobilePlugin"
+
+[project.entry-points.pytest11]
+reinwright_mobile = "reinwright_mobile.pytest_plugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reinwright_mobile"]

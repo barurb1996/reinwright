@@ -21,7 +21,6 @@ import reinwright.api.explorer as explorer_mod
 from reinwright.api.client import ReinwrightAPIClient
 from reinwright.api.explorer import AIAPIExplorer
 from reinwright.core.agent import AIDriver
-from reinwright.core.mobile import FakeMobileDriver
 from reinwright.core.providers import MockProvider
 from reinwright.exceptions import AIOracleForbiddenError, ZeroTrustViolationError
 from reinwright.types import (
@@ -709,7 +708,7 @@ def test_off_mode_neither_warns_nor_raises_on_all_entrypoints() -> None:
         "",
     ],
 )
-def test_aidriver_blocks_dangerous_deep_link_schemes_on_web_and_mobile(bad_url: str) -> None:
+def test_aidriver_blocks_dangerous_deep_link_schemes_on_web(bad_url: str) -> None:
     web_driver = FakeBrowserDriver()
     web_provider = MockProvider(
         actions=[
@@ -723,21 +722,8 @@ def test_aidriver_blocks_dangerous_deep_link_schemes_on_web_and_mobile(bad_url: 
     assert "DEEP_LINK blocked by Zero-Trust guardrail" in (web_res.steps[0].outcome.error or "")
     assert web_driver.executed_actions == []
 
-    mobile_driver = FakeMobileDriver()
-    mobile_provider = MockProvider(
-        actions=[
-            AgentAction(action=ActionType.DEEP_LINK, url=bad_url),
-            AgentAction(action=ActionType.DONE, reason="done"),
-        ]
-    )
-    mobile_ai = AIDriver(mobile_driver, mobile_provider)
-    mobile_res = mobile_ai.achieve("Open deep link")
-    assert mobile_res.steps[0].outcome.success is False
-    assert "DEEP_LINK blocked by Zero-Trust guardrail" in (mobile_res.steps[0].outcome.error or "")
-    assert mobile_driver.executed_actions == []
 
-
-def test_aidriver_deep_link_custom_scheme_allowed_on_mobile_blocked_on_web() -> None:
+def test_aidriver_deep_link_custom_scheme_blocked_on_web() -> None:
     web_driver = FakeBrowserDriver()
     web_provider = MockProvider(
         actions=[
@@ -749,18 +735,6 @@ def test_aidriver_deep_link_custom_scheme_allowed_on_mobile_blocked_on_web() -> 
     assert web_res.steps[0].outcome.success is False
     assert "only http/https" in (web_res.steps[0].outcome.error or "")
     assert web_driver.executed_actions == []
-
-    mobile_driver = FakeMobileDriver()
-    mobile_provider = MockProvider(
-        actions=[
-            AgentAction(action=ActionType.DEEP_LINK, url="myapp://checkout/42"),
-            AgentAction(action=ActionType.DONE, reason="done"),
-        ]
-    )
-    mobile_res = AIDriver(mobile_driver, mobile_provider).achieve("Open checkout deep link")
-    assert mobile_res.steps[0].outcome.success is True
-    assert len(mobile_driver.executed_actions) == 1
-    assert mobile_driver.deep_links == ["myapp://checkout/42"]
 
 
 def test_aidriver_deep_link_https_allowed_on_web_driver() -> None:

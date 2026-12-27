@@ -13,7 +13,6 @@ from PIL import Image
 
 from reinwright.contracts.openapi import OpenAPIValidator
 from reinwright.core.compiler import _extract_test_id_attr, _unescape_css_ident
-from reinwright.core.mobile.appium_driver import AppiumW3CDriver
 from reinwright.exceptions import AIOracleForbiddenError
 from reinwright.harness.async_harness import AsyncAssertionHarness
 from reinwright.harness.mcp.ssrf import _install_ssrf_route_guard
@@ -28,8 +27,6 @@ from reinwright.harness.xdist_merge import save_worker_shard
 from reinwright.oracle_guard import validate_no_ai_oracle
 from reinwright.redaction import mask_inline_secrets, redact_inline_secrets
 from reinwright.types import (
-    MobileDeviceConfig,
-    MobilePlatform,
     NetworkRecord,
     TestEvidence,
     TestStatus,
@@ -355,49 +352,3 @@ def test_openapi_nullable_readonly_ref_hoisted_on_request() -> None:
     assert any(v.kind == "openapi_read_only" for v in viols)
 
 
-def test_appium_driver_android_landscape_and_ios_turbo_replay_viewport(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 1. Android landscape screenshot overrides startup portrait deviceScreenSize
-    android = AppiumW3CDriver(
-        MobileDeviceConfig(platform=MobilePlatform.ANDROID),
-        auto_start=False,
-    )
-    android._session_id = "sid-android"
-    android._device_screen_size = (1080, 1920)
-    android._pixel_ratio = 2.0
-    landscape_xml = (
-        '<hierarchy><android.widget.Button text="Landscape CTA" clickable="true" '
-        'enabled="true" displayed="true" bounds="[1400,200][1800,320]" /></hierarchy>'
-    )
-    monkeypatch.setattr(android, "_is_webview_context", lambda refresh=False: False)
-    monkeypatch.setattr(android, "page_source", lambda: landscape_xml)
-    monkeypatch.setattr(android, "_capture_raw_screenshot", lambda: _blank_png(1920, 1080))
-    monkeypatch.setattr(android, "current_url", lambda: "android://app")
-    monkeypatch.setattr(android, "title", lambda: "App")
-    snap_android = android.snapshot(include_screenshot=True, annotate_som=False)
-    assert (snap_android.viewport_width, snap_android.viewport_height) == (1920, 1080)
-    assert len(snap_android.marks) == 1
-    assert snap_android.marks[0].text == "Landscape CTA"
-
-    # 2. iOS Turbo Replay (include_screenshot=False) scales physical deviceScreenSize by pixel_ratio
-    ios = AppiumW3CDriver(
-        MobileDeviceConfig(platform=MobilePlatform.IOS),
-        auto_start=False,
-    )
-    ios._session_id = "sid-ios"
-    ios._device_screen_size = (1170, 2532)
-    ios._pixel_ratio = 3.0
-    ios_xml = (
-        '<XCUIElementTypeApplication name="Demo" x="0" y="0" width="390" height="844">'
-        '<XCUIElementTypeButton name="Continue" label="Continue" enabled="true" visible="true" '
-        'x="20" y="700" width="350" height="50" />'
-        "</XCUIElementTypeApplication>"
-    )
-    monkeypatch.setattr(ios, "_is_webview_context", lambda refresh=False: False)
-    monkeypatch.setattr(ios, "page_source", lambda: ios_xml)
-    monkeypatch.setattr(ios, "current_url", lambda: "ios://app")
-    monkeypatch.setattr(ios, "title", lambda: "Demo")
-    snap_ios = ios.snapshot(include_screenshot=False, annotate_som=False)
-    assert (snap_ios.viewport_width, snap_ios.viewport_height) == (390, 844)
-    assert len(snap_ios.marks) == 1

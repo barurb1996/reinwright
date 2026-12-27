@@ -39,7 +39,6 @@ from reinwright.harness.oracles import SQLOracle, WebhookCall, WebhookCaptureSer
 from reinwright.harness.xdist_merge import merge_worker_shards, save_worker_shard
 from reinwright.reporter.summary import save_evidence
 from reinwright.types import (
-    A11yImpact,
     ActionOutcome,
     ActionType,
     AgentAction,
@@ -47,9 +46,6 @@ from reinwright.types import (
     InvariantConfig,
     InvariantViolation,
     LoadTestResult,
-    MobileA11yReport,
-    MobileA11yViolation,
-    MobilePlatform,
     NetworkRecord,
     StepRecord,
     TestEvidence,
@@ -394,42 +390,6 @@ class TestHarnessAndEvaluatorHardening:
         )
         assert harness.invariant_config.ignore_http_urls == ["*only-this*"]
         assert harness.invariant_config.ignore_console_patterns == ["OnlyThis"]
-
-    def test_mobile_a11y_reports_wired_into_no_a11y_violations_invariant(self) -> None:
-        evaluator = ZeroTrustEvaluator()
-        mobile_rep = MobileA11yReport(
-            platform=MobilePlatform.ANDROID,
-            screen="HomeScreen",
-            min_impact=A11yImpact.MODERATE,
-            passed=False,
-            violations=[
-                MobileA11yViolation(
-                    rule_id="mobile-a11y/missing-label",
-                    impact=A11yImpact.SERIOUS,
-                    element_id="btn_buy",
-                    message="Interactive button lacks content-desc",
-                )
-            ],
-        )
-
-        # Serious violation trips no_a11y_violations when min_impact=SERIOUS
-        report = evaluator.evaluate(
-            invariants=InvariantConfig(
-                no_a11y_violations=True,
-                a11y_min_impact=A11yImpact.SERIOUS,
-            ),
-            network_records=[],
-            network_rules=[],
-            console_errors=[],
-            page_errors=[],
-            steps=[],
-            assertions=[],
-            mobile_a11y_reports=[mobile_rep],
-        )
-        assert report.passed is False
-        a11y_invs = [v for v in report.invariant_violations if v.rule == "no_a11y_violations"]
-        assert len(a11y_invs) == 1
-        assert "mobile-a11y/missing-label" in a11y_invs[0].details["rules"]
 
 
 # ---------------------------------------------------------------------------

@@ -7,7 +7,6 @@ from __future__ import annotations
 import io
 import json
 import socket
-import xml.etree.ElementTree as ET
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -39,7 +38,6 @@ from reinwright.redaction import (
 )
 from reinwright.reporter.html_report import render_html_report
 from reinwright.reporter.sections.contracts import _render_visual_diff_section
-from reinwright.reporter.sections.mobile import _render_mobile_a11y_block
 from reinwright.reporter.sections.timeline import _is_sensitive_input, _render_step_card
 from reinwright.reporter.summary import _sanitize_evidence_for_disk, save_evidence
 from reinwright.reporter.trends import (
@@ -53,7 +51,6 @@ from reinwright.reporter.trends import (
     render_trends_html,
 )
 from reinwright.types import (
-    A11yImpact,
     ActionOutcome,
     ActionType,
     AgentAction,
@@ -64,9 +61,6 @@ from reinwright.types import (
     FuzzReport,
     IdempotencyReport,
     LoadTestResult,
-    MobileA11yReport,
-    MobileA11yViolation,
-    MobilePlatform,
     NetworkExpectation,
     NetworkRecord,
     OracleGuardEvent,
@@ -76,7 +70,6 @@ from reinwright.types import (
     TestStatus,
     VisualDiffResult,
 )
-from reinwright.xml_safe import safe_parse_xml
 from tests.conftest import make_png_bytes
 
 # ---------------------------------------------------------------------------
@@ -363,23 +356,6 @@ class TestReporterRedaction:
                     url_pattern=f"https://api.example.test/v1?api_key={sk_secret}",
                 )
             ],
-            mobile_a11y_reports=[
-                MobileA11yReport(
-                    platform=MobilePlatform.ANDROID,
-                    screen=f"LoginScreen {db_uri}",
-                    passed=False,
-                    violations=[
-                        MobileA11yViolation(
-                            rule_id="touch-target",
-                            impact=A11yImpact.SERIOUS,
-                            element_id=f"com.app:id/btn_{sk_secret}",
-                            element_class=f"Widget_{aws_key}",
-                            message=f"Too small near {db_uri}",
-                            suggestion=f"Resize {sk_secret}",
-                        )
-                    ],
-                )
-            ],
             visual_diffs=[
                 VisualDiffResult(
                     name=f"diff_{sk_secret}",
@@ -505,29 +481,6 @@ class TestReporterRedaction:
             outcome=ActionOutcome(success=True, target_description="cvc"),
         )
         assert _is_sensitive_input(pin_step, {}) is True
-
-    def test_mobile_a11y_block_redacts_secrets(self) -> None:
-        sk_secret = "sk-proj-MobileA11ySecret1234567890abcde"
-        db_uri = "postgresql://svc:MobPass42!@db.internal:5432/mobile"
-        rep = MobileA11yReport(
-            platform=MobilePlatform.IOS,
-            screen=f"CheckoutVC ({db_uri})",
-            passed=False,
-            violations=[
-                MobileA11yViolation(
-                    rule_id="missing-label",
-                    impact=A11yImpact.CRITICAL,
-                    element_id=f"btn_token_{sk_secret}",
-                    message=f"Missing accessibilityLabel for Bearer {sk_secret}",
-                    suggestion=f"Fix screen {db_uri}",
-                )
-            ],
-        )
-
-        html = _render_mobile_a11y_block([rep], has_preceding=False)
-        assert sk_secret not in html
-        assert "MobPass42!" not in html
-        assert "[REDACTED]" in html
 
     def test_contracts_baseline_path_relative_or_basename_and_redacted(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -906,62 +859,6 @@ class TestMCPServerHardening:
         assert resp["result"]["isError"] is False
         assert "STRAY_TOOL_STDOUT_NOISE" not in captured.out
         assert "STRAY_TOOL_STDOUT_NOISE" in captured.err
-
-
-# ---------------------------------------------------------------------------
-# 4. Expat-based Safe XML Parser (`src/reinwright/xml_safe.py`)
-# ---------------------------------------------------------------------------
-
-
-class TestXmlSafeExpat:
-    def test_allows_escaped_doctype_and_entity_in_text_attrs_cdata_and_comments(self) -> None:
-        # Escaped in attribute (e.g. Android WebView / browser UI node text)
-        xml_attr = (
-            '<hierarchy><node class="android.widget.TextView" '
-            'text="&lt;!DOCTYPE html&gt; &lt;!ENTITY foo &quot;bar&quot;&gt;" '
-            'bounds="[0,0][100,50]"/></hierarchy>'
-        )
-        root_attr = safe_parse_xml(xml_attr)
-        node = root_attr.find("node")
-        assert node is not None
-        assert node.attrib["text"] == '<!DOCTYPE html> <!ENTITY foo "bar">'
-
-        # Escaped in text content
-        xml_text = "<hierarchy><node>&lt;!DOCTYPE html&gt; and &lt;!ENTITY x&gt;</node></hierarchy>"
-        root_text = safe_parse_xml(xml_text)
-        node_text = root_text.find("node")
-        assert node_text is not None
-        assert node_text.text == "<!DOCTYPE html> and <!ENTITY x>"
-
-        # Inside CDATA section
-        xml_cdata = '<hierarchy><node><![CDATA[<!DOCTYPE html><!ENTITY x "y">]]></node></hierarchy>'
-        root_cdata = safe_parse_xml(xml_cdata)
-        node_cdata = root_cdata.find("node")
-        assert node_cdata is not None
-        assert node_cdata.text == '<!DOCTYPE html><!ENTITY x "y">'
-
-        # Inside XML comment
-        xml_comment = "<!-- <!DOCTYPE html> <!ENTITY x> --><hierarchy><node text='ok'/></hierarchy>"
-        root_comment = safe_parse_xml(xml_comment)
-        assert root_comment.tag == "hierarchy"
-
-    @pytest.mark.parametrize(
-        "malicious_xml",
-        [
-            '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><hierarchy/>',
-            '<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY a "lol"><!ENTITY b "&a;&a;">]><hierarchy/>',
-            '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://example.com/dtd"><html/>',
-            '<!ENTITY orphan "secret"><hierarchy/>',
-            '<!doctype html><html/>',
-        ],
-    )
-    def test_blocks_real_dtd_xxe_and_entity_declarations(self, malicious_xml: str) -> None:
-        with pytest.raises(ValueError, match="DOCTYPE|ENTITY|forbidden"):
-            safe_parse_xml(malicious_xml)
-
-    def test_malformed_xml_raises_parse_error(self) -> None:
-        with pytest.raises(ET.ParseError):
-            safe_parse_xml("<hierarchy><unclosed></hierarchy>")
 
 
 # ---------------------------------------------------------------------------

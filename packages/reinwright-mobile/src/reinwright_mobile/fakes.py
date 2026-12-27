@@ -9,17 +9,19 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import urlparse
 
-from reinwright.core.mobile.grounding import MobileGrounding, extract_page_text_from_xml
 from reinwright.types import (
     ActionOutcome,
     ActionType,
     AgentAction,
-    AppLogRecord,
     BoundingBox,
     ElementMark,
-    MobilePlatform,
     NetworkRecord,
     PageSnapshot,
+)
+from reinwright_mobile.grounding import MobileGrounding, extract_page_text_from_xml
+from reinwright_mobile.types import (
+    AppLogRecord,
+    MobilePlatform,
 )
 
 _FORBIDDEN_DEEP_LINK_SCHEMES: frozenset[str] = frozenset(

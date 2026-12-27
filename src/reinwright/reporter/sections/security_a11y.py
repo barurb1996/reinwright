@@ -11,10 +11,6 @@ from reinwright.reporter.sections.common import (
     _redact_url,
     esc,
 )
-from reinwright.reporter.sections.mobile import (
-    _collect_mobile_a11y_reports,
-    _render_mobile_a11y_block,
-)
 from reinwright.types import (
     A11yReport,
     AuthMatrixReport,
@@ -52,14 +48,12 @@ def _collect_idempotency_reports(ev: TestEvidence) -> list[IdempotencyReport]:
 
 def _render_a11y_security_section(ev: TestEvidence) -> str:
     a11y_reports = _collect_a11y_reports(ev)
-    mobile_a11y_reports = _collect_mobile_a11y_reports(ev)
     sec_reports = _collect_security_reports(ev)
     auth_matrix_reports = _collect_auth_matrix_reports(ev)
     fuzz_reports = _collect_fuzz_reports(ev)
     idempotency_reports = _collect_idempotency_reports(ev)
     if (
         not a11y_reports
-        and not mobile_a11y_reports
         and not sec_reports
         and not auth_matrix_reports
         and not fuzz_reports
@@ -120,11 +114,6 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
             f'<span class="section-meta">{len(a11y_reports)} audit(s)</span>'
             "</div>"
             f"{''.join(a11y_cards)}"
-        )
-
-    if mobile_a11y_reports:
-        parts.append(
-            _render_mobile_a11y_block(mobile_a11y_reports, has_preceding=bool(a11y_reports))
         )
 
     if sec_reports:

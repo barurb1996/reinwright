@@ -45,7 +45,6 @@ from reinwright.types import (
     FuzzReport,
     IdempotencyReport,
     LoadTestResult,
-    MobileA11yReport,
     SecurityFinding,
     SecurityReport,
     TestEvidence,
@@ -134,47 +133,6 @@ def _sanitize_a11y_reports(reports: Sequence[A11yReport]) -> tuple[list[A11yRepo
         if red_url != rep.url or v_changed:
             changed = True
             out.append(rep.model_copy(update={"url": red_url, "violations": new_viols}))
-        else:
-            out.append(rep)
-    return out, changed
-
-
-def _sanitize_mobile_a11y_reports(
-    reports: Sequence[MobileA11yReport],
-) -> tuple[list[MobileA11yReport], bool]:
-    out: list[MobileA11yReport] = []
-    changed = False
-    for rep in reports:
-        red_screen = _redact_inline_secrets(rep.screen)
-        new_viols = []
-        v_changed = False
-        for v in rep.violations:
-            red_msg = _redact_inline_secrets(v.message)
-            red_sug = _redact_inline_secrets(v.suggestion)
-            red_el_id = _redact_inline_secrets(v.element_id)
-            red_el_cls = _redact_inline_secrets(v.element_class)
-            if (
-                red_msg != v.message
-                or red_sug != v.suggestion
-                or red_el_id != v.element_id
-                or red_el_cls != v.element_class
-            ):
-                v_changed = True
-                new_viols.append(
-                    v.model_copy(
-                        update={
-                            "message": red_msg,
-                            "suggestion": red_sug,
-                            "element_id": red_el_id,
-                            "element_class": red_el_cls,
-                        }
-                    )
-                )
-            else:
-                new_viols.append(v)
-        if red_screen != rep.screen or v_changed:
-            changed = True
-            out.append(rep.model_copy(update={"screen": red_screen, "violations": new_viols}))
         else:
             out.append(rep)
     return out, changed
@@ -735,12 +693,6 @@ def _sanitize_evidence_for_disk(
                 changed = True
                 ev_updates["a11y_reports"] = red_a11y
 
-        if working.mobile_a11y_reports:
-            red_ma11y, ma_changed = _sanitize_mobile_a11y_reports(working.mobile_a11y_reports)
-            if ma_changed:
-                changed = True
-                ev_updates["mobile_a11y_reports"] = red_ma11y
-
         if working.security_reports:
             red_sec, s_changed = _sanitize_security_reports(working.security_reports)
             if s_changed:
@@ -880,11 +832,6 @@ def _sanitize_evidence_for_disk(
                 if a_changed:
                     ver_updates["a11y_reports"] = red_a11y
 
-            if ver.mobile_a11y_reports:
-                red_ma11y, ma_changed = _sanitize_mobile_a11y_reports(ver.mobile_a11y_reports)
-                if ma_changed:
-                    ver_updates["mobile_a11y_reports"] = red_ma11y
-
             if ver.security_reports:
                 red_sec, s_changed = _sanitize_security_reports(ver.security_reports)
                 if s_changed:
@@ -921,6 +868,12 @@ def _sanitize_evidence_for_disk(
                 changed = True
                 ev_updates["metadata"] = red_metadata
 
+        if working.extensions:
+            red_extensions = _sanitize_metadata(working.extensions)
+            if red_extensions != working.extensions:
+                changed = True
+                ev_updates["extensions"] = red_extensions
+
         if working.network_expectations:
             new_exps = []
             exps_changed = False
@@ -943,20 +896,6 @@ def _sanitize_evidence_for_disk(
         if red_err != working.error_message:
             changed = True
             ev_updates["error_message"] = red_err
-
-    new_app_logs = []
-    app_logs_changed = False
-    for log in working.app_logs:
-        red_msg = _redact_inline_secrets(log.message) if mask_sensitive else log.message
-        red_tag = _redact_inline_secrets(log.tag) if mask_sensitive else log.tag
-        if red_msg != log.message or red_tag != log.tag:
-            app_logs_changed = True
-            new_app_logs.append(log.model_copy(update={"message": red_msg, "tag": red_tag}))
-        else:
-            new_app_logs.append(log)
-    if app_logs_changed:
-        changed = True
-        ev_updates["app_logs"] = new_app_logs
 
     new_oracle_violations = []
     oracle_changed = False
@@ -1177,7 +1116,6 @@ def format_terminal_summary(
     healed_steps = sum(1 for ev in items for s in ev.steps if s.healed)
 
     a11y_reports: list[A11yReport] = []
-    mobile_a11y_reports: list[MobileA11yReport] = []
     sec_reports: list[SecurityReport] = []
     sla_results: list[LoadTestResult] = []
     for ev in items:
@@ -1185,12 +1123,6 @@ def format_terminal_summary(
             _dedup_items(
                 ev.a11y_reports,
                 ev.verification.a11y_reports if ev.verification is not None else (),
-            )
-        )
-        mobile_a11y_reports.extend(
-            _dedup_items(
-                ev.mobile_a11y_reports,
-                ev.verification.mobile_a11y_reports if ev.verification is not None else (),
             )
         )
         sec_reports.extend(
@@ -1240,18 +1172,11 @@ def format_terminal_summary(
             f" | Cache hits: {cache_hits} | Healed: {healed_steps}"
         )
 
-    if a11y_reports or mobile_a11y_reports or sec_reports:
+    if a11y_reports or sec_reports:
         a11y_violations = sum(len(r.violations) for r in a11y_reports)
-        mobile_a11y_violations = sum(len(r.violations) for r in mobile_a11y_reports)
         sec_findings = sum(len(r.findings) for r in sec_reports)
-        mobile_part = (
-            f" | Mobile A11y {len(mobile_a11y_reports)} audit(s) ({mobile_a11y_violations} violation(s))"
-            if mobile_a11y_reports
-            else ""
-        )
         lines.append(
             f"Audits: A11y {len(a11y_reports)} audit(s) ({a11y_violations} violation(s))"
-            f"{mobile_part}"
             f" | Security {len(sec_reports)} audit(s) ({sec_findings} finding(s))"
         )
 

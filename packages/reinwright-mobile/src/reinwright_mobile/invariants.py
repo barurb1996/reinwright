@@ -7,9 +7,11 @@ from collections.abc import Sequence
 
 from reinwright.redaction import redact_inline_secrets
 from reinwright.types import (
-    AppLogRecord,
     InvariantConfig,
     InvariantViolation,
+)
+from reinwright_mobile.types import (
+    AppLogRecord,
     MobilePlatform,
 )
 
@@ -82,7 +84,18 @@ def check_mobile_invariants(
         return
 
     # 14. Mobile native app crashes (Android logcat / iOS syslog)
-    if invariants.no_app_crashes:
+    mobile_opts = invariants.plugin_options.get("mobile", {})
+    no_app_crashes = (
+        bool(mobile_opts.get("no_app_crashes", True))
+        if isinstance(mobile_opts, dict)
+        else True
+    )
+    no_anr = (
+        bool(mobile_opts.get("no_anr", True))
+        if isinstance(mobile_opts, dict)
+        else True
+    )
+    if no_app_crashes:
         crash_hits: list[dict[str, str]] = []
         crash_excerpts: list[str] = []
         for log in app_logs:
@@ -123,7 +136,7 @@ def check_mobile_invariants(
             )
 
     # 15. Mobile Android ANR (Application Not Responding)
-    if invariants.no_anr:
+    if no_anr:
         anr_hits: list[dict[str, str]] = []
         anr_excerpts: list[str] = []
         for log in app_logs:

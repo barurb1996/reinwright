@@ -5,20 +5,23 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 
-from reinwright.core.mobile import FakeMobileDriver
+from reinwright_mobile import FakeMobileDriver
+from reinwright_mobile.types import (
+    AppLogRecord,
+    MobilePlatform,
+)
+
+from conftest import make_png_bytes
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.reporter.html_report import generate_html_report
 from reinwright.types import (
     ActionOutcome,
     ActionType,
     AgentAction,
-    AppLogRecord,
-    MobilePlatform,
     StepRecord,
     TestEvidence,
     TestStatus,
 )
-from tests.conftest import make_png_bytes
 
 
 class TestMobileHTMLReportingRegressions:
@@ -81,7 +84,7 @@ class TestMobileHTMLReportingRegressions:
         ev = TestEvidence(
             test_name="test_logcat_cap",
             status=TestStatus.FAILED,
-            app_logs=logs,
+            extensions={"mobile": {"app_logs": [log.model_dump(mode="json") for log in logs]}},
         )
         html_path = tmp_path / "report.html"
         generate_html_report([ev], html_path)

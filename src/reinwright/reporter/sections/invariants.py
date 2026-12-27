@@ -236,22 +236,8 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
         "secure/httponly cookie flags",
         "cookies compliant",
     )
-    if ev.app_logs or "no_app_crashes" in by_rule:
-        _add_rule(
-            "no_app_crashes",
-            cfg.no_app_crashes,
-            "0 native app crashes",
-            f"0 crashes across {len(ev.app_logs)} log(s)",
-        )
-    if ev.app_logs or "no_anr" in by_rule:
-        _add_rule(
-            "no_anr",
-            cfg.no_anr,
-            "0 Android ANR events",
-            f"0 ANRs across {len(ev.app_logs)} log(s)",
-        )
 
-    # Include any additional invariant violations (e.g., max_steps, timeout, custom rules)
+    # Include any additional invariant violations (e.g., plugin, max_steps, timeout, custom rules)
     for rule, rule_violations in by_rule.items():
         if rule in covered_rules:
             continue

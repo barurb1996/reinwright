@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from reinwright.plugins import collect_plugin_sarif_entries
 from reinwright.protocols import EvidenceSink
 from reinwright.redaction import (
     redact_body as _redact_body,
@@ -29,7 +30,6 @@ from reinwright.types import (
     A11yImpact,
     A11yReport,
     ContractViolation,
-    MobileA11yReport,
     SecurityReport,
     SecuritySeverity,
     TestEvidence,
@@ -508,142 +508,49 @@ def render_sarif_report(
                 }
             )
 
-        # Mobile Accessibility (Android / iOS) violations
-        mobile_a11y_reports: list[MobileA11yReport] = _dedup_models(
-            ev.mobile_a11y_reports,
-            ev.verification.mobile_a11y_reports if ev.verification is not None else (),
-        )
-        for mob_rep in mobile_a11y_reports:
-            for mob_v in mob_rep.violations:
-                sarif_rule_id = (
-                    mob_v.rule_id
-                    if mob_v.rule_id.startswith("mobile-a11y/")
-                    else f"mobile-a11y/{mob_v.rule_id}"
-                )
-                level = _a11y_level(mob_v.impact)
-                r_idx = _ensure_rule(
-                    sarif_rule_id,
-                    name=mob_v.rule_id,
-                    short_desc=f"Mobile accessibility rule ({mob_rep.platform.value}): {mob_v.rule_id}",
-                    level=level,
-                    tags=["accessibility", "mobile", mob_rep.platform.value],
-                )
-                raw_screen = _redact_artifact_uri(mob_rep.screen or ev.test_name)
-                artifact_uri = _normalize_artifact_uri(
-                    mob_rep.screen or ev.test_name,
-                    fallback_file=test_file_uri,
-                    repo_root=resolved_root,
-                )
-                safe_msg = _redact_inline_secrets(mob_v.message)
-                safe_suggestion = _redact_inline_secrets(mob_v.suggestion)
-                mob_loc: dict[str, Any] = {
-                    "physicalLocation": {"artifactLocation": {"uri": artifact_uri}}
+        # Plugin-contributed SARIF 2.1.0 entries
+        for entry in collect_plugin_sarif_entries(ev):
+            r_idx = _ensure_rule(
+                entry.rule_id,
+                name=entry.rule_name,
+                short_desc=entry.short_description,
+                level=entry.level,
+                tags=list(entry.tags) if entry.tags else None,
+            )
+            raw_entry_uri = _redact_artifact_uri(entry.uri or ev.test_name)
+            artifact_uri = _normalize_artifact_uri(
+                entry.uri or ev.test_name,
+                fallback_file=test_file_uri,
+                repo_root=resolved_root,
+            )
+            safe_msg = _redact_inline_secrets(entry.message)
+            safe_props = _redact_body(dict(entry.properties)) if entry.properties else {}
+            if not isinstance(safe_props, dict):
+                safe_props = {}
+            safe_props.setdefault("test_name", safe_test_name)
+            results.append(
+                {
+                    "ruleId": entry.rule_id,
+                    "ruleIndex": r_idx,
+                    "level": entry.level,
+                    "message": {"text": f"[{safe_test_name}] {safe_msg}"},
+                    "locations": [
+                        {"physicalLocation": {"artifactLocation": {"uri": artifact_uri}}}
+                    ],
+                    "partialFingerprints": _compute_partial_fingerprints(
+                        rule_id=entry.rule_id,
+                        artifact_uri=artifact_uri,
+                        test_name=safe_test_name,
+                        discriminator=f"{raw_entry_uri}|{safe_msg}",
+                    ),
+                    "properties": safe_props,
                 }
-                logical_name = mob_v.element_id or mob_v.element_class
-                if logical_name:
-                    mob_loc["logicalLocations"] = [{"name": logical_name, "kind": "element"}]
-                results.append(
-                    {
-                        "ruleId": sarif_rule_id,
-                        "ruleIndex": r_idx,
-                        "level": level,
-                        "message": {"text": f"[{safe_test_name}] {safe_msg}"},
-                        "locations": [mob_loc],
-                        "partialFingerprints": _compute_partial_fingerprints(
-                            rule_id=sarif_rule_id,
-                            artifact_uri=artifact_uri,
-                            test_name=safe_test_name,
-                            discriminator=f"{mob_rep.platform.value}|{raw_screen}|{logical_name or safe_msg}",
-                        ),
-                        "properties": {
-                            "category": "mobile-accessibility",
-                            "platform": mob_rep.platform.value,
-                            "impact": mob_v.impact.value,
-                            "element_id": mob_v.element_id,
-                            "element_class": mob_v.element_class,
-                            "bounds": list(mob_v.bounds) if mob_v.bounds is not None else None,
-                            "suggestion": safe_suggestion,
-                            "test_name": safe_test_name,
-                        },
-                    }
-                )
+            )
 
-        # Invariant violations (mobile native crash/ANR + security invariants)
+        # Security invariant violations
         if ev.verification is not None:
             for inv in ev.verification.invariant_violations:
-                if inv.rule == "no_app_crashes":
-                    sarif_rule_id = "zero-trust/app-crash"
-                    r_idx = _ensure_rule(
-                        sarif_rule_id,
-                        name="no_app_crashes",
-                        short_desc="Mobile native application crash detected in device logs.",
-                        level="error",
-                        tags=["zero-trust", "mobile", "crash"],
-                    )
-                    safe_inv_msg = _redact_inline_secrets(inv.message)
-                    results.append(
-                        {
-                            "ruleId": sarif_rule_id,
-                            "ruleIndex": r_idx,
-                            "level": "error",
-                            "message": {"text": f"[{safe_test_name}] {safe_inv_msg}"},
-                            "locations": [
-                                {
-                                    "physicalLocation": {
-                                        "artifactLocation": {"uri": default_test_uri}
-                                    }
-                                }
-                            ],
-                            "partialFingerprints": _compute_partial_fingerprints(
-                                rule_id=sarif_rule_id,
-                                artifact_uri=default_test_uri,
-                                test_name=safe_test_name,
-                                discriminator=f"{inv.rule}|{safe_inv_msg}",
-                            ),
-                            "properties": {
-                                "category": "zero-trust",
-                                "invariant": inv.rule,
-                                "test_name": safe_test_name,
-                            },
-                        }
-                    )
-                elif inv.rule == "no_anr":
-                    sarif_rule_id = "zero-trust/app-anr"
-                    r_idx = _ensure_rule(
-                        sarif_rule_id,
-                        name="no_anr",
-                        short_desc="Android Application Not Responding (ANR) detected in device logs.",
-                        level="error",
-                        tags=["zero-trust", "mobile", "anr"],
-                    )
-                    safe_inv_msg = _redact_inline_secrets(inv.message)
-                    results.append(
-                        {
-                            "ruleId": sarif_rule_id,
-                            "ruleIndex": r_idx,
-                            "level": "error",
-                            "message": {"text": f"[{safe_test_name}] {safe_inv_msg}"},
-                            "locations": [
-                                {
-                                    "physicalLocation": {
-                                        "artifactLocation": {"uri": default_test_uri}
-                                    }
-                                }
-                            ],
-                            "partialFingerprints": _compute_partial_fingerprints(
-                                rule_id=sarif_rule_id,
-                                artifact_uri=default_test_uri,
-                                test_name=safe_test_name,
-                                discriminator=f"{inv.rule}|{safe_inv_msg}",
-                            ),
-                            "properties": {
-                                "category": "zero-trust",
-                                "invariant": inv.rule,
-                                "test_name": safe_test_name,
-                            },
-                        }
-                    )
-                elif inv.rule in _SECURITY_INVARIANT_META:
+                if inv.rule in _SECURITY_INVARIANT_META:
                     sarif_rule_id, short_desc, level, sec_cat, tags = _SECURITY_INVARIANT_META[
                         inv.rule
                     ]

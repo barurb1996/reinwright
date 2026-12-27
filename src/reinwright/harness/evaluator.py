@@ -28,7 +28,6 @@ from reinwright.redaction import (
 )
 from reinwright.types import (
     A11yReport,
-    AppLogRecord,
     AssertionResult,
     AuthMatrixReport,
     ContractViolation,
@@ -37,11 +36,11 @@ from reinwright.types import (
     InvariantConfig,
     InvariantViolation,
     LoadTestResult,
-    MobileA11yReport,
     NetworkExpectation,
     NetworkRecord,
     SecurityReport,
     StepRecord,
+    TestEvidence,
     TokenUsage,
     VerificationReport,
     VisualDiffResult,
@@ -61,12 +60,6 @@ _LAZY_REEXPORTS: dict[str, tuple[str, str]] = {
     "_merge_patterns": ("reinwright.harness.invariants._common", "_merge_patterns"),
     "matches_pattern": ("reinwright.harness.invariants._common", "matches_pattern"),
     "_resolve_token_totals": ("reinwright.harness.invariants.llm_budget", "_resolve_token_totals"),
-    "_ANDROID_ANR_MARKERS": ("reinwright.harness.invariants.mobile", "_ANDROID_ANR_MARKERS"),
-    "_ANDROID_CRASH_MARKERS": ("reinwright.harness.invariants.mobile", "_ANDROID_CRASH_MARKERS"),
-    "_IOS_CRASH_MARKERS": ("reinwright.harness.invariants.mobile", "_IOS_CRASH_MARKERS"),
-    "_format_app_log_excerpt": ("reinwright.harness.invariants.mobile", "_format_app_log_excerpt"),
-    "_match_app_log_marker": ("reinwright.harness.invariants.mobile", "_match_app_log_marker"),
-    "_redact_mobile_log_text": ("reinwright.harness.invariants.mobile", "_redact_mobile_log_text"),
     "_ABORTED_FAILURE_MARKERS": (
         "reinwright.harness.invariants.network",
         "_ABORTED_FAILURE_MARKERS",
@@ -152,7 +145,6 @@ class ZeroTrustEvaluator:
         token_usage: TokenUsage | None = None,
         web_vitals: Sequence[WebVitalsReport] = (),
         a11y_reports: Sequence[A11yReport] = (),
-        mobile_a11y_reports: Sequence[MobileA11yReport] = (),
         security_reports: Sequence[SecurityReport] = (),
         auth_matrix_reports: Sequence[AuthMatrixReport] | None = None,
         fuzz_reports: Sequence[FuzzReport] | None = None,
@@ -164,10 +156,10 @@ class ZeroTrustEvaluator:
         current_url: str = "",
         local_storage: Mapping[str, str] | None = None,
         session_storage: Mapping[str, str] | None = None,
-        app_logs: Sequence[AppLogRecord] = (),
+        extensions: Mapping[str, Any] | None = None,
         extra_invariant_violations: Sequence[InvariantViolation] = (),
     ) -> VerificationReport:
-        """Evaluate all invariants, network contracts, pillars, and human assertions."""
+        """Evaluate all invariants, network contracts, pillars, plugins, and human assertions."""
         invariant_violations = self._evaluate_invariants(
             invariants=invariants,
             network_records=network_records,
@@ -180,13 +172,12 @@ class ZeroTrustEvaluator:
             token_usage=token_usage,
             web_vitals=web_vitals,
             a11y_reports=a11y_reports,
-            mobile_a11y_reports=mobile_a11y_reports,
             security_reports=security_reports,
             cookies=cookies,
             current_url=current_url,
             local_storage=local_storage,
             session_storage=session_storage,
-            app_logs=app_logs,
+            extensions=extensions,
         )
         if extra_invariant_violations:
             invariant_violations.extend(extra_invariant_violations)
@@ -198,7 +189,6 @@ class ZeroTrustEvaluator:
         visuals_list = list(visual_diffs)
         sla_list = list(sla_results)
         a11y_list = list(a11y_reports)
-        mobile_a11y_list = list(mobile_a11y_reports)
         security_list = list(security_reports)
         auth_matrix_list = list(auth_matrix_reports) if auth_matrix_reports is not None else []
         fuzz_list = list(fuzz_reports) if fuzz_reports is not None else []
@@ -212,7 +202,6 @@ class ZeroTrustEvaluator:
             and all(diff.passed for diff in visuals_list)
             and all(res.sla_passed for res in sla_list)
             and all(rep.passed for rep in a11y_list)
-            and all(rep.passed for rep in mobile_a11y_list)
             and all(rep.passed for rep in security_list)
             and all(rep.passed for rep in auth_matrix_list)
             and all(rep.passed for rep in fuzz_list)
@@ -227,7 +216,6 @@ class ZeroTrustEvaluator:
             visual_diffs=visuals_list,
             sla_results=sla_list,
             a11y_reports=a11y_list,
-            mobile_a11y_reports=mobile_a11y_list,
             security_reports=security_list,
             auth_matrix_reports=auth_matrix_list,
             fuzz_reports=fuzz_list,
@@ -248,23 +236,22 @@ class ZeroTrustEvaluator:
         token_usage: TokenUsage | None = None,
         web_vitals: Sequence[WebVitalsReport] = (),
         a11y_reports: Sequence[A11yReport] = (),
-        mobile_a11y_reports: Sequence[MobileA11yReport] = (),
         security_reports: Sequence[SecurityReport] = (),
         cookies: Sequence[Mapping[str, Any]] = (),
         current_url: str = "",
         local_storage: Mapping[str, str] | None = None,
         session_storage: Mapping[str, str] | None = None,
-        app_logs: Sequence[AppLogRecord] = (),
+        extensions: Mapping[str, Any] | None = None,
     ) -> list[InvariantViolation]:
         from reinwright.harness.invariants import (
             check_a11y_invariants,
             check_console_and_page_errors,
             check_graphql_invariants,
             check_llm_and_step_budget_invariants,
-            check_mobile_invariants,
             check_network_invariants,
         )
         from reinwright.harness.invariants._common import _is_ignored, _merge_patterns
+        from reinwright.plugins import evaluate_plugin_invariants
 
         violations: list[InvariantViolation] = []
         redact_secrets = bool(invariants.no_secret_leaks)
@@ -325,11 +312,10 @@ class ZeroTrustEvaluator:
         if web_vitals:
             self._check_web_vitals_invariants(invariants, web_vitals, violations)
 
-        # 12. Accessibility invariant (web & mobile)
+        # 12. Accessibility invariant (web)
         check_a11y_invariants(
             invariants=invariants,
             a11y_reports=a11y_reports,
-            mobile_a11y_reports=mobile_a11y_reports,
             violations=violations,
         )
 
@@ -356,12 +342,22 @@ class ZeroTrustEvaluator:
                 violations=violations,
             )
 
-        # 14-15. Mobile native app crashes & Android ANR
-        check_mobile_invariants(
+        # 14. Plugin-contributed deterministic invariants
+        evidence_view = TestEvidence(
+            test_name="evaluator_view",
+            network=[rec.without_raw_snapshot() for rec in network_records],
+            console_errors=list(console_errors),
+            page_errors=list(page_errors),
+            steps=list(steps),
             invariants=invariants,
-            app_logs=app_logs,
-            violations=violations,
+            token_usage=token_usage,
+            web_vitals=list(web_vitals),
+            a11y_reports=list(a11y_reports),
+            security_reports=list(security_reports),
+            extensions=dict(extensions) if extensions is not None else {},
+            metadata={"current_url": current_url} if current_url else {},
         )
+        violations.extend(evaluate_plugin_invariants(evidence_view, invariants))
 
         return violations
 

@@ -62,14 +62,6 @@ class ActionType(StrEnum):
     BACKGROUND_APP = "background_app"
 
 
-class MobilePlatform(StrEnum):
-    """Target execution platform for browser emulation or native mobile drivers."""
-
-    WEB = "web"
-    ANDROID = "android"
-    IOS = "ios"
-
-
 class TestStatus(StrEnum):
     """Deterministic final verdict for a test run."""
 
@@ -328,6 +320,7 @@ class StepRecord(BaseModel):
     duration_ms: float = 0.0
     screenshot_b64: str | None = None
     annotated_screenshot_b64: str | None = None
+    screenshot_path: str | None = None
     timestamp: datetime = Field(default_factory=utc_now)
     token_usage: TokenUsage | None = None
     from_cache: bool = False
@@ -737,7 +730,7 @@ class DeviceProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
-    platform: MobilePlatform = MobilePlatform.WEB
+    platform: str = "web"
     viewport_width: int = Field(default=390, ge=1)
     viewport_height: int = Field(default=844, ge=1)
     device_scale_factor: float = Field(default=3.0, gt=0)
@@ -746,76 +739,6 @@ class DeviceProfile(BaseModel):
     user_agent: str = ""
     locale: str = "en-US"
     timezone_id: str | None = None
-
-
-class MobileDeviceConfig(BaseModel):
-    """Connection and session capability settings for an Appium mobile driver."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    platform: MobilePlatform = MobilePlatform.ANDROID
-    appium_url: str = "http://127.0.0.1:4723"
-    device_name: str = ""
-    udid: str | None = None
-    app_path: str | None = None
-    app_package: str | None = None
-    app_activity: str | None = None
-    bundle_id: str | None = None
-    automation_name: str | None = None
-    no_reset: bool = True
-    orientation: Literal["PORTRAIT", "LANDSCAPE"] = "PORTRAIT"
-    capabilities_extra: dict[str, Any] = Field(default_factory=dict)
-
-
-class AppLogRecord(BaseModel):
-    """Single native device/application log entry (e.g. Android logcat or iOS syslog)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    timestamp: str = ""
-    level: str = "INFO"
-    tag: str = ""
-    message: str = ""
-    platform: MobilePlatform = MobilePlatform.ANDROID
-
-
-class MobileA11yViolation(BaseModel):
-    """Single deterministic mobile accessibility rule violation."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    rule_id: str
-    impact: A11yImpact = A11yImpact.SERIOUS
-    message: str
-    element_id: str = ""
-    element_class: str = ""
-    bounds: tuple[int, int, int, int] | None = None
-    suggestion: str = ""
-
-
-class MobileA11yReport(BaseModel):
-    """Aggregated deterministic accessibility audit report for a mobile view hierarchy."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    platform: MobilePlatform = MobilePlatform.ANDROID
-    screen: str = ""
-    violations: list[MobileA11yViolation] = Field(default_factory=list)
-    min_impact: A11yImpact = A11yImpact.SERIOUS
-    total_elements: int = 0
-    checked_elements: int = 0
-    checked_rules: list[str] = Field(default_factory=list)
-    passed: bool = True
-
-    @model_validator(mode="after")
-    def _sync_passed(self) -> MobileA11yReport:
-        if "passed" not in self.model_fields_set:
-            self.passed = len(self.violations) == 0
-        return self
-
-    @property
-    def violation_count(self) -> int:
-        return len(self.violations)
 
 
 class OracleGuardEvent(BaseModel):
@@ -1004,8 +927,7 @@ class InvariantConfig(BaseModel):
     ignore_failure_patterns: list[str] = Field(default_factory=list)
     ignore_http_urls: list[str] = Field(default_factory=list)
     ignore_console_patterns: list[str] = Field(default_factory=list)
-    no_app_crashes: bool = True
-    no_anr: bool = True
+    plugin_options: dict[str, Any] = Field(default_factory=dict)
 
 
 class InvariantViolation(BaseModel):
@@ -1046,7 +968,6 @@ class VerificationReport(BaseModel):
     visual_diffs: list[VisualDiffResult] = Field(default_factory=list)
     sla_results: list[LoadTestResult] = Field(default_factory=list)
     a11y_reports: list[A11yReport] = Field(default_factory=list)
-    mobile_a11y_reports: list[MobileA11yReport] = Field(default_factory=list)
     security_reports: list[SecurityReport] = Field(default_factory=list)
     auth_matrix_reports: list[AuthMatrixReport] = Field(default_factory=list)
     fuzz_reports: list[FuzzReport] = Field(default_factory=list)
@@ -1076,10 +997,6 @@ class VerificationReport(BaseModel):
             if not a11y_rep.passed:
                 for a11y_v in a11y_rep.violations:
                     failures.append(f"[a11y:{a11y_v.rule_id}] {a11y_v.message}")
-        for mob_rep in self.mobile_a11y_reports:
-            if not mob_rep.passed:
-                for mob_v in mob_rep.violations:
-                    failures.append(f"[mobile_a11y:{mob_v.rule_id}] {mob_v.message}")
         for sec_rep in self.security_reports:
             if not sec_rep.passed:
                 for sec_f in sec_rep.findings:
@@ -1157,20 +1074,41 @@ class TestEvidence(BaseModel):
     visual_diffs: list[VisualDiffResult] = Field(default_factory=list)
     contract_violations: list[ContractViolation] = Field(default_factory=list)
     a11y_reports: list[A11yReport] = Field(default_factory=list)
-    mobile_a11y_reports: list[MobileA11yReport] = Field(default_factory=list)
     security_reports: list[SecurityReport] = Field(default_factory=list)
     auth_matrix_reports: list[AuthMatrixReport] = Field(default_factory=list)
     fuzz_reports: list[FuzzReport] = Field(default_factory=list)
     idempotency_reports: list[IdempotencyReport] = Field(default_factory=list)
-    app_logs: list[AppLogRecord] = Field(default_factory=list)
     oracle_violations: list[OracleGuardEvent] = Field(default_factory=list)
+    extensions: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="before")
     @classmethod
-    def _drop_legacy_cdc_contracts(cls, value: Any) -> Any:
-        """Silently drop legacy ``cdc_contracts`` from pre-v2.1 ``evidence.json`` files."""
-        if isinstance(value, dict) and "cdc_contracts" in value:
-            cleaned = dict(value)
-            cleaned.pop("cdc_contracts", None)
-            return cleaned
-        return value
+    def _drop_legacy_fields(cls, value: Any) -> Any:
+        """Silently strip legacy pre-v2.3 fields when deserializing older ``evidence.json`` files."""
+        if not isinstance(value, dict):
+            return value
+        legacy_top_keys = ("cdc_contracts", "app_logs", "mobile_a11y_reports")
+        cleaned: dict[str, Any] | None = None
+        for key in legacy_top_keys:
+            if key in value:
+                if cleaned is None:
+                    cleaned = dict(value)
+                cleaned.pop(key, None)
+
+        inv_val = value.get("invariants")
+        if isinstance(inv_val, dict):
+            allowed_inv = set(InvariantConfig.model_fields)
+            if any(k not in allowed_inv for k in inv_val):
+                if cleaned is None:
+                    cleaned = dict(value)
+                cleaned["invariants"] = {k: v for k, v in inv_val.items() if k in allowed_inv}
+
+        ver_val = value.get("verification")
+        if isinstance(ver_val, dict):
+            allowed_ver = set(VerificationReport.model_fields)
+            if any(k not in allowed_ver for k in ver_val):
+                if cleaned is None:
+                    cleaned = dict(value)
+                cleaned["verification"] = {k: v for k, v in ver_val.items() if k in allowed_ver}
+
+        return cleaned if cleaned is not None else value

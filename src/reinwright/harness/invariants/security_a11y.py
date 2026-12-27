@@ -1,4 +1,4 @@
-"""Accessibility (web & mobile) and security hygiene invariant checks."""
+"""Accessibility and security hygiene invariant checks."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from reinwright.types import (
     A11yReport,
     InvariantConfig,
     InvariantViolation,
-    MobileA11yReport,
     NetworkRecord,
     SecurityFinding,
     SecurityReport,
@@ -48,31 +47,19 @@ def check_a11y_invariants(
     *,
     invariants: InvariantConfig,
     a11y_reports: Sequence[A11yReport],
-    mobile_a11y_reports: Sequence[MobileA11yReport],
     violations: list[InvariantViolation],
 ) -> None:
-    """Evaluate accessibility violation invariants across web and mobile reports."""
-    if not (invariants.no_a11y_violations and (a11y_reports or mobile_a11y_reports)):
+    """Evaluate WCAG accessibility violation invariants across web reports."""
+    if not (invariants.no_a11y_violations and a11y_reports):
         return
     min_rank = _A11Y_IMPACT_ORDER[invariants.a11y_min_impact]
-    matched_web = [
+    matched_a11y: list[Any] = [
         v
         for rep in a11y_reports
         for v in rep.violations
         if _A11Y_IMPACT_ORDER[v.impact] >= min_rank
     ]
-    matched_mobile = [
-        v
-        for rep in mobile_a11y_reports
-        for v in rep.violations
-        if _A11Y_IMPACT_ORDER[v.impact] >= min_rank
-    ]
-    matched_a11y: list[Any] = [*matched_web, *matched_mobile]
-    failed_empty = [
-        rep for rep in a11y_reports if not rep.passed and not rep.violations
-    ] + [
-        rep for rep in mobile_a11y_reports if not rep.passed and not rep.violations
-    ]
+    failed_empty = [rep for rep in a11y_reports if not rep.passed and not rep.violations]
     if matched_a11y or failed_empty:
         preview = ", ".join(f"{v.rule_id} ({v.impact.value})" for v in matched_a11y[:3])
         violations.append(

@@ -2,22 +2,18 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
 import re
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from reinwright.exceptions import AccessibilityViolationError, ReinwrightError
+from reinwright.exceptions import ReinwrightError
 from reinwright.types import (
     A11yImpact,
     A11yReport,
     AuthMatrixCase,
     AuthMatrixReport,
     MaskRegion,
-    MobileA11yReport,
-    MobilePlatform,
     SecurityReport,
     VisualDiffResult,
     WebVitalsReport,
@@ -37,11 +33,6 @@ class AuditsSubsystem:
     def a11y_reports(self) -> list[A11yReport]:
         """Return all recorded accessibility audit reports."""
         return self._harness.a11y_reports
-
-    @property
-    def mobile_a11y_reports(self) -> list[MobileA11yReport]:
-        """Return all recorded mobile accessibility audit reports."""
-        return self._harness.mobile_a11y_reports
 
     @property
     def security_reports(self) -> list[SecurityReport]:
@@ -79,11 +70,10 @@ class AuditsSubsystem:
         baseline_dir: str | Path = ".reinwright-baselines",
         threshold: float = 0.01,
         mask_regions: Sequence[MaskRegion] = (),
-        mask_mobile_bars: bool = False,
         update_baseline: bool | None = None,
     ) -> VisualDiffResult:
         """Capture current page screenshot and compare against deterministic baseline."""
-        from reinwright.core.visual import compare_screenshots, default_mobile_mask_regions
+        from reinwright.core.visual import compare_screenshots
 
         driver = self._harness._require_driver()
         snapshot = driver.snapshot()
@@ -101,26 +91,6 @@ class AuditsSubsystem:
             )
 
         resolved_masks: list[MaskRegion] = list(mask_regions)
-        if mask_mobile_bars:
-            img_w = snapshot.viewport_width
-            img_h = snapshot.viewport_height
-            with contextlib.suppress(Exception):
-                from PIL import Image
-
-                with Image.open(io.BytesIO(png_bytes)) as img:
-                    img_w, img_h = img.size
-            raw_platform = getattr(driver, "platform", None)
-            if not isinstance(raw_platform, MobilePlatform):
-                profile = getattr(driver, "device_profile", None)
-                raw_platform = getattr(profile, "platform", None)
-            mobile_platform = (
-                raw_platform
-                if isinstance(raw_platform, MobilePlatform)
-                and raw_platform in (MobilePlatform.ANDROID, MobilePlatform.IOS)
-                else MobilePlatform.ANDROID
-            )
-            resolved_masks.extend(default_mobile_mask_regions(img_w, img_h, mobile_platform))
-
         resolved_update = (
             self._harness._update_visual_baselines
             if update_baseline is None
@@ -169,81 +139,6 @@ class AuditsSubsystem:
         )
         with self._harness._lock:
             self._harness._a11y_reports.append(report)
-        return report
-
-    def audit_mobile_a11y(
-        self,
-        driver_or_xml: Any = None,
-        *,
-        platform: MobilePlatform | str | None = None,
-        screen: str = "",
-        min_impact: A11yImpact | str = A11yImpact.MODERATE,
-        density: float | None = None,
-        scale: float | None = None,
-        rules: Collection[str] | None = None,
-        fail_on_violation: bool = True,
-    ) -> MobileA11yReport:
-        """Run a deterministic mobile view-hierarchy accessibility audit (Android / iOS)."""
-        from reinwright.audits.mobile_a11y import MobileA11yAuditor
-
-        auditor = MobileA11yAuditor(
-            min_impact=min_impact,
-            density=density,
-            scale=scale,
-            rules=rules,
-        )
-        if isinstance(driver_or_xml, str):
-            report = auditor.audit_xml(
-                driver_or_xml,
-                platform=platform,
-                screen=screen,
-                min_impact=min_impact,
-                density=density,
-                scale=scale,
-                rules=rules,
-            )
-        else:
-            target: Any = (
-                driver_or_xml if driver_or_xml is not None else self._harness._require_driver()
-            )
-            if platform is not None:
-                xml_source = target.page_source()
-                resolved_screen = screen
-                if not resolved_screen and callable(getattr(target, "current_url", None)):
-                    with contextlib.suppress(Exception):
-                        resolved_screen = str(target.current_url() or "")
-                resolved_density = density
-                if resolved_density is None:
-                    raw_driver_density = getattr(target, "display_density", None)
-                    if isinstance(raw_driver_density, (int, float)) and raw_driver_density > 0:
-                        resolved_density = float(raw_driver_density)
-                report = auditor.audit_xml(
-                    xml_source,
-                    platform=platform,
-                    screen=resolved_screen,
-                    min_impact=min_impact,
-                    density=resolved_density,
-                    scale=scale,
-                    rules=rules,
-                )
-            else:
-                report = auditor.audit_driver(
-                    target,
-                    screen=screen,
-                    min_impact=min_impact,
-                    density=density,
-                    scale=scale,
-                    rules=rules,
-                )
-        with self._harness._lock:
-            self._harness._mobile_a11y_reports.append(report)
-        if fail_on_violation and not report.passed:
-            ver = self._harness.evaluate()
-            raise AccessibilityViolationError(
-                self._harness._format_failure_report(ver),
-                violations=list(report.violations),
-                report=ver,
-            )
         return report
 
     def audit_security(

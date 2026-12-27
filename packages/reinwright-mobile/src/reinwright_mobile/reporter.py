@@ -10,10 +10,10 @@ from reinwright.reporter.sections.common import (
     _redact_inline_secrets,
     esc,
 )
-from reinwright.types import (
+from reinwright.types import TestEvidence
+from reinwright_mobile.types import (
     AppLogRecord,
     MobileA11yReport,
-    TestEvidence,
 )
 
 _MOBILE_CRASH_MARKERS_LOWER: tuple[str, ...] = (
@@ -53,20 +53,44 @@ def _classify_mobile_log(log: AppLogRecord) -> str | None:
     return None
 
 
+def _extract_app_logs(ev: TestEvidence) -> list[AppLogRecord]:
+    ext = ev.extensions.get("mobile")
+    if not isinstance(ext, dict):
+        return []
+    raw_logs = ext.get("app_logs") or ()
+    out: list[AppLogRecord] = []
+    for item in raw_logs:
+        if isinstance(item, AppLogRecord):
+            out.append(item)
+        else:
+            out.append(AppLogRecord.model_validate(item))
+    return out
+
+
 def _collect_mobile_a11y_reports(ev: TestEvidence) -> list[MobileA11yReport]:
-    extra = ev.verification.mobile_a11y_reports if ev.verification is not None else ()
-    return _dedup_models(ev.mobile_a11y_reports, extra)
+    ext = ev.extensions.get("mobile")
+    if not isinstance(ext, dict):
+        return []
+    raw_reports = ext.get("mobile_a11y_reports") or ()
+    parsed: list[MobileA11yReport] = []
+    for item in raw_reports:
+        if isinstance(item, MobileA11yReport):
+            parsed.append(item)
+        else:
+            parsed.append(MobileA11yReport.model_validate(item))
+    return _dedup_models(parsed, ())
 
 
 _MAX_RENDERED_MOBILE_LOG_ROWS = 250
 
 
 def _render_mobile_logs_section(ev: TestEvidence) -> str:
-    if not ev.app_logs:
+    app_logs = _extract_app_logs(ev)
+    if not app_logs:
         return ""
     incident_logs: list[tuple[AppLogRecord, str]] = []
     routine_logs: list[AppLogRecord] = []
-    for log in ev.app_logs:
+    for log in app_logs:
         kind = _classify_mobile_log(log)
         if kind is not None:
             incident_logs.append((log, kind))
@@ -103,15 +127,15 @@ def _render_mobile_logs_section(ev: TestEvidence) -> str:
             "</tr>"
         )
     omitted_note = (
-        f" (showing {len(displayed)} of {len(ev.app_logs)}; {omitted_routine} older routine log(s) omitted)"
+        f" (showing {len(displayed)} of {len(app_logs)}; {omitted_routine} older routine log(s) omitted)"
         if omitted_routine > 0
         else ""
     )
     meta_html = (
         f'<span class="section-meta badge badge-fail">{incident_count} crash/ANR · '
-        f"{len(ev.app_logs)} log(s){esc(omitted_note)}</span>"
+        f"{len(app_logs)} log(s){esc(omitted_note)}</span>"
         if incident_count
-        else f'<span class="section-meta">{len(ev.app_logs)} log(s){esc(omitted_note)}</span>'
+        else f'<span class="section-meta">{len(app_logs)} log(s){esc(omitted_note)}</span>'
     )
     return (
         '<section class="evidence-section">'
