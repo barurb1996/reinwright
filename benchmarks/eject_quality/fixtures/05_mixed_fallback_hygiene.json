@@ -1,0 +1,103 @@
+{
+  "version": 2,
+  "test_name": "tests/test_canvas.py::test_mixed_fallback_hygiene",
+  "entries": {
+    "m_step_1": {
+      "action": "click",
+      "mark_id": 1,
+      "reason": "Open Analytics tab"
+    },
+    "m_step_2": {
+      "action": "scroll",
+      "direction": "down",
+      "amount": 400,
+      "reason": "Scroll chart into view"
+    },
+    "m_step_3": {
+      "action": "click",
+      "mark_id": 2,
+      "reason": "Trigger legacy CSS widget filter"
+    },
+    "m_step_4": {
+      "action": "click",
+      "x": 320,
+      "y": 240,
+      "reason": "Click chart canvas point without DOM semantics"
+    },
+    "m_step_5": {
+      "action": "click",
+      "mark_id": 4,
+      "reason": "Export CSV report"
+    },
+    "m_step_6": {
+      "action": "done",
+      "reason": "Export triggered cleanly"
+    }
+  },
+  "entry_meta": {
+    "m_step_1": {
+      "goal": "Filter analytics chart and export CSV",
+      "step_index": 1,
+      "recorded_at": 1735300401.0,
+      "url_before": "https://app.example.test/analytics",
+      "url_after": "https://app.example.test/analytics",
+      "path": "/analytics",
+      "target_fingerprint": {
+        "tag": "button",
+        "role": "tab",
+        "text": "Revenue",
+        "selector": "[data-testid=\"tab-revenue\"]"
+      }
+    },
+    "m_step_2": {
+      "goal": "Filter analytics chart and export CSV",
+      "step_index": 2,
+      "recorded_at": 1735300402.0,
+      "url_before": "https://app.example.test/analytics",
+      "url_after": "https://app.example.test/analytics",
+      "path": "/analytics"
+    },
+    "m_step_3": {
+      "goal": "Filter analytics chart and export CSV",
+      "step_index": 3,
+      "recorded_at": 1735300403.0,
+      "url_before": "https://app.example.test/analytics",
+      "url_after": "https://app.example.test/analytics",
+      "path": "/analytics",
+      "target_fingerprint": {
+        "tag": "div",
+        "selector": "#legacy-widget > button.apply-filter"
+      }
+    },
+    "m_step_4": {
+      "goal": "Filter analytics chart and export CSV",
+      "step_index": 4,
+      "recorded_at": 1735300404.0,
+      "url_before": "https://app.example.test/analytics",
+      "url_after": "https://app.example.test/analytics",
+      "path": "/analytics"
+    },
+    "m_step_5": {
+      "goal": "Filter analytics chart and export CSV",
+      "step_index": 5,
+      "recorded_at": 1735300405.0,
+      "url_before": "https://app.example.test/analytics",
+      "url_after": "https://app.example.test/analytics/exported",
+      "path": "/analytics",
+      "target_fingerprint": {
+        "tag": "button",
+        "role": "button",
+        "text": "Export CSV",
+        "selector": "button.export"
+      }
+    },
+    "m_step_6": {
+      "goal": "Filter analytics chart and export CSV",
+      "step_index": 6,
+      "recorded_at": 1735300406.0,
+      "url_before": "https://app.example.test/analytics/exported",
+      "url_after": "https://app.example.test/analytics/exported",
+      "path": "/analytics/exported"
+    }
+  }
+}

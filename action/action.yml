@@ -1,0 +1,304 @@
+name: "Reinwright Zero-Trust Verification"
+description: "Run pytest with Reinwright Zero-Trust invariants, HTML5 evidence reports, PR Markdown summaries, and SARIF 2.1.0 Code Scanning."
+author: "Reinwright Contributors"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target:
+    description: "Pytest test target path or nodeid."
+    required: false
+    default: "tests"
+  python-version:
+    description: "Python version to install via actions/setup-python."
+    required: false
+    default: "3.12"
+  extras:
+    description: "Comma-separated Reinwright optional extras to install (e.g. web, all, openapi, a11y, mcp, or empty for 2-dep core)."
+    required: false
+    default: "web"
+  install-playwright:
+    description: "Install Playwright Chromium browser binary with OS dependencies ('true' or 'false')."
+    required: false
+    default: "true"
+  zero-trust:
+    description: "Enable --reinwright-zero-trust automatic Playwright invariant attachment ('true' or 'false')."
+    required: false
+    default: "true"
+  trace:
+    description: "Playwright trace recording mode: off, on-failure, or all."
+    required: false
+    default: "on-failure"
+  report-dir:
+    description: "Directory where Reinwright writes evidence, HTML5 report, SARIF, and summary artifacts."
+    required: false
+    default: ".reinwright-report"
+  pytest-args:
+    description: "Additional whitespace-separated pytest arguments (parsed safely via shlex.split)."
+    required: false
+    default: ""
+  comment-pr:
+    description: "Post or update a deduplicated Markdown summary comment on pull requests ('true' or 'false')."
+    required: false
+    default: "true"
+  upload-sarif:
+    description: "Upload SARIF 2.1.0 results to GitHub Code Scanning ('true' or 'false')."
+    required: false
+    default: "true"
+  fail-on-error:
+    description: "Fail the workflow step when pytest or Zero-Trust verification fails ('true' or 'false')."
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token used for PR comments and SARIF uploads."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  passed:
+    description: "Whether the pytest and Zero-Trust verification run passed ('true' or 'false')."
+    value: ${{ steps.run-pytest.outputs.passed }}
+  report-html:
+    description: "Path to the generated HTML5 Evidence Report."
+    value: ${{ steps.generate-reports.outputs.report-html }}
+  sarif-path:
+    description: "Path to the generated SARIF 2.1.0 report."
+    value: ${{ steps.generate-reports.outputs.sarif-path }}
+  evidence-path:
+    description: "Path to the primary Reinwright evidence file (evidence.jsonl or evidence.json)."
+    value: ${{ steps.generate-reports.outputs.evidence-path }}
+  summary-markdown:
+    description: "Path to the rendered Markdown summary file."
+    value: ${{ steps.generate-reports.outputs.summary-markdown }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install Reinwright and test runner
+      shell: bash
+      env:
+        RW_EXTRAS: ${{ inputs.extras }}
+        RW_INSTALL_PLAYWRIGHT: ${{ inputs.install-playwright }}
+      run: |
+        set -euo pipefail
+        python -m pip install --upgrade pip
+        python - <<'PY'
+        import os
+        import subprocess
+        import sys
+
+        extras = os.environ.get("RW_EXTRAS", "").strip()
+        pkg = f"reinwright[{extras}]" if extras and extras.lower() != "none" else "reinwright"
+        subprocess.run([sys.executable, "-m", "pip", "install", pkg, "pytest"], check=True)
+        PY
+        if [ "${RW_INSTALL_PLAYWRIGHT}" = "true" ]; then
+          python -m playwright install --with-deps chromium
+        fi
+
+    - name: Run pytest with Reinwright Zero-Trust
+      id: run-pytest
+      shell: bash
+      env:
+        RW_TARGET: ${{ inputs.target }}
+        RW_ZERO_TRUST: ${{ inputs.zero-trust }}
+        RW_TRACE: ${{ inputs.trace }}
+        RW_REPORT_DIR: ${{ inputs.report-dir }}
+        RW_PYTEST_ARGS: ${{ inputs.pytest-args }}
+      run: |
+        set -euo pipefail
+        python - <<'PY'
+        import os
+        import shlex
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        target = os.environ.get("RW_TARGET", "tests").strip() or "tests"
+        report_dir = os.environ.get("RW_REPORT_DIR", ".reinwright-report").strip() or ".reinwright-report"
+        trace_mode = os.environ.get("RW_TRACE", "on-failure").strip() or "on-failure"
+        zero_trust = os.environ.get("RW_ZERO_TRUST", "true").strip().lower() == "true"
+        extra_args = shlex.split(os.environ.get("RW_PYTEST_ARGS", ""))
+
+        if trace_mode not in {"off", "on-failure", "all"}:
+            raise SystemExit(f"Invalid trace mode: {trace_mode!r}; expected off, on-failure, or all.")
+
+        Path(report_dir).mkdir(parents=True, exist_ok=True)
+        cmd = [
+            sys.executable,
+            "-m",
+            "pytest",
+            target,
+            f"--reinwright-report-dir={report_dir}",
+            f"--reinwright-trace={trace_mode}",
+        ]
+        if zero_trust:
+            cmd.append("--reinwright-zero-trust")
+        cmd.extend(extra_args)
+
+        proc = subprocess.run(cmd, check=False)
+        passed = "true" if proc.returncode == 0 else "false"
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+            fh.write(f"passed={passed}\n")
+            fh.write(f"exit-code={proc.returncode}\n")
+        PY
+
+    - name: Generate HTML5, SARIF 2.1.0, and Markdown summary
+      id: generate-reports
+      if: always()
+      shell: bash
+      env:
+        RW_REPORT_DIR: ${{ inputs.report-dir }}
+      run: |
+        set -euo pipefail
+        python - <<'PY'
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        report_dir = Path(os.environ.get("RW_REPORT_DIR", ".reinwright-report").strip() or ".reinwright-report")
+        report_dir.mkdir(parents=True, exist_ok=True)
+
+        evidence_jsonl = report_dir / "evidence.jsonl"
+        evidence_json = report_dir / "evidence.json"
+        if evidence_jsonl.is_file():
+            evidence_path = evidence_jsonl
+        elif evidence_json.is_file():
+            evidence_path = evidence_json
+        else:
+            evidence_path = report_dir
+
+        report_html = report_dir / "report.html"
+        sarif_path = report_dir / "results.sarif"
+        summary_path = report_dir / "summary.md"
+
+        has_evidence = (
+            evidence_jsonl.is_file()
+            or evidence_json.is_file()
+            or any(report_dir.glob("evidence.*.json*"))
+        )
+
+        if has_evidence:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "reinwright.harness.cli",
+                    "report",
+                    str(report_dir),
+                    "-o",
+                    str(report_html),
+                    "--sarif",
+                    str(sarif_path),
+                    "--no-open",
+                ],
+                check=False,
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "reinwright.harness.cli",
+                    "summary",
+                    "--evidence",
+                    str(report_dir),
+                    "--format",
+                    "markdown",
+                    "--no-fail",
+                    "-o",
+                    str(summary_path),
+                ],
+                check=False,
+            )
+            step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+            if step_summary and summary_path.is_file():
+                with open(step_summary, "a", encoding="utf-8") as dst:
+                    dst.write(summary_path.read_text(encoding="utf-8"))
+                    dst.write("\n")
+
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+            fh.write(f"report-html={report_html}\n")
+            fh.write(f"sarif-path={sarif_path}\n")
+            fh.write(f"evidence-path={evidence_path}\n")
+            fh.write(f"summary-markdown={summary_path}\n")
+            fh.write(f"sarif-exists={'true' if sarif_path.is_file() else 'false'}\n")
+            fh.write(f"summary-exists={'true' if summary_path.is_file() else 'false'}\n")
+        PY
+
+    - name: Post or update PR summary comment
+      if: >-
+        always() &&
+        inputs.comment-pr == 'true' &&
+        github.event_name == 'pull_request' &&
+        steps.generate-reports.outputs.summary-exists == 'true'
+      uses: actions/github-script@v7
+      env:
+        RW_SUMMARY_PATH: ${{ steps.generate-reports.outputs.summary-markdown }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require("fs");
+          const summaryPath = process.env.RW_SUMMARY_PATH;
+          if (!summaryPath || !fs.existsSync(summaryPath)) {
+            core.info("No Reinwright summary markdown found; skipping PR comment.");
+            return;
+          }
+          const marker = "<!-- reinwright-zero-trust-summary -->";
+          const summary = fs.readFileSync(summaryPath, "utf8");
+          const body = `${marker}\n${summary}`;
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+
+          const comments = await github.rest.issues.listComments({
+            owner,
+            repo,
+            issue_number,
+            per_page: 100,
+          });
+          const existing = comments.data.find((c) => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner,
+              repo,
+              comment_id: existing.id,
+              body,
+            });
+          } else {
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body,
+            });
+          }
+
+    - name: Upload SARIF 2.1.0 to GitHub Code Scanning
+      if: >-
+        always() &&
+        inputs.upload-sarif == 'true' &&
+        steps.generate-reports.outputs.sarif-exists == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.generate-reports.outputs.sarif-path }}
+        category: reinwright-zero-trust
+
+    - name: Enforce Zero-Trust verification result
+      if: always()
+      shell: bash
+      env:
+        RW_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        RW_PASSED: ${{ steps.run-pytest.outputs.passed }}
+        RW_EXIT_CODE: ${{ steps.run-pytest.outputs.exit-code }}
+      run: |
+        set -euo pipefail
+        if [ "${RW_FAIL_ON_ERROR}" = "true" ] && [ "${RW_PASSED}" != "true" ]; then
+          echo "Reinwright Zero-Trust verification failed (pytest exit code: ${RW_EXIT_CODE:-1})." >&2
+          exit "${RW_EXIT_CODE:-1}"
+        fi

@@ -1,0 +1,106 @@
+# Reusable Reinwright GitHub Action
+
+Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_SUMMARY`, deduplicated PR comments, and **SARIF 2.1.0** GitHub Code Scanning into any repository in 10 lines of YAML using [`action/action.yml`](https://github.com/barurb1996/reinwright/blob/main/action/action.yml).
+
+---
+
+## Workflow Examples
+
+=== "Drop-In Playwright + Replay CI (`$0.00`)"
+
+    ```yaml
+    name: Zero-Trust QA
+
+    on:
+      pull_request:
+      push:
+        branches: [main]
+
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write
+
+    jobs:
+      zero-trust:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+
+          - name: Run Reinwright Zero-Trust Suite
+            id: reinwright
+            uses: barurb1996/reinwright/action@v3
+            with:
+              target: tests/
+              extras: web
+              zero-trust: "true"
+              trace: on-failure
+              pytest-args: "--reinwright-cache=replay -q"
+
+          - name: Upload HTML5 Report & Traces
+            if: always()
+            uses: actions/upload-artifact@v4
+            with:
+              name: reinwright-report-${{ github.run_id }}
+              path: .reinwright-report/
+    ```
+
+=== "Browserless API / ASGI Zero-Trust CI (0 Chromium Download)"
+
+    ```yaml
+    jobs:
+      api-zero-trust:
+        runs-on: ubuntu-latest
+        permissions:
+          contents: read
+          pull-requests: write
+          security-events: write
+        steps:
+          - uses: actions/checkout@v4
+
+          - name: Run Browserless API Zero-Trust Suite
+            uses: barurb1996/reinwright/action@v3
+            with:
+              target: tests/api/
+              extras: openapi
+              install-playwright: "false"
+              zero-trust: "false"
+    ```
+
+---
+
+## Inputs & Outputs Reference
+
+### Inputs
+
+| Input | Default | Description |
+| :--- | :--- | :--- |
+| `target` | `tests` | Pytest target path or nodeid. |
+| `python-version` | `3.12` | Python version configured via `actions/setup-python@v5`. |
+| `extras` | `web` | Comma-separated extras (`web`, `a11y`, `openapi`, `mcp`, `all`, or empty for 2-dep core). |
+| `install-playwright` | `true` | Run `playwright install --with-deps chromium` when `"true"`. |
+| `zero-trust` | `true` | Pass `--reinwright-zero-trust` to auto-attach invariants to Playwright `page` fixtures. |
+| `trace` | `on-failure` | Playwright trace recording mode (`off`, `on-failure`, `all`). |
+| `report-dir` | `.reinwright-report` | Directory for evidence, HTML5 report, SARIF 2.1.0, and summary Markdown. |
+| `pytest-args` | `""` | Additional pytest flags (safely parsed with Python `shlex.split`, `shell=False`). |
+| `comment-pr` | `true` | Post or update a single PR comment tagged with `<!-- reinwright-zero-trust-summary -->`. |
+| `upload-sarif` | `true` | Upload `results.sarif` via `github/codeql-action/upload-sarif@v3`. |
+| `fail-on-error` | `true` | Exit non-zero if pytest or Zero-Trust invariants fail. |
+| `github-token` | `${{ github.token }}` | Token for PR comments and SARIF upload. |
+
+### Outputs
+
+| Output | Description |
+| :--- | :--- |
+| `passed` | `"true"` when pytest and Zero-Trust verification succeeded, else `"false"`. |
+| `report-html` | Path to generated `<report-dir>/report.html`. |
+| `sarif-path` | Path to generated `<report-dir>/results.sarif`. |
+| `evidence-path` | Path to `<report-dir>/evidence.jsonl` or `evidence.json`. |
+| `summary-markdown` | Path to `<report-dir>/summary.md`. |
+
+---
+
+## Security Hardening
+
+- **Zero Script Injection:** All action inputs are passed into shell steps strictly via `env:` variables (never interpolated via `${{ inputs.* }}` inside `run:` blocks), and `pytest-args` is tokenized via Python `shlex.split` with `subprocess.run(..., shell=False)`.
+- **Zero Secret Leakage:** Every evidence file, PR Markdown summary, and SARIF 2.1.0 alert is redacted through `reinwright.redaction` prior to upload.
