@@ -63,6 +63,14 @@ class AuditsSubsystem:
             self._harness._web_vitals.append(report)
         return report
 
+    def _resolve_visual_params(
+        self, name: str, baseline_dir: str | Path, update_baseline: bool | None
+    ) -> tuple[Path, bool]:
+        resolved_update = self._harness._update_visual_baselines if update_baseline is None else update_baseline
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "visual"
+        filename = safe_name if safe_name.lower().endswith(".png") else f"{safe_name}.png"
+        return Path(baseline_dir) / filename, resolved_update
+
     def expect_visual_match(
         self,
         name: str,
@@ -76,37 +84,20 @@ class AuditsSubsystem:
         from reinwright.core.visual import compare_screenshots
 
         driver = self._harness._require_driver()
-        snapshot = driver.snapshot()
-        png_bytes = snapshot.decode_screenshot(annotated=False)
+        png_bytes = driver.snapshot().decode_screenshot(annotated=False)
         if png_bytes is None:
             page = getattr(driver, "page", None) or getattr(driver, "_page", None)
-            screenshot_fn = getattr(page, "screenshot", None)
-            if callable(screenshot_fn):
+            if callable(screenshot_fn := getattr(page, "screenshot", None)):
                 raw = screenshot_fn(type="png")
                 if isinstance(raw, (bytes, bytearray)):
                     png_bytes = bytes(raw)
         if png_bytes is None:
-            raise ReinwrightError(
-                "BrowserDriver did not produce screenshot bytes for expect_visual_match()."
-            )
+            raise ReinwrightError("BrowserDriver did not produce screenshot bytes for expect_visual_match().")
 
-        resolved_masks: list[MaskRegion] = list(mask_regions)
-        resolved_update = (
-            self._harness._update_visual_baselines
-            if update_baseline is None
-            else update_baseline
-        )
-        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "visual"
-        filename = safe_name if safe_name.lower().endswith(".png") else f"{safe_name}.png"
-        baseline_path = Path(baseline_dir) / filename
-
+        baseline_path, resolved_update = self._resolve_visual_params(name, baseline_dir, update_baseline)
         result = compare_screenshots(
-            png_bytes,
-            baseline_path,
-            name=name,
-            threshold=threshold,
-            mask_regions=resolved_masks,
-            update_baseline=resolved_update,
+            png_bytes, baseline_path, name=name, threshold=threshold,
+            mask_regions=list(mask_regions), update_baseline=resolved_update,
         )
         with self._harness._lock:
             self._harness._visual_diffs.append(result)
@@ -194,6 +185,41 @@ class AuditsSubsystem:
             self._harness._security_reports.append(report)
         return report
 
+    def _record_auth_matrix_report(
+        self,
+        report: AuthMatrixReport,
+        *,
+        client: Any,
+        cases: Sequence[AuthMatrixCase],
+        roles: Mapping[str, Mapping[str, str]],
+        name: str | None = None,
+    ) -> AuthMatrixReport:
+        with self._harness._lock:
+            self._harness._auth_matrix_reports.append(report)
+        label = name or f"auth_matrix ({len(cases)} case(s), {len(roles)} role(s))"
+        msg = (
+            f"Auth matrix passed ({report.passed_checks}/{report.total_checks} checks)."
+            if report.passed
+            else f"Auth matrix detected {report.failed_checks}/{report.total_checks} "
+            f"BOLA/IDOR violation(s): {'; '.join(v.message for v in report.violations[:3])}"
+        )
+        self._harness.record_assertion(
+            label, passed=report.passed, message=msg,
+            expected={"failed_checks": 0},
+            actual={"total_checks": report.total_checks, "failed_checks": report.failed_checks},
+            category="security",
+        )
+        if report.security_findings:
+            with self._harness._lock:
+                self._harness._security_reports.append(
+                    SecurityReport(
+                        url=getattr(client, "base_url", "") or "api",
+                        findings=list(report.security_findings),
+                        passed=False,
+                    )
+                )
+        return report
+
     def expect_auth_matrix(
         self,
         client: Any,
@@ -207,39 +233,7 @@ class AuditsSubsystem:
 
         with self._harness._negative_probe_scope():
             report = run_auth_matrix(client, roles=roles, cases=cases)
-        with self._harness._lock:
-            self._harness._auth_matrix_reports.append(report)
-
-        label = name or f"auth_matrix ({len(cases)} case(s), {len(roles)} role(s))"
-        if report.passed:
-            msg = f"Auth matrix passed ({report.passed_checks}/{report.total_checks} checks)."
-        else:
-            preview = "; ".join(v.message for v in report.violations[:3])
-            msg = (
-                f"Auth matrix detected {report.failed_checks}/{report.total_checks} "
-                f"BOLA/IDOR violation(s): {preview}"
-            )
-        self._harness.record_assertion(
-            label,
-            passed=report.passed,
-            message=msg,
-            expected={"failed_checks": 0},
-            actual={
-                "total_checks": report.total_checks,
-                "failed_checks": report.failed_checks,
-            },
-            category="security",
-        )
-        if report.security_findings:
-            with self._harness._lock:
-                self._harness._security_reports.append(
-                    SecurityReport(
-                        url=getattr(client, "base_url", "") or "api",
-                        findings=list(report.security_findings),
-                        passed=False,
-                    )
-                )
-        return report
+        return self._record_auth_matrix_report(report, client=client, cases=cases, roles=roles, name=name)
 
 
 __all__ = ["AuditsSubsystem"]

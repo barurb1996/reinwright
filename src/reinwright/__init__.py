@@ -126,6 +126,9 @@ if TYPE_CHECKING:
         AsyncPlaywrightDriver as AsyncPlaywrightDriver,
     )
     from reinwright.core.chaos import (
+        AsyncNetworkChaosController as AsyncNetworkChaosController,
+    )
+    from reinwright.core.chaos import (
         ChaosConfig as ChaosConfig,
     )
     from reinwright.core.chaos import (
@@ -220,9 +223,6 @@ if TYPE_CHECKING:
     from reinwright.harness.assertions import AssertionHarness as AssertionHarness
     from reinwright.harness.async_harness import (
         AsyncAssertionHarness as AsyncAssertionHarness,
-    )
-    from reinwright.harness.async_harness import (
-        AsyncNetworkChaosController as AsyncNetworkChaosController,
     )
     from reinwright.harness.async_playwright_bridge import (
         AsyncPlaywrightZeroTrustBridge as AsyncPlaywrightZeroTrustBridge,
@@ -683,7 +683,7 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "records_to_k6_script": ("reinwright.perf.journey_bridge", "records_to_k6_script"),
     "records_to_locust_file": ("reinwright.perf.journey_bridge", "records_to_locust_file"),
     "AsyncNetworkChaosController": (
-        "reinwright.harness.async_harness",
+        "reinwright.core.chaos",
         "AsyncNetworkChaosController",
     ),
     "ReinwrightMCPServer": ("reinwright.harness.mcp_server", "ReinwrightMCPServer"),

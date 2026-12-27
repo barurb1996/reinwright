@@ -148,85 +148,26 @@ class ContractsSubsystem:
         )
         return drift
 
-    def fuzz_openapi(
+    def _record_fuzz_report(
         self,
-        client: Any,
-        spec: dict[str, Any] | str | Path,
+        report: FuzzReport,
         *,
-        seed: int = 42,
-        max_cases_per_endpoint: int = 12,
-        include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
-        fail_on_5xx: bool = True,
-        fail_on_secret_leak: bool = True,
-        validate_responses: bool = True,
-        fail_on_schema_violation: bool = True,
-        spec_base_dir: str | Path | None = None,
-        headers: Mapping[str, str] | None = None,
+        client: Any,
+        seed: int,
         name: str | None = None,
     ) -> FuzzReport:
-        """Run deterministic ($0.00) OpenAPI fuzzing via *client* and record SARIF findings."""
-        from reinwright.contracts.fuzzer import run_openapi_fuzz
-
-        extra_headers = dict(headers) if headers else {}
-
-        def _request_fn(
-            method: str,
-            path: str,
-            req_headers: dict[str, str],
-            json_body: Any,
-        ) -> NetworkRecord:
-            merged_headers = {**extra_headers, **req_headers}
-            try:
-                resp = client.request(
-                    method,
-                    path,
-                    headers=merged_headers or None,
-                    json=json_body,
-                )
-                return resp.record
-            except Exception as exc:
-                return NetworkRecord(
-                    method=method.upper(),
-                    url=redact_inline_secrets(
-                        redact_url(f"{getattr(client, 'base_url', '')}{path}")
-                    ),
-                    status=None,
-                    failed=True,
-                    failure_text=redact_inline_secrets(f"{type(exc).__name__}: {exc}"),
-                    source="api",
-                    is_negative_probe=True,
-                )
-
-        with self._harness._negative_probe_scope():
-            report = run_openapi_fuzz(
-                _request_fn,
-                spec,
-                seed=seed,
-                max_cases_per_endpoint=max_cases_per_endpoint,
-                include_methods=include_methods,
-                fail_on_5xx=fail_on_5xx,
-                fail_on_secret_leak=fail_on_secret_leak,
-                validate_responses=validate_responses,
-                fail_on_schema_violation=fail_on_schema_violation,
-                spec_base_dir=spec_base_dir,
-            )
         with self._harness._lock:
             self._harness._fuzz_reports.append(report)
-
-        label = name or f"openapi_fuzz (seed={seed}, {report.total_cases} case(s))"
-        if report.passed:
-            msg = (
-                f"OpenAPI fuzzing passed ({report.total_cases} cases across "
-                f"{len(report.endpoints_tested)} endpoint(s), 0 failures)."
-            )
-        else:
-            msg = (
-                f"OpenAPI fuzzing failed ({len(report.findings)} finding(s): "
-                f"5xx={report.server_errors}, stack_traces={report.stack_trace_leaks}, "
-                f"secret_leaks={report.secret_leaks})."
-            )
+        msg = (
+            f"OpenAPI fuzzing passed ({report.total_cases} cases across "
+            f"{len(report.endpoints_tested)} endpoint(s), 0 failures)."
+            if report.passed
+            else f"OpenAPI fuzzing failed ({len(report.findings)} finding(s): "
+            f"5xx={report.server_errors}, stack_traces={report.stack_trace_leaks}, "
+            f"secret_leaks={report.secret_leaks})."
+        )
         self._harness.record_assertion(
-            label,
+            name or f"openapi_fuzz (seed={seed}, {report.total_cases} case(s))",
             passed=report.passed,
             message=msg,
             expected={"server_errors": 0, "stack_trace_leaks": 0, "secret_leaks": 0},
@@ -248,6 +189,48 @@ class ContractsSubsystem:
                     )
                 )
         return report
+
+    def fuzz_openapi(
+        self,
+        client: Any,
+        spec: dict[str, Any] | str | Path,
+        *,
+        seed: int = 42,
+        max_cases_per_endpoint: int = 12,
+        include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
+        fail_on_5xx: bool = True,
+        fail_on_secret_leak: bool = True,
+        validate_responses: bool = True,
+        fail_on_schema_violation: bool = True,
+        spec_base_dir: str | Path | None = None,
+        headers: Mapping[str, str] | None = None,
+        name: str | None = None,
+    ) -> FuzzReport:
+        """Run deterministic ($0.00) OpenAPI fuzzing via *client* and record SARIF findings."""
+        from reinwright.contracts.fuzzer import run_openapi_fuzz
+
+        extra_headers = dict(headers) if headers else {}
+
+        def _request_fn(method: str, path: str, req_headers: dict[str, str], json_body: Any) -> NetworkRecord:
+            try:
+                return client.request(method, path, headers={**extra_headers, **req_headers} or None, json=json_body).record
+            except Exception as exc:
+                return NetworkRecord(
+                    method=method.upper(),
+                    url=redact_inline_secrets(redact_url(f"{getattr(client, 'base_url', '')}{path}")),
+                    status=None, failed=True,
+                    failure_text=redact_inline_secrets(f"{type(exc).__name__}: {exc}"),
+                    source="api", is_negative_probe=True,
+                )
+
+        with self._harness._negative_probe_scope():
+            report = run_openapi_fuzz(
+                _request_fn, spec, seed=seed, max_cases_per_endpoint=max_cases_per_endpoint,
+                include_methods=include_methods, fail_on_5xx=fail_on_5xx,
+                fail_on_secret_leak=fail_on_secret_leak, validate_responses=validate_responses,
+                fail_on_schema_violation=fail_on_schema_violation, spec_base_dir=spec_base_dir,
+            )
+        return self._record_fuzz_report(report, client=client, seed=seed, name=name)
 
     def collect_violations(self) -> list[ContractViolation]:
         """Collect all recorded, OpenAPI, and realtime contract violations."""

@@ -85,6 +85,10 @@ if TYPE_CHECKING:
 _UNSET: Any = object()
 
 
+def _fwd(ns: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in ns.items() if k != "self"}
+
+
 def _format_failure_report(test_name: str, report: VerificationReport) -> str:
     lines = [
         f"Zero-Trust verification failed for {test_name!r} ({len(report.all_failures)} failure(s)):"
@@ -459,62 +463,30 @@ class AssertionHarness:
     ) -> AssertionHarness:
         """Configure background runtime invariants enforced during verification."""
         updates: dict[str, Any] = {}
-
-        if no_console_errors is not None:
-            updates["no_console_errors"] = no_console_errors
-        if no_page_errors is not None:
-            updates["no_page_errors"] = no_page_errors
-
         if no_http_errors is not None:
-            updates["no_5xx"] = no_http_errors
-            updates["no_4xx"] = no_http_errors
-        if no_5xx is not None:
-            updates["no_5xx"] = no_5xx
-        if no_4xx is not None:
-            updates["no_4xx"] = no_4xx
-
-        if max_failed_requests is not _UNSET:
-            updates["max_failed_requests"] = max_failed_requests
+            updates["no_5xx"] = updates["no_4xx"] = no_http_errors
+        for k, v in (
+            ("no_console_errors", no_console_errors), ("no_page_errors", no_page_errors),
+            ("no_5xx", no_5xx), ("no_4xx", no_4xx), ("no_graphql_errors", no_graphql_errors),
+            ("no_a11y_violations", no_a11y_violations), ("a11y_min_impact", a11y_min_impact),
+            ("require_security_headers", require_security_headers), ("no_secret_leaks", no_secret_leaks),
+            ("https_only", https_only), ("secure_cookies", secure_cookies),
+            ("ignore_aborted_requests", ignore_aborted_requests),
+        ):
+            if v is not None:
+                updates[k] = v
+        for k_opt, v_opt in (
+            ("max_failed_requests", max_failed_requests), ("max_step_duration_ms", max_step_duration_ms),
+            ("max_llm_cost_usd", max_llm_cost_usd), ("max_llm_tokens", max_llm_tokens),
+            ("max_lcp_ms", max_lcp_ms), ("max_cls", max_cls),
+            ("max_ttfb_ms", max_ttfb_ms), ("max_transfer_kb", max_transfer_kb),
+        ):
+            if v_opt is not _UNSET:
+                updates[k_opt] = v_opt
         if allowed_domains is not _UNSET:
-            updates["allowed_domains"] = (
-                list(allowed_domains) if allowed_domains is not None else None
-            )
+            updates["allowed_domains"] = list(allowed_domains) if allowed_domains is not None else None
         if forbidden_url_patterns is not None:
             updates["forbidden_url_patterns"] = list(forbidden_url_patterns)
-        if max_step_duration_ms is not _UNSET:
-            updates["max_step_duration_ms"] = max_step_duration_ms
-
-        if max_llm_cost_usd is not _UNSET:
-            updates["max_llm_cost_usd"] = max_llm_cost_usd
-        if max_llm_tokens is not _UNSET:
-            updates["max_llm_tokens"] = max_llm_tokens
-        if no_graphql_errors is not None:
-            updates["no_graphql_errors"] = no_graphql_errors
-
-        if max_lcp_ms is not _UNSET:
-            updates["max_lcp_ms"] = max_lcp_ms
-        if max_cls is not _UNSET:
-            updates["max_cls"] = max_cls
-        if max_ttfb_ms is not _UNSET:
-            updates["max_ttfb_ms"] = max_ttfb_ms
-        if max_transfer_kb is not _UNSET:
-            updates["max_transfer_kb"] = max_transfer_kb
-
-        if no_a11y_violations is not None:
-            updates["no_a11y_violations"] = no_a11y_violations
-        if a11y_min_impact is not None:
-            updates["a11y_min_impact"] = a11y_min_impact
-
-        if require_security_headers is not None:
-            updates["require_security_headers"] = require_security_headers
-        if no_secret_leaks is not None:
-            updates["no_secret_leaks"] = no_secret_leaks
-        if https_only is not None:
-            updates["https_only"] = https_only
-        if secure_cookies is not None:
-            updates["secure_cookies"] = secure_cookies
-        if ignore_aborted_requests is not None:
-            updates["ignore_aborted_requests"] = ignore_aborted_requests
         if ignore_failure_patterns is not None:
             updates["ignore_failure_patterns"] = list(ignore_failure_patterns)
 
@@ -522,34 +494,24 @@ class AssertionHarness:
             if plugin_options is not None:
                 merged_opts = copy.deepcopy(self._invariants.plugin_options)
                 for key, val in plugin_options.items():
-                    if isinstance(merged_opts.get(key), dict) and isinstance(val, Mapping):
-                        merged_opts[key] = {**merged_opts[key], **copy.deepcopy(dict(val))}
-                    else:
-                        merged_opts[key] = copy.deepcopy(val)
+                    merged_opts[key] = (
+                        {**merged_opts[key], **copy.deepcopy(dict(val))}
+                        if isinstance(merged_opts.get(key), dict) and isinstance(val, Mapping)
+                        else copy.deepcopy(val)
+                    )
                 updates["plugin_options"] = merged_opts
-            if ignore_http_urls is not None:
-                if merge_ignores:
-                    self._ignore_http_urls = list(
-                        dict.fromkeys([*self._ignore_http_urls, *ignore_http_urls])
-                    )
-                else:
-                    self._ignore_http_urls = list(ignore_http_urls)
-                updates["ignore_http_urls"] = list(self._ignore_http_urls)
-                self._invariants_customized = True
-            if ignore_console_patterns is not None:
-                if merge_ignores:
-                    self._ignore_console_patterns = list(
-                        dict.fromkeys([*self._ignore_console_patterns, *ignore_console_patterns])
-                    )
-                else:
-                    self._ignore_console_patterns = list(ignore_console_patterns)
-                updates["ignore_console_patterns"] = list(self._ignore_console_patterns)
-                self._invariants_customized = True
-
+            for attr, raw_items in (
+                ("_ignore_http_urls", ignore_http_urls),
+                ("_ignore_console_patterns", ignore_console_patterns),
+            ):
+                if raw_items is not None:
+                    merged = list(dict.fromkeys([*getattr(self, attr), *raw_items])) if merge_ignores else list(raw_items)
+                    setattr(self, attr, merged)
+                    updates[attr.lstrip("_")] = list(merged)
+                    self._invariants_customized = True
             if updates:
                 self._invariants = self._invariants.model_copy(update=updates)
                 self._invariants_customized = True
-
         return self
 
     # ------------------------------------------------------------------
@@ -720,550 +682,189 @@ class AssertionHarness:
     # Read-only audit log accessors
     # ------------------------------------------------------------------
 
+    def _locked_copy(self, attr: str) -> list[Any]:
+        with self._lock:
+            return list(getattr(self, attr))
+
     @property
     def invariant_config(self) -> InvariantConfig:
-        """Return the active :class:`InvariantConfig`."""
         with self._lock:
             return self._invariants
 
     @property
-    def network_records(self) -> list[NetworkRecord]:
-        """Return all captured network records."""
-        with self._lock:
-            return list(self._network_records)
-
+    def network_records(self) -> list[NetworkRecord]: return self._locked_copy("_network_records")
     @property
-    def network_expectations(self) -> list[NetworkExpectation]:
-        """Return all registered serializable network expectations."""
-        with self._lock:
-            return list(self._network_expectations)
-
+    def network_expectations(self) -> list[NetworkExpectation]: return self._locked_copy("_network_expectations")
     @property
-    def console_errors(self) -> list[str]:
-        """Return all recorded browser console errors."""
-        with self._lock:
-            return list(self._console_errors)
-
+    def console_errors(self) -> list[str]: return self._locked_copy("_console_errors")
     @property
-    def page_errors(self) -> list[str]:
-        """Return all recorded uncaught page errors."""
-        with self._lock:
-            return list(self._page_errors)
-
+    def page_errors(self) -> list[str]: return self._locked_copy("_page_errors")
     @property
-    def goals(self) -> list[str]:
-        """Return all AI goals started during this test."""
-        with self._lock:
-            return list(self._goals)
-
+    def goals(self) -> list[str]: return self._locked_copy("_goals")
     @property
-    def steps(self) -> list[StepRecord]:
-        """Return all AI driving steps recorded during this test."""
-        with self._lock:
-            return list(self._steps)
-
+    def steps(self) -> list[StepRecord]: return self._locked_copy("_steps")
     @property
-    def extractions(self) -> list[ExtractionRecord]:
-        """Return all typed ``ai.read()`` extraction records."""
-        with self._lock:
-            return list(self._extractions)
-
+    def extractions(self) -> list[ExtractionRecord]: return self._locked_copy("_extractions")
     @property
-    def assertions(self) -> list[AssertionResult]:
-        """Return all recorded deterministic human assertions."""
-        with self._lock:
-            return list(self._assertions)
-
+    def assertions(self) -> list[AssertionResult]: return self._locked_copy("_assertions")
     @property
-    def ws_messages(self) -> list[WebSocketMessageRecord]:
-        """Return all recorded WebSocket/SSE messages."""
-        with self._lock:
-            return list(self._ws_messages)
-
+    def ws_messages(self) -> list[WebSocketMessageRecord]: return self._locked_copy("_ws_messages")
     @property
-    def web_vitals(self) -> list[WebVitalsReport]:
-        """Return all captured Web Vitals snapshots."""
-        with self._lock:
-            return list(self._web_vitals)
-
+    def web_vitals(self) -> list[WebVitalsReport]: return self._locked_copy("_web_vitals")
     @property
-    def load_results(self) -> list[LoadTestResult]:
-        """Return all recorded load test results."""
-        with self._lock:
-            return list(self._load_results)
-
+    def load_results(self) -> list[LoadTestResult]: return self._locked_copy("_load_results")
     @property
-    def visual_diffs(self) -> list[VisualDiffResult]:
-        """Return all recorded visual regression comparison results."""
-        with self._lock:
-            return list(self._visual_diffs)
-
+    def visual_diffs(self) -> list[VisualDiffResult]: return self._locked_copy("_visual_diffs")
     @property
-    def a11y_reports(self) -> list[A11yReport]:
-        """Return all recorded accessibility audit reports."""
-        with self._lock:
-            return list(self._a11y_reports)
+    def a11y_reports(self) -> list[A11yReport]: return self._locked_copy("_a11y_reports")
+    @property
+    def oracle_violations(self) -> list[OracleGuardEvent]: return self._locked_copy("_oracle_violations")
+    @property
+    def security_reports(self) -> list[SecurityReport]: return self._locked_copy("_security_reports")
+    @property
+    def auth_matrix_reports(self) -> list[AuthMatrixReport]: return self._locked_copy("_auth_matrix_reports")
+    @property
+    def fuzz_reports(self) -> list[FuzzReport]: return self._locked_copy("_fuzz_reports")
+    @property
+    def idempotency_reports(self) -> list[IdempotencyReport]: return self._locked_copy("_idempotency_reports")
 
     @property
     def extensions(self) -> dict[str, Any]:
-        """Return a shallow copy of plugin-owned evidence extensions."""
         with self._lock:
             return dict(self._extensions)
 
     def set_extension(self, namespace: str, value: Any) -> AssertionHarness:
-        """Store plugin-owned data under *namespace* in ``TestEvidence.extensions``."""
         with self._lock:
             self._extensions[namespace] = value
         return self
 
     def get_extension(self, namespace: str, default: Any = None) -> Any:
-        """Retrieve plugin-owned data stored under *namespace*, or *default*."""
         with self._lock:
             return self._extensions.get(namespace, default)
 
     @property
-    def oracle_violations(self) -> list[OracleGuardEvent]:
-        """Return all recorded Zero-Trust AI Oracle Guard violations/warnings."""
-        with self._lock:
-            return list(self._oracle_violations)
-
-    @property
-    def security_reports(self) -> list[SecurityReport]:
-        """Return all recorded security audit reports."""
-        with self._lock:
-            return list(self._security_reports)
-
-    @property
-    def auth_matrix_reports(self) -> list[AuthMatrixReport]:
-        """Return all recorded OWASP API #1 BOLA/IDOR auth matrix reports."""
-        with self._lock:
-            return list(self._auth_matrix_reports)
-
-    @property
-    def fuzz_reports(self) -> list[FuzzReport]:
-        """Return all recorded deterministic OpenAPI fuzzing reports."""
-        with self._lock:
-            return list(self._fuzz_reports)
-
-    @property
-    def idempotency_reports(self) -> list[IdempotencyReport]:
-        """Return all recorded concurrent idempotency probe reports."""
-        with self._lock:
-            return list(self._idempotency_reports)
-
-    @property
-    def token_usage(self) -> TokenUsage | None:
-        """Return aggregated LLM token and cost telemetry recorded so far."""
-        return self._aggregated_token_usage()
+    def token_usage(self) -> TokenUsage | None: return self._aggregated_token_usage()
 
     # ------------------------------------------------------------------
     # Thin delegates to OraclesSubsystem (`harness.oracles`)
     # ------------------------------------------------------------------
 
-    def expect_url(
-        self,
-        pattern: str,
-        *,
-        regex: bool = False,
-        name: str | None = None,
-        fail_fast: bool = False,
-    ) -> AssertionResult:
-        """Assert that the current browser URL contains or matches *pattern*."""
-        return self.oracles.expect_url(
-            pattern,
-            regex=regex,
-            name=name,
-            fail_fast=fail_fast,
-        )
+    def expect_url(self, pattern: str, *, regex: bool = False, name: str | None = None, fail_fast: bool = False) -> AssertionResult:
+        return self.oracles.expect_url(pattern, regex=regex, name=name, fail_fast=fail_fast)
 
-    def require_url(
-        self,
-        pattern: str,
-        *,
-        regex: bool = False,
-        name: str | None = None,
-    ) -> AssertionResult:
-        """Assert current URL matches *pattern* and raise immediately on failure."""
+    def require_url(self, pattern: str, *, regex: bool = False, name: str | None = None) -> AssertionResult:
         return self.oracles.require_url(pattern, regex=regex, name=name)
 
-    def expect_title(
-        self,
-        expected: str,
-        *,
-        exact: bool = False,
-        name: str | None = None,
-    ) -> AssertionResult:
-        """Assert that the current page title equals or contains *expected*."""
+    def expect_title(self, expected: str, *, exact: bool = False, name: str | None = None) -> AssertionResult:
         return self.oracles.expect_title(expected, exact=exact, name=name)
 
-    def expect_cookie(
-        self,
-        name: str,
-        *,
-        value: str | None = None,
-        exists: bool = True,
-    ) -> AssertionResult:
-        """Assert presence, absence, or exact value of browser cookie *name*."""
+    def expect_cookie(self, name: str, *, value: str | None = None, exists: bool = True) -> AssertionResult:
         return self.oracles.expect_cookie(name, value=value, exists=exists)
 
-    def expect_local_storage(
-        self,
-        key: str,
-        *,
-        value: str | None = None,
-        exists: bool = True,
-    ) -> AssertionResult:
-        """Assert presence, absence, or exact value of ``localStorage[key]``."""
+    def expect_local_storage(self, key: str, *, value: str | None = None, exists: bool = True) -> AssertionResult:
         return self.oracles.expect_local_storage(key, value=value, exists=exists)
 
-    def expect_text(
-        self,
-        text: str,
-        *,
-        present: bool = True,
-        name: str | None = None,
-    ) -> AssertionResult:
-        """Assert that visible page text contains (or excludes) *text*."""
+    def expect_text(self, text: str, *, present: bool = True, name: str | None = None) -> AssertionResult:
         return self.oracles.expect_text(text, present=present, name=name)
 
     def expect_sql_row(
-        self,
-        connection_or_path: Any,
-        query: str,
-        params: Sequence[Any] | Mapping[str, Any] = (),
-        *,
-        expected: Mapping[str, Any] | None = None,
-        min_rows: int = 1,
-        max_rows: int | None = None,
-        predicate: Callable[[list[dict[str, Any]]], bool] | None = None,
-        name: str | None = None,
-        timeout_s: float = 0.0,
-        poll_interval_ms: int = 50,
-        rollback_on_retry: bool | None = False,
+        self, connection_or_path: Any, query: str, params: Sequence[Any] | Mapping[str, Any] = (), *,
+        expected: Mapping[str, Any] | None = None, min_rows: int = 1, max_rows: int | None = None,
+        predicate: Callable[[list[dict[str, Any]]], bool] | None = None, name: str | None = None,
+        timeout_s: float = 0.0, poll_interval_ms: int = 50, rollback_on_retry: bool | None = False,
     ) -> AssertionResult:
-        """Execute a deterministic parameterized SQL backend oracle and record its verdict."""
-        return self.oracles.expect_sql_row(
-            connection_or_path,
-            query,
-            params,
-            expected=expected,
-            min_rows=min_rows,
-            max_rows=max_rows,
-            predicate=predicate,
-            name=name,
-            timeout_s=timeout_s,
-            poll_interval_ms=poll_interval_ms,
-            rollback_on_retry=rollback_on_retry,
-        )
+        return self.oracles.expect_sql_row(**_fwd(locals()))
 
     def capture_webhooks(
-        self,
-        *,
-        host: str = "127.0.0.1",
-        port: int = 0,
-        response_status: int = 200,
+        self, *, host: str = "127.0.0.1", port: int = 0, response_status: int = 200,
         response_body: dict[str, Any] | str = '{"ok": true}',
-        max_body_bytes: int = 10 * 1024 * 1024,
-        socket_timeout: float = 10.0,
+        max_body_bytes: int = 10 * 1024 * 1024, socket_timeout: float = 10.0,
     ) -> WebhookCaptureServer:
-        """Create a local :class:`WebhookCaptureServer` wired to this harness's Zero-Trust oracle."""
-        return self.oracles.capture_webhooks(
-            host=host,
-            port=port,
-            response_status=response_status,
-            response_body=response_body,
-            max_body_bytes=max_body_bytes,
-            socket_timeout=socket_timeout,
-        )
+        return self.oracles.capture_webhooks(**_fwd(locals()))
 
     def expect_webhook(
-        self,
-        calls: Sequence[WebhookCall],
-        path_pattern: str,
-        *,
-        method: str | None = "POST",
-        schema: Any | None = None,
-        predicate: Callable[[WebhookCall], bool] | None = None,
-        min_calls: int = 1,
-        max_calls: int | None = None,
-        name: str | None = None,
+        self, calls: Sequence[WebhookCall], path_pattern: str, *, method: str | None = "POST",
+        schema: Any | None = None, predicate: Callable[[WebhookCall], bool] | None = None,
+        min_calls: int = 1, max_calls: int | None = None, name: str | None = None,
     ) -> AssertionResult:
-        """Validate captured :class:`WebhookCall` records and record the deterministic verdict."""
-        return self.oracles.expect_webhook(
-            calls,
-            path_pattern,
-            method=method,
-            schema=schema,
-            predicate=predicate,
-            min_calls=min_calls,
-            max_calls=max_calls,
-            name=name,
-        )
-
-    # ------------------------------------------------------------------
-    # Thin delegates to ChaosSubsystem (`harness.chaos`)
-    # ------------------------------------------------------------------
+        return self.oracles.expect_webhook(**_fwd(locals()))
 
     def mock_upstream(
-        self,
-        *,
-        profile: UpstreamChaosProfile = "ok",
-        seed: int = 42,
-        failure_rate: float | None = None,
-        delay_ms: int = 250,
-        min_ms: int = 50,
-        max_ms: int = 200,
-        retry_after_s: int = 1,
-        status_code: int = 503,
-        host: str = "127.0.0.1",
-        port: int = 0,
-        max_body_bytes: int = 10 * 1024 * 1024,
-        socket_timeout: float = 10.0,
+        self, *, profile: UpstreamChaosProfile = "ok", seed: int = 42, failure_rate: float | None = None,
+        delay_ms: int = 250, min_ms: int = 50, max_ms: int = 200, retry_after_s: int = 1, status_code: int = 503,
+        host: str = "127.0.0.1", port: int = 0, max_body_bytes: int = 10 * 1024 * 1024, socket_timeout: float = 10.0,
     ) -> UpstreamMockServer:
-        """Create a local stdlib :class:`UpstreamMockServer` with deterministic chaos profiles."""
-        return self.chaos.mock_upstream(
-            profile=profile,
-            seed=seed,
-            failure_rate=failure_rate,
-            delay_ms=delay_ms,
-            min_ms=min_ms,
-            max_ms=max_ms,
-            retry_after_s=retry_after_s,
-            status_code=status_code,
-            host=host,
-            port=port,
-            max_body_bytes=max_body_bytes,
-            socket_timeout=socket_timeout,
-        )
+        return self.chaos.mock_upstream(**_fwd(locals()))
 
     def simulate_network(
-        self,
-        *,
-        profile: ChaosProfile,
-        url_pattern: str = "**/*",
-        seed: int = 42,
-        failure_rate: float = 0.5,
-        status_code: int = 503,
-        min_ms: int = 100,
-        max_ms: int = 600,
-        latency_ms: int = 400,
-        download_kbps: float = 400.0,
-        upload_kbps: float = 150.0,
+        self, *, profile: ChaosProfile, url_pattern: str = "**/*", seed: int = 42,
+        failure_rate: float = 0.5, status_code: int = 503, min_ms: int = 100, max_ms: int = 600,
+        latency_ms: int = 400, download_kbps: float = 400.0, upload_kbps: float = 150.0,
         sleep_fn: Callable[[float], None] | None = None,
     ) -> NetworkChaosController:
-        """Return a deterministic network chaos context manager bound to the active browser."""
-        return self.chaos.simulate_network(
-            profile=profile,
-            url_pattern=url_pattern,
-            seed=seed,
-            failure_rate=failure_rate,
-            status_code=status_code,
-            min_ms=min_ms,
-            max_ms=max_ms,
-            latency_ms=latency_ms,
-            download_kbps=download_kbps,
-            upload_kbps=upload_kbps,
-            sleep_fn=sleep_fn,
-        )
+        return self.chaos.simulate_network(**_fwd(locals()))
 
     def expect_idempotent(
-        self,
-        client: Any,
-        method: str,
-        path: str,
-        *,
-        concurrency: int = 5,
-        json_body: Any = None,
-        headers: Mapping[str, str] | None = None,
-        idempotency_key: str | None = None,
-        id_json_path: str | None = "id",
-        state_check: Callable[[], bool] | None = None,
-        allowed_statuses: set[int] | None = None,
-        name: str | None = None,
+        self, client: Any, method: str, path: str, *, concurrency: int = 5, json_body: Any = None,
+        headers: Mapping[str, str] | None = None, idempotency_key: str | None = None,
+        id_json_path: str | None = "id", state_check: Callable[[], bool] | None = None,
+        allowed_statuses: set[int] | None = None, name: str | None = None,
     ) -> IdempotencyReport:
-        """Probe concurrent idempotency/race behavior and record the deterministic verdict."""
-        return self.chaos.expect_idempotent(
-            client,
-            method,
-            path,
-            concurrency=concurrency,
-            json_body=json_body,
-            headers=headers,
-            idempotency_key=idempotency_key,
-            id_json_path=id_json_path,
-            state_check=state_check,
-            allowed_statuses=allowed_statuses,
-            name=name,
-        )
-
-    # ------------------------------------------------------------------
-    # Thin delegates to AuditsSubsystem (`harness.audits`)
-    # ------------------------------------------------------------------
+        return self.chaos.expect_idempotent(**_fwd(locals()))
 
     def expect_auth_matrix(
-        self,
-        client: Any,
-        *,
-        roles: Mapping[str, Mapping[str, str]],
-        cases: Sequence[AuthMatrixCase],
-        name: str | None = None,
+        self, client: Any, *, roles: Mapping[str, Mapping[str, str]],
+        cases: Sequence[AuthMatrixCase], name: str | None = None,
     ) -> AuthMatrixReport:
-        """Run an OWASP API #1 BOLA/IDOR authorization matrix probe and record SARIF findings."""
-        return self.audits.expect_auth_matrix(
-            client,
-            roles=roles,
-            cases=cases,
-            name=name,
-        )
+        return self.audits.expect_auth_matrix(**_fwd(locals()))
 
     def expect_visual_match(
-        self,
-        name: str,
-        *,
-        baseline_dir: str | Path = ".reinwright-baselines",
-        threshold: float = 0.01,
-        mask_regions: Sequence[MaskRegion] = (),
-        update_baseline: bool | None = None,
+        self, name: str, *, baseline_dir: str | Path = ".reinwright-baselines", threshold: float = 0.01,
+        mask_regions: Sequence[MaskRegion] = (), update_baseline: bool | None = None,
     ) -> VisualDiffResult:
-        """Capture current page screenshot and compare against deterministic baseline."""
-        return self.audits.expect_visual_match(
-            name,
-            baseline_dir=baseline_dir,
-            threshold=threshold,
-            mask_regions=mask_regions,
-            update_baseline=update_baseline,
-        )
+        return self.audits.expect_visual_match(**_fwd(locals()))
 
     def collect_web_vitals(self) -> WebVitalsReport:
-        """Capture Core Web Vitals and resource telemetry from the active browser."""
         return self.audits.collect_web_vitals()
 
     def audit_a11y(
-        self,
-        *,
-        min_impact: A11yImpact | None = None,
-        engine: Literal["axe"] = "axe",
-        tags: Sequence[str] | None = None,
-        context: str | list[Any] | dict[str, Any] | None = None,
-        options: Mapping[str, Any] | None = None,
-        include_frames: bool = True,
+        self, *, min_impact: A11yImpact | None = None, engine: Literal["axe"] = "axe",
+        tags: Sequence[str] | None = None, context: str | list[Any] | dict[str, Any] | None = None,
+        options: Mapping[str, Any] | None = None, include_frames: bool = True,
     ) -> A11yReport:
-        """Run a deterministic WCAG 2.1 Level A/AA audit on the active browser."""
-        return self.audits.audit_a11y(
-            min_impact=min_impact,
-            engine=engine,
-            tags=tags,
-            context=context,
-            options=options,
-            include_frames=include_frames,
-        )
+        return self.audits.audit_a11y(**_fwd(locals()))
 
     def audit_security(
-        self,
-        *,
-        check_headers: bool = True,
-        check_cookies: bool = True,
-        check_secrets: bool = True,
-        check_https: bool = False,
-        trusted_origins: Sequence[str] | None = None,
+        self, *, check_headers: bool = True, check_cookies: bool = True, check_secrets: bool = True,
+        check_https: bool = False, trusted_origins: Sequence[str] | None = None,
         httponly_exempt_cookies: Collection[str] | None = None,
         auth_token_response_paths: Collection[str] | None = None,
     ) -> SecurityReport:
-        """Run a deterministic security hygiene audit across browser & network artifacts."""
-        return self.audits.audit_security(
-            check_headers=check_headers,
-            check_cookies=check_cookies,
-            check_secrets=check_secrets,
-            check_https=check_https,
-            trusted_origins=trusted_origins,
-            httponly_exempt_cookies=httponly_exempt_cookies,
-            auth_token_response_paths=auth_token_response_paths,
-        )
-
-    # ------------------------------------------------------------------
-    # Thin delegates to ContractsSubsystem (`harness.contracts`)
-    # ------------------------------------------------------------------
+        return self.audits.audit_security(**_fwd(locals()))
 
     def fuzz_openapi(
-        self,
-        client: Any,
-        spec: dict[str, Any] | str | Path,
-        *,
-        seed: int = 42,
-        max_cases_per_endpoint: int = 12,
-        include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
-        fail_on_5xx: bool = True,
-        fail_on_secret_leak: bool = True,
-        validate_responses: bool = True,
-        fail_on_schema_violation: bool = True,
-        spec_base_dir: str | Path | None = None,
-        headers: Mapping[str, str] | None = None,
-        name: str | None = None,
+        self, client: Any, spec: dict[str, Any] | str | Path, *, seed: int = 42,
+        max_cases_per_endpoint: int = 12, include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
+        fail_on_5xx: bool = True, fail_on_secret_leak: bool = True, validate_responses: bool = True,
+        fail_on_schema_violation: bool = True, spec_base_dir: str | Path | None = None,
+        headers: Mapping[str, str] | None = None, name: str | None = None,
     ) -> FuzzReport:
-        """Run deterministic ($0.00) OpenAPI fuzzing via *client* and record SARIF findings."""
-        return self.contracts.fuzz_openapi(
-            client,
-            spec,
-            seed=seed,
-            max_cases_per_endpoint=max_cases_per_endpoint,
-            include_methods=include_methods,
-            fail_on_5xx=fail_on_5xx,
-            fail_on_secret_leak=fail_on_secret_leak,
-            validate_responses=validate_responses,
-            fail_on_schema_violation=fail_on_schema_violation,
-            spec_base_dir=spec_base_dir,
-            headers=headers,
-            name=name,
-        )
+        return self.contracts.fuzz_openapi(**_fwd(locals()))
 
     def expect_schema_snapshot(
-        self,
-        baseline_path: str | Path,
-        *,
-        records: Sequence[NetworkRecord] | None = None,
-        update_baseline: bool | None = None,
-        fail_on_breaking: bool = True,
-        name: str | None = None,
+        self, baseline_path: str | Path, *, records: Sequence[NetworkRecord] | None = None,
+        update_baseline: bool | None = None, fail_on_breaking: bool = True, name: str | None = None,
     ) -> list[SchemaDriftItem]:
-        """Compare observed API traffic against a committed schema snapshot baseline."""
-        return self.contracts.expect_schema_snapshot(
-            baseline_path,
-            records=records,
-            update_baseline=update_baseline,
-            fail_on_breaking=fail_on_breaking,
-            name=name,
-        )
+        return self.contracts.expect_schema_snapshot(**_fwd(locals()))
 
-    def expect_openapi_conformance(
-        self,
-        spec: str | Path | dict[str, Any],
-        *,
-        strict_paths: bool = False,
-    ) -> AssertionHarness:
-        """Register an OpenAPI 3.0/3.1 spec validated against recorded traffic."""
+    def expect_openapi_conformance(self, spec: str | Path | dict[str, Any], *, strict_paths: bool = False) -> AssertionHarness:
         return self.contracts.expect_openapi_conformance(spec, strict_paths=strict_paths)
 
     def expect_ws_message(
-        self,
-        url_pattern: str,
-        *,
-        schema: Any | None = None,
-        direction: str | None = None,
-        event_type: str | None = None,
-        min_messages: int = 1,
-        max_messages: int | None = None,
-        description: str = "",
+        self, url_pattern: str, *, schema: Any | None = None, direction: str | None = None,
+        event_type: str | None = None, min_messages: int = 1, max_messages: int | None = None, description: str = "",
     ) -> AssertionHarness:
-        """Register a deterministic WebSocket or SSE message stream contract."""
-        return self.contracts.expect_ws_message(
-            url_pattern,
-            schema=schema,
-            direction=direction,
-            event_type=event_type,
-            min_messages=min_messages,
-            max_messages=max_messages,
-            description=description,
-        )
+        return self.contracts.expect_ws_message(**_fwd(locals()))
 
     # ------------------------------------------------------------------
     # Explicit human assertions
@@ -1551,148 +1152,88 @@ class AssertionHarness:
             self._last_report = report
         return report
 
-    def evaluate(self) -> VerificationReport:
-        """Deterministically evaluate all invariants, contracts, pillars, and assertions."""
+    def _merge_plugin_extensions(self, driver: Any) -> None:
         from reinwright.plugins import collect_plugin_extensions
 
-        probe_violations: list[InvariantViolation] = []
         with self._lock:
-            invariants = self._invariants
-            driver = self._driver
             existing_ext = copy.deepcopy(self._extensions)
-            should_auto_a11y = (
-                invariants.no_a11y_violations
-                and not self._a11y_reports
-                and driver is not None
-            )
-
-        collected_ext = collect_plugin_extensions(driver, existing_ext)
-        if collected_ext:
+        if collected_ext := collect_plugin_extensions(driver, existing_ext):
             with self._lock:
                 for ns, val in collected_ext.items():
-                    if (
-                        isinstance(val, Mapping)
-                        and isinstance(self._extensions.get(ns), Mapping)
-                    ):
-                        merged_ns = dict(self._extensions[ns])
-                        merged_ns.update(val)
-                        self._extensions[ns] = merged_ns
+                    if isinstance(val, Mapping) and isinstance(self._extensions.get(ns), Mapping):
+                        self._extensions[ns] = {**self._extensions[ns], **val}
                     else:
                         self._extensions[ns] = val
 
-        if should_auto_a11y:
-            try:
-                self.audit_a11y(min_impact=invariants.a11y_min_impact)
-            except Exception as exc:
-                err_text = redact_inline_secrets(str(exc))
-                probe_violations.append(
+    def _probe_sync_state(
+        self,
+        fn: Callable[[], Any],
+        *,
+        default: Any,
+        source: str,
+        active_rules: Sequence[str],
+        violations: list[InvariantViolation],
+    ) -> Any:
+        try:
+            return fn()
+        except Exception as exc:
+            err_text = redact_inline_secrets(str(exc))
+            for rule in active_rules:
+                violations.append(
                     InvariantViolation(
-                        rule="no_a11y_violations",
-                        message=(
-                            "Accessibility audit failed while no_a11y_violations is active: "
-                            f"{type(exc).__name__}: {err_text}"
-                        ),
-                        details={
-                            "source": "audit_a11y",
-                            "error_type": type(exc).__name__,
-                            "error": err_text,
-                        },
+                        rule=rule,
+                        message=f"Failed to inspect {source} while {rule} is active: {type(exc).__name__}: {err_text}",
+                        details={"source": source, "error_type": type(exc).__name__, "error": err_text},
                     )
                 )
+            return default
+
+    def evaluate(self) -> VerificationReport:
+        """Deterministically evaluate all invariants, contracts, pillars, and assertions."""
+        probe_violations: list[InvariantViolation] = []
+        with self._lock:
+            inv = self._invariants
+            driver = self._driver
+            should_auto_a11y = inv.no_a11y_violations and not self._a11y_reports and driver is not None
+
+        self._merge_plugin_extensions(driver)
+        if should_auto_a11y:
+            self._probe_sync_state(
+                lambda: self.audit_a11y(min_impact=inv.a11y_min_impact),
+                default=None, source="audit_a11y",
+                active_rules=("no_a11y_violations",), violations=probe_violations,
+            )
 
         cookies: list[dict[str, Any]] = []
         current_url = ""
         local_storage: dict[str, str] = {}
         session_storage: dict[str, str] = {}
         if driver is not None:
-            try:
-                current_url = driver.current_url()
-            except Exception as exc:
-                current_url = ""
-                err_text = redact_inline_secrets(str(exc))
-                for rule_name, active in (
-                    ("https_only", invariants.https_only),
-                    ("allowed_domains", invariants.allowed_domains is not None),
-                    ("forbidden_url_patterns", bool(invariants.forbidden_url_patterns)),
-                ):
-                    if active:
-                        probe_violations.append(
-                            InvariantViolation(
-                                rule=rule_name,
-                                message=(
-                                    f"Failed to inspect driver.current_url() while {rule_name} "
-                                    f"is active: {type(exc).__name__}: {err_text}"
-                                ),
-                                details={
-                                    "source": "driver.current_url",
-                                    "error_type": type(exc).__name__,
-                                    "error": err_text,
-                                },
-                            )
-                        )
-            try:
-                cookies = driver.cookies()
-            except Exception as exc:
-                cookies = []
-                if invariants.secure_cookies:
-                    err_text = redact_inline_secrets(str(exc))
-                    probe_violations.append(
-                        InvariantViolation(
-                            rule="secure_cookies",
-                            message=(
-                                "Failed to inspect driver.cookies() while secure_cookies is active: "
-                                f"{type(exc).__name__}: {err_text}"
-                            ),
-                            details={
-                                "source": "driver.cookies",
-                                "error_type": type(exc).__name__,
-                                "error": err_text,
-                            },
-                        )
-                    )
-            try:
-                local_storage = driver.local_storage()
-            except Exception as exc:
-                local_storage = {}
-                if invariants.no_secret_leaks:
-                    err_text = redact_inline_secrets(str(exc))
-                    probe_violations.append(
-                        InvariantViolation(
-                            rule="no_secret_leaks",
-                            message=(
-                                "Failed to inspect driver.local_storage() while no_secret_leaks is active: "
-                                f"{type(exc).__name__}: {err_text}"
-                            ),
-                            details={
-                                "source": "driver.local_storage",
-                                "error_type": type(exc).__name__,
-                                "error": err_text,
-                            },
-                        )
-                    )
-            session_storage_fn = getattr(driver, "session_storage", None)
-            if callable(session_storage_fn):
-                try:
-                    raw_ss = session_storage_fn()
-                    session_storage = dict(raw_ss) if isinstance(raw_ss, Mapping) else {}
-                except Exception as exc:
-                    session_storage = {}
-                    if invariants.no_secret_leaks:
-                        err_text = redact_inline_secrets(str(exc))
-                        probe_violations.append(
-                            InvariantViolation(
-                                rule="no_secret_leaks",
-                                message=(
-                                    "Failed to inspect driver.session_storage() while no_secret_leaks "
-                                    f"is active: {type(exc).__name__}: {err_text}"
-                                ),
-                                details={
-                                    "source": "driver.session_storage",
-                                    "error_type": type(exc).__name__,
-                                    "error": err_text,
-                                },
-                            )
-                        )
+            url_rules = tuple(
+                r for r, on in (
+                    ("https_only", inv.https_only),
+                    ("allowed_domains", inv.allowed_domains is not None),
+                    ("forbidden_url_patterns", bool(inv.forbidden_url_patterns)),
+                ) if on
+            )
+            current_url = self._probe_sync_state(
+                driver.current_url, default="", source="driver.current_url",
+                active_rules=url_rules, violations=probe_violations,
+            )
+            cookies = self._probe_sync_state(
+                driver.cookies, default=[], source="driver.cookies",
+                active_rules=("secure_cookies",) if inv.secure_cookies else (), violations=probe_violations,
+            )
+            local_storage = self._probe_sync_state(
+                driver.local_storage, default={}, source="driver.local_storage",
+                active_rules=("no_secret_leaks",) if inv.no_secret_leaks else (), violations=probe_violations,
+            )
+            if callable(ss_fn := getattr(driver, "session_storage", None)):
+                raw_ss = self._probe_sync_state(
+                    ss_fn, default={}, source="driver.session_storage",
+                    active_rules=("no_secret_leaks",) if inv.no_secret_leaks else (), violations=probe_violations,
+                )
+                session_storage = dict(raw_ss) if isinstance(raw_ss, Mapping) else {}
 
         return self._evaluate_with_browser_state(
             current_url=current_url,

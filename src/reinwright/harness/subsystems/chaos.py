@@ -145,6 +145,32 @@ class ChaosSubsystem:
             socket_timeout=socket_timeout,
         )
 
+    def _record_idempotency_report(
+        self,
+        report: IdempotencyReport,
+        *,
+        method: str,
+        path: str,
+        concurrency: int,
+        name: str | None = None,
+    ) -> IdempotencyReport:
+        with self._harness._lock:
+            self._harness._idempotency_reports.append(report)
+        self._harness.record_assertion(
+            name or f"idempotency:{method.upper()} {path}",
+            passed=report.passed,
+            message=report.message,
+            expected={"concurrency": concurrency, "duplicate_ids_detected": False},
+            actual={
+                "statuses": report.statuses,
+                "unique_ids": report.unique_ids,
+                "duplicate_ids_detected": report.duplicate_ids_detected,
+                "state_check_passed": report.state_check_passed,
+            },
+            category="api",
+        )
+        return report
+
     def expect_idempotent(
         self,
         client: Any,
@@ -165,34 +191,11 @@ class ChaosSubsystem:
 
         with self._harness._negative_probe_scope(url_pattern=path, cross_thread=True):
             report = run_idempotency_probe(
-                client,
-                method,
-                path,
-                concurrency=concurrency,
-                json_body=json_body,
-                headers=headers,
-                idempotency_key=idempotency_key,
-                id_json_path=id_json_path,
-                state_check=state_check,
-                allowed_statuses=allowed_statuses,
+                client, method, path, concurrency=concurrency, json_body=json_body,
+                headers=headers, idempotency_key=idempotency_key, id_json_path=id_json_path,
+                state_check=state_check, allowed_statuses=allowed_statuses,
             )
-        with self._harness._lock:
-            self._harness._idempotency_reports.append(report)
-        label = name or f"idempotency:{method.upper()} {path}"
-        self._harness.record_assertion(
-            label,
-            passed=report.passed,
-            message=report.message,
-            expected={"concurrency": concurrency, "duplicate_ids_detected": False},
-            actual={
-                "statuses": report.statuses,
-                "unique_ids": report.unique_ids,
-                "duplicate_ids_detected": report.duplicate_ids_detected,
-                "state_check_passed": report.state_check_passed,
-            },
-            category="api",
-        )
-        return report
+        return self._record_idempotency_report(report, method=method, path=path, concurrency=concurrency, name=name)
 
 
 __all__ = ["ChaosSubsystem"]

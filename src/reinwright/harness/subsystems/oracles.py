@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from reinwright.exceptions import ZeroTrustViolationError
+from reinwright.exceptions import (
+    InvariantViolationError,
+    NetworkContractError,
+    ZeroTrustViolationError,
+)
 from reinwright.redaction import (
     REDACTED,
     is_sensitive_header_name,
@@ -14,7 +18,7 @@ from reinwright.redaction import (
     redact_inline_secrets,
     redact_url,
 )
-from reinwright.types import AssertionResult
+from reinwright.types import AssertionResult, InvariantViolation
 
 
 def _redact_storage_value(key: str, value: Any) -> Any:
@@ -24,7 +28,9 @@ def _redact_storage_value(key: str, value: Any) -> Any:
         return REDACTED
     return redact_inline_secrets(str(value)) if isinstance(value, str) else value
 
+
 if TYPE_CHECKING:
+    from reinwright.api.assertions import APIResponse
     from reinwright.harness.assertions import AssertionHarness
     from reinwright.harness.oracles import WebhookCall, WebhookCaptureServer
 
@@ -317,6 +323,131 @@ class OraclesSubsystem:
             name=name,
         )
         return self._harness.record_assertion_result(result)
+
+    def _finish_invariant_check(
+        self, rule: str, items: Sequence[Any], ok_msg: str, fail_msg: str, detail_key: str, detail_items: list[str]
+    ) -> AssertionResult:
+        if not items:
+            return self._harness.record_assertion(rule, passed=True, message=ok_msg, expected=0, actual=0, category="invariant")
+        self._harness.record_assertion(rule, passed=False, message=fail_msg, expected=0, actual=len(items), category="invariant")
+        violation = InvariantViolation(rule=rule, message=fail_msg, details={"count": len(items), detail_key: detail_items})
+        raise InvariantViolationError(fail_msg, violations=[violation], report=self._harness.evaluate())
+
+    def _check_no_5xx(self) -> AssertionResult:
+        from reinwright.harness.invariants._common import _is_ignored
+        from reinwright.harness.invariants.network import _is_expected_error_status
+
+        ignore_urls = self._harness.invariant_config.ignore_http_urls
+        with self._harness._lock:
+            rules = list(self._harness._network_rules)
+        bad = [
+            r for r in self._harness.network_records
+            if not r.is_negative_probe and r.status is not None and 500 <= r.status <= 599
+            and not _is_ignored(r.url, ignore_urls) and not _is_expected_error_status(r, rules)
+        ]
+        summary = ", ".join(f"{r.method} {r.url} -> {r.status}" for r in bad[:5])
+        return self._finish_invariant_check(
+            "no_5xx", bad, "No HTTP 5xx responses detected.",
+            f"Detected {len(bad)} HTTP 5xx response(s): {summary}",
+            "responses", [f"{r.method} {r.url} ({r.status})" for r in bad],
+        )
+
+    def _check_no_console_errors(self) -> AssertionResult:
+        from reinwright.harness.invariants._common import _is_ignored
+
+        ignore = self._harness.invariant_config.ignore_console_patterns
+        active = [redact_inline_secrets(e) for e in self._harness.console_errors if not _is_ignored(e, ignore)]
+        return self._finish_invariant_check(
+            "no_console_errors", active, "No browser console errors detected.",
+            f"Detected {len(active)} browser console error(s): {'; '.join(active[:3])}", "errors", active,
+        )
+
+    def _check_no_page_errors(self) -> AssertionResult:
+        errors = [redact_inline_secrets(e) for e in self._harness.page_errors]
+        return self._finish_invariant_check(
+            "no_page_errors", errors, "No uncaught page errors detected.",
+            f"Detected {len(errors)} uncaught page error(s): {'; '.join(errors[:3])}", "errors", errors,
+        )
+
+    def _check_network_called(
+        self, url_pattern: str, *, method: str | None = None, status: int | Iterable[int] | None = None,
+        status_range: tuple[int, int] | None = None, min_calls: int = 1, max_calls: int | None = None,
+    ) -> AssertionResult:
+        from reinwright.harness.invariants._common import matches_pattern
+
+        allowed_statuses: set[int] | None = None
+        if status is not None:
+            if isinstance(status, bool):
+                raise TypeError(f"Expected HTTP status code(s), got bool: {status!r}")
+            allowed_statuses = {status} if isinstance(status, int) else {int(c) for c in status}
+        matched = [
+            rec for rec in self._harness.network_records
+            if (matches_pattern(rec.url, url_pattern) or matches_pattern(rec.unredacted_record().url, url_pattern))
+            and (method is None or rec.method.upper() == method.upper())
+            and (allowed_statuses is None or rec.status in allowed_statuses)
+            and (status_range is None or (rec.status is not None and status_range[0] <= rec.status <= status_range[1]))
+        ]
+        count, passed = len(matched), len(matched) >= min_calls and (max_calls is None or len(matched) <= max_calls)
+        expected_desc = f"{min_calls}..{max_calls}" if max_calls is not None else f">={min_calls}"
+        msg = (
+            f"Observed {count} matching request(s) for {url_pattern!r} (expected {expected_desc})."
+            if passed else f"Expected {expected_desc} matching request(s) for {url_pattern!r}, observed {count}."
+        )
+        result = self._harness.record_assertion(
+            f"network_called:{method.upper() + ' ' if method else ''}{url_pattern}",
+            passed=passed, message=msg, expected=expected_desc, actual=count, category="network",
+        )
+        if not passed:
+            raise NetworkContractError(msg, failed_results=[result], report=self._harness.evaluate())
+        return result
+
+    def _check_api(
+        self, response: APIResponse | Any, *, status: int | Sequence[int] | range | None = None,
+        schema: Any | None = None, json_path: str | tuple[str, Any] | Mapping[str, Any] | None = None,
+        headers: Mapping[str, str | None] | None = None, max_latency_ms: float | None = None, no_graphql_errors: bool = False,
+    ) -> Any:
+        has_cb, prev_cb = hasattr(response, "_on_assertion"), getattr(response, "_on_assertion", None)
+        owner = getattr(prev_cb, "__self__", None) if prev_cb is not None else None
+        observers = getattr(owner, "_assertion_observers", None)
+        already_wired = prev_cb == self._harness.record_assertion_result or (
+            isinstance(observers, list) and self._harness.record_assertion_result in observers
+        )
+
+        def _chained(res: AssertionResult) -> None:
+            if callable(prev_cb):
+                prev_cb(res)
+            self._harness.record_assertion_result(res)
+
+        if has_cb and not already_wired:
+            response._on_assertion = _chained
+        try:
+            if status is not None:
+                response.expect_status(status)
+            if schema is not None:
+                response.expect_schema(schema)
+            if json_path is not None:
+                if isinstance(json_path, str):
+                    response.expect_json_path(json_path)
+                elif isinstance(json_path, tuple) and len(json_path) == 2:
+                    response.expect_json_path(json_path[0], json_path[1])
+                elif isinstance(json_path, Mapping):
+                    for k, v in json_path.items():
+                        response.expect_json_path(k, v)
+                else:
+                    raise TypeError("json_path must be a str, a (path, expected) tuple, or a {path: expected} mapping.")
+            if headers is not None:
+                for k, v in headers.items():
+                    response.expect_header(k) if v is None else response.expect_header(k, v)
+            if max_latency_ms is not None:
+                response.expect_latency_under(max_latency_ms)
+            if no_graphql_errors:
+                response.expect_no_graphql_errors()
+        except AssertionError as exc:
+            raise ZeroTrustViolationError(str(exc), report=self._harness.evaluate()) from exc
+        finally:
+            if has_cb and not already_wired:
+                response._on_assertion = prev_cb
+        return response
 
 
 __all__ = ["OraclesSubsystem"]
