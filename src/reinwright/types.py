@@ -328,6 +328,7 @@ class StepRecord(BaseModel):
     duration_ms: float = 0.0
     screenshot_b64: str | None = None
     annotated_screenshot_b64: str | None = None
+    screenshot_path: str | None = None
     timestamp: datetime = Field(default_factory=utc_now)
     token_usage: TokenUsage | None = None
     from_cache: bool = False

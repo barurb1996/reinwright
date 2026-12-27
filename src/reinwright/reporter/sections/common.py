@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import fnmatch
+import functools
 import html
 import io
 import json
@@ -12,7 +13,7 @@ import logging
 import re
 import struct
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from reinwright.redaction import (
@@ -93,6 +94,45 @@ def _mime_extension(mime: str) -> str:
     if mime == "image/webp":
         return "webp"
     return "png"
+
+
+@functools.lru_cache(maxsize=1)
+def _webp_supported() -> bool:
+    """Return True if Pillow is importable and compiled with WebP support."""
+    try:
+        from PIL import features
+
+        return bool(features.check("webp"))
+    except Exception:
+        return False
+
+
+def _sanitize_asset_rel_path(path: str | None) -> str | None:
+    """Validate a safe relative asset path (e.g. ``assets/foo.webp``) for HTML ``src``.
+
+    Rejects URL schemes, absolute paths, backslashes, control characters, and ``..`` traversal.
+    """
+    if not path:
+        return None
+    cleaned = path.strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return None
+    if "\\" in cleaned or ":" in cleaned:
+        return None
+    lowered = re.sub(r"\s+", "", cleaned).lower()
+    if lowered.startswith(("javascript:", "data:", "vbscript:", "//", "/")):
+        return None
+    posix = PurePosixPath(cleaned)
+    if posix.is_absolute():
+        return None
+    if any(part == ".." for part in posix.parts):
+        return None
+    normalized = posix.as_posix()
+    if not normalized or normalized == ".":
+        return None
+    return normalized
 
 
 def _png_dimensions(
@@ -285,6 +325,93 @@ def _compress_image_b64_to_jpeg(
         return b64_data
 
 
+def _compress_image_b64_to_webp(
+    b64_data: str,
+    *,
+    quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
+    min_bytes: int = 0,
+) -> str:
+    """Compress a base64-encoded PNG/JPEG image to WebP, falling back to original data."""
+    if not b64_data:
+        return b64_data
+    stripped = b64_data.lstrip()
+    if stripped.startswith("UklGR"):
+        return b64_data
+
+    try:
+        raw = base64.b64decode(stripped, validate=False)
+    except Exception:
+        return b64_data
+    if not raw:
+        return b64_data
+
+    if min_bytes > 0 and len(raw) < min_bytes:
+        w, _ = _png_dimensions(stripped, default=(0, 0))
+        if w > 0 and (max_width <= 0 or w <= max_width):
+            return b64_data
+
+    try:
+        from PIL import Image, features
+
+        if not features.check("webp"):
+            return b64_data
+
+        with Image.open(io.BytesIO(raw)) as img:
+            if (
+                min_bytes > 0
+                and len(raw) < min_bytes
+                and (max_width <= 0 or img.width <= max_width)
+            ):
+                return b64_data
+
+            work: Image.Image = img
+            if max_width > 0 and work.width > max_width:
+                scale = max_width / float(work.width)
+                new_h = max(1, round(work.height * scale))
+                resampling = getattr(Image, "Resampling", Image).LANCZOS
+                work = work.resize((max_width, new_h), resampling)
+
+            if work.mode not in ("RGB", "RGBA"):
+                work = work.convert("RGBA" if "transparency" in work.info else "RGB")
+
+            buf = io.BytesIO()
+            clamped_quality = max(1, min(100, int(quality)))
+            work.save(buf, format="WEBP", quality=clamped_quality, method=4)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return b64_data
+
+
+def _compress_image_b64_for_external(
+    b64_data: str,
+    *,
+    compress_screenshots: CompressMode = "auto",
+    quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
+    min_bytes: int = _DEFAULT_MIN_COMPRESS_BYTES,
+) -> str:
+    """Compress image bytes for external ``assets/`` files (WebP preferred, JPEG fallback)."""
+    if not b64_data or compress_screenshots is False:
+        return b64_data
+    effective_min = 0 if compress_screenshots is True else min_bytes
+    if _webp_supported():
+        webp_b64 = _compress_image_b64_to_webp(
+            b64_data,
+            quality=quality,
+            max_width=max_width,
+            min_bytes=effective_min,
+        )
+        if webp_b64 != b64_data or webp_b64.lstrip().startswith("UklGR"):
+            return webp_b64
+    return _compress_image_b64_to_jpeg(
+        b64_data,
+        quality=quality,
+        max_width=max_width,
+        min_bytes=effective_min,
+    )
+
+
 def _maybe_compress_b64(
     b64_data: str | None,
     *,
@@ -304,13 +431,31 @@ def _maybe_compress_b64(
     )
 
 
+def _total_evidence_screenshot_bytes(evidences: Sequence[TestEvidence]) -> int:
+    """Estimate total decoded screenshot bytes across *evidences*."""
+    total_b64_len = 0
+    for ev in evidences:
+        for step in ev.steps:
+            if step.screenshot_b64:
+                total_b64_len += len(step.screenshot_b64)
+            if step.annotated_screenshot_b64:
+                total_b64_len += len(step.annotated_screenshot_b64)
+            if step.outcome.screenshot_b64:
+                total_b64_len += len(step.outcome.screenshot_b64)
+        for diff in ev.visual_diffs:
+            if diff.diff_image_b64:
+                total_b64_len += len(diff.diff_image_b64)
+    return (total_b64_len * 3) // 4
+
+
 def _is_zero_trust_violation(ev: TestEvidence) -> bool:
     if ev.verification is None:
         return False
     return not ev.verification.passed
 
 
-def _strip_step_screenshots(ev: TestEvidence) -> TestEvidence:
+def _drop_step_b64_screenshots(ev: TestEvidence) -> TestEvidence:
+    """Drop in-memory step base64 screenshots while preserving ``screenshot_path``."""
     if not ev.steps:
         return ev
     has_any = any(
@@ -334,6 +479,32 @@ def _strip_step_screenshots(ev: TestEvidence) -> TestEvidence:
     return ev.model_copy(update={"steps": stripped_steps})
 
 
+def _strip_step_screenshots(ev: TestEvidence) -> TestEvidence:
+    if not ev.steps:
+        return ev
+    has_any = any(
+        s.screenshot_b64 is not None
+        or s.annotated_screenshot_b64 is not None
+        or s.screenshot_path is not None
+        or s.outcome.screenshot_b64 is not None
+        for s in ev.steps
+    )
+    if not has_any:
+        return ev
+    stripped_steps = [
+        step.model_copy(
+            update={
+                "screenshot_b64": None,
+                "annotated_screenshot_b64": None,
+                "screenshot_path": None,
+                "outcome": step.outcome.model_copy(update={"screenshot_b64": None}),
+            }
+        )
+        for step in ev.steps
+    ]
+    return ev.model_copy(update={"steps": stripped_steps})
+
+
 def _apply_screenshot_mode(
     ev: TestEvidence,
     screenshot_mode: ScreenshotMode,
@@ -349,6 +520,40 @@ def _apply_screenshot_mode(
     return ev
 
 
+def _write_external_asset(
+    b64_data: str,
+    filename_stem: str,
+    assets_dir: Path,
+    *,
+    compress_screenshots: CompressMode = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
+) -> str | None:
+    """Write a compressed (WebP preferred, else JPEG/PNG) asset file and return relative path."""
+    cleaned = _sanitize_b64(b64_data)
+    if not cleaned:
+        return None
+    processed = _compress_image_b64_for_external(
+        cleaned,
+        compress_screenshots=compress_screenshots,
+        quality=jpeg_quality,
+        max_width=max_width,
+    )
+    mime = _detect_image_mime(processed)
+    ext = _mime_extension(mime)
+    filename = f"{filename_stem}.{ext}"
+    try:
+        raw = base64.b64decode(processed, validate=False)
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        (assets_dir / filename).write_bytes(raw)
+        return f"{assets_dir.name}/{filename}"
+    except Exception as exc:
+        logging.getLogger(__name__).debug(
+            "Failed to write external asset %s: %s", filename, exc
+        )
+        return None
+
+
 def _resolve_image_src(
     b64_data: str,
     filename_stem: str,
@@ -359,6 +564,17 @@ def _resolve_image_src(
     max_width: int = _DEFAULT_MAX_WIDTH,
 ) -> str:
     """Return either a relative `assets/<file>` path or an inline `data:` URI."""
+    if assets_dir is not None:
+        rel_path = _write_external_asset(
+            b64_data,
+            filename_stem,
+            assets_dir,
+            compress_screenshots=compress_screenshots,
+            jpeg_quality=jpeg_quality,
+            max_width=max_width,
+        )
+        if rel_path is not None:
+            return rel_path
     processed = (
         _maybe_compress_b64(
             b64_data,
@@ -369,18 +585,6 @@ def _resolve_image_src(
         or b64_data
     )
     mime = _detect_image_mime(processed)
-    if assets_dir is not None:
-        ext = _mime_extension(mime)
-        filename = f"{filename_stem}.{ext}"
-        try:
-            raw = base64.b64decode(processed, validate=False)
-            assets_dir.mkdir(parents=True, exist_ok=True)
-            (assets_dir / filename).write_bytes(raw)
-            return f"{assets_dir.name}/{filename}"
-        except Exception as exc:
-            logging.getLogger(__name__).debug(
-                "Falling back to inline data URI for %s: %s", filename, exc
-            )
     return f"data:{mime};base64,{processed}"
 
 
@@ -559,9 +763,12 @@ __all__ = [
     "ScreenshotMode",
     "_aggregate_token_usage",
     "_apply_screenshot_mode",
+    "_compress_image_b64_for_external",
     "_compress_image_b64_to_jpeg",
+    "_compress_image_b64_to_webp",
     "_dedup_models",
     "_detect_image_mime",
+    "_drop_step_b64_screenshots",
     "_esc",
     "_extract_provider_info",
     "_format_compact_value",
@@ -583,9 +790,13 @@ __all__ = [
     "_redact_inline_secrets",
     "_redact_url",
     "_resolve_image_src",
+    "_sanitize_asset_rel_path",
     "_sanitize_b64",
     "_shared_redact_headers",
     "_strip_step_screenshots",
+    "_total_evidence_screenshot_bytes",
     "_webp_dimensions",
+    "_webp_supported",
+    "_write_external_asset",
     "esc",
 ]

@@ -23,7 +23,15 @@ from reinwright.reporter.html_report import generate_html_report
 from reinwright.reporter.junit import generate_junit_report
 from reinwright.reporter.merge import _sanitize_worker_id, save_worker_evidence
 from reinwright.reporter.sarif import generate_sarif_report
-from reinwright.reporter.summary import _normalize_evidences, load_evidence, save_evidence
+from reinwright.reporter.sections import _DEFAULT_JPEG_QUALITY, _DEFAULT_MAX_WIDTH
+from reinwright.reporter.summary import (
+    EvidenceJSONLWriter,
+    _discover_shard_files,
+    _normalize_evidences,
+    _prepare_evidence_for_storage,
+    load_evidence,
+    save_evidence,
+)
 from reinwright.types import TestEvidence
 
 _LOGGER = logging.getLogger(__name__)
@@ -45,7 +53,11 @@ def _atomic_save_evidence(
     evidences: Sequence[TestEvidence],
     target: Path,
     *,
+    assets_dir: Path | None = None,
     screenshot_mode: _ScreenshotMode = "all",
+    compress_screenshots: bool | Literal["auto"] = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
 ) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -56,7 +68,15 @@ def _atomic_save_evidence(
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        save_evidence(evidences, tmp_path, screenshot_mode=screenshot_mode)
+        save_evidence(
+            evidences,
+            tmp_path,
+            assets_dir=assets_dir,
+            compress_screenshots=compress_screenshots,
+            jpeg_quality=jpeg_quality,
+            max_width=max_width,
+            screenshot_mode=screenshot_mode,
+        )
         for attempt in range(10):
             try:
                 os.replace(tmp_path, target)
@@ -82,10 +102,114 @@ def is_xdist_worker() -> bool:
     return current_worker_id() is not None
 
 
-def shard_path_for_worker(report_dir: str | Path, worker_id: str) -> Path:
-    """Return the canonical shard path ``<report_dir>/evidence.<safe_worker_id>.json``."""
+def shard_path_for_worker(
+    report_dir: str | Path,
+    worker_id: str,
+    *,
+    jsonl: bool = False,
+) -> Path:
+    """Return the canonical shard path ``<report_dir>/evidence.<safe_worker_id>.json[l]``."""
     safe_id = _sanitize_worker_id(worker_id)
-    return Path(report_dir) / f"evidence.{safe_id}.json"
+    ext = "jsonl" if jsonl else "json"
+    return Path(report_dir) / f"evidence.{safe_id}.{ext}"
+
+
+def flush_test_evidence(
+    report_dir: str | Path,
+    evidence: TestEvidence,
+    *,
+    worker_id: str | None = None,
+    screenshot_mode: str = "all",
+    compress_screenshots: bool | Literal["auto"] = "auto",
+    jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
+) -> TestEvidence:
+    """Flush a single test's evidence immediately to JSONL and drop RAM screenshots.
+
+    Writes to ``<report_dir>/evidence.<worker_id>.jsonl`` when running under xdist
+    (or when *worker_id* is passed), else ``<report_dir>/evidence.jsonl``.
+    Returns a lightweight copy with step base64 screenshots cleared so callers
+    can release heavy image buffers from memory immediately on test teardown.
+    """
+    mode = _normalize_screenshot_mode(screenshot_mode)
+    base = Path(report_dir)
+    effective_worker = worker_id if worker_id is not None else current_worker_id()
+    target = (
+        shard_path_for_worker(base, effective_worker, jsonl=True)
+        if effective_worker
+        else base / "evidence.jsonl"
+    )
+    assets_dir = base / "assets" if mode == "external" else None
+    with EvidenceJSONLWriter(
+        target,
+        assets_dir=assets_dir,
+        compress_screenshots=compress_screenshots,
+        jpeg_quality=jpeg_quality,
+        max_width=max_width,
+        screenshot_mode=mode,
+        append=True,
+    ) as writer:
+        return writer.write(evidence)
+
+
+class StreamingEvidenceSession:
+    """Per-session streaming JSONL evidence recorder that flushes tests and drops RAM images."""
+
+    def __init__(
+        self,
+        report_dir: str | Path,
+        *,
+        worker_id: str | None = None,
+        screenshot_mode: str = "all",
+        compress_screenshots: bool | Literal["auto"] = "auto",
+        jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+        max_width: int = _DEFAULT_MAX_WIDTH,
+        append: bool = False,
+    ) -> None:
+        self.report_dir = Path(report_dir)
+        self.worker_id = worker_id if worker_id is not None else current_worker_id()
+        self.screenshot_mode: _ScreenshotMode = _normalize_screenshot_mode(screenshot_mode)
+        self.assets_dir: Path | None = (
+            self.report_dir / "assets" if self.screenshot_mode == "external" else None
+        )
+        self.path: Path = (
+            shard_path_for_worker(self.report_dir, self.worker_id, jsonl=True)
+            if self.worker_id
+            else self.report_dir / "evidence.jsonl"
+        )
+        self.evidences: list[TestEvidence] = []
+        self._writer = EvidenceJSONLWriter(
+            self.path,
+            assets_dir=self.assets_dir,
+            compress_screenshots=compress_screenshots,
+            jpeg_quality=jpeg_quality,
+            max_width=max_width,
+            screenshot_mode=self.screenshot_mode,
+            append=append,
+        )
+
+    @property
+    def count(self) -> int:
+        return self._writer.count
+
+    def record(self, evidence: TestEvidence) -> TestEvidence:
+        """Flush *evidence* to JSONL immediately and keep only a base64-stripped copy in RAM."""
+        stripped = self._writer.write(evidence)
+        self.evidences.append(stripped)
+        return stripped
+
+    def flush(self) -> None:
+        self._writer.flush()
+
+    def close(self) -> None:
+        self._writer.close()
+
+    def __enter__(self) -> StreamingEvidenceSession:
+        self._writer.__enter__()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
 
 
 def save_worker_shard(
@@ -113,38 +237,15 @@ def save_worker_shard(
 
 
 def discover_worker_shards(report_dir: str | Path) -> list[Path]:
-    """Discover all ``evidence.*.json`` shards and ``workers/*.json`` files in *report_dir*.
+    """Discover all ``evidence.*.jsonl``, ``evidence.*.json``, and ``workers/*.json[l]`` shards.
 
-    Never includes the unified ``evidence.json`` file or hidden temporary files.
+    Never includes the unified ``evidence.json`` / ``evidence.jsonl`` files or
+    hidden temporary files.
     """
     base = Path(report_dir)
     if not base.exists() or not base.is_dir():
         return []
-
-    shards: list[Path] = []
-    seen: set[Path] = set()
-
-    workers_dir = base / "workers"
-    if workers_dir.is_dir():
-        for candidate in sorted(workers_dir.glob("*.json")):
-            if candidate.is_file() and not candidate.name.startswith("."):
-                resolved = candidate.resolve()
-                if resolved not in seen:
-                    seen.add(resolved)
-                    shards.append(candidate)
-
-    for candidate in sorted(base.glob("evidence.*.json")):
-        if (
-            candidate.is_file()
-            and candidate.name != "evidence.json"
-            and not candidate.name.startswith(".")
-        ):
-            resolved = candidate.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                shards.append(candidate)
-
-    return shards
+    return _discover_shard_files(base)
 
 
 def cleanup_stale_shards(report_dir: str | Path) -> int:
@@ -200,43 +301,57 @@ def generate_merged_reports(
     junit_path: Path | str | None = None,
     sarif_path: Path | str | None = None,
     screenshot_mode: str = "all",
+    single_file: bool | None = None,
     title: str = "Reinwright Evidence Report",
 ) -> tuple[list[TestEvidence], tuple[Path, Path, Path | None, Path | None]]:
     """Merge worker shards and write unified ``evidence.json``, ``report.html``, JUnit, and SARIF."""
     mode = _normalize_screenshot_mode(screenshot_mode)
     out_dir = Path(report_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    assets_dir = out_dir / "assets" if mode == "external" else None
 
     merged = merge_worker_shards(out_dir, local_evidences)
+    prepared = [
+        _prepare_evidence_for_storage(
+            ev,
+            assets_dir=assets_dir,
+            screenshot_mode=mode,
+        )
+        for ev in merged
+    ]
 
     evidence_path = _atomic_save_evidence(
-        merged,
+        prepared,
         out_dir / "evidence.json",
+        assets_dir=None,  # already externalized into assets_dir above
         screenshot_mode=mode,
     )
     html_path = generate_html_report(
-        merged,
+        prepared,
         out_dir / "report.html",
         title=title,
         external_assets=(mode == "external"),
+        single_file=single_file,
         screenshot_mode=mode,
     )
 
     junit_written: Path | None = None
     if junit_path is not None:
-        junit_written = generate_junit_report(merged, Path(junit_path))
+        junit_written = generate_junit_report(prepared, Path(junit_path))
 
     sarif_written: Path | None = None
     if sarif_path is not None:
-        sarif_written = generate_sarif_report(merged, Path(sarif_path))
+        sarif_written = generate_sarif_report(prepared, Path(sarif_path))
 
-    return merged, (evidence_path, html_path, junit_written, sarif_written)
+    return prepared, (evidence_path, html_path, junit_written, sarif_written)
 
 
 __all__ = [
+    "StreamingEvidenceSession",
     "cleanup_stale_shards",
     "current_worker_id",
     "discover_worker_shards",
+    "flush_test_evidence",
     "generate_merged_reports",
     "is_xdist_worker",
     "merge_worker_shards",

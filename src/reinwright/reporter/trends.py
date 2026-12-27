@@ -23,7 +23,7 @@ from reinwright.redaction import redact_inline_secrets as _redact_inline_secrets
 from reinwright.reporter.summary import load_evidence
 from reinwright.types import TestEvidence, TestStatus
 
-_WORKER_SHARD_RE = re.compile(r"^evidence\..+\.json$", re.IGNORECASE)
+_WORKER_SHARD_RE = re.compile(r"^evidence\..+\.jsonl?$", re.IGNORECASE)
 DEFAULT_MIN_FLAKY_TRANSITIONS = 2
 DEFAULT_MIN_COST_DELTA_USD = 0.001
 
@@ -248,7 +248,24 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
 
 
 def _extract_file_started_at(path: Path) -> datetime | None:
-    """Return the earliest ``started_at`` UTC timestamp found in an evidence JSON file."""
+    """Return the earliest ``started_at`` UTC timestamp found in an evidence JSON/JSONL file."""
+    timestamps: list[datetime] = []
+    if path.suffix.lower() == ".jsonl":
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                for raw_line in fh:
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    item = json.loads(stripped)
+                    if isinstance(item, dict):
+                        ts = _parse_iso_utc(item.get("started_at"))
+                        if ts is not None:
+                            timestamps.append(ts)
+        except Exception:
+            return None
+        return min(timestamps) if timestamps else None
+
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
@@ -267,7 +284,6 @@ def _extract_file_started_at(path: Path) -> datetime | None:
     else:
         return None
 
-    timestamps: list[datetime] = []
     for item in records:
         if isinstance(item, dict):
             ts = _parse_iso_utc(item.get("started_at"))
@@ -306,13 +322,13 @@ def _build_run_labels(paths: Sequence[Path]) -> list[str]:
 
 
 def discover_evidence_files(sources: Sequence[str | Path]) -> list[Path]:
-    """Discover `.json` evidence files from explicit paths and/or directories.
+    """Discover `.json` and `.jsonl` evidence files from explicit paths and/or directories.
 
     - Explicit file paths preserve their exact provided order.
-    - Directory paths are expanded recursively for `*.json` files, excluding
-      xdist worker shard files (`evidence.<worker>.json`), and sorted chronologically
-      by each file's earliest `started_at` timestamp (falling back to mtime and
-      relative POSIX path for tie-breaking).
+    - Directory paths are expanded recursively for `*.json` and `*.jsonl` files,
+      excluding xdist worker shard files (`evidence.<worker>.json` / `.jsonl`)
+      and hidden files, sorted chronologically by each file's earliest `started_at`
+      timestamp (falling back to mtime and relative POSIX path for tie-breaking).
     - Raises `FileNotFoundError` if any source path does not exist.
     """
     normalized: Sequence[str | Path] = [sources] if isinstance(sources, (str, Path)) else sources
@@ -323,7 +339,12 @@ def discover_evidence_files(sources: Sequence[str | Path]) -> list[Path]:
             raise FileNotFoundError(f"Evidence source does not exist: {path}")
         if path.is_dir():
             candidates = [
-                p for p in path.rglob("*.json") if p.is_file() and not _is_worker_shard_file(p)
+                p
+                for p in path.rglob("*")
+                if p.is_file()
+                and p.suffix.lower() in (".json", ".jsonl")
+                and not p.name.startswith(".")
+                and not _is_worker_shard_file(p)
             ]
 
             def _sort_key(p: Path, base: Path = path) -> tuple[int, datetime, str]:

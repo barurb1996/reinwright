@@ -7,7 +7,12 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
-from reinwright.reporter.summary import _load_single_json_file, _normalize_evidences, save_evidence
+from reinwright.reporter.summary import (
+    _discover_shard_files,
+    _load_evidence_file,
+    _normalize_evidences,
+    save_evidence,
+)
 from reinwright.types import TestEvidence
 
 _SAFE_WORKER_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -41,13 +46,22 @@ def _collect_from_path(path: Path) -> list[TestEvidence]:
     if not path.exists():
         raise FileNotFoundError(f"Evidence path does not exist: {path}")
     if path.is_dir():
+        shard_files = _discover_shard_files(path)
+        if shard_files:
+            collected: list[TestEvidence] = []
+            for shard_file in shard_files:
+                collected.extend(_load_evidence_file(shard_file))
+            return collected
+
         workers_subdir = path / "workers"
         search_dir = workers_subdir if workers_subdir.is_dir() else path
-        collected: list[TestEvidence] = []
-        for json_file in sorted(search_dir.glob("*.json")):
-            collected.extend(_load_single_json_file(json_file))
+        collected = []
+        for pattern in ("*.jsonl", "*.json"):
+            for evidence_file in sorted(search_dir.glob(pattern)):
+                if evidence_file.is_file() and not evidence_file.name.startswith("."):
+                    collected.extend(_load_evidence_file(evidence_file))
         return collected
-    return _load_single_json_file(path)
+    return _load_evidence_file(path)
 
 
 def merge_evidences(
@@ -56,9 +70,10 @@ def merge_evidences(
     """Load, deduplicate, and deterministically sort `TestEvidence` across workers/files.
 
     Accepts:
-    - A report directory (reads ``report_dir / "workers" / "*.json"`` if ``workers/``
-      exists, otherwise globs ``*.json`` in that directory).
-    - A ``workers`` directory or a single JSON file path.
+    - A report directory (reads ``evidence.*.jsonl``, ``evidence.*.json``,
+      ``workers/*.jsonl``, ``workers/*.json`` if present, otherwise globs
+      ``*.jsonl`` and ``*.json`` in that directory).
+    - A ``workers`` directory or a single JSON/JSONL file path.
     - A sequence of file or directory paths.
     """
     raw_items: list[TestEvidence] = []
