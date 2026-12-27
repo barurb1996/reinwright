@@ -68,7 +68,7 @@ EXPECTED_OPTIONAL_GROUPS: dict[str, frozenset[str]] = {
     "contracts": frozenset({"jsonschema", "pyyaml"}),
     "mcp": frozenset({"mcp"}),
     "all": OPTIONAL_RUNTIME_PACKAGES,
-    "dev": frozenset({"pytest", "ruff", "mypy"}),
+    "dev": frozenset({"pytest", "pytest-asyncio", "ruff", "mypy"}),
 }
 LAZY_ONLY_OPTIONAL_MODULES = frozenset(
     {
@@ -845,7 +845,7 @@ _LEGACY_LARGE_FILE_CEILINGS: dict[str, int] = {
     "core/async_driver.py": 2261,
     "core/replay_cache.py": 2089,
     "reporter/summary.py": 1975,
-    "core/async_agent.py": 1951,
+    "core/async_agent.py": 1926,
     "harness/assertions.py": 1910,
     "harness/oracles.py": 1820,
     "contracts/fuzzer.py": 1545,

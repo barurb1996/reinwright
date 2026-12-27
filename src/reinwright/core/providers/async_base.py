@@ -29,6 +29,31 @@ from reinwright.core.providers.base import (
 from reinwright.exceptions import ProviderError
 from reinwright.types import ProviderConfig
 
+_PENDING_CLIENT_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _close_replaced_async_client(
+    client: httpx.AsyncClient,
+    prev_loop: asyncio.AbstractEventLoop | None,
+    running_loop: asyncio.AbstractEventLoop | None,
+) -> None:
+    """Close or schedule closure of a replaced ``httpx.AsyncClient`` when event loops switch."""
+    if client.is_closed:
+        return
+    if prev_loop is not None and not prev_loop.is_closed():
+        if prev_loop.is_running():
+            with contextlib.suppress(Exception):
+                prev_loop.call_soon_threadsafe(prev_loop.create_task, client.aclose())
+            return
+        with contextlib.suppress(Exception):
+            prev_loop.run_until_complete(client.aclose())
+            return
+    if running_loop is not None and not running_loop.is_closed():
+        with contextlib.suppress(Exception):
+            task = running_loop.create_task(client.aclose())
+            _PENDING_CLIENT_CLOSE_TASKS.add(task)
+            task.add_done_callback(_PENDING_CLIENT_CLOSE_TASKS.discard)
+
 
 class AsyncBaseHTTPProvider(_ProviderCore):
     """Native async HTTP provider base managing ``httpx.AsyncClient`` and async retries."""
@@ -82,6 +107,9 @@ class AsyncBaseHTTPProvider(_ProviderCore):
             and running_loop is not self._async_loop
         )
         if self._async_client is None or self._async_client.is_closed or loop_changed:
+            prev_client, prev_loop = self._async_client, self._async_loop
+            if prev_client is not None and not prev_client.is_closed:
+                _close_replaced_async_client(prev_client, prev_loop, running_loop)
             self._async_client = httpx.AsyncClient(
                 timeout=self.config.timeout_s,
                 transport=self._async_transport,

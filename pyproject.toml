@@ -71,6 +71,7 @@ all = [
 ]
 dev = [
     "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
     "ruff>=0.6.0",
     "mypy>=1.11.0",
 ]
@@ -121,6 +122,7 @@ pretty = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "browser: real headless Chromium browser integration tests",
 ]

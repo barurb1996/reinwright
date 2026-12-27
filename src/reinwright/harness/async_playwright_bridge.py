@@ -36,6 +36,20 @@ if TYPE_CHECKING:
 MAX_RESPONSE_BODY_BYTES: int = 1024 * 1024  # 1 MiB cap for async body capture
 _GQL_OP_RE = re.compile(r"\b(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)")
 _NO_BODY_STATUSES = frozenset({204, 301, 302, 303, 304, 307, 308})
+_EXTENDED_TEXT_CONTENT_TYPES = ("text/html", "xml", "javascript", "ecmascript")
+
+
+def _should_capture_body(status: int, content_type: str, *, scan_secrets: bool) -> bool:
+    if status in _NO_BODY_STATUSES or "text/event-stream" in content_type:
+        return False
+    if "json" in content_type or "text/plain" in content_type:
+        return True
+    return (status >= 400 or scan_secrets) and any(tok in content_type for tok in _EXTENDED_TEXT_CONTENT_TYPES)
+
+
+def _harness_scans_secrets(harness: Any) -> bool:
+    inv = getattr(harness, "invariant_config", None) or getattr(getattr(harness, "_sync", None), "invariant_config", None)
+    return bool(getattr(inv, "no_secret_leaks", False))
 
 
 def _safe_raw_headers(obj: Any) -> dict[str, str]:
@@ -188,15 +202,12 @@ class AsyncPlaywrightZeroTrustBridge:
         self._attached = False
         self._detached = False
 
-        self._request_start_times: weakref.WeakKeyDictionary[Any, float] = (
-            weakref.WeakKeyDictionary()
-        )
+        self._request_start_times: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
         self._request_start_times_fallback: dict[int, tuple[Any, float]] = {}
         self._observed_websockets: weakref.WeakSet[Any] = weakref.WeakSet()
         self._observed_websockets_fallback: dict[int, Any] = {}
         self._ws_listeners: list[tuple[Any, bool, str, Callable[[Any], None]]] = []
         self._pending_tasks: set[asyncio.Task[Any]] = set()
-
         if auto_attach:
             self.attach()
 
@@ -536,11 +547,7 @@ class AsyncPlaywrightZeroTrustBridge:
         except Exception:
             return
 
-        if (
-            status not in _NO_BODY_STATUSES
-            and "text/event-stream" not in content_type
-            and ("json" in content_type or "text/plain" in content_type)
-        ):
+        if _should_capture_body(status, content_type, scan_secrets=_harness_scans_secrets(self._harness)):
             self._schedule_body_capture(response, record, content_type, raw_resp_headers)
 
         self._harness.record_network(record)
@@ -550,18 +557,12 @@ class AsyncPlaywrightZeroTrustBridge:
             now = time.perf_counter()
             start = self._pop_request_start(request)
             duration_ms = (now - start) * 1000.0 if start is not None else 0.0
-            started_offset_ms = max(
-                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
-            )
+            started_offset_ms = max(0.0, ((start if start is not None else now) - self._session_start) * 1000.0)
             failure = getattr(request, "failure", None)
             raw_failure_text = str(failure) if failure else "request failed"
             raw_url = str(getattr(request, "url", "") or "")
             raw_req_headers = _safe_raw_headers(request)
-            req_body = _extract_request_body(
-                request,
-                raw_req_headers,
-                max_bytes=self._max_response_body_bytes,
-            )
+            req_body = _extract_request_body(request, raw_req_headers, max_bytes=self._max_response_body_bytes)
             record = NetworkRecord(
                 method=str(getattr(request, "method", "GET") or "GET").upper(),
                 url=redact_url(raw_url),
@@ -590,7 +591,6 @@ class AsyncPlaywrightZeroTrustBridge:
             )
         except Exception:
             return
-
         self._harness.record_network(record)
 
     def _handle_console(self, message: Any) -> None:

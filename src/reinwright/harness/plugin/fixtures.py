@@ -609,10 +609,9 @@ def async_harness(
     """Async Zero-Trust assertion harness composing the per-test ``harness``."""
     from reinwright.harness.async_harness import AsyncAssertionHarness
 
-    wrapped = AsyncAssertionHarness(
-        test_name=request.node.nodeid,
-        sync_harness=harness,
-    )
+    wrapped = AsyncAssertionHarness(test_name=request.node.nodeid, sync_harness=harness)
+    if "async_driver" in request.fixturenames:
+        wrapped.attach_async_driver(request.getfixturevalue("async_driver"))
     try:
         yield wrapped
     finally:

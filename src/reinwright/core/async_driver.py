@@ -13,6 +13,7 @@ import copy
 import inspect
 import logging
 import time
+import warnings
 import weakref
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -1999,14 +2000,13 @@ class AsyncPlaywrightDriver:
                 record is not None
                 and not is_sse
                 and status not in _NO_BODY_HTTP_STATUSES
-                and ("json" in content_type or "text/plain" in content_type)
-            ):
-                self._schedule_body_capture(
-                    response,
-                    record,
-                    content_type,
-                    raw_resp_headers,
+                and (
+                    "json" in content_type
+                    or "text/plain" in content_type
+                    or (status >= 400 and any(t in content_type for t in ("text/html", "xml", "javascript", "ecmascript")))
                 )
+            ):
+                self._schedule_body_capture(response, record, content_type, raw_resp_headers)
         except Exception as exc:
             _LOGGER.debug("Ignoring error while recording async Playwright response: %s", exc)
             return
@@ -2244,14 +2244,14 @@ class AsyncPlaywrightDriver:
             stop_fn = getattr(self._owned_playwright, "stop", None)
             if callable(stop_fn) and not inspect.iscoroutinefunction(stop_fn):
                 with contextlib.suppress(Exception):
-                    res = stop_fn()
-                    if inspect.iscoroutine(res):
+                    if inspect.iscoroutine(res := stop_fn()):
                         res.close()
-            # Terminate orphaned Playwright driver subprocess if loop was already closed
-            with contextlib.suppress(Exception):
-                proc = self._owned_playwright._impl_obj._connection._transport._proc
-                if proc is not None and getattr(proc, "returncode", None) is None:
-                    proc.terminate()
+            else:
+                warnings.warn(
+                    "AsyncPlaywrightDriver was dropped after its event loop closed; "
+                    "use `async with AsyncPlaywrightDriver.launch(...)` or `await driver.aclose()`.",
+                    ResourceWarning, stacklevel=2,
+                )
         self._owned_context = None
         self._owned_browser = None
         self._owned_playwright = None

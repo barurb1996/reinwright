@@ -725,16 +725,12 @@ class AsyncAIDriver:
             data=state.data,
         )
 
-    def _cache_action_if_needed(
-        self,
-        state: _AchieveState,
-        plan: _StepPlan,
-        *,
-        step_index: int,
-        url_after: str | None = None,
+    async def _acache_action_if_needed(
+        self, state: _AchieveState, plan: _StepPlan, *, step_index: int, url_after: str | None = None
     ) -> None:
         if plan.should_cache and state.cache_store is not None and plan.cache_key is not None:
-            state.cache_store.put_action(
+            await asyncio.to_thread(
+                state.cache_store.put_action,
                 self._test_name,
                 plan.cache_key,
                 plan.action,
@@ -748,7 +744,7 @@ class AsyncAIDriver:
                 replace_stale=(state.cache_mode == CacheMode.HEAL),
             )
 
-    def _lookup_cached_action_with_meta(
+    def _lookup_cached_action_sync(
         self,
         state: _AchieveState,
         *,
@@ -770,35 +766,29 @@ class AsyncAIDriver:
                 meta_fn = getattr(state.cache_store, "get_entry_meta", None)
                 meta = meta_fn(self._test_name, cache_key) if callable(meta_fn) else None
                 return cached_action, meta, False
-
         fuzzy_with_meta = getattr(state.cache_store, "find_fuzzy_action_with_meta", None)
         if callable(fuzzy_with_meta):
             fuzzy_found = fuzzy_with_meta(
-                self._test_name,
-                goal=state.goal,
-                url=url,
-                step_index=step_index,
-                marks=marks,
-                context=state.context,
-                data=state.data,
+                self._test_name, goal=state.goal, url=url, step_index=step_index,
+                marks=marks, context=state.context, data=state.data,
             )
             if fuzzy_found is not None:
                 return fuzzy_found[0], fuzzy_found[1], True
-        else:
-            fuzzy_fn = getattr(state.cache_store, "find_fuzzy_action", None)
-            if callable(fuzzy_fn):
-                fuzzy_action = fuzzy_fn(
-                    self._test_name,
-                    goal=state.goal,
-                    url=url,
-                    step_index=step_index,
-                    marks=marks,
-                    context=state.context,
-                    data=state.data,
-                )
-                if fuzzy_action is not None:
-                    return fuzzy_action, None, True
+        elif callable(fuzzy_fn := getattr(state.cache_store, "find_fuzzy_action", None)):
+            fuzzy_action = fuzzy_fn(
+                self._test_name, goal=state.goal, url=url, step_index=step_index,
+                marks=marks, context=state.context, data=state.data,
+            )
+            if fuzzy_action is not None:
+                return fuzzy_action, None, True
         return None, None, False
+
+    async def _alookup_cached_action_with_meta(
+        self, state: _AchieveState, *, cache_key: str, url: str, step_index: int, marks: Sequence[Any]
+    ) -> tuple[AgentAction | None, dict[str, Any] | None, bool]:
+        return await asyncio.to_thread(
+            self._lookup_cached_action_sync, state, cache_key=cache_key, url=url, step_index=step_index, marks=marks
+        )
 
     def _remaining_timeout_s(self, state: _AchieveState) -> float:
         return max(0.0, state.effective_timeout_s - (time.perf_counter() - state.goal_start))
@@ -957,7 +947,7 @@ class AsyncAIDriver:
         if state.cache_mode == CacheMode.REPLAY:
             if state.cache_store is None or cache_key is None:
                 raise ReplayCacheError("Replay cache store is not configured")
-            cached_action, cached_meta, _ = self._lookup_cached_action_with_meta(
+            cached_action, cached_meta, _ = await self._alookup_cached_action_with_meta(
                 state,
                 cache_key=cache_key,
                 url=url_before,
@@ -968,7 +958,7 @@ class AsyncAIDriver:
                 cached_action is None
                 and state.turbo_replay_active
                 and step_index > 1
-                and state.cache_store.path_for(self._test_name).exists()
+                and await asyncio.to_thread(state.cache_store.path_for(self._test_name).exists)
             ):
                 for delay_s in (0.05, 0.10, 0.15, 0.25, 0.35):
                     remaining_s = self._remaining_timeout_s(state)
@@ -996,7 +986,7 @@ class AsyncAIDriver:
                     )
                     if retry_key is None:
                         break
-                    cached_action, cached_meta, _ = self._lookup_cached_action_with_meta(
+                    cached_action, cached_meta, _ = await self._alookup_cached_action_with_meta(
                         state,
                         cache_key=retry_key,
                         url=retry_url,
@@ -1061,7 +1051,7 @@ class AsyncAIDriver:
             and state.cache_store is not None
             and cache_key is not None
         ):
-            cached_action, cached_meta, was_fuzzy = self._lookup_cached_action_with_meta(
+            cached_action, cached_meta, was_fuzzy = await self._alookup_cached_action_with_meta(
                 state,
                 cache_key=cache_key,
                 url=url_before,
@@ -1133,7 +1123,9 @@ class AsyncAIDriver:
                         if entry_meta is None:
                             meta_fn = getattr(state.cache_store, "get_entry_meta", None)
                             entry_meta = (
-                                meta_fn(self._test_name, cache_key) if callable(meta_fn) else None
+                                await asyncio.to_thread(meta_fn, self._test_name, cache_key)
+                                if callable(meta_fn)
+                                else None
                             )
                         target_fp = (
                             entry_meta.get("target_fingerprint")
@@ -1394,7 +1386,7 @@ class AsyncAIDriver:
         state.pending_batch.clear()
         if plan.action.action == ActionType.DONE:
             url_after = (await _maybe_await(self.driver.current_url())) or plan.url_before
-            self._cache_action_if_needed(
+            await self._acache_action_if_needed(
                 state, plan, step_index=step_index, url_after=url_after
             )
             step_duration_ms = (time.perf_counter() - step_start) * 1000.0
@@ -1601,7 +1593,7 @@ class AsyncAIDriver:
                 or plan.url_before
             )
             if outcome.success:
-                self._cache_action_if_needed(
+                await self._acache_action_if_needed(
                     state, plan, step_index=step_index, url_after=url_after
                 )
             if (
@@ -1760,58 +1752,41 @@ class AsyncAIDriver:
                 raise TypeError(f"Expected {schema_name}, got boolean {candidate_val!r}")
             return adapter.validate_python(candidate_val)
 
-        def _try_save_recipe(validated_serializable: Any) -> None:
+        async def _try_save_recipe(validated_serializable: Any) -> None:
             if not cache_enabled or cache_store is None or ext_key is None:
                 return
             try:
                 synthesis = synthesize_extraction_recipe_with_diagnostics(
-                    validated_serializable=validated_serializable,
-                    wrapped=wrapped,
-                    page=sync_recipe_page,
-                    snapshot=snapshot,
-                    json_schema=wire_schema,
+                    validated_serializable=validated_serializable, wrapped=wrapped,
+                    page=sync_recipe_page, snapshot=snapshot, json_schema=wire_schema,
                 )
                 recipe = synthesis.recipe
                 if recipe is None:
                     if synthesis.rejected_reason:
-                        logging.getLogger(__name__).debug(
-                            "Extraction recipe rejected for %s: %s",
-                            schema_name,
-                            synthesis.rejected_reason,
-                        )
+                        logging.getLogger(__name__).debug("Extraction recipe rejected for %s: %s", schema_name, synthesis.rejected_reason)
                     return
-                re_candidate = _execute_extraction_recipe(
-                    recipe,
-                    page=sync_recipe_page,
-                    snapshot=snapshot,
-                )
+                re_candidate = _execute_extraction_recipe(recipe, page=sync_recipe_page, snapshot=snapshot)
                 re_validated = _validate_candidate(re_candidate)
-                re_serializable = adapter.dump_python(re_validated, mode="json")
-                if re_serializable == validated_serializable:
-                    cache_store.put_extraction(self._test_name, ext_key, recipe)
+                if adapter.dump_python(re_validated, mode="json") == validated_serializable:
+                    await asyncio.to_thread(cache_store.put_extraction, self._test_name, ext_key, recipe)
             except Exception:
                 return
 
-        def _try_replay_recipe() -> tuple[bool, Any, T | None, str | None]:
+        async def _try_replay_recipe() -> tuple[bool, Any, T | None, str | None]:
             if cache_store is None or ext_key is None:
                 return False, None, None, "Replay extraction cache store is not configured"
-            recipe = cache_store.get_extraction(self._test_name, ext_key)
+            recipe = await asyncio.to_thread(cache_store.get_extraction, self._test_name, ext_key)
             if recipe is None:
                 return False, None, None, None
             candidate_val: Any = None
             try:
-                candidate_val = _execute_extraction_recipe(
-                    recipe,
-                    page=sync_recipe_page,
-                    snapshot=snapshot,
-                )
-                validated_val = _validate_candidate(candidate_val)
-                return True, candidate_val, validated_val, None
+                candidate_val = _execute_extraction_recipe(recipe, page=sync_recipe_page, snapshot=snapshot)
+                return True, candidate_val, _validate_candidate(candidate_val), None
             except Exception as exc:
                 return True, candidate_val, None, str(exc)
 
         if cache_enabled and cache_mode == CacheMode.REPLAY:
-            found, raw_cached, validated_cached, replay_err = _try_replay_recipe()
+            found, raw_cached, validated_cached, replay_err = await _try_replay_recipe()
             if not found:
                 raise ReplayCacheError(
                     f"Replay extraction cache miss for test={self._test_name!r}, "
@@ -1861,7 +1836,7 @@ class AsyncAIDriver:
             return validated_cached
 
         if cache_enabled and cache_mode == CacheMode.HEAL:
-            found, raw_cached, validated_cached, replay_err = _try_replay_recipe()
+            found, raw_cached, validated_cached, replay_err = await _try_replay_recipe()
             if found and replay_err is None and validated_cached is not None:
                 cached_usage = TokenUsage(
                     cached=True,
@@ -1931,7 +1906,7 @@ class AsyncAIDriver:
         duration_ms = (time.perf_counter() - start) * 1000.0
         validated_serializable = adapter.dump_python(validated, mode="json")
         if cache_enabled and cache_mode in (CacheMode.RECORD, CacheMode.HEAL):
-            _try_save_recipe(validated_serializable)
+            await _try_save_recipe(validated_serializable)
 
         record = ExtractionRecord(
             prompt=prompt,
