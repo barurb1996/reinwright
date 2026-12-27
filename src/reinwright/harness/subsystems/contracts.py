@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import (
     ContractViolation,
     FuzzReport,
@@ -186,10 +187,12 @@ class ContractsSubsystem:
             except Exception as exc:
                 return NetworkRecord(
                     method=method.upper(),
-                    url=f"{getattr(client, 'base_url', '')}{path}",
+                    url=redact_inline_secrets(
+                        redact_url(f"{getattr(client, 'base_url', '')}{path}")
+                    ),
                     status=None,
                     failed=True,
-                    failure_text=f"{type(exc).__name__}: {exc}",
+                    failure_text=redact_inline_secrets(f"{type(exc).__name__}: {exc}"),
                     source="api",
                     is_negative_probe=True,
                 )

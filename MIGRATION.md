@@ -90,7 +90,14 @@ locust_py = records_to_locust_file(harness.network_records)
 
 ---
 
-### 4. New v3.0.0 Capabilities (Non-Breaking Upgrades)
+### 4. Behavioral Hardening (API Redactor & Async SQL Handles)
+
+- **Post-Core `redactor` Hook Ordering (`ReinwrightAPIClient` & `AsyncReinwrightAPIClient`)**: Passing a custom `redactor` callable/object now executes strictly *after* Reinwright's built-in `reinwright.redaction` pipeline rather than replacing it, ensuring built-in secret masking can never be bypassed.
+- **Sync `SQLOracle.query_rows` Rejects Async DB Handles**: Passing an async handle (`AsyncEngine`, `AsyncConnection`, `AsyncSession`, `asyncpg`, `psycopg.AsyncConnection`) to synchronous `SQLOracle.query_rows()` now fails closed with `TypeError` guiding callers to `await SQLOracle.aquery_rows(...)` or `await aexpect_sql_row(...)`.
+
+---
+
+### 5. New v3.0.0 Capabilities (Non-Breaking Upgrades)
 
 - **Native Async Core:** Use `AsyncPlaywrightDriver`, `AsyncAIDriver`, `AsyncBaseHTTPProvider`, async provider methods (`adecide_action`, `aextract`, `aclose`), and pytest fixtures `async_driver` & `async_ai`.
 - **Native Async API Probes & Explorer:** Use `arun_auth_matrix`, `arun_idempotency_probe` (`asyncio.gather` + `asyncio.Barrier`), `arun_openapi_fuzz`, and `AsyncAIAPIExplorer`, plus unified client options (`follow_redirects`, `openapi_validator`, `attach_observer`, `redactor`) across `ReinwrightAPIClient` and `AsyncReinwrightAPIClient`.

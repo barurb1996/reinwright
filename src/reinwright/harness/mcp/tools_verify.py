@@ -807,10 +807,14 @@ def verify_flow(
     )
 
     evidence_path = resolved_ev_dir / "evidence.json"
+    evidence_jsonl_path = resolved_ev_dir / "evidence.jsonl"
     evidences: list[TestEvidence] = []
     if evidence_path.is_file():
         with contextlib.suppress(Exception):
             evidences = _load_summary_evidences(evidence_path)
+    elif evidence_jsonl_path.is_file():
+        with contextlib.suppress(Exception):
+            evidences = _load_summary_evidences(evidence_jsonl_path)
 
     trace_paths = _discover_trace_paths(resolved_ev_dir, evidences=evidences, extra_text=(proc.stdout or "") + "\n" + (proc.stderr or ""))
     failures = []

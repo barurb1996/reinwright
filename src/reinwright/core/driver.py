@@ -29,6 +29,9 @@ from reinwright.core.grounding import draw_action_marker, extract_page_snapshot
 from reinwright.redaction import (
     redact_headers as _shared_redact_headers,
 )
+from reinwright.redaction import (
+    redact_url as _shared_redact_url,
+)
 from reinwright.types import (
     ActionOutcome,
     ActionType,
@@ -1776,8 +1779,13 @@ class PlaywrightDriver:
                 "DEEP_LINK action only permits http/https URLs on web driver, "
                 f"got scheme {parsed_dl.scheme!r}"
             )
+        validate_navigate_url(
+            url,
+            allowed_origins=self._allowed_navigate_origins,
+            allowed_domains=self._allowed_navigate_domains,
+        )
         self.goto(url)
-        return ctx.target_desc or f"deep_link:{url}"
+        return ctx.target_desc or f"deep_link:{_shared_redact_url(url)}"
 
     def _action_hide_keyboard(self, ctx: _ActionContext) -> str | None:
         eval_fn = getattr(self._page, "evaluate", None)

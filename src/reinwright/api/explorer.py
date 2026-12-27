@@ -375,7 +375,9 @@ class AIAPIExplorer:
                 continue
 
             if proposal.done:
-                stopped_reason = proposal.reason or "completed"
+                stopped_reason = (
+                    _redact_preview_text(proposal.reason) if proposal.reason else "completed"
+                )
                 break
 
             if not proposal.method or not proposal.path:
@@ -402,8 +404,9 @@ class AIAPIExplorer:
             parsed_target = urlparse(raw_path)
             if parsed_target.scheme or parsed_target.netloc:
                 if not base_netloc or parsed_target.netloc != base_netloc:
+                    safe_host = urlparse(safe_path).netloc or safe_path
                     if _handle_rejection(
-                        f"disallowed_host:{parsed_target.netloc or raw_path}",
+                        f"disallowed_host:{safe_host}",
                         f"target host in {safe_path} is outside base URL",
                     ):
                         break
@@ -422,17 +425,18 @@ class AIAPIExplorer:
 
             if _has_unsafe_path_syntax(raw_path):
                 if _handle_rejection(
-                    f"disallowed_path:{raw_path}",
+                    f"disallowed_path:{safe_path}",
                     f"path {safe_path} contains unsafe traversal or control syntax",
                 ):
                     break
                 continue
 
             norm_path = _normalize_path(raw_path)
+            safe_norm_path = redact_url(norm_path)
             if not _is_path_allowed(norm_path, config.allowed_paths):
                 if _handle_rejection(
-                    f"disallowed_path:{norm_path}",
-                    f"path {norm_path} is outside allowed_paths",
+                    f"disallowed_path:{safe_norm_path}",
+                    f"path {safe_norm_path} is outside allowed_paths",
                 ):
                     break
                 continue
@@ -443,7 +447,7 @@ class AIAPIExplorer:
 
             merged_params = _merge_query_params(parsed_target.query, proposal.query)
             requests_sent += 1
-            endpoints_probed.append(f"{method} {norm_path}")
+            endpoints_probed.append(f"{method} {safe_norm_path}")
 
             try:
                 response = self._client.request(
@@ -470,7 +474,7 @@ class AIAPIExplorer:
             goal=config.goal,
             requests_sent=requests_sent,
             endpoints_probed=endpoints_probed,
-            stopped_reason=stopped_reason,
+            stopped_reason=_redact_preview_text(stopped_reason),
             records=records,
             token_usage=_aggregate_token_usages(step_usages),
         )

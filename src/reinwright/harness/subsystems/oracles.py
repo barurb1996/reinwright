@@ -7,7 +7,22 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from reinwright.exceptions import ZeroTrustViolationError
+from reinwright.redaction import (
+    REDACTED,
+    is_sensitive_header_name,
+    is_sensitive_key,
+    redact_inline_secrets,
+    redact_url,
+)
 from reinwright.types import AssertionResult
+
+
+def _redact_storage_value(key: str, value: Any) -> Any:
+    if value is None:
+        return None
+    if is_sensitive_key(key) or is_sensitive_header_name(key):
+        return REDACTED
+    return redact_inline_secrets(str(value)) if isinstance(value, str) else value
 
 if TYPE_CHECKING:
     from reinwright.harness.assertions import AssertionHarness
@@ -31,18 +46,20 @@ class OraclesSubsystem:
         """Assert that the current browser URL contains or matches *pattern*."""
         actual_url = self._harness.current_url
         passed = bool(re.search(pattern, actual_url)) if regex else pattern in actual_url
-        label = name or f"url matches {pattern!r}"
+        safe_pattern = redact_inline_secrets(redact_url(pattern))
+        safe_actual = redact_inline_secrets(redact_url(actual_url))
+        label = redact_inline_secrets(name) if name is not None else f"url matches {safe_pattern!r}"
         message = (
-            f"URL {actual_url!r} matched {pattern!r}."
+            f"URL {safe_actual!r} matched {safe_pattern!r}."
             if passed
-            else f"Expected URL to match {pattern!r} (regex={regex}), got {actual_url!r}."
+            else f"Expected URL to match {safe_pattern!r} (regex={regex}), got {safe_actual!r}."
         )
         result = self._harness.record_assertion(
             label,
             passed=passed,
             message=message,
-            expected=pattern,
-            actual=actual_url,
+            expected=safe_pattern,
+            actual=safe_actual,
             category="state",
         )
         if fail_fast and not result.passed:
@@ -97,33 +114,35 @@ class OraclesSubsystem:
     ) -> AssertionResult:
         """Assert presence, absence, or exact value of browser cookie *name*."""
         matched = self._harness.get_cookie(name)
+        raw_actual = None if matched is None else matched.get("value")
+        safe_actual = _redact_storage_value(name, raw_actual)
         if not exists:
             passed = matched is None
             expected_desc: Any = {"name": name, "exists": False}
-            actual_desc: Any = None if matched is None else matched.get("value")
+            actual_desc: Any = safe_actual
             message = (
                 f"Cookie {name!r} is absent."
                 if passed
-                else f"Expected cookie {name!r} to be absent, found value {actual_desc!r}."
+                else f"Expected cookie {name!r} to be absent, found value {safe_actual!r}."
             )
         elif value is None:
             passed = matched is not None
             expected_desc = {"name": name, "exists": True}
-            actual_desc = None if matched is None else matched.get("value")
+            actual_desc = safe_actual
             message = (
                 f"Cookie {name!r} is present."
                 if passed
                 else f"Expected cookie {name!r} to exist, but it was not found."
             )
         else:
-            actual_val = None if matched is None else matched.get("value")
-            passed = matched is not None and actual_val == value
-            expected_desc = value
-            actual_desc = actual_val
+            passed = matched is not None and raw_actual == value
+            safe_expected = _redact_storage_value(name, value)
+            expected_desc = safe_expected
+            actual_desc = safe_actual
             message = (
-                f"Cookie {name!r} equals {value!r}."
+                f"Cookie {name!r} equals {safe_expected!r}."
                 if passed
-                else f"Expected cookie {name!r} == {value!r}, got {actual_val!r}."
+                else f"Expected cookie {name!r} == {safe_expected!r}, got {safe_actual!r}."
             )
 
         return self._harness.record_assertion(
@@ -146,6 +165,7 @@ class OraclesSubsystem:
         storage = self._harness.local_storage
         present = key in storage
         actual_val = storage.get(key)
+        safe_actual = _redact_storage_value(key, actual_val)
 
         if not exists:
             passed = not present
@@ -153,7 +173,7 @@ class OraclesSubsystem:
             message = (
                 f"localStorage[{key!r}] is absent."
                 if passed
-                else f"Expected localStorage[{key!r}] to be absent, found {actual_val!r}."
+                else f"Expected localStorage[{key!r}] to be absent, found {safe_actual!r}."
             )
         elif value is None:
             passed = present
@@ -165,11 +185,12 @@ class OraclesSubsystem:
             )
         else:
             passed = present and actual_val == value
-            expected_desc = value
+            safe_expected = _redact_storage_value(key, value)
+            expected_desc = safe_expected
             message = (
-                f"localStorage[{key!r}] equals {value!r}."
+                f"localStorage[{key!r}] equals {safe_expected!r}."
                 if passed
-                else f"Expected localStorage[{key!r}] == {value!r}, got {actual_val!r}."
+                else f"Expected localStorage[{key!r}] == {safe_expected!r}, got {safe_actual!r}."
             )
 
         return self._harness.record_assertion(
@@ -177,7 +198,7 @@ class OraclesSubsystem:
             passed=passed,
             message=message,
             expected=expected_desc,
-            actual=actual_val,
+            actual=safe_actual,
             category="state",
         )
 

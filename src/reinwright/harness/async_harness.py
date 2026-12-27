@@ -37,6 +37,7 @@ from reinwright.redaction import (
     is_sensitive_header_name,
     is_sensitive_key,
     redact_inline_secrets,
+    redact_url,
 )
 from reinwright.types import (
     A11yImpact,
@@ -586,6 +587,55 @@ class AsyncAssertionHarness:
         self._async_driver: Any | None = None
         self._attached_api_clients: list[Any] = []
         self._last_async_report: VerificationReport | None = None
+        self._last_async_report_state: tuple[Any, ...] | None = None
+
+    def _sync_state_snapshot_key(self) -> tuple[Any, ...]:
+        """Return a deterministic fingerprint of composed sync harness state to detect post-eval mutations."""
+        with self._sync._lock:
+            return (
+                len(self._sync._network_records),
+                len(self._sync._console_errors),
+                len(self._sync._page_errors),
+                len(self._sync._assertions),
+                len(self._sync._network_rules),
+                len(self._sync._a11y_reports),
+                len(self._sync._security_reports),
+                len(self._sync._auth_matrix_reports),
+                len(self._sync._fuzz_reports),
+                len(self._sync._idempotency_reports),
+                len(self._sync._oracle_violations),
+                len(self._sync._ws_messages),
+                len(self._sync._web_vitals),
+                len(self._sync._load_results),
+                len(self._sync._visual_diffs),
+                len(self._sync._steps),
+                len(self._sync._goals),
+                len(self._sync._extractions),
+                self._sync.invariant_config.model_dump_json(),
+            )
+
+    def has_fresh_async_report(self) -> bool:
+        """Return True iff ``_last_async_report`` matches the current harness state without post-eval mutations."""
+        return (
+            self._last_async_report is not None
+            and self._last_async_report_state == self._sync_state_snapshot_key()
+        )
+
+    def has_active_async_page_invariants(self) -> bool:
+        """Return True when an async page/driver is attached and browser-state invariants require ``aevaluate()``."""
+        if self._resolve_active_page_or_started_driver() is None:
+            return False
+        inv = self._sync.invariant_config
+        with self._sync._lock:
+            needs_auto_a11y = inv.no_a11y_violations and not self._sync._a11y_reports
+        return bool(
+            inv.https_only
+            or inv.secure_cookies
+            or inv.no_secret_leaks
+            or inv.allowed_domains is not None
+            or inv.forbidden_url_patterns
+            or needs_auto_a11y
+        )
 
     # ------------------------------------------------------------------
     # Core composition & lifecycle
@@ -1179,7 +1229,9 @@ class AsyncAssertionHarness:
                     except Exception as exc:
                         return NetworkRecord(
                             method=method.upper(),
-                            url=f"{getattr(client, 'base_url', '')}{path}",
+                            url=redact_inline_secrets(
+                                redact_url(f"{getattr(client, 'base_url', '')}{path}")
+                            ),
                             status=None,
                             failed=True,
                             failure_text=redact_inline_secrets(f"{type(exc).__name__}: {exc}"),
@@ -1220,7 +1272,9 @@ class AsyncAssertionHarness:
                     except Exception as exc:
                         return NetworkRecord(
                             method=method.upper(),
-                            url=f"{getattr(client, 'base_url', '')}{path}",
+                            url=redact_inline_secrets(
+                                redact_url(f"{getattr(client, 'base_url', '')}{path}")
+                            ),
                             status=None,
                             failed=True,
                             failure_text=redact_inline_secrets(f"{type(exc).__name__}: {exc}"),
@@ -1510,7 +1564,10 @@ class AsyncAssertionHarness:
 
         active_page = self._resolve_active_page_or_started_driver()
         if active_page is None:
-            return self._sync.evaluate()
+            report = self._sync.evaluate()
+            self._last_async_report = report
+            self._last_async_report_state = self._sync_state_snapshot_key()
+            return report
 
         invariants = self._sync.invariant_config
         probe_violations: list[InvariantViolation] = []
@@ -1657,6 +1714,7 @@ class AsyncAssertionHarness:
             extra_probe_violations=probe_violations,
         )
         self._last_async_report = report
+        self._last_async_report_state = self._sync_state_snapshot_key()
         return report
 
     async def afinalize(self) -> VerificationReport:
@@ -2420,17 +2478,19 @@ class AsyncAssertionHarness:
             return ok, actual
 
         passed, actual = await self._poll(_check, timeout_s=timeout_s)
+        safe_expected = redact_inline_secrets(redact_url(expected))
+        safe_actual = redact_inline_secrets(redact_url(actual))
         msg = (
-            f"URL {actual!r} matched {expected!r}."
+            f"URL {safe_actual!r} matched {safe_expected!r}."
             if passed
-            else f"Expected URL {'containing' if contains else 'equal to'} {expected!r}, got {actual!r}."
+            else f"Expected URL {'containing' if contains else 'equal to'} {safe_expected!r}, got {safe_actual!r}."
         )
         return self._record_and_raise_if_failed(
-            name=f"url:{expected}",
+            name=f"url:{safe_expected}",
             passed=passed,
             message=msg,
-            expected=expected,
-            actual=actual,
+            expected=safe_expected,
+            actual=safe_actual,
         )
 
     async def assert_url(
@@ -2510,24 +2570,26 @@ class AsyncAssertionHarness:
             return (found if present else not found), body
 
         passed, body = await self._poll(_check, timeout_s=timeout_s)
+        safe_text = redact_inline_secrets(text)
+        safe_body = redact_inline_secrets(body[:200])
         if present:
             msg = (
-                f"Found visible text {text!r} on page."
+                f"Found visible text {safe_text!r} on page."
                 if passed
-                else f"Expected visible text {text!r} was not found on page."
+                else f"Expected visible text {safe_text!r} was not found on page."
             )
         else:
             msg = (
-                f"Confirmed text {text!r} is absent from page."
+                f"Confirmed text {safe_text!r} is absent from page."
                 if passed
-                else f"Forbidden text {text!r} was unexpectedly found on page."
+                else f"Forbidden text {safe_text!r} was unexpectedly found on page."
             )
         return self._record_and_raise_if_failed(
-            name=f"text_visible:{text}" if present else f"text_absent:{text}",
+            name=f"text_visible:{safe_text}" if present else f"text_absent:{safe_text}",
             passed=passed,
             message=msg,
-            expected=text if present else {"text": text, "present": False},
-            actual=body[:200],
+            expected=safe_text if present else {"text": safe_text, "present": False},
+            actual=safe_body,
         )
 
     async def assert_text_visible(
@@ -2823,7 +2885,11 @@ class AsyncAssertionHarness:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                detail = f" (last error: {type(last_exc).__name__}: {last_exc})" if last_exc else ""
+                detail = (
+                    f" (last error: {type(last_exc).__name__}: {redact_inline_secrets(str(last_exc))})"
+                    if last_exc
+                    else ""
+                )
                 raise TimeoutError(
                     f"Timed out after {timeout_s:.2f}s waiting for {description}{detail}."
                 )

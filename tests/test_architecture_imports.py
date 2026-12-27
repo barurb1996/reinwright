@@ -34,8 +34,9 @@ from pathlib import Path
 import pytest
 
 import reinwright
-from reinwright.api.explorer import AIAPIExplorer
+from reinwright.api.explorer import AIAPIExplorer, AsyncAIAPIExplorer
 from reinwright.core.agent import AIDriver
+from reinwright.core.async_agent import AsyncAIDriver
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src" / "reinwright"
@@ -70,7 +71,19 @@ EXPECTED_OPTIONAL_GROUPS: dict[str, frozenset[str]] = {
     "dev": frozenset({"pytest", "ruff", "mypy"}),
 }
 LAZY_ONLY_OPTIONAL_MODULES = frozenset(
-    {"playwright", "PIL", "axe_playwright_python", "jsonschema", "yaml", "mcp"}
+    {
+        "playwright",
+        "PIL",
+        "axe_playwright_python",
+        "jsonschema",
+        "yaml",
+        "mcp",
+        "sqlalchemy",
+        "asyncpg",
+        "psycopg",
+        "psycopg2",
+        "locust",
+    }
 )
 INIT_FORBIDDEN_OPTIONAL_MODULES = LAZY_ONLY_OPTIONAL_MODULES
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
@@ -451,7 +464,7 @@ def test_zero_trust_no_oracle_methods_in_core_or_api() -> None:
                         f"defines forbidden oracle function/method {node.name!r}"
                     )
 
-    for cls in (AIDriver, AIAPIExplorer):
+    for cls in (AIDriver, AsyncAIDriver, AIAPIExplorer, AsyncAIAPIExplorer):
         for forbidden_attr in FORBIDDEN_ZERO_TRUST_NAMES:
             assert not hasattr(cls, forbidden_attr), (
                 f"Zero-Trust violation: {cls.__name__} exposes forbidden attribute {forbidden_attr!r}"

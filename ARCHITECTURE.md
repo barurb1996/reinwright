@@ -1,4 +1,4 @@
-# Reinwright Architecture Specification (v2.3.0)
+# Reinwright Architecture Specification (v3.0.0)
 
 > **Philosophy: "AI Drives & Probes, Human Judges" (Zero-Trust Toward AI)**
 >
@@ -19,15 +19,15 @@
    - Observes the real browser and API runtime directly (HTTP traffic, GraphQL errors, WebSocket frames, console errors, uncaught page errors, cookies, `localStorage`, URL, title, DOM text).
    - Enforces runtime invariants, Pydantic v2 `expect_network()` contracts, `jsonschema` (Draft 2020-12) OpenAPI 3.0/3.1 conformance, WebSocket stream rules, Visual Regression Diffs, Core Web Vitals & Load SLA budgets, `axe-core` WCAG 2.0/2.1/2.2 accessibility audits (`[a11y]` / `[web]`), and Security/Secret-Leak hygiene.
    - Automatically verifies at `pytest` teardown—so forgetting `harness.verify()` never creates a silent false positive.
-3. **Sync-First with Native Async Parity**
-   - Synchronous APIs (`PlaywrightDriver`, `AIDriver`, `ReinwrightAPIClient`, `AIAPIExplorer`, `AssertionHarness`, `LoadRunner`, `LLMProvider`) match standard `pytest` without boilerplate, while native async counterparts (`AsyncReinwrightAPIClient`, `AsyncAssertionHarness`, `AsyncPlaywrightZeroTrustBridge`, `async_harness`/`async_api_client` fixtures) support `pytest-asyncio` and `playwright.async_api` directly.
+3. **True Sync & Native Async Parity**
+   - Synchronous APIs (`PlaywrightDriver`, `AIDriver`, `ReinwrightAPIClient`, `AIAPIExplorer`, `AssertionHarness`, `LoadRunner`, `LLMProvider`, `SQLOracle.expect_row`) match standard `pytest` without boilerplate, while native async counterparts (`AsyncPlaywrightDriver`, `AsyncAIDriver`, `AsyncBaseHTTPProvider`, `AsyncReinwrightAPIClient`, `AsyncAIAPIExplorer`, `AsyncAssertionHarness`, `AsyncPlaywrightZeroTrustBridge`, `SQLOracle.aexpect_row`, `arun_auth_matrix`, `arun_idempotency_probe`, `arun_openapi_fuzz`, and `async_driver`/`async_ai`/`async_harness`/`async_api_client` fixtures) support `playwright.async_api`, `httpx.AsyncClient`, and modern async DB drivers directly.
 4. **Zero-Bloat Core + Optional Extras & Native Adapters**
    - `[project].dependencies` in `pyproject.toml` declares strictly **2 core direct Python runtime dependencies**: `pydantic>=2.7.0` and `httpx>=0.27.0` (**11** transitive runtime distributions on Python 3.11+ POSIX, **16** with `pytest`, **0 Node.js driver / 0 browser binaries**).
    - Optional runtime packages live strictly in `[project.optional-dependencies]` and are imported lazily (enforced by AST tests):
      - `web`: `playwright>=1.45.0`, `pillow>=10.3.0`, `axe-playwright-python>=0.1.5` (Browser E2E, Drop-In Playwright, Visual Diff, `axe-core` A11y)
      - `a11y`: `axe-playwright-python>=0.1.5` (standalone `axe-core` WCAG 2.0/2.1/2.2 audits)
      - `openapi` (alias `contracts`): `jsonschema>=4.23.0`, `pyyaml>=6.0` (Draft 2020-12 OpenAPI 3.0/3.1 validation & YAML loading)
-     - `mcp`: `mcp>=1.0.0` (official Python MCP SDK transport; stdlib JSON-RPC 2.0 fallback requires zero extras)
+     - `mcp`: `mcp>=1.0.0` (required for `reinwright mcp` official Python MCP SDK stdio transport; in-process `ReinwrightMCPServer` works without it)
      - `all`: all 6 optional runtime packages above
    - **Non-Python Binary Footprint Disclosure:** Installing `reinwright[web]` brings Playwright's bundled Node.js driver onto disk (`~52–155 MB` depending on OS), and running browser E2E requires `playwright install chromium` (`~210–630 MB`). Core `pip install reinwright` installs neither.
    - OpenAI, Anthropic Claude, Google Gemini, and local Ollama adapters communicate directly over REST via `httpx.Client`, accepting `transport: httpx.BaseTransport | None = None` for 100% offline testability.
@@ -46,10 +46,10 @@
 Foundation Layer (stdlib + pydantic ONLY):
   reinwright.types | protocols | exceptions | oracle_guard | redaction | plugins
        │
-       ├──► reinwright.core       (PlaywrightDriver, Compiler/eject, Grounding, Chaos, AIDriver, ReplayCache, Visual, Providers)
-       ├──► reinwright.api        (ReinwrightAPIClient, AsyncReinwrightAPIClient, APIResponse, AIAPIExplorer, ASGI/WSGI Transports, OWASP Probes)
-       ├──► reinwright.contracts  (OpenAPIValidator [jsonschema Draft 2020-12], Fuzzer, Traffic Snapshots, Schema Drift, Realtime WS/SSE)
-       ├──► reinwright.perf       (Web Vitals, LoadRunner, SLAGate, Journey Bridge + k6 Export)
+       ├──► reinwright.core       (PlaywrightDriver, AsyncPlaywrightDriver, Compiler/eject, Grounding, Chaos, AIDriver, AsyncAIDriver, ReplayCache, Visual, Sync+Async Providers)
+       ├──► reinwright.api        (ReinwrightAPIClient, AsyncReinwrightAPIClient, APIResponse, AIAPIExplorer, AsyncAIAPIExplorer, ASGI/WSGI Transports, Sync+Async OWASP Probes)
+       ├──► reinwright.contracts  (OpenAPIValidator [jsonschema Draft 2020-12], Sync+Async Fuzzer, Traffic Snapshots, Schema Drift, Realtime WS/SSE)
+       ├──► reinwright.perf       (Web Vitals, Smoke-SLA LoadRunner, SLAGate, Journey Bridge + k6/Locust Export)
        ├──► reinwright.audits     (axe-core WCAG 2.0/2.1/2.2 Auditor, Security Headers/CORS/Cookies/Secrets)
        ├──► reinwright.reporter   (Streaming evidence.jsonl, HTML5 v2 + external assets/ / --single-file, Inline SVG, Trends, JUnit XML, SARIF 2.1.0, xdist merge, summary)
        │
@@ -57,7 +57,7 @@ Foundation Layer (stdlib + pydantic ONLY):
               ├── AssertionHarness / AsyncAssertionHarness (lazy subsystems + HarnessHook)
               ├── ZeroTrustEvaluator (renders deterministic VerificationReport + typed exceptions)
               ├── oracles.py / upstream_mock.py / playwright_bridge.py / async_playwright_bridge.py / dotenv.py / xdist_merge.py
-              ├── mcp/               (MCP v2: 4 core tools + --legacy-tools, browser_pool.py warm Chromium pool, verify_flow progress notifications)
+              ├── mcp/               (Clean MCP SDK server: 4 Verification Gate tools, browser_pool.py warm Chromium pool, verify_flow progress notifications)
               ├── plugin/            (Modular pytest11 plugin: lazy Playwright & plugin drivers, --reinwright-zero-trust, async fixtures, .env, xdist streaming flush)
               └── cli/               (app, templates, cmd_init, cmd_report, cmd_contracts, cmd_doctor, cmd_eject, cmd_trends)
 
@@ -111,7 +111,7 @@ External Plugin Packages (entry point group: `reinwright.plugins`):
 - `redaction.py`: Stdlib-only canonical secret redaction & evidence masking (`redact_headers`, `redact_url`, `redact_body`, `redact_inline_secrets`, `mask_inline_secrets`, `mask_secret_match`, `redact_secret`, `scrub_secret_values`) shared across all 6 pillars and `harness/`.
 - `plugins.py`: Stable `ReinwrightPlugin` API and entry-point registry (`PLUGIN_ENTRY_POINT_GROUP = "reinwright.plugins"`). Defines `@runtime_checkable ReinwrightPlugin` (`platforms` / driver factories, `collect_evidence_extensions`, `evaluate_invariants`, `render_html_sections` returning `PluginHTMLSection`, `map_sarif_results` returning `PluginSARIFEntry`, `prompt_addendum`) plus discovery/registry helpers (`discover_plugins`, `register_plugin`, `unregister_plugin`, `get_plugins`, `get_platform_driver_factory`, `list_registered_platforms`, `get_plugin_prompt_addenda`, `evaluate_plugin_invariants`, `render_plugin_html_sections`, `collect_plugin_sarif_entries`, `collect_plugin_extensions`).
 - `py.typed`: PEP 561 type marker verified with `mypy src/reinwright` in CI & Release gates.
-- `__init__.py`: Slim curated `__all__` (~27 entrypoints) + `_LAZY_EXPORTS` / `_COMPAT_LAZY_EXPORTS` via `__getattr__` so optional extras and heavy pillars are never eagerly imported.
+- `__init__.py`: Slim curated `__all__` (~31 entrypoints) + `_LAZY_EXPORTS` / `_COMPAT_LAZY_EXPORTS` via `__getattr__` so optional extras and heavy pillars are never eagerly imported.
 
 ### Independent Pillars (`src/reinwright/<pillar>/`)
 1. **`core/`** (`agent.py`, `compiler.py`, `extraction_recipes.py`, `loop_guard.py`, `cache.py`, `chaos.py`, `driver.py`, `grounding.py`, `replay_cache.py`, `visual.py`, `providers/`):
@@ -147,19 +147,19 @@ External Plugin Packages (entry point group: `reinwright.plugins`):
    - `JUnitXMLSink` (pytest `classname` + `<testsuites>` aggregates), `SARIFSink` (SARIF 2.1.0 with `schemastore.org` schema URI, deterministic SHA-256 `partialFingerprints`, repo-relative POSIX URIs, security invariants, and `collect_plugin_sarif_entries`), `trends.py` (`.json`/`.jsonl` history discovery, oscillation-based flakiness, zero-baseline cost floor), and `merge.py` (JSON & JSONL shards).
 
 ### Optional External Plugin Package (`packages/reinwright-mobile/`)
-- **`reinwright-mobile`** (`dependencies = ["reinwright>=2.3.0,<3.0.0"]`): standalone package implementing `MobilePlugin` (`reinwright.plugins` entry point `mobile`) and `reinwright_mobile.pytest_plugin` (`pytest11`). Contains `AppiumW3CDriver`, `MobileGrounding`, XXE-safe XML parsing (`xml_safe.py`), `MobileA11yAuditor`, crash/ANR invariants, mobile HTML/SARIF sections, mobile `doctor` checks (`adb`, `xcrun simctl`, Appium), and `FakeMobileDriver`. Core never imports it.
+- **`reinwright-mobile`** (`dependencies = ["reinwright>=2.3.0,<4.0.0"]`): standalone package implementing `MobilePlugin` (`reinwright.plugins` entry point `mobile`) and `reinwright_mobile.pytest_plugin` (`pytest11`). Contains `AppiumW3CDriver`, `MobileGrounding`, XXE-safe XML parsing (`xml_safe.py`), `MobileA11yAuditor`, crash/ANR invariants, mobile HTML/SARIF sections, mobile `doctor` checks (`adb`, `xcrun simctl`, Appium), and `FakeMobileDriver`. Core never imports it.
 
 ### Wiring Layer (`src/reinwright/harness/`)
 - `assertions.py`, `async_harness.py` & `subsystems.py`: `AssertionHarness` and `AsyncAssertionHarness` connecting all 6 pillars via lazy subsystems (`net`, `audits`, `oracles`, `chaos`, `contracts`), tagging negative probes with `is_negative_probe=True`, plugin `extensions` storage (`set_extension()`), and Oracle Guard hooks.
 - `evaluator.py` + `invariants/` (`network.py`, `web_vitals.py`, `security_a11y.py`, `llm_budget.py`): unified `ZeroTrustEvaluator` evaluating all core invariants, `evaluate_plugin_invariants()`, network contracts (two-phase unredacted in-memory views with redacted violation output), pillar results, and state assertions.
 - `dotenv.py`: Zero-dependency stdlib `.env` parser & `setdefault` auto-loader.
-- `oracles.py`: Deterministic `SQLOracle` (URL-quoted read-only SQLite URIs, DB-API polling `rollback()`, parameterless query safety, non-transient fail-fast) and `WebhookCaptureServer` (`Transfer-Encoding: chunked` with `max_body_bytes` cap, constant-time `WebhookCall.verify_hmac()` with redacted persisted headers).
+- `oracles.py`: Deterministic duck-typed `SQLOracle` (read-only SQLite URIs, DB-API 2.0, SQLAlchemy sync/async `Engine`/`Connection`/`Session`, `asyncpg`, and `psycopg` v3 with sync/async polling, rollback-on-retry, and non-transient fail-fast) and `WebhookCaptureServer` (`with` / `async with`, `Transfer-Encoding: chunked` with `max_body_bytes` cap, constant-time `WebhookCall.verify_hmac()` with redacted persisted headers).
 - `upstream_mock.py`: Zero-dependency stdlib `UpstreamMockServer` with 6 seeded chaos profiles.
 - `playwright_bridge.py` & `async_playwright_bridge.py`: Drop-in `PlaywrightZeroTrustBridge` / `AsyncPlaywrightZeroTrustBridge` (`$0.00`, zero browser ownership, public protocol detachment).
 - `xdist_merge.py`: Atomic `evidence.<worker_id>.jsonl` / `.json` shard persistence (respecting `screenshot_mode`), `StreamingEvidenceSession` / `flush_test_evidence()` for immediate RAM flush on teardown, rerun deduplication keeping final attempt, and controller merge.
-- `mcp/` (with `mcp_server.py` facade): Dual-transport stdio **MCP v2** server supporting the official Python `mcp` SDK (`reinwright[mcp]`) and zero-dependency stdlib JSON-RPC 2.0 fallback (`2024-11-05`, `2025-03-26`, `2025-06-18`), DNS/redirect SSRF guard, `REINWRIGHT_MCP_ROOT` confinement, **4 default Verification Gate tools** (`verify_url`, `verify_flow`, `diff_api_contract`, `inspect_failure`) + deprecated v1 compatibility tools behind `--legacy-tools`, thread-safe **`browser_pool.py`** (dedicated Playwright OS thread, lazy start, isolated `BrowserContext` per call, crash recovery, clean shutdown), and **`verify_flow` MCP `notifications/progress` streaming**.
-- `plugin/`: Modular `pytest11` subpackage with `.env` auto-loading (`--reinwright-no-dotenv`), lazy Playwright & `reinwright.plugins` platform driver discovery, zero-config `--reinwright-zero-trust` auto-attachment for sync/async `page` fixtures, `async_harness` & `async_api_client` fixtures, browserless `api`/`ai_api` fixtures, automatic teardown verification, streaming `evidence.jsonl` flush, and `pytest-xdist` controller merge.
-- `cli/`: Modular CLI subpackage (`app.py`, `templates.py`, `cmd_init.py`, `cmd_report.py`, `cmd_contracts.py`, `cmd_doctor.py`, `cmd_eject.py`, `cmd_trends.py`, `__init__.py`, `__main__.py`): `reinwright init` (`--template ui|api|full`), `reinwright report` (`--single-file` / `--no-single-file`), `reinwright summary`, `reinwright trends`, `reinwright eject`, `reinwright verify-contract`, `reinwright api-diff`, `reinwright perf-compare`, `reinwright doctor`, `reinwright mcp` (`--transport`, `--allow-private-network`, `--legacy-tools`), and `--no-dotenv`.
+- `mcp/` (with `mcp_server.py` facade): Official Python `mcp` SDK (`reinwright[mcp]`) stdio Verification Gate server exposing exclusively the **4 Verification Gate tools** (`verify_url`, `verify_flow`, `diff_api_contract`, `inspect_failure`), DNS/redirect SSRF guard, `REINWRIGHT_MCP_ROOT` confinement, thread-safe **`browser_pool.py`** (dedicated Playwright OS thread, lazy start, isolated `BrowserContext` per call, crash recovery, clean shutdown), and **`verify_flow` MCP `notifications/progress` streaming**.
+- `plugin/`: Modular `pytest11` subpackage with `.env` auto-loading (`--reinwright-no-dotenv`), lazy Playwright & `reinwright.plugins` platform driver discovery, zero-config `--reinwright-zero-trust` auto-attachment for sync/async `page` fixtures, `async_driver`, `async_ai`, `async_harness`, & `async_api_client` fixtures, browserless `api`/`ai_api` fixtures, automatic teardown verification, streaming `evidence.jsonl` flush, and `pytest-xdist` controller merge.
+- `cli/`: Modular CLI subpackage (`app.py`, `templates.py`, `cmd_init.py`, `cmd_report.py`, `cmd_contracts.py`, `cmd_doctor.py`, `cmd_eject.py`, `cmd_trends.py`, `__init__.py`, `__main__.py`): `reinwright init` (`--template ui|api|full`), `reinwright report` (`--single-file` / `--no-single-file`), `reinwright summary`, `reinwright trends`, `reinwright eject`, `reinwright verify-contract`, `reinwright api-diff`, `reinwright perf-compare`, `reinwright doctor`, `reinwright mcp` (`--allow-private-network`), and `--no-dotenv`.
 
 ---
 

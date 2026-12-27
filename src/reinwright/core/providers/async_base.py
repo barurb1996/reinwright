@@ -73,13 +73,20 @@ class AsyncBaseHTTPProvider(_ProviderCore):
 
     def _get_async_client(self) -> httpx.AsyncClient:
         """Return (lazily creating) the underlying ``httpx.AsyncClient``."""
+        running_loop: asyncio.AbstractEventLoop | None = None
         with contextlib.suppress(RuntimeError):
-            self._async_loop = asyncio.get_running_loop()
-        if self._async_client is None:
+            running_loop = asyncio.get_running_loop()
+        loop_changed = (
+            running_loop is not None
+            and self._async_loop is not None
+            and running_loop is not self._async_loop
+        )
+        if self._async_client is None or self._async_client.is_closed or loop_changed:
             self._async_client = httpx.AsyncClient(
                 timeout=self.config.timeout_s,
                 transport=self._async_transport,
             )
+        self._async_loop = running_loop
         return self._async_client
 
     async def _apost_json(
@@ -206,6 +213,7 @@ class AsyncBaseHTTPProvider(_ProviderCore):
         """Close the underlying ``httpx.AsyncClient`` (and sync client if present)."""
         if self._async_client is not None and not self._async_client.is_closed:
             await self._async_client.aclose()
+        self._async_loop = None
         sync_client = getattr(self, "_client", None)
         if isinstance(sync_client, httpx.Client) and not sync_client.is_closed:
             sync_client.close()

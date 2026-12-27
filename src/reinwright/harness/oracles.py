@@ -52,7 +52,7 @@ from reinwright.harness._http_server_common import (
 from reinwright.harness._http_server_common import (
     redact_http_headers as _redact_webhook_headers,
 )
-from reinwright.redaction import redact_body, redact_inline_secrets
+from reinwright.redaction import redact_body, redact_inline_secrets, redact_url
 from reinwright.types import AssertionResult, utc_now
 
 __all__ = [
@@ -132,7 +132,8 @@ def _validate_polling_options(timeout_s: float, poll_interval_ms: int) -> None:
 
 _TRANSIENT_SQL_MARKERS = (
     "no such table",
-    "does not exist",
+    "relation ",
+    "table ",
     "doesn't exist",
     "undefined table",
     "unknown table",
@@ -154,6 +155,12 @@ _NON_TRANSIENT_OPERATIONAL_MARKERS = (
     "parse error",
     "misuse",
     "no such function",
+    "no such column",
+    "undefined column",
+    "unknown column",
+    "column ",
+    "function ",
+    "operator ",
     "wrong number of arguments",
     "readonly database",
 )
@@ -510,8 +517,16 @@ async def _run_sync_with_thread_fallback(fn: Callable[..., Any], *args: Any) -> 
     """Run synchronous DB I/O in a worker thread, falling back cleanly on sqlite3 thread-affinity errors."""
     try:
         return await asyncio.to_thread(fn, *args)
-    except sqlite3.ProgrammingError as exc:
-        if "same thread" in str(exc).lower():
+    except Exception as exc:
+        orig = getattr(exc, "orig", None)
+        is_sqlite_prog = isinstance(exc, sqlite3.ProgrammingError) or isinstance(
+            orig, sqlite3.ProgrammingError
+        )
+        mro_names = {c.__name__ for c in type(exc).__mro__}
+        if (is_sqlite_prog or "ProgrammingError" in mro_names) and (
+            "same thread" in str(exc).lower()
+            or (orig is not None and "same thread" in str(orig).lower())
+        ):
             return fn(*args)
         raise
 
@@ -1081,9 +1096,11 @@ class SQLOracle:
             raise ValueError("max_rows must be >= 0.")
         _validate_polling_options(timeout_s, poll_interval_ms)
 
-        compact_query = " ".join(query.split()) if isinstance(query, str) else str(query)
+        compact_query = redact_inline_secrets(
+            " ".join(query.split()) if isinstance(query, str) else str(query)
+        )
         preview_query = compact_query if len(compact_query) <= 80 else f"{compact_query[:77]}..."
-        label = name or f"sql:{preview_query}"
+        label = redact_inline_secrets(name) if name is not None else f"sql:{preview_query}"
 
         expected_summary: dict[str, Any] = {"min_rows": min_rows}
         if max_rows is not None:
@@ -1182,9 +1199,11 @@ class SQLOracle:
             raise ValueError("max_rows must be >= 0.")
         _validate_polling_options(timeout_s, poll_interval_ms)
 
-        compact_query = " ".join(query.split()) if isinstance(query, str) else str(query)
+        compact_query = redact_inline_secrets(
+            " ".join(query.split()) if isinstance(query, str) else str(query)
+        )
         preview_query = compact_query if len(compact_query) <= 80 else f"{compact_query[:77]}..."
-        label = name or f"sql:{preview_query}"
+        label = redact_inline_secrets(name) if name is not None else f"sql:{preview_query}"
 
         expected_summary: dict[str, Any] = {"min_rows": min_rows}
         if max_rows is not None:
@@ -1247,7 +1266,12 @@ class SQLOracle:
                 rollback_fn = getattr(connection_or_path, "rollback", None)
                 if callable(rollback_fn):
                     with contextlib.suppress(Exception):
-                        await _maybe_await(rollback_fn())
+                        if inspect.iscoroutinefunction(rollback_fn):
+                            await rollback_fn()
+                        else:
+                            res = await _run_sync_with_thread_fallback(rollback_fn)
+                            if inspect.isawaitable(res):
+                                await res
 
             remaining = deadline - now
             if remaining <= 0.0:
@@ -1494,7 +1518,6 @@ class WebhookCaptureServer:
                 timeout = owner._socket_timeout
 
                 def _handle_request(self) -> None:
-                    parsed = urlsplit(self.path)
                     try:
                         raw_bytes = read_http_request_body(
                             self.rfile, self.headers, owner._max_body_bytes
@@ -1517,10 +1540,12 @@ class WebhookCaptureServer:
                         )
                     else:
                         safe_raw_body = ""
+                    safe_target = redact_inline_secrets(redact_url(self.path))
+                    safe_parsed = urlsplit(safe_target)
                     call = WebhookCall(
                         method=self.command.upper(),
-                        path=parsed.path,
-                        query=parsed.query,
+                        path=safe_parsed.path,
+                        query=safe_parsed.query,
                         headers=_redact_webhook_headers(self.headers),
                         body=redacted_body,
                         raw_body=safe_raw_body,
@@ -1733,7 +1758,10 @@ def expect_webhook(
                 ok = bool(predicate(call))
             except Exception as exc:
                 call_valid = False
-                predicate_errors.append(f"{prefix}: predicate raised {type(exc).__name__}: {exc}")
+                predicate_errors.append(
+                    f"{prefix}: predicate raised {type(exc).__name__}: "
+                    f"{redact_inline_secrets(str(exc))}"
+                )
             else:
                 if not ok:
                     call_valid = False

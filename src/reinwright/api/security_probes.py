@@ -27,6 +27,7 @@ from reinwright.redaction import (
     is_sensitive_header_name,
     redact_headers,
     redact_text,
+    redact_url,
     scrub_secret_values,
 )
 from reinwright.types import (
@@ -126,9 +127,14 @@ def _scoped_client_headers(
                 original_cookies = [copy.deepcopy(cookie) for cookie in cookies.jar]
                 cookies.clear()
 
+        has_probe_depth = hasattr(client, "_negative_probe_depth")
+        if has_probe_depth:
+            client._negative_probe_depth += 1
         try:
             yield
         finally:
+            if has_probe_depth:
+                client._negative_probe_depth = max(0, client._negative_probe_depth - 1)
             client._secret_header_names = original_secret_names
             if original_headers is not None:
                 client._client.headers = original_headers
@@ -336,7 +342,8 @@ def run_auth_matrix(
     try:
         for case in cases:
             method = case.method.upper()
-            case_name = case.name or f"{method} {case.path}"
+            safe_case_path = redact_text(redact_url(case.path))
+            case_name = redact_text(case.name) if case.name else f"{method} {safe_case_path}"
 
             for role, role_headers in roles.items():
                 if role not in case.expected_statuses:
@@ -394,9 +401,12 @@ def run_auth_matrix(
                         safe_err = redact_text(_scrub_secret_values(str(exc), all_secret_values))
                         message = (
                             f"Authorization probe transport error for role '{role}' on "
-                            f"{method} {case.path}: {type(exc).__name__}: {safe_err}"
+                            f"{method} {safe_case_path}: {type(exc).__name__}: {safe_err}"
                         )
                     else:
+                        rec = getattr(response, "record", None)
+                        if isinstance(rec, NetworkRecord):
+                            rec.is_negative_probe = True
                         actual_status = response.status_code
                         passed = actual_status in expected_set
                         recorded_headers = (
@@ -435,26 +445,26 @@ def run_auth_matrix(
                                     predicate_failure_detail = safe_reason
                                     message = (
                                         f"Authorization body predicate violation for role '{role}' "
-                                        f"on {method} {case.path} (status {actual_status}): "
+                                        f"on {method} {safe_case_path} (status {actual_status}): "
                                         f"{safe_reason}."
                                     )
                                     break
                             else:
                                 message = (
                                     f"Role '{role}' received allowed status {actual_status} for "
-                                    f"{method} {case.path} (expected one of {expected_sorted})."
+                                    f"{method} {safe_case_path} (expected one of {expected_sorted})."
                                 )
                         else:
                             message = (
                                 f"Authorization violation for role '{role}' on {method} "
-                                f"{case.path}: expected status in {expected_sorted}, "
+                                f"{safe_case_path}: expected status in {expected_sorted}, "
                                 f"got {actual_status}."
                             )
 
                 finding = AuthMatrixFinding(
                     case_name=case_name,
                     method=method,
-                    path=case.path,
+                    path=safe_case_path,
                     role=role,
                     expected_statuses=expected_sorted,
                     actual_status=actual_status,
@@ -479,7 +489,7 @@ def run_auth_matrix(
                             rule_id="bola-idor-access-violation",
                             category="authz",
                             severity=SecuritySeverity.CRITICAL,
-                            location=f"{method} {case.path}",
+                            location=f"{method} {safe_case_path}",
                             message=message,
                             redacted_evidence=redacted_evidence,
                         )
@@ -585,21 +595,22 @@ def _build_idempotency_report(
             f"(allowed: {sorted(allowed_statuses)})."
         )
 
+    safe_path = redact_text(redact_url(path))
     passed = len(failure_reasons) == 0
     if passed:
         message = (
-            f"Idempotency probe passed for {upper_method} {path} "
+            f"Idempotency probe passed for {upper_method} {safe_path} "
             f"(concurrency={concurrency}, statuses={statuses}, unique_ids={unique_ids})."
         )
     else:
         message = (
-            f"Idempotency probe failed for {upper_method} {path}: "
+            f"Idempotency probe failed for {upper_method} {safe_path}: "
             + "; ".join(failure_reasons)
         )
 
     return IdempotencyReport(
         method=upper_method,
-        path=path,
+        path=safe_path,
         concurrency=concurrency,
         idempotency_key=idempotency_key,
         statuses=statuses,
@@ -651,12 +662,18 @@ def run_idempotency_probe(
         and hasattr(client, "_clone_isolated_client")
     )
     worker_clients: list[ReinwrightAPIClient] = []
+    has_probe_depth = hasattr(client, "_negative_probe_depth")
+    if has_probe_depth:
+        client._negative_probe_depth += 1
     try:
         if use_isolated:
             worker_clients = [
                 client._clone_isolated_client(inherit_cookies=True)
                 for _ in range(concurrency)
             ]
+            for wc in worker_clients:
+                if hasattr(wc, "_negative_probe_depth"):
+                    wc._negative_probe_depth += 1
 
         def _worker(idx: int) -> tuple[int | None, str | None, str | None]:
             target_client = worker_clients[idx] if use_isolated else client
@@ -673,7 +690,11 @@ def run_idempotency_probe(
                     json=json_body,
                 )
             except Exception as exc:
-                return None, None, f"{type(exc).__name__}: {exc}"
+                return None, None, f"{type(exc).__name__}: {redact_text(str(exc))}"
+
+            rec = getattr(response, "record", None)
+            if isinstance(rec, NetworkRecord):
+                rec.is_negative_probe = True
 
             extracted_id: str | None = None
             if id_json_path and 200 <= response.status_code < 300:
@@ -685,7 +706,11 @@ def run_idempotency_probe(
             futures = [executor.submit(_worker, idx) for idx in range(concurrency)]
             outcomes = [future.result() for future in futures]
     finally:
+        if has_probe_depth:
+            client._negative_probe_depth = max(0, client._negative_probe_depth - 1)
         for worker_client in worker_clients:
+            if hasattr(worker_client, "_negative_probe_depth"):
+                worker_client._negative_probe_depth = max(0, worker_client._negative_probe_depth - 1)
             with suppress(Exception):
                 worker_client.close()
 
@@ -868,7 +893,8 @@ async def arun_auth_matrix(
     try:
         for case in cases:
             method = case.method.upper()
-            case_name = case.name or f"{method} {case.path}"
+            safe_case_path = redact_text(redact_url(case.path))
+            case_name = redact_text(case.name) if case.name else f"{method} {safe_case_path}"
 
             for role, role_headers in roles.items():
                 if role not in case.expected_statuses:
@@ -941,7 +967,7 @@ async def arun_auth_matrix(
                         safe_err = redact_text(_scrub_secret_values(str(exc), all_secret_values))
                         message = (
                             f"Authorization probe transport error for role '{role}' on "
-                            f"{method} {case.path}: {type(exc).__name__}: {safe_err}"
+                            f"{method} {safe_case_path}: {type(exc).__name__}: {safe_err}"
                         )
                     else:
                         rec = getattr(response, "record", None)
@@ -985,26 +1011,26 @@ async def arun_auth_matrix(
                                     predicate_failure_detail = safe_reason
                                     message = (
                                         f"Authorization body predicate violation for role '{role}' "
-                                        f"on {method} {case.path} (status {actual_status}): "
+                                        f"on {method} {safe_case_path} (status {actual_status}): "
                                         f"{safe_reason}."
                                     )
                                     break
                             else:
                                 message = (
                                     f"Role '{role}' received allowed status {actual_status} for "
-                                    f"{method} {case.path} (expected one of {expected_sorted})."
+                                    f"{method} {safe_case_path} (expected one of {expected_sorted})."
                                 )
                         else:
                             message = (
                                 f"Authorization violation for role '{role}' on {method} "
-                                f"{case.path}: expected status in {expected_sorted}, "
+                                f"{safe_case_path}: expected status in {expected_sorted}, "
                                 f"got {actual_status}."
                             )
 
                 finding = AuthMatrixFinding(
                     case_name=case_name,
                     method=method,
-                    path=case.path,
+                    path=safe_case_path,
                     role=role,
                     expected_statuses=expected_sorted,
                     actual_status=actual_status,
@@ -1029,7 +1055,7 @@ async def arun_auth_matrix(
                             rule_id="bola-idor-access-violation",
                             category="authz",
                             severity=SecuritySeverity.CRITICAL,
-                            location=f"{method} {case.path}",
+                            location=f"{method} {safe_case_path}",
                             message=message,
                             redacted_evidence=redacted_evidence,
                         )
@@ -1107,23 +1133,41 @@ async def arun_idempotency_probe(
     if has_probe_depth:
         client._negative_probe_depth += 1
 
+    use_isolated_sync = (
+        isinstance(client, ReinwrightAPIClient)
+        and type(client).request is ReinwrightAPIClient.request
+        and hasattr(client, "_clone_isolated_client")
+    )
+    isolated_sync_clients: list[ReinwrightAPIClient] = []
+    if use_isolated_sync and isinstance(client, ReinwrightAPIClient):
+        isolated_sync_clients = [
+            client._clone_isolated_client(inherit_cookies=True)
+            for _ in range(concurrency)
+        ]
+        for wc in isolated_sync_clients:
+            if hasattr(wc, "_negative_probe_depth"):
+                wc._negative_probe_depth += 1
+
     try:
-        async def _worker(_idx: int) -> tuple[int | None, str | None, str | None]:
+        async def _worker(idx: int) -> tuple[int | None, str | None, str | None]:
+            target_client: Any = isolated_sync_clients[idx] if use_isolated_sync else client
             try:
                 await asyncio.wait_for(barrier.wait(), timeout=30.0)
             except (asyncio.BrokenBarrierError, TimeoutError) as exc:
                 return None, None, f"{type(exc).__name__}: {exc}"
 
             try:
-                req_fn = client.request
+                req_fn = target_client.request
                 if inspect.iscoroutinefunction(req_fn) or isinstance(
-                    client, AsyncReinwrightAPIClient
+                    target_client, AsyncReinwrightAPIClient
                 ):
-                    response = await req_fn(
-                        upper_method,
-                        path,
-                        headers=dict(req_headers) if req_headers else None,
-                        json=json_body,
+                    response = await _maybe_await(
+                        req_fn(
+                            upper_method,
+                            path,
+                            headers=dict(req_headers) if req_headers else None,
+                            json=json_body,
+                        )
                     )
                 else:
                     raw_resp = await asyncio.to_thread(
@@ -1151,6 +1195,11 @@ async def arun_idempotency_probe(
     finally:
         if has_probe_depth:
             client._negative_probe_depth = max(0, client._negative_probe_depth - 1)
+        for wc in isolated_sync_clients:
+            if hasattr(wc, "_negative_probe_depth"):
+                wc._negative_probe_depth = max(0, wc._negative_probe_depth - 1)
+            with suppress(Exception):
+                wc.close()
 
     state_check_passed: bool | None = None
     if state_check is not None:

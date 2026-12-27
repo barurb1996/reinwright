@@ -282,6 +282,7 @@ def _finalize_item_evidence(
     )
     uses_llm = (
         "ai" in fixturenames
+        or "async_ai" in fixturenames
         or "ai_api" in fixturenames
         or bool(active_harness.goals)
         or active_harness.token_usage is not None
@@ -446,15 +447,52 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
     try:
         funcargs = getattr(item, "funcargs", None)
         async_arg = funcargs.get("async_harness") if isinstance(funcargs, Mapping) else None
+        is_bound_async = (
+            async_arg is not None
+            and getattr(async_arg, "sync_harness", None) is active_harness
+        )
+        has_fresh_fn = getattr(async_arg, "has_fresh_async_report", None) if is_bound_async else None
         async_report = (
             getattr(async_arg, "_last_async_report", None)
-            if async_arg is not None and getattr(async_arg, "sync_harness", None) is active_harness
+            if callable(has_fresh_fn) and has_fresh_fn()
             else None
         )
         if async_report is not None:
             active_harness._verify_report(async_report)
         else:
-            active_harness.verify()
+            has_invariants_fn = (
+                getattr(async_arg, "has_active_async_page_invariants", None)
+                if is_bound_async
+                else None
+            )
+            needs_async_browser_eval = callable(has_invariants_fn) and bool(has_invariants_fn())
+            if needs_async_browser_eval:
+                # First run sync verification so any already-captured network/console/assertion failures surface cleanly
+                active_harness.verify()
+                # Fail closed: async browser-state invariants cannot be verified synchronously after event loop exit
+                from reinwright.types import InvariantViolation
+
+                violation = InvariantViolation(
+                    rule="async_teardown_unverified",
+                    message=(
+                        "Async browser-state invariants (https_only/secure_cookies/"
+                        "no_secret_leaks/allowed_domains/forbidden_url_patterns/"
+                        "no_a11y_violations) are active on async_harness, but "
+                        "`await async_harness.afinalize()` (or `async with async_harness:`) "
+                        "was not executed after the final state change."
+                    ),
+                )
+                report = active_harness.evaluate()
+                updated = report.model_copy(
+                    update={
+                        "passed": False,
+                        "invariant_violations": [*report.invariant_violations, violation],
+                    }
+                )
+                active_harness._last_report = updated
+                active_harness._verify_report(updated)
+            else:
+                active_harness.verify()
     except ZeroTrustViolationError as exc:
         _stash_set(item, _STASH_CALL_ERROR, exc, legacy_attr="_reinwright_call_error")
         outcome.force_exception(exc)

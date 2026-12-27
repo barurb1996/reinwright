@@ -282,11 +282,15 @@ def _make_sdk_progress_callback(
         }
         if supports_related and related_request_id is not None:
             kwargs["related_request_id"] = related_request_id
+        coro: Any = None
         try:
             coro = send_fn(progress_token, float(progress), **kwargs)
             future = asyncio.run_coroutine_threadsafe(coro, loop)
+            coro = None
             future.result(timeout=2.0)
         except Exception as exc:
+            if coro is not None and inspect.iscoroutine(coro):
+                coro.close()
             _stderr_log(f"SDK progress notification failed: {_redact_text(str(exc))}")
 
     return _callback

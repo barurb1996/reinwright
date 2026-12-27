@@ -275,8 +275,13 @@ def _extract_journey_steps(
         ):
             raw_headers["Content-Type"] = "application/json"
 
-        safe_url = redact_url(record.url) if redact_auth_headers else record.url
-        step_name = f"{method} {parsed.path or '/'}"
+        safe_url = (
+            redact_inline_secrets(redact_url(record.url))
+            if redact_auth_headers
+            else record.url
+        )
+        safe_parsed = urlsplit(safe_url)
+        step_name = f"{method} {safe_parsed.path or '/'}"
         steps.append(
             _JourneyStep(
                 method=method,
@@ -789,14 +794,21 @@ def records_to_locust_file(
     )
 
     resolved_host: str | None = None
-    if host is not None and host.strip():
-        cleaned_host = redact_url(host.strip()) if redact_auth_headers else host.strip()
-        host_origin = _extract_origin(cleaned_host)
-        resolved_host = (
-            f"{host_origin[0]}://{host_origin[1]}"
-            if host_origin is not None
-            else cleaned_host.rstrip("/")
-        )
+    if host is not None:
+        if any(ch in host for ch in ("\r", "\n", "\x00")):
+            raise ValueError("host must not contain newlines or NUL control characters.")
+        if host.strip():
+            cleaned_host = (
+                redact_inline_secrets(redact_url(host.strip()))
+                if redact_auth_headers
+                else host.strip()
+            )
+            host_origin = _extract_origin(cleaned_host)
+            resolved_host = (
+                f"{host_origin[0]}://{host_origin[1]}"
+                if host_origin is not None
+                else cleaned_host.rstrip("/")
+            )
     elif target_origin is not None:
         resolved_host = f"{target_origin[0]}://{target_origin[1]}"
     elif steps:
@@ -893,7 +905,8 @@ def records_to_locust_file(
     lines.append(f"from locust import {locust_imports}")
     lines.append("")
     if resolved_host is not None:
-        lines.append(f"# Target host: {resolved_host}")
+        safe_host_comment = resolved_host.replace("\r", "").replace("\n", "")
+        lines.append(f"# Target host: {safe_host_comment}")
         lines.append("")
     lines.append("")
     lines.append(f"class {class_name}(HttpUser):")

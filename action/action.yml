@@ -91,11 +91,21 @@ runs:
         python -m pip install --upgrade pip
         python - <<'PY'
         import os
+        import re
         import subprocess
         import sys
 
         extras = os.environ.get("RW_EXTRAS", "").strip()
-        pkg = f"reinwright[{extras}]" if extras and extras.lower() != "none" else "reinwright"
+        if extras and extras.lower() != "none":
+            if not re.fullmatch(r"[A-Za-z0-9_,\s-]+", extras):
+                raise SystemExit(
+                    f"Invalid Reinwright extras specification: {extras!r}. "
+                    "Only comma-separated extra names (e.g. 'web', 'web,openapi,mcp', 'all', 'none') are allowed."
+                )
+            cleaned_extras = ",".join(part.strip() for part in extras.split(",") if part.strip())
+            pkg = f"reinwright[{cleaned_extras}]" if cleaned_extras else "reinwright"
+        else:
+            pkg = "reinwright"
         subprocess.run([sys.executable, "-m", "pip", "install", pkg, "pytest"], check=True)
         PY
         if [ "${RW_INSTALL_PLAYWRIGHT}" = "true" ]; then
@@ -115,6 +125,7 @@ runs:
         set -euo pipefail
         python - <<'PY'
         import os
+        import secrets
         import shlex
         import subprocess
         import sys
@@ -125,6 +136,10 @@ runs:
         trace_mode = os.environ.get("RW_TRACE", "on-failure").strip() or "on-failure"
         zero_trust = os.environ.get("RW_ZERO_TRUST", "true").strip().lower() == "true"
         extra_args = shlex.split(os.environ.get("RW_PYTEST_ARGS", ""))
+
+        for label, val in (("target", target), ("report-dir", report_dir)):
+            if "\n" in val or "\r" in val or "\x00" in val:
+                raise SystemExit(f"Invalid {label}: control characters and newlines are forbidden.")
 
         if trace_mode not in {"off", "on-failure", "all"}:
             raise SystemExit(f"Invalid trace mode: {trace_mode!r}; expected off, on-failure, or all.")
@@ -144,9 +159,10 @@ runs:
 
         proc = subprocess.run(cmd, check=False)
         passed = "true" if proc.returncode == 0 else "false"
+        delim = f"RW_EOF_{secrets.token_hex(12)}"
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-            fh.write(f"passed={passed}\n")
-            fh.write(f"exit-code={proc.returncode}\n")
+            for k, v in (("passed", passed), ("exit-code", str(proc.returncode))):
+                fh.write(f"{k}<<{delim}\n{v}\n{delim}\n")
         PY
 
     - name: Generate HTML5, SARIF 2.1.0, and Markdown summary
@@ -159,11 +175,15 @@ runs:
         set -euo pipefail
         python - <<'PY'
         import os
+        import secrets
         import subprocess
         import sys
         from pathlib import Path
 
-        report_dir = Path(os.environ.get("RW_REPORT_DIR", ".reinwright-report").strip() or ".reinwright-report")
+        raw_report_dir = os.environ.get("RW_REPORT_DIR", ".reinwright-report").strip() or ".reinwright-report"
+        if "\n" in raw_report_dir or "\r" in raw_report_dir or "\x00" in raw_report_dir:
+            raise SystemExit("Invalid report-dir: control characters and newlines are forbidden.")
+        report_dir = Path(raw_report_dir)
         report_dir.mkdir(parents=True, exist_ok=True)
 
         evidence_jsonl = report_dir / "evidence.jsonl"
@@ -223,13 +243,17 @@ runs:
                     dst.write(summary_path.read_text(encoding="utf-8"))
                     dst.write("\n")
 
+        delim = f"RW_EOF_{secrets.token_hex(12)}"
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-            fh.write(f"report-html={report_html}\n")
-            fh.write(f"sarif-path={sarif_path}\n")
-            fh.write(f"evidence-path={evidence_path}\n")
-            fh.write(f"summary-markdown={summary_path}\n")
-            fh.write(f"sarif-exists={'true' if sarif_path.is_file() else 'false'}\n")
-            fh.write(f"summary-exists={'true' if summary_path.is_file() else 'false'}\n")
+            for k, v in (
+                ("report-html", str(report_html)),
+                ("sarif-path", str(sarif_path)),
+                ("evidence-path", str(evidence_path)),
+                ("summary-markdown", str(summary_path)),
+                ("sarif-exists", "true" if sarif_path.is_file() else "false"),
+                ("summary-exists", "true" if summary_path.is_file() else "false"),
+            ):
+                fh.write(f"{k}<<{delim}\n{v}\n{delim}\n")
         PY
 
     - name: Post or update PR summary comment

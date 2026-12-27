@@ -15,8 +15,8 @@ Curated Public API (`__all__`):
 - Core Types & Config: `AgentConfig`, `ProviderConfig`, `ProviderName`,
   `TestEvidence`, `VerificationReport`, `NetworkRecord`, `SLABudget`,
   `A11yReport`, `SecurityReport`
-- AI Actuator, Sensor & Eject: `AIDriver`, `PlaywrightDriver`, `create_provider`,
-  `compile_cache_to_playwright`
+- AI Actuator, Sensor & Eject: `AIDriver`, `AsyncAIDriver`, `PlaywrightDriver`,
+  `AsyncPlaywrightDriver`, `create_provider`, `compile_cache_to_playwright`
 - API & Contracts: `ReinwrightAPIClient`, `AsyncReinwrightAPIClient`, `APIResponse`,
   `OpenAPIValidator`
 - Performance & SLA: `LoadRunner`, `SLAGate`
@@ -64,7 +64,18 @@ if TYPE_CHECKING:
     )
     from reinwright.api.async_client import SSEEvent as SSEEvent
     from reinwright.api.client import ReinwrightAPIClient as ReinwrightAPIClient
-    from reinwright.api.explorer import AIAPIExplorer as AIAPIExplorer
+    from reinwright.api.explorer import (
+        AIAPIExplorer as AIAPIExplorer,
+    )
+    from reinwright.api.explorer import (
+        AsyncAIAPIExplorer as AsyncAIAPIExplorer,
+    )
+    from reinwright.api.security_probes import (
+        arun_auth_matrix as arun_auth_matrix,
+    )
+    from reinwright.api.security_probes import (
+        arun_idempotency_probe as arun_idempotency_probe,
+    )
     from reinwright.api.security_probes import (
         extract_id_by_path as extract_id_by_path,
     )
@@ -83,6 +94,9 @@ if TYPE_CHECKING:
     from reinwright.contracts.drift import detect_schema_drift as detect_schema_drift
     from reinwright.contracts.fuzzer import (
         FuzzCase as FuzzCase,
+    )
+    from reinwright.contracts.fuzzer import (
+        arun_openapi_fuzz as arun_openapi_fuzz,
     )
     from reinwright.contracts.fuzzer import (
         generate_fuzz_cases as generate_fuzz_cases,
@@ -107,6 +121,10 @@ if TYPE_CHECKING:
         save_traffic_schema_snapshot as save_traffic_schema_snapshot,
     )
     from reinwright.core.agent import AIDriver as AIDriver
+    from reinwright.core.async_agent import AsyncAIDriver as AsyncAIDriver
+    from reinwright.core.async_driver import (
+        AsyncPlaywrightDriver as AsyncPlaywrightDriver,
+    )
     from reinwright.core.chaos import (
         ChaosConfig as ChaosConfig,
     )
@@ -128,6 +146,9 @@ if TYPE_CHECKING:
         compile_steps_to_playwright as compile_steps_to_playwright,
     )
     from reinwright.core.driver import PlaywrightDriver as PlaywrightDriver
+    from reinwright.core.grounding import (
+        extract_page_snapshot_async as extract_page_snapshot_async,
+    )
     from reinwright.core.providers import (
         AnthropicProvider as AnthropicProvider,
     )
@@ -144,7 +165,13 @@ if TYPE_CHECKING:
         OpenAIProvider as OpenAIProvider,
     )
     from reinwright.core.providers import (
+        create_async_provider as create_async_provider,
+    )
+    from reinwright.core.providers import (
         create_provider as create_provider,
+    )
+    from reinwright.core.providers.async_base import (
+        AsyncBaseHTTPProvider as AsyncBaseHTTPProvider,
     )
     from reinwright.core.replay_cache import ReplayCacheStore as ReplayCacheStore
     from reinwright.core.visual import compare_screenshots as compare_screenshots
@@ -194,6 +221,9 @@ if TYPE_CHECKING:
     from reinwright.harness.async_harness import (
         AsyncAssertionHarness as AsyncAssertionHarness,
     )
+    from reinwright.harness.async_harness import (
+        AsyncNetworkChaosController as AsyncNetworkChaosController,
+    )
     from reinwright.harness.async_playwright_bridge import (
         AsyncPlaywrightZeroTrustBridge as AsyncPlaywrightZeroTrustBridge,
     )
@@ -229,6 +259,9 @@ if TYPE_CHECKING:
         WebhookCaptureServer as WebhookCaptureServer,
     )
     from reinwright.harness.oracles import (
+        aexpect_sql_row as aexpect_sql_row,
+    )
+    from reinwright.harness.oracles import (
         expect_sql_row as expect_sql_row,
     )
     from reinwright.harness.oracles import (
@@ -255,6 +288,12 @@ if TYPE_CHECKING:
     from reinwright.oracle_guard import (
         validate_no_ai_oracle as validate_no_ai_oracle,
     )
+    from reinwright.perf.journey_bridge import (
+        records_to_k6_script as records_to_k6_script,
+    )
+    from reinwright.perf.journey_bridge import (
+        records_to_locust_file as records_to_locust_file,
+    )
     from reinwright.perf.load_runner import LoadRunner as LoadRunner
     from reinwright.perf.sla import SLAGate as SLAGate
     from reinwright.perf.sla import compare_perf_baselines as compare_perf_baselines
@@ -278,6 +317,15 @@ if TYPE_CHECKING:
     )
     from reinwright.protocols import (
         APIClientProtocol as APIClientProtocol,
+    )
+    from reinwright.protocols import (
+        AsyncBrowserDriver as AsyncBrowserDriver,
+    )
+    from reinwright.protocols import (
+        AsyncLLMProvider as AsyncLLMProvider,
+    )
+    from reinwright.protocols import (
+        AsyncRouteMockableDriver as AsyncRouteMockableDriver,
     )
     from reinwright.protocols import (
         BrowserDriver as BrowserDriver,
@@ -472,12 +520,14 @@ if TYPE_CHECKING:
         WebVitalsReport as WebVitalsReport,
     )
 
-__version__ = "2.3.0"
+__version__ = "3.0.0"
 
 # Curated lazy subsystem entrypoints exposed in `__all__`.
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AIDriver": ("reinwright.core.agent", "AIDriver"),
+    "AsyncAIDriver": ("reinwright.core.async_agent", "AsyncAIDriver"),
     "PlaywrightDriver": ("reinwright.core.driver", "PlaywrightDriver"),
+    "AsyncPlaywrightDriver": ("reinwright.core.async_driver", "AsyncPlaywrightDriver"),
     "create_provider": ("reinwright.core.providers", "create_provider"),
     "compile_cache_to_playwright": (
         "reinwright.core.compiler",
@@ -526,11 +576,14 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "get_plugins": ("reinwright.plugins", "get_plugins"),
     # Protocols
     "BrowserDriver": ("reinwright.protocols", "BrowserDriver"),
+    "AsyncBrowserDriver": ("reinwright.protocols", "AsyncBrowserDriver"),
     "EvidenceSink": ("reinwright.protocols", "EvidenceSink"),
     "HarnessHook": ("reinwright.protocols", "HarnessHook"),
     "LLMProvider": ("reinwright.protocols", "LLMProvider"),
+    "AsyncLLMProvider": ("reinwright.protocols", "AsyncLLMProvider"),
     "TokenAwareProvider": ("reinwright.protocols", "TokenAwareProvider"),
     "RouteMockableDriver": ("reinwright.protocols", "RouteMockableDriver"),
+    "AsyncRouteMockableDriver": ("reinwright.protocols", "AsyncRouteMockableDriver"),
     "APIClientProtocol": ("reinwright.protocols", "APIClientProtocol"),
     # Types & Enums
     "A11yImpact": ("reinwright.types", "A11yImpact"),
@@ -581,6 +634,9 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "GeminiProvider": ("reinwright.core.providers", "GeminiProvider"),
     "OllamaProvider": ("reinwright.core.providers", "OllamaProvider"),
     "MockProvider": ("reinwright.core.providers", "MockProvider"),
+    "AsyncBaseHTTPProvider": ("reinwright.core.providers.async_base", "AsyncBaseHTTPProvider"),
+    "create_async_provider": ("reinwright.core.providers", "create_async_provider"),
+    "extract_page_snapshot_async": ("reinwright.core.grounding", "extract_page_snapshot_async"),
     "ReplayCacheStore": ("reinwright.core.replay_cache", "ReplayCacheStore"),
     "compare_screenshots": ("reinwright.core.visual", "compare_screenshots"),
     "ChaosConfig": ("reinwright.core.chaos", "ChaosConfig"),
@@ -596,15 +652,19 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AsyncStreamingResponse": ("reinwright.api.async_client", "AsyncStreamingResponse"),
     "SSEEvent": ("reinwright.api.async_client", "SSEEvent"),
     "AIAPIExplorer": ("reinwright.api.explorer", "AIAPIExplorer"),
+    "AsyncAIAPIExplorer": ("reinwright.api.explorer", "AsyncAIAPIExplorer"),
     "SyncASGITransport": ("reinwright.api.transports", "SyncASGITransport"),
     "build_wsgi_transport": ("reinwright.api.transports", "build_wsgi_transport"),
     "extract_id_by_path": ("reinwright.api.security_probes", "extract_id_by_path"),
     "run_auth_matrix": ("reinwright.api.security_probes", "run_auth_matrix"),
+    "arun_auth_matrix": ("reinwright.api.security_probes", "arun_auth_matrix"),
     "run_idempotency_probe": ("reinwright.api.security_probes", "run_idempotency_probe"),
+    "arun_idempotency_probe": ("reinwright.api.security_probes", "arun_idempotency_probe"),
     "detect_schema_drift": ("reinwright.contracts.drift", "detect_schema_drift"),
     "FuzzCase": ("reinwright.contracts.fuzzer", "FuzzCase"),
     "generate_fuzz_cases": ("reinwright.contracts.fuzzer", "generate_fuzz_cases"),
     "run_openapi_fuzz": ("reinwright.contracts.fuzzer", "run_openapi_fuzz"),
+    "arun_openapi_fuzz": ("reinwright.contracts.fuzzer", "arun_openapi_fuzz"),
     "build_traffic_snapshot": ("reinwright.contracts.snapshot", "build_traffic_snapshot"),
     "save_traffic_schema_snapshot": (
         "reinwright.contracts.snapshot",
@@ -620,6 +680,12 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "compare_traffic_against_snapshot",
     ),
     "compare_perf_baselines": ("reinwright.perf.sla", "compare_perf_baselines"),
+    "records_to_k6_script": ("reinwright.perf.journey_bridge", "records_to_k6_script"),
+    "records_to_locust_file": ("reinwright.perf.journey_bridge", "records_to_locust_file"),
+    "AsyncNetworkChaosController": (
+        "reinwright.harness.async_harness",
+        "AsyncNetworkChaosController",
+    ),
     "ReinwrightMCPServer": ("reinwright.harness.mcp_server", "ReinwrightMCPServer"),
     "run_stdio_server": ("reinwright.harness.mcp_server", "run_stdio_server"),
     "verify_url": ("reinwright.harness.mcp_server", "verify_url"),
@@ -638,6 +704,7 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "WebhookCall": ("reinwright.harness.oracles", "WebhookCall"),
     "WebhookCaptureServer": ("reinwright.harness.oracles", "WebhookCaptureServer"),
     "expect_sql_row": ("reinwright.harness.oracles", "expect_sql_row"),
+    "aexpect_sql_row": ("reinwright.harness.oracles", "aexpect_sql_row"),
     "expect_webhook": ("reinwright.harness.oracles", "expect_webhook"),
     "PlaywrightZeroTrustBridge": (
         "reinwright.harness.playwright_bridge",
@@ -685,7 +752,9 @@ __all__ = [
     "SecurityReport",
     # Curated Subsystem Entrypoints
     "AIDriver",
+    "AsyncAIDriver",
     "PlaywrightDriver",
+    "AsyncPlaywrightDriver",
     "create_provider",
     "compile_cache_to_playwright",
     "ReinwrightAPIClient",

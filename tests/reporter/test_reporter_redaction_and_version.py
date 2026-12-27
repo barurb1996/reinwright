@@ -458,8 +458,8 @@ class TestReporterSecretRedactionAndVersion:
             assert secret not in disk_xml, f"Raw secret leaked to JUnit XML: {secret!r}"
         assert "[REDACTED]" in disk_xml
 
-    def test_package_version_is_2_3_0(self) -> None:
-        assert reinwright.__version__ == "2.3.0"
+    def test_package_version_is_3_0_0(self) -> None:
+        assert reinwright.__version__ == "3.0.0"
         assert os.environ.get("REINWRIGHT_MCP_ROOT") is None or isinstance(
             os.environ["REINWRIGHT_MCP_ROOT"], str
         )

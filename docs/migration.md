@@ -88,7 +88,14 @@ locust_script = records_to_locust_file(harness.network_records)
 
 ---
 
-## 4. Recommended New v3.0.0 Upgrades (Non-Breaking)
+## 4. Behavioral Hardening (API Redactor & Async SQL Handles)
+
+- **Post-Core `redactor` Hook Ordering (`ReinwrightAPIClient` & `AsyncReinwrightAPIClient`)**: Custom `redactor` callables/objects run strictly *after* built-in `reinwright.redaction`, preventing accidental secret-masking bypasses.
+- **Sync `SQLOracle.query_rows` Rejects Async DB Handles**: Passing an async handle (`AsyncEngine`, `AsyncConnection`, `AsyncSession`, `asyncpg`, `psycopg.AsyncConnection`) to synchronous `SQLOracle.query_rows()` fails closed with `TypeError` pointing to `await SQLOracle.aquery_rows(...)` / `await aexpect_sql_row(...)`.
+
+---
+
+## 5. Recommended New v3.0.0 Upgrades (Non-Breaking)
 
 - **Native Async Browser & AI Driving:** Replace sync workarounds in async suites with `async_driver` (`AsyncPlaywrightDriver`), `async_ai` (`AsyncAIDriver`), and native async provider methods (`await provider.adecide_action(...)`, `await provider.aextract(...)`).
 - **Native Async API Probes & Explorer:** Use `await async_harness.expect_auth_matrix(...)`, `await async_harness.expect_idempotent(...)`, `await async_harness.fuzz_openapi(...)`, `arun_auth_matrix`, `arun_idempotency_probe`, `arun_openapi_fuzz`, and `AsyncAIAPIExplorer`.

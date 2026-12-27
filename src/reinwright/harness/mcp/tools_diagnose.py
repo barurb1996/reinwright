@@ -424,7 +424,13 @@ def _diagnose_single_failure(
     ev_dir = evidence_target.parent if evidence_target.is_file() else evidence_target
     trace_path: str | None = None
     if isinstance(ev.metadata, Mapping) and isinstance(ev.metadata.get("trace_path"), str) and ev.metadata["trace_path"].strip():
-        trace_path = _redact_strict_text(ev.metadata["trace_path"].strip())
+        raw_trace = ev.metadata["trace_path"].strip()
+        candidate_trace = Path(raw_trace)
+        if not candidate_trace.is_absolute():
+            candidate_trace = ev_dir / candidate_trace
+        with contextlib.suppress(ValueError):
+            _ensure_within_workspace(str(candidate_trace), field_name="trace_path")
+            trace_path = _redact_strict_text(raw_trace)
     if trace_path is None:
         discovered_traces = _discover_trace_paths(ev_dir, evidences=[ev])
         if discovered_traces:

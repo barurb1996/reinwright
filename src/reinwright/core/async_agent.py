@@ -379,14 +379,16 @@ class AsyncAIDriver:
                     allowed_domains=self._allowed_navigate_domains,
                 )
             except ValueError as exc:
+                from reinwright.redaction import redact_inline_secrets
+
                 return ActionOutcome(
                     success=False,
-                    error=f"NAVIGATE blocked by Zero-Trust guardrail: {exc}",
+                    error=f"NAVIGATE blocked by Zero-Trust guardrail: {redact_inline_secrets(str(exc))}",
                     url_after=(await _maybe_await(self.driver.current_url())) or url_before,
                     duration_ms=0.0,
                 )
         elif action.action == ActionType.DEEP_LINK:
-            raw_url = (action.url or "").strip()
+            raw_url = (action.url or action.text or "").strip()
             scheme = urlparse(raw_url).scheme.lower() if raw_url else ""
             if (
                 not raw_url
@@ -414,6 +416,22 @@ class AsyncAIDriver:
                     url_after=(await _maybe_await(self.driver.current_url())) or url_before,
                     duration_ms=0.0,
                 )
+            if scheme in ("http", "https"):
+                try:
+                    validate_navigate_url(
+                        raw_url,
+                        allowed_origins=self._allowed_navigate_origins,
+                        allowed_domains=self._allowed_navigate_domains,
+                    )
+                except ValueError as exc:
+                    from reinwright.redaction import redact_inline_secrets
+
+                    return ActionOutcome(
+                        success=False,
+                        error=f"DEEP_LINK blocked by Zero-Trust guardrail: {redact_inline_secrets(str(exc))}",
+                        url_after=(await _maybe_await(self.driver.current_url())) or url_before,
+                        duration_ms=0.0,
+                    )
 
         eff_capture = capture_screenshot
         if eff_capture is None and (

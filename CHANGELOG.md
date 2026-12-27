@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Changed
 - **Scoped `LoadRunner` as Lightweight Smoke-SLA Gate (`reinwright.perf.load_runner`)**: Documented `LoadRunner` explicitly as an in-pytest smoke-SLA gate and added soft threshold constants (`SMOKE_SLA_MAX_RECOMMENDED_VUS = 50`, `SMOKE_SLA_MAX_RECOMMENDED_DURATION_S = 60.0`) emitting a `UserWarning` pointing to k6 (`records_to_k6_script`) and Locust (`records_to_locust_file`) delegation.
+- **Post-Core `redactor` Ordering & Fail-Closed Sync `SQLOracle`**: Custom `redactor` callbacks on `ReinwrightAPIClient` / `AsyncReinwrightAPIClient` now run strictly *after* built-in `reinwright.redaction`, and synchronous `SQLOracle.query_rows()` fails closed with `TypeError` when passed an async DB handle (`AsyncEngine`/`AsyncConnection`/`AsyncSession`/`asyncpg`/`psycopg.AsyncConnection`).
+- **Workspace Plugin Compatibility**: Expanded `packages/reinwright-mobile` dependency bound to `reinwright>=2.3.0,<4.0.0` and added `AsyncAIDriver` & `AsyncPlaywrightDriver` to curated `reinwright.__all__` alongside lazy top-level re-exports for all new v3.0.0 async APIs.
 
 ## [2.3.0] - 2026-12-27
 

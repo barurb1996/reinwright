@@ -70,4 +70,4 @@ See the full dual-job workflow (`e2e-replay` + `self-heal`) on GitHub at [`examp
 
 ## 4. Drop-In Playwright Zero-Trust Adoption
 
-You do not need to rewrite existing Playwright suites to get Zero-Trust runtime invariants, network contracts, SARIF reporting, and PR comments. Pass `--reinwright-zero-trust` on any existing sync or async `pytest-playwright` run, or attach explicitly via `harness.attach(page)` / `async_harness.attach_async_page(page)`. See [Drop-In Playwright](drop-in-playwright.md).
+You do not need to rewrite existing Playwright suites to get Zero-Trust runtime invariants, network contracts, SARIF reporting, and PR comments. Pass `--reinwright-zero-trust` on any existing sync or async `pytest-playwright` run, use the managed `zero_trust_page` fixture, or attach explicitly via `harness.attach(page)` / `async_harness.attach_async_page(page)`. See [Drop-In Playwright](drop-in-playwright.md).

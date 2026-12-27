@@ -1183,8 +1183,13 @@ class AsyncPlaywrightDriver:
                 "DEEP_LINK action only permits http/https URLs on web driver, "
                 f"got scheme {parsed_dl.scheme!r}"
             )
+        validate_navigate_url(
+            url,
+            allowed_origins=self._allowed_navigate_origins,
+            allowed_domains=self._allowed_navigate_domains,
+        )
         await self.goto(url)
-        return ctx.target_desc or f"deep_link:{url}"
+        return ctx.target_desc or f"deep_link:{redact_url(url)}"
 
     async def _action_hide_keyboard(self, ctx: _ActionContext) -> str | None:
         eval_fn = getattr(self._page, "evaluate", None)
@@ -2226,6 +2231,30 @@ class AsyncPlaywrightDriver:
             return
         self._closed = True
         self.detach_listeners()
+        for resource in (self._page, self._owned_context, self._owned_browser):
+            if resource is None:
+                continue
+            close_fn = getattr(resource, "close", None)
+            if callable(close_fn) and not inspect.iscoroutinefunction(close_fn):
+                with contextlib.suppress(Exception):
+                    res = close_fn()
+                    if inspect.iscoroutine(res):
+                        res.close()
+        if self._owned_playwright is not None:
+            stop_fn = getattr(self._owned_playwright, "stop", None)
+            if callable(stop_fn) and not inspect.iscoroutinefunction(stop_fn):
+                with contextlib.suppress(Exception):
+                    res = stop_fn()
+                    if inspect.iscoroutine(res):
+                        res.close()
+            # Terminate orphaned Playwright driver subprocess if loop was already closed
+            with contextlib.suppress(Exception):
+                proc = self._owned_playwright._impl_obj._connection._transport._proc
+                if proc is not None and getattr(proc, "returncode", None) is None:
+                    proc.terminate()
+        self._owned_context = None
+        self._owned_browser = None
+        self._owned_playwright = None
         self._started = False
 
 
