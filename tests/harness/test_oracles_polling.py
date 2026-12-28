@@ -6,6 +6,7 @@ import math
 import sqlite3
 import threading
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +16,10 @@ from pydantic import BaseModel
 
 from reinwright.harness.oracles import (
     SQLOracle,
+    WebhookCall,
     WebhookCaptureServer,
     expect_sql_row,
+    expect_webhook,
 )
 from reinwright.types import AssertionResult
 
@@ -385,3 +388,49 @@ def test_polling_rejects_invalid_poll_interval_ms(bad_interval: Any) -> None:
     server = WebhookCaptureServer()
     with pytest.raises(ValueError, match="poll_interval_ms"):
         server.expect_webhook("/events", poll_interval_ms=bad_interval)
+
+
+# ---------------------------------------------------------------------------
+# Sync oracle async-predicate rejection tests (no RuntimeWarning, no TCP bind)
+# ---------------------------------------------------------------------------
+
+
+def test_sync_sql_and_webhook_oracles_reject_async_predicates_without_warning() -> None:
+    async def _async_sql_pred(_rows: list[dict[str, Any]]) -> bool:
+        return True
+
+    async def _async_webhook_pred(_call: WebhookCall) -> bool:
+        return True
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO t (id) VALUES (1)")
+    sample_call = WebhookCall(method="POST", path="/events", body={"ok": True})
+    server = WebhookCaptureServer()
+    server._record_call(sample_call)
+
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(TypeError, match="async|awaitable|coroutine"):
+                SQLOracle.expect_row(conn, "SELECT id FROM t", predicate=_async_sql_pred)  # type: ignore[arg-type]
+            with pytest.raises(TypeError, match="async|awaitable|coroutine"):
+                expect_sql_row(
+                    conn,
+                    "SELECT id FROM t",
+                    predicate=lambda rows: _async_sql_pred(rows),  # type: ignore[arg-type]
+                )
+            with pytest.raises(TypeError, match="async|awaitable|coroutine"):
+                expect_webhook([sample_call], "/events", predicate=_async_webhook_pred)  # type: ignore[arg-type]
+            with pytest.raises(TypeError, match="async|awaitable|coroutine"):
+                expect_webhook(
+                    [sample_call],
+                    "/events",
+                    predicate=lambda call: _async_webhook_pred(call),  # type: ignore[arg-type]
+                )
+            with pytest.raises(TypeError, match="async|awaitable|coroutine"):
+                server.expect_webhook("/events", predicate=_async_webhook_pred)  # type: ignore[arg-type]
+    finally:
+        conn.close()
+
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]

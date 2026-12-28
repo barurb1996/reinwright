@@ -53,8 +53,10 @@ def _unquote_fully(value: str, *, max_rounds: int = 10) -> str:
     for _ in range(max_rounds):
         decoded = unquote(current)
         if decoded == current:
-            break
+            return current
         current = decoded
+    if unquote(current) != current:
+        raise ValueError(f"Path exceeded maximum percent-encoding depth ({max_rounds}).")
     return current
 
 
@@ -62,14 +64,17 @@ def _has_unsafe_path_syntax(raw_path: str) -> bool:
     if "\\" in raw_path or "\x00" in raw_path:
         return True
     stripped = raw_path.strip()
-    decoded_path = _unquote_fully(urlparse(stripped).path)
+    try:
+        decoded_path = _unquote_fully(urlparse(stripped).path)
+        decoded_raw = _unquote_fully(stripped)
+    except ValueError:
+        return True
     if (
         "\\" in decoded_path
         or "\x00" in decoded_path
         or any(seg == ".." for seg in decoded_path.split("/"))
     ):
         return True
-    decoded_raw = _unquote_fully(stripped)
     if "\\" in decoded_raw or "\x00" in decoded_raw:
         return True
     return any(seg == ".." for seg in urlparse(decoded_raw).path.split("/"))
@@ -386,10 +391,12 @@ class _BaseAPIExplorer:
             requests_sent += 1
             endpoints_probed.append(f"{method} {safe_norm_path}")
 
+            client_records_before = len(getattr(self._client, "records", None) or ())
             try:
                 response = yield ("request", method, norm_path, merged_params, proposal.json_body)
             except httpx.HTTPError as exc:
-                if client_records := getattr(self._client, "records", None):
+                client_records = getattr(self._client, "records", None)
+                if client_records and len(client_records) > client_records_before:
                     records.append(client_records[-1])
                 history_lines.append(
                     f"{method} {safe_path} -> ERROR ({_redact_preview_text(str(exc))})"

@@ -387,6 +387,36 @@ class TestXdistShardMerge:
         assert discover_worker_shards(report_dir) == []
         assert (report_dir / "evidence.json").exists()
 
+    def test_dedup_handles_finished_at_none_without_type_error(self, tmp_path: Path) -> None:
+        from reinwright.reporter.merge import dedup_and_sort_evidences
+        from reinwright.reporter.summary import load_summary_evidences
+
+        t1 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+        t2 = t1 + timedelta(seconds=10)
+        unfinished = TestEvidence(
+            test_name="tests/test_rerun.py::test_t",
+            status=TestStatus.FAILED,
+            started_at=t1,
+            finished_at=None,
+        )
+        finished = TestEvidence(
+            test_name="tests/test_rerun.py::test_t",
+            status=TestStatus.PASSED,
+            started_at=t2,
+            finished_at=t2,
+        )
+
+        # Direct helper (both orders) prefers finished attempt over unfinished
+        assert dedup_and_sort_evidences([unfinished, finished]) == [finished]
+        assert dedup_and_sort_evidences([finished, unfinished]) == [finished]
+
+        # Shard merge and summary loading share the same None-safe dedup logic
+        report_dir = tmp_path / "none_finished"
+        save_worker_shard([unfinished], report_dir, "gw0")
+        save_worker_shard([finished], report_dir, "gw1")
+        assert merge_worker_shards(report_dir) == [finished]
+        assert load_summary_evidences(report_dir) == [finished]
+
 
 class TestCLISummaryCommand:
     def test_markdown_summary_renders_kpis_table_healed_and_violations(

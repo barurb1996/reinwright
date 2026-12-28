@@ -2,11 +2,41 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 from collections.abc import Awaitable, Callable, Generator
 from typing import Any, TypeVar
 
 T = TypeVar("T")
+
+
+def _close_if_coroutine(value: Any) -> None:
+    if inspect.iscoroutine(value):
+        with contextlib.suppress(Exception):
+            value.close()
+
+
+def assert_sync_callable(fn: Any, *, name: str, hint: str = "") -> None:
+    """Reject coroutine functions (including callable async objects) in sync entrypoints."""
+    is_async = inspect.iscoroutinefunction(fn) or (
+        not inspect.isclass(fn) and callable(fn) and inspect.iscoroutinefunction(fn.__call__)
+    )
+    if is_async:
+        suffix = f" {hint}" if hint else ""
+        raise TypeError(
+            f"{name} cannot be an async coroutine function in a synchronous API.{suffix}"
+        )
+
+
+def reject_awaitable(value: Any, *, name: str, hint: str = "") -> Any:
+    """Close any unawaited coroutine returned on a sync path and raise ``TypeError``."""
+    if inspect.isawaitable(value):
+        _close_if_coroutine(value)
+        suffix = f" {hint}" if hint else ""
+        raise TypeError(
+            f"{name} returned an awaitable ({type(value).__name__}) in a synchronous API.{suffix}"
+        )
+    return value
 
 
 async def maybe_await(value: Any) -> Any:
@@ -56,4 +86,10 @@ async def run_async(gen: Generator[Any, Any, T], adispatch: Callable[[Any], Awai
                 return stop.value
 
 
-__all__ = ["maybe_await", "run_async", "run_sync"]
+__all__ = [
+    "assert_sync_callable",
+    "maybe_await",
+    "reject_awaitable",
+    "run_async",
+    "run_sync",
+]

@@ -91,7 +91,23 @@ def merge_evidences(
     return sorted(deduped.values(), key=lambda ev: (ev.started_at, ev.test_name))
 
 
+def dedup_and_sort_evidences(evidences: Sequence[TestEvidence]) -> list[TestEvidence]:
+    """Deduplicate reruns by ``test_name`` (``finished_at=None``-safe) and sort deterministically."""
+    deduped: dict[str, TestEvidence] = {}
+    for ev in evidences:
+        key = (ev.finished_at is not None, ev.finished_at or ev.started_at, ev.started_at)
+        existing = deduped.get(ev.test_name)
+        if existing is None or key >= (
+            existing.finished_at is not None,
+            existing.finished_at or existing.started_at,
+            existing.started_at,
+        ):
+            deduped[ev.test_name] = ev
+    return sorted(deduped.values(), key=lambda ev: (ev.started_at, ev.test_name))
+
+
 __all__ = [
+    "dedup_and_sort_evidences",
     "merge_evidences",
     "save_worker_evidence",
 ]

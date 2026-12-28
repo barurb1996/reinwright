@@ -14,57 +14,23 @@ from typing import Any
 from urllib.parse import urlparse
 
 from reinwright.redaction import (
-    ANTHROPIC_KEY_RE as _ANTHROPIC_KEY_RE,
-)
-from reinwright.redaction import (
-    AWS_KEY_RE as _AWS_KEY_RE,
-)
-from reinwright.redaction import (
-    BEARER_BASIC_SCAN_RE as _BEARER_BASIC_RE,
-)
-from reinwright.redaction import (
-    GITHUB_TOKEN_RE as _GITHUB_TOKEN_RE,
-)
-from reinwright.redaction import (
-    GOOGLE_API_KEY_RE as _GOOGLE_API_KEY_RE,
-)
-from reinwright.redaction import (
-    HARDCODED_PASSWORD_RE as _HARDCODED_PASSWORD_RE,
-)
-from reinwright.redaction import (
-    JWT_RE as _JWT_RE,
-)
-from reinwright.redaction import (
-    OPENAI_KEY_RE as _OPENAI_KEY_RE,
-)
-from reinwright.redaction import (
-    PEM_BLOCK_RE as _PEM_BLOCK_RE,
-)
-from reinwright.redaction import (
-    PEM_HEADER_RE as _PEM_HEADER_RE,
-)
-from reinwright.redaction import (
-    QUERY_SECRET_SCAN_RE as _QUERY_SECRET_RE,
-)
-from reinwright.redaction import (
-    SLACK_TOKEN_RE as _SLACK_TOKEN_RE,
-)
-from reinwright.redaction import (
-    STRIPE_KEY_RE as _STRIPE_KEY_RE,
-)
-from reinwright.redaction import (
-    URL_USERINFO_PAIR_RE as _URL_USERINFO_RE,
-)
-from reinwright.redaction import (
-    is_placeholder_value as _is_placeholder_value,
-)
-from reinwright.redaction import (
-    is_plain_english_basic_word as _is_plain_english_basic_word,
-)
-from reinwright.redaction import (
-    mask_inline_secrets as _redact_inline_secrets,
-)
-from reinwright.redaction import (
+    ANTHROPIC_KEY_RE,
+    AWS_KEY_RE,
+    BEARER_BASIC_SCAN_RE,
+    GITHUB_TOKEN_RE,
+    GOOGLE_API_KEY_RE,
+    HARDCODED_PASSWORD_RE,
+    JWT_RE,
+    OPENAI_KEY_RE,
+    PEM_BLOCK_RE,
+    PEM_HEADER_RE,
+    QUERY_SECRET_SCAN_RE,
+    SLACK_TOKEN_RE,
+    STRIPE_KEY_RE,
+    URL_USERINFO_PAIR_RE,
+    is_placeholder_value,
+    is_plain_english_basic_word,
+    mask_inline_secrets,
     mask_secret_match,
 )
 from reinwright.types import NetworkRecord, SecurityFinding, SecurityReport, SecuritySeverity
@@ -84,6 +50,38 @@ _HEADER_SEVERITY: dict[str, SecuritySeverity] = {
     "x-frame-options": SecuritySeverity.MEDIUM,
     "referrer-policy": SecuritySeverity.LOW,
 }
+_SEVERITY_RANK: dict[SecuritySeverity, int] = {
+    SecuritySeverity.LOW: 0,
+    SecuritySeverity.MEDIUM: 1,
+    SecuritySeverity.HIGH: 2,
+    SecuritySeverity.CRITICAL: 3,
+}
+
+
+def normalize_security_severity(value: SecuritySeverity | str) -> SecuritySeverity:
+    return (
+        value
+        if isinstance(value, SecuritySeverity)
+        else SecuritySeverity(str(value).strip().lower())
+    )
+
+
+def meets_min_severity(severity: SecuritySeverity, min_severity: SecuritySeverity | str) -> bool:
+    return _SEVERITY_RANK[severity] >= _SEVERITY_RANK[normalize_security_severity(min_severity)]
+
+
+_AUTH_COOKIE_NAME_RE = re.compile(
+    r"(?i)(?:session|sess|sid|auth|token|jwt|access|refresh|login|user|account|id_token|sso|"
+    r"phpsessid|jsessionid|aspsessionid|cfid|cftoken|remember|credential|bearer|api[-_]?key)"
+)
+
+
+def _is_auth_like_cookie(name: str) -> bool:
+    low = name.strip().lower()
+    return bool(low) and (
+        low.startswith(("__host-", "__secure-")) or bool(_AUTH_COOKIE_NAME_RE.search(low))
+    )
+
 
 _AUTH_REQUEST_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
 _AUTH_ENDPOINT_PATH_RE = re.compile(
@@ -137,12 +135,7 @@ _SAFE_REFERRER_POLICIES: frozenset[str] = frozenset(
         "origin-when-cross-origin",
     }
 )
-_UNSAFE_REFERRER_POLICIES: frozenset[str] = frozenset(
-    {
-        "unsafe-url",
-        "no-referrer-when-downgrade",
-    }
-)
+_UNSAFE_REFERRER_POLICIES: frozenset[str] = frozenset({"unsafe-url", "no-referrer-when-downgrade"})
 _CSP_NONCE_OR_HASH_RE = re.compile(r"^'(?:nonce|sha256|sha384|sha512)-[a-z0-9+/=_-]+'$")
 _STACK_TRACE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"Traceback \(most recent call last\):[\s\S]{0,200}"),
@@ -212,10 +205,9 @@ def _mask_snippet(text: str) -> str:
     """Mask inline secrets (including Stripe, Google, and Slack tokens) in diagnostic snippets."""
     if not text:
         return text
-    out = _redact_inline_secrets(text)
-    out = _STRIPE_KEY_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
-    out = _GOOGLE_API_KEY_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
-    out = _SLACK_TOKEN_RE.sub(lambda m: mask_secret_match(m.group(1)), out)
+    out = mask_inline_secrets(text)
+    for pattern in (STRIPE_KEY_RE, GOOGLE_API_KEY_RE, SLACK_TOKEN_RE):
+        out = pattern.sub(lambda m: mask_secret_match(m.group(1)), out)
     return out
 
 
@@ -283,96 +275,77 @@ def _scan_secrets_chunk(text: str, *, safe_location: str) -> list[SecurityFindin
             )
         )
 
-    for match in _AWS_KEY_RE.finditer(text):
-        covered_token_spans.append(match.span(1))
-        _emit(
+    for regex, rule_id, severity, msg in (
+        (
+            AWS_KEY_RE,
             "secret-aws-key",
             SecuritySeverity.CRITICAL,
             "Potential AWS access key ID exposed.",
-            mask_secret_match(match.group(1)),
-        )
-
-    for match in _ANTHROPIC_KEY_RE.finditer(text):
-        anthropic_spans.append(match.span(1))
-        covered_token_spans.append(match.span(1))
-        _emit(
+        ),
+        (
+            ANTHROPIC_KEY_RE,
             "secret-anthropic-key",
             SecuritySeverity.CRITICAL,
             "Potential Anthropic API key exposed.",
-            mask_secret_match(match.group(1)),
-        )
-
-    for match in _OPENAI_KEY_RE.finditer(text):
-        start, end = match.span(1)
-        if any(a_start <= start and end <= a_end for a_start, a_end in anthropic_spans):
-            continue
-        covered_token_spans.append((start, end))
-        _emit(
+        ),
+        (
+            OPENAI_KEY_RE,
             "secret-openai-key",
             SecuritySeverity.CRITICAL,
             "Potential OpenAI API key exposed.",
-            mask_secret_match(match.group(1)),
-        )
-
-    for match in _GITHUB_TOKEN_RE.finditer(text):
-        covered_token_spans.append(match.span(1))
-        _emit(
+        ),
+        (
+            GITHUB_TOKEN_RE,
             "secret-github-token",
             SecuritySeverity.CRITICAL,
             "Potential GitHub personal/app token exposed.",
-            mask_secret_match(match.group(1)),
-        )
-
-    for match in _STRIPE_KEY_RE.finditer(text):
-        token_val = match.group(1)
-        if token_val.startswith("pk_"):
-            continue
-        covered_token_spans.append(match.span(1))
-        severity = (
-            SecuritySeverity.CRITICAL
-            if token_val.startswith(("sk_live_", "rk_live_"))
-            else SecuritySeverity.HIGH
-        )
-        _emit(
+        ),
+        (
+            STRIPE_KEY_RE,
             "secret-stripe-key",
-            severity,
+            SecuritySeverity.HIGH,
             "Potential Stripe secret/restricted API key exposed.",
-            mask_secret_match(token_val),
-        )
-
-    for match in _GOOGLE_API_KEY_RE.finditer(text):
-        covered_token_spans.append(match.span(1))
-        _emit(
+        ),
+        (
+            GOOGLE_API_KEY_RE,
             "secret-google-api-key",
             SecuritySeverity.HIGH,
             "Potential Google API key exposed.",
-            mask_secret_match(match.group(1)),
-        )
-
-    for match in _SLACK_TOKEN_RE.finditer(text):
-        covered_token_spans.append(match.span(1))
-        _emit(
+        ),
+        (
+            SLACK_TOKEN_RE,
             "secret-slack-token",
             SecuritySeverity.CRITICAL,
             "Potential Slack API token exposed.",
-            mask_secret_match(match.group(1)),
-        )
+        ),
+        (JWT_RE, "secret-jwt", SecuritySeverity.HIGH, "Potential JSON Web Token (JWT) exposed."),
+    ):
+        for match in regex.finditer(text):
+            token_val = match.group(1)
+            start, end = match.span(1)
+            if rule_id == "secret-anthropic-key":
+                anthropic_spans.append((start, end))
+            elif (
+                rule_id == "secret-openai-key"
+                and any(a <= start and end <= b for a, b in anthropic_spans)
+                or rule_id == "secret-stripe-key"
+                and token_val.startswith("pk_")
+            ):
+                continue
+            eff_sev = (
+                SecuritySeverity.CRITICAL
+                if rule_id == "secret-stripe-key" and token_val.startswith(("sk_live_", "rk_live_"))
+                else severity
+            )
+            covered_token_spans.append((start, end))
+            _emit(rule_id, eff_sev, msg, mask_secret_match(token_val))
 
-    for match in _JWT_RE.finditer(text):
-        covered_token_spans.append(match.span(1))
-        _emit(
-            "secret-jwt",
-            SecuritySeverity.HIGH,
-            "Potential JSON Web Token (JWT) exposed.",
-            mask_secret_match(match.group(1)),
-        )
-
-    for match in _BEARER_BASIC_RE.finditer(text):
+    for match in BEARER_BASIC_SCAN_RE.finditer(text):
         scheme, token_val = match.group(1), match.group(2)
         if (
             not token_val
-            or _is_placeholder_value(token_val)
-            or _is_plain_english_basic_word(scheme, token_val)
+            or is_placeholder_value(token_val)
+            or is_plain_english_basic_word(scheme, token_val)
         ):
             continue
         start, end = match.span(2)
@@ -386,85 +359,63 @@ def _scan_secrets_chunk(text: str, *, safe_location: str) -> list[SecurityFindin
             f"{scheme} {mask_secret_match(token_val)}",
         )
 
-    for match in _URL_USERINFO_RE.finditer(text):
-        scheme_prefix = match.group(1)
-        password_val = match.group(3)
-        if not password_val or _is_placeholder_value(password_val):
+    for match in URL_USERINFO_PAIR_RE.finditer(text):
+        scheme_prefix, password_val = match.group(1), match.group(3)
+        if not password_val or is_placeholder_value(password_val):
             continue
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-url-userinfo",
-                category="secret",
-                severity=SecuritySeverity.HIGH,
-                location=safe_location,
-                message="Credentials embedded in URL userinfo component detected.",
-                redacted_evidence=f"{scheme_prefix}[REDACTED]:[REDACTED]@",
-            )
+        _emit(
+            "secret-url-userinfo",
+            SecuritySeverity.HIGH,
+            "Credentials embedded in URL userinfo component detected.",
+            f"{scheme_prefix}[REDACTED]:[REDACTED]@",
         )
 
-    for match in _QUERY_SECRET_RE.finditer(text):
-        param_prefix = match.group(1)
-        secret_val = match.group(2)
-        if not secret_val or len(secret_val) < 4 or _is_placeholder_value(secret_val):
+    for match in QUERY_SECRET_SCAN_RE.finditer(text):
+        param_prefix, secret_val = match.group(1), match.group(2)
+        if not secret_val or len(secret_val) < 4 or is_placeholder_value(secret_val):
             continue
         query_secret_spans.append(match.span(0))
         param_name = param_prefix.lstrip("?&").rstrip("=")
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-query-param",
-                category="secret",
-                severity=SecuritySeverity.HIGH,
-                location=safe_location,
-                message=f"Sensitive credential exposed in URL query parameter ({param_name}).",
-                redacted_evidence=f"{param_prefix}{mask_secret_match(secret_val)}",
-            )
+        _emit(
+            "secret-query-param",
+            SecuritySeverity.HIGH,
+            f"Sensitive credential exposed in URL query parameter ({param_name}).",
+            f"{param_prefix}{mask_secret_match(secret_val)}",
         )
 
-    for match in _PEM_BLOCK_RE.finditer(text):
+    for match in PEM_BLOCK_RE.finditer(text):
         pem_spans.append(match.span(0))
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-private-key",
-                category="secret",
-                severity=SecuritySeverity.CRITICAL,
-                location=safe_location,
-                message="PEM private key material exposed.",
-                redacted_evidence=mask_secret_match(match.group(0)),
-            )
+        _emit(
+            "secret-private-key",
+            SecuritySeverity.CRITICAL,
+            "PEM private key material exposed.",
+            mask_secret_match(match.group(0)),
         )
 
-    for match in _PEM_HEADER_RE.finditer(text):
+    for match in PEM_HEADER_RE.finditer(text):
         start, end = match.span(0)
         if any(p_start <= start and end <= p_end for p_start, p_end in pem_spans):
             continue
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-private-key",
-                category="secret",
-                severity=SecuritySeverity.CRITICAL,
-                location=safe_location,
-                message="PEM private key header exposed.",
-                redacted_evidence=mask_secret_match(match.group(0)),
-            )
+        _emit(
+            "secret-private-key",
+            SecuritySeverity.CRITICAL,
+            "PEM private key header exposed.",
+            mask_secret_match(match.group(0)),
         )
 
-    for match in _HARDCODED_PASSWORD_RE.finditer(text):
+    for match in HARDCODED_PASSWORD_RE.finditer(text):
         start, end = match.span(0)
         if any(q_start <= start and end <= q_end for q_start, q_end in query_secret_spans):
             continue
         key_name = match.group(1)
         secret_val = match.group(3) if match.group(3) is not None else match.group(4)
-        if not secret_val or _is_placeholder_value(secret_val):
+        if not secret_val or is_placeholder_value(secret_val):
             continue
-        findings.append(
-            SecurityFinding(
-                rule_id="secret-hardcoded-password",
-                category="secret",
-                severity=SecuritySeverity.HIGH,
-                location=safe_location,
-                message=f"Hardcoded credential assignment ({key_name}) detected.",
-                redacted_evidence=f"{key_name}={mask_secret_match(secret_val)}",
-            )
+        _emit(
+            "secret-hardcoded-password",
+            SecuritySeverity.HIGH,
+            f"Hardcoded credential assignment ({key_name}) detected.",
+            f"{key_name}={mask_secret_match(secret_val)}",
         )
 
     for pattern in _STACK_TRACE_PATTERNS:
@@ -639,100 +590,66 @@ def audit_cors_headers(
     if not acao or acac != "true":
         return []
 
-    safe_url = _redact_inline_secrets(url) if url else ""
-    findings: list[SecurityFinding] = []
+    safe_url = mask_inline_secrets(url) if url else ""
+
+    def _cors_finding(
+        rule_id: str, severity: SecuritySeverity, msg: str, val: str
+    ) -> list[SecurityFinding]:
+        return [
+            SecurityFinding(
+                rule_id=rule_id,
+                category="cors",
+                severity=severity,
+                location=safe_url,
+                message=f"CORS misconfiguration: {msg}",
+                redacted_evidence=f"access-control-allow-origin={val}; access-control-allow-credentials=true",
+            )
+        ]
 
     if acao == "*":
-        findings.append(
-            SecurityFinding(
-                rule_id="cors-wildcard-credentials",
-                category="cors",
-                severity=SecuritySeverity.CRITICAL,
-                location=safe_url,
-                message=(
-                    "CORS misconfiguration: Access-Control-Allow-Origin: * combined with "
-                    "Access-Control-Allow-Credentials: true."
-                ),
-                redacted_evidence=(
-                    "access-control-allow-origin=*; access-control-allow-credentials=true"
-                ),
-            )
+        return _cors_finding(
+            "cors-wildcard-credentials",
+            SecuritySeverity.CRITICAL,
+            "Access-Control-Allow-Origin: * combined with Access-Control-Allow-Credentials: true.",
+            "*",
         )
-        return findings
-
     if acao.lower() == "null":
-        findings.append(
-            SecurityFinding(
-                rule_id="cors-null-origin-credentials",
-                category="cors",
-                severity=SecuritySeverity.HIGH,
-                location=safe_url,
-                message=(
-                    "CORS misconfiguration: Access-Control-Allow-Origin: null combined with "
-                    "Access-Control-Allow-Credentials: true."
-                ),
-                redacted_evidence=(
-                    "access-control-allow-origin=null; access-control-allow-credentials=true"
-                ),
-            )
+        return _cors_finding(
+            "cors-null-origin-credentials",
+            SecuritySeverity.HIGH,
+            "Access-Control-Allow-Origin: null combined with Access-Control-Allow-Credentials: true.",
+            "null",
         )
-        return findings
 
     acao_origin = _normalize_origin(acao)
-    trusted_set: set[str] = set()
-    page_origin = _normalize_origin(url) if url else ""
-    if page_origin:
-        trusted_set.add(page_origin)
-    if trusted_origins:
-        for orig in trusted_origins:
-            norm = _normalize_origin(orig)
-            if norm:
-                trusted_set.add(norm)
-
-    req_origin = ""
-    if request_headers:
-        for k, v in request_headers.items():
-            if str(k).lower() == "origin":
-                req_origin = _normalize_origin(str(v))
-                break
-
+    trusted_set = {
+        norm
+        for orig in ([url] if url else []) + list(trusted_origins or ())
+        if (norm := _normalize_origin(orig))
+    }
+    req_origin = next(
+        (
+            _normalize_origin(str(v))
+            for k, v in (request_headers or {}).items()
+            if str(k).lower() == "origin"
+        ),
+        "",
+    )
     if acao_origin and req_origin and acao_origin == req_origin and acao_origin not in trusted_set:
-        findings.append(
-            SecurityFinding(
-                rule_id="cors-reflected-origin-credentials",
-                category="cors",
-                severity=SecuritySeverity.HIGH,
-                location=safe_url,
-                message=(
-                    f"CORS misconfiguration: untrusted request Origin ({acao_origin}) is "
-                    "reflected in Access-Control-Allow-Origin with "
-                    "Access-Control-Allow-Credentials: true."
-                ),
-                redacted_evidence=(
-                    f"access-control-allow-origin={acao_origin}; "
-                    "access-control-allow-credentials=true"
-                ),
-            )
+        return _cors_finding(
+            "cors-reflected-origin-credentials",
+            SecuritySeverity.HIGH,
+            f"untrusted request Origin ({acao_origin}) is reflected in Access-Control-Allow-Origin with Access-Control-Allow-Credentials: true.",
+            acao_origin,
         )
-    elif acao_origin and acao_origin not in trusted_set:
-        findings.append(
-            SecurityFinding(
-                rule_id="cors-untrusted-origin-credentials",
-                category="cors",
-                severity=SecuritySeverity.HIGH,
-                location=safe_url,
-                message=(
-                    f"CORS misconfiguration: untrusted origin ({acao_origin}) allowed in "
-                    "Access-Control-Allow-Origin with Access-Control-Allow-Credentials: true."
-                ),
-                redacted_evidence=(
-                    f"access-control-allow-origin={acao_origin}; "
-                    "access-control-allow-credentials=true"
-                ),
-            )
+    if acao_origin and acao_origin not in trusted_set:
+        return _cors_finding(
+            "cors-untrusted-origin-credentials",
+            SecuritySeverity.HIGH,
+            f"untrusted origin ({acao_origin}) allowed in Access-Control-Allow-Origin with Access-Control-Allow-Credentials: true.",
+            acao_origin,
         )
-
-    return findings
+    return []
 
 
 def audit_security_headers(
@@ -845,23 +762,16 @@ def audit_cookies(
     *,
     is_https: bool = True,
     httponly_exempt_cookies: Collection[str] | None = None,
+    require_httponly_all: bool = False,
 ) -> list[SecurityFinding]:
-    """Audit browser cookies for Secure, HttpOnly, and SameSite attributes.
-
-    Double-Submit Cookie CSRF tokens (matching :data:`DEFAULT_HTTPONLY_EXEMPT_COOKIES`
-    or standard ``csrf``/``xsrf`` naming) are exempt from ``cookie-missing-httponly``
-    by default because browser JS must read them to populate request headers; override
-    via *httponly_exempt_cookies* (pass ``()`` to enforce HttpOnly on all cookies).
-    """
+    """Audit browser cookies for Secure, HttpOnly, and SameSite attributes."""
     findings: list[SecurityFinding] = []
-
     for cookie in cookies:
         name = str(cookie.get("name") or "<unnamed>")
         secure = bool(cookie.get("secure", False))
         http_only = bool(cookie.get("httpOnly", cookie.get("httponly", False)))
         same_site = str(cookie.get("sameSite", cookie.get("samesite", "")) or "").strip()
         same_site_lower = same_site.lower()
-
         if (is_https or same_site_lower == "none") and not secure:
             findings.append(
                 SecurityFinding(
@@ -873,8 +783,16 @@ def audit_cookies(
                     redacted_evidence=f"cookie={name}; secure=False",
                 )
             )
-
-        if not http_only and not _is_httponly_exempt_cookie(name, httponly_exempt_cookies):
+        check_httponly = (
+            require_httponly_all
+            or httponly_exempt_cookies is not None
+            or _is_auth_like_cookie(name)
+        )
+        if (
+            not http_only
+            and check_httponly
+            and not _is_httponly_exempt_cookie(name, httponly_exempt_cookies)
+        ):
             findings.append(
                 SecurityFinding(
                     rule_id="cookie-missing-httponly",
@@ -885,7 +803,6 @@ def audit_cookies(
                     redacted_evidence=f"cookie={name}; httpOnly=False",
                 )
             )
-
         if same_site_lower not in ("strict", "lax", "none"):
             findings.append(
                 SecurityFinding(
@@ -897,7 +814,6 @@ def audit_cookies(
                     redacted_evidence=f"cookie={name}; sameSite={same_site or 'unset'}",
                 )
             )
-
     return findings
 
 
@@ -953,68 +869,28 @@ def _select_header_record(
     if not network_records:
         return None
     target_norm = _strip_fragment(url) if url else ""
-    reversed_records = list(reversed(network_records))
-
-    # 1. Final non-redirect document response matching current URL
-    if target_norm:
-        for rec in reversed_records:
+    candidates = [rec for rec in reversed(network_records) if rec.status is not None]
+    if not candidates:
+        return None
+    for want_doc, want_final, want_url in (
+        (True, True, True),
+        (True, True, False),
+        (False, True, True),
+        (True, False, True),
+        (True, False, False),
+        (False, False, True),
+        (False, True, False),
+        (False, False, False),
+    ):
+        if want_url and not target_norm:
+            continue
+        for rec in candidates:
             if (
-                rec.resource_type.lower() == "document"
-                and rec.status is not None
-                and not _is_redirect_status(rec.status)
-                and _strip_fragment(rec.url) == target_norm
+                (not want_doc or rec.resource_type.lower() == "document")
+                and (not want_final or not _is_redirect_status(rec.status))
+                and (not want_url or _strip_fragment(rec.url) == target_norm)
             ):
                 return rec
-
-    # 2. Final non-redirect document response
-    for rec in reversed_records:
-        if (
-            rec.resource_type.lower() == "document"
-            and rec.status is not None
-            and not _is_redirect_status(rec.status)
-        ):
-            return rec
-
-    # 3. Final non-redirect response matching current URL (e.g. API/fetch-only record set)
-    if target_norm:
-        for rec in reversed_records:
-            if (
-                rec.status is not None
-                and not _is_redirect_status(rec.status)
-                and _strip_fragment(rec.url) == target_norm
-            ):
-                return rec
-
-    # 4. Fallback: final document response matching current URL (including redirects)
-    if target_norm:
-        for rec in reversed_records:
-            if (
-                rec.resource_type.lower() == "document"
-                and rec.status is not None
-                and _strip_fragment(rec.url) == target_norm
-            ):
-                return rec
-
-    # 5. Fallback: final document response (any status)
-    for rec in reversed_records:
-        if rec.resource_type.lower() == "document" and rec.status is not None:
-            return rec
-
-    # 6. Fallback: final response matching current URL
-    if target_norm:
-        for rec in reversed_records:
-            if rec.status is not None and _strip_fragment(rec.url) == target_norm:
-                return rec
-
-    # 7. Fallback: final non-redirect response
-    for rec in reversed_records:
-        if rec.status is not None and not _is_redirect_status(rec.status):
-            return rec
-
-    # 8. Final fallback: any response with status
-    for rec in reversed_records:
-        if rec.status is not None:
-            return rec
     return None
 
 
@@ -1035,6 +911,8 @@ def run_security_audit(
     trusted_origins: Sequence[str] | None = None,
     httponly_exempt_cookies: Collection[str] | None = None,
     auth_token_response_paths: Collection[str] | None = None,
+    min_severity: SecuritySeverity | str = SecuritySeverity.MEDIUM,
+    require_httponly_all: bool = False,
 ) -> SecurityReport:
     """Run a deterministic security hygiene audit across headers, cookies, HTTPS, and secrets."""
     findings: list[SecurityFinding] = []
@@ -1106,6 +984,7 @@ def run_security_audit(
                 cookies,
                 is_https=is_https,
                 httponly_exempt_cookies=httponly_exempt_cookies,
+                require_httponly_all=require_httponly_all,
             )
         )
 
@@ -1161,38 +1040,33 @@ def run_security_audit(
                         )
                     )
 
-        for ls_key, ls_val in local_storage_map.items():
-            if not ls_val or ls_val == "[REDACTED]":
-                continue
-            secrets_scanned += 1
-            text_to_scan = f'{ls_key}="{ls_val}"'
-            findings.extend(scan_secrets(text_to_scan, location=f"localStorage:{ls_key}"))
-
-        for ss_key, ss_val in session_storage_map.items():
-            if not ss_val or ss_val == "[REDACTED]":
-                continue
-            secrets_scanned += 1
-            text_to_scan = f'{ss_key}="{ss_val}"'
-            findings.extend(scan_secrets(text_to_scan, location=f"sessionStorage:{ss_key}"))
+        for storage_name, storage_map in (
+            ("localStorage", local_storage_map),
+            ("sessionStorage", session_storage_map),
+        ):
+            for s_key, s_val in storage_map.items():
+                if not s_val or s_val == "[REDACTED]":
+                    continue
+                secrets_scanned += 1
+                findings.extend(
+                    scan_secrets(f'{s_key}="{s_val}"', location=f"{storage_name}:{s_key}")
+                )
 
         if dom_content:
             secrets_scanned += 1
             findings.extend(scan_secrets(dom_content, location="dom"))
 
-        for idx, err in enumerate(console_errors):
-            if err:
-                secrets_scanned += 1
-                findings.extend(scan_secrets(err, location=f"console_error[{idx}]"))
+        for err_kind, errs in (("console_error", console_errors), ("page_error", page_errors)):
+            for idx, err in enumerate(errs):
+                if err:
+                    secrets_scanned += 1
+                    findings.extend(scan_secrets(err, location=f"{err_kind}[{idx}]"))
 
-        for idx, err in enumerate(page_errors):
-            if err:
-                secrets_scanned += 1
-                findings.extend(scan_secrets(err, location=f"page_error[{idx}]"))
-
+    threshold = normalize_security_severity(min_severity)
     return SecurityReport(
         url=safe_resolved_url,
         findings=findings,
-        passed=len(findings) == 0,
+        passed=not any(meets_min_severity(f.severity, threshold) for f in findings),
         headers_checked=headers_checked,
         cookies_checked=len(cookies) if check_cookies else 0,
         secrets_scanned=secrets_scanned,
@@ -1207,6 +1081,8 @@ __all__ = [
     "audit_mixed_content",
     "audit_security_headers",
     "mask_secret_match",
+    "meets_min_severity",
+    "normalize_security_severity",
     "run_security_audit",
     "scan_secrets",
 ]

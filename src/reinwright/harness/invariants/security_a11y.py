@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 from reinwright.audits.security import (
     audit_cookies,
+    meets_min_severity,
     run_security_audit,
 )
 from reinwright.harness.invariants._common import _maybe_redact
@@ -20,6 +21,7 @@ from reinwright.types import (
     NetworkRecord,
     SecurityFinding,
     SecurityReport,
+    SecuritySeverity,
     StepRecord,
 )
 
@@ -50,7 +52,19 @@ def check_a11y_invariants(
     violations: list[InvariantViolation],
 ) -> None:
     """Evaluate WCAG accessibility violation invariants across web reports."""
-    if not (invariants.no_a11y_violations and a11y_reports):
+    if not invariants.no_a11y_violations:
+        return
+    if not a11y_reports:
+        violations.append(
+            InvariantViolation(
+                rule="missing_telemetry:a11y",
+                message=(
+                    "Invariant no_a11y_violations=True requires at least one A11yReport, "
+                    "but zero accessibility reports were collected (fail-closed)."
+                ),
+                details={"min_impact": invariants.a11y_min_impact.value},
+            )
+        )
         return
     min_rank = _A11Y_IMPACT_ORDER[invariants.a11y_min_impact]
     matched_a11y: list[Any] = [
@@ -86,6 +100,7 @@ def _check_security_headers(
     checked_network: Sequence[NetworkRecord],
     current_url: str,
     violations: list[InvariantViolation],
+    min_severity: SecuritySeverity | str = SecuritySeverity.MEDIUM,
 ) -> None:
     header_findings = [
         f
@@ -93,6 +108,18 @@ def _check_security_headers(
         if f.category == "headers" or f.rule_id.startswith("missing-header-")
     ]
     has_checked_headers = any(bool(rep.headers_checked) for rep in security_reports)
+    if not has_checked_headers and not checked_network:
+        violations.append(
+            InvariantViolation(
+                rule="missing_telemetry:security_headers",
+                message=(
+                    "Invariant require_security_headers=True requires header telemetry, "
+                    "but zero security header reports or network records were collected (fail-closed)."
+                ),
+                details={},
+            )
+        )
+        return
     if not has_checked_headers and checked_network:
         auto_rep = run_security_audit(
             url=current_url,
@@ -101,9 +128,12 @@ def _check_security_headers(
             check_cookies=False,
             check_secrets=False,
             check_https=False,
+            min_severity=min_severity,
         )
         header_findings.extend(auto_rep.findings)
-    header_findings = _dedupe_findings(header_findings)
+    header_findings = [
+        f for f in _dedupe_findings(header_findings) if meets_min_severity(f.severity, min_severity)
+    ]
     if header_findings:
         summary = ", ".join(f.rule_id for f in header_findings[:5])
         violations.append(
@@ -229,6 +259,7 @@ def _check_secure_cookies(
     cookies: Sequence[Mapping[str, Any]],
     redact_secrets: bool,
     violations: list[InvariantViolation],
+    min_severity: SecuritySeverity | str = SecuritySeverity.MEDIUM,
 ) -> None:
     cookie_findings = [
         f
@@ -238,7 +269,9 @@ def _check_secure_cookies(
     has_checked_cookies = any(rep.cookies_checked > 0 for rep in security_reports)
     if not has_checked_cookies and cookies:
         cookie_findings.extend(audit_cookies(cookies, is_https=True))
-    cookie_findings = _dedupe_findings(cookie_findings)
+    cookie_findings = [
+        f for f in _dedupe_findings(cookie_findings) if meets_min_severity(f.severity, min_severity)
+    ]
     if cookie_findings:
         summary = ", ".join(
             f"{f.rule_id} ({_maybe_redact(f.location, redact=redact_secrets)})"
@@ -284,6 +317,7 @@ def check_security_invariants(
     local_storage: Mapping[str, str] | None = None,
     session_storage: Mapping[str, str] | None = None,
     violations: list[InvariantViolation],
+    min_severity: SecuritySeverity | str = SecuritySeverity.MEDIUM,
 ) -> None:
     """Evaluate security header, secret leak, HTTPS-only, and cookie invariants."""
     existing_findings = [f for rep in security_reports for f in rep.findings]
@@ -296,6 +330,7 @@ def check_security_invariants(
             checked_network=checked_network,
             current_url=current_url,
             violations=violations,
+            min_severity=min_severity,
         )
 
     if invariants.no_secret_leaks:
@@ -327,4 +362,5 @@ def check_security_invariants(
             cookies=cookies,
             redact_secrets=redact_secrets,
             violations=violations,
+            min_severity=min_severity,
         )

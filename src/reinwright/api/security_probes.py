@@ -8,24 +8,37 @@ emitting redacted findings compatible with Reinwright's SARIF 2.1.0 pipeline.
 from __future__ import annotations
 
 import asyncio
-import copy
 import inspect
 import json
 import threading
 import time
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import suppress
 from typing import Any
 
 import httpx
 
-from reinwright._sans_io import maybe_await, run_async, run_sync
+from reinwright._sans_io import (
+    assert_sync_callable,
+    maybe_await,
+    reject_awaitable,
+    run_async,
+    run_sync,
+)
+from reinwright.api._probe_scoping import (
+    scoped_async_client_headers as _scoped_async_client_headers,
+)
+from reinwright.api._probe_scoping import (
+    scoped_client_headers as _scoped_client_headers,
+)
+from reinwright.api._probe_scoping import (
+    validate_sync_predicates as _validate_sync_predicates,
+)
 from reinwright.api.assertions import _MISSING, _resolve_json_path
 from reinwright.api.async_client import AsyncReinwrightAPIClient
 from reinwright.api.client import ReinwrightAPIClient
 from reinwright.redaction import (
-    is_sensitive_header_name,
     redact_headers,
     redact_text,
     redact_url,
@@ -69,75 +82,6 @@ def _merge_headers(
             merged[key] = value
             lower_to_key[lower] = key
     return merged
-
-
-def _is_sensitive_header_name(name: str, extra_secret_names: frozenset[str]) -> bool:
-    return is_sensitive_header_name(name, extra_secret_names=extra_secret_names)
-
-
-def _scrub_secret_values(text: str, secret_values: Sequence[str]) -> str:
-    return scrub_secret_values(text, secret_values)
-
-
-@contextmanager
-def _scoped_client_headers(
-    client: Any,
-    *,
-    strip_default_auth: bool,
-    extra_secret_names: frozenset[str],
-    isolate_cookies: bool = True,
-    acquire_lock: bool = True,
-) -> Iterator[None]:
-    """Temporarily scope client auth headers, cookies, redaction keys, and negative-probe flag."""
-    lock = getattr(client, "_lock", None) if acquire_lock else None
-    with lock if lock is not None else nullcontext():
-        has_secret_attr = hasattr(client, "_secret_header_names")
-        original_secret_names: frozenset[str] = (
-            getattr(client, "_secret_header_names", frozenset()) if has_secret_attr else frozenset()
-        )
-        combined_secrets = original_secret_names | extra_secret_names
-        if has_secret_attr:
-            client._secret_header_names = combined_secrets
-
-        has_probe_depth = hasattr(client, "_negative_probe_depth")
-        if has_probe_depth:
-            client._negative_probe_depth += 1
-
-        inner_client = getattr(client, "_client", None)
-        original_headers: httpx.Headers | None = None
-        if strip_default_auth and inner_client is not None and hasattr(inner_client, "headers"):
-            raw_client_headers = inner_client.headers
-            keys_to_remove = [
-                k
-                for k in list(raw_client_headers.keys())
-                if _is_sensitive_header_name(k, combined_secrets)
-            ]
-            if keys_to_remove:
-                original_headers = raw_client_headers.copy()
-                for key in keys_to_remove:
-                    del raw_client_headers[key]
-
-        original_cookies: list[Any] | None = None
-        if isolate_cookies and inner_client is not None:
-            cookies = getattr(inner_client, "cookies", None)
-            if cookies is not None and hasattr(cookies, "jar"):
-                original_cookies = [copy.deepcopy(cookie) for cookie in cookies.jar]
-                cookies.clear()
-
-        try:
-            yield
-        finally:
-            if has_probe_depth:
-                client._negative_probe_depth = max(0, client._negative_probe_depth - 1)
-            if has_secret_attr:
-                client._secret_header_names = original_secret_names
-            if original_headers is not None and inner_client is not None:
-                inner_client.headers = original_headers
-            if original_cookies is not None and inner_client is not None:
-                cookies = inner_client.cookies
-                cookies.clear()
-                for cookie in original_cookies:
-                    cookies.jar.set_cookie(cookie)
 
 
 def _count_positional_params(fn: Callable[..., Any]) -> tuple[int, bool] | None:
@@ -302,81 +246,63 @@ def _gen_auth_matrix(
                     merged_headers, extra_secret_names=all_role_header_keys
                 )
 
-                with _scoped_client_headers(
-                    client,
-                    strip_default_auth=not role_aware,
-                    extra_secret_names=all_role_header_keys,
-                    isolate_cookies=isolate_cookies,
-                    acquire_lock=sync_mode,
-                ):
-                    try:
-                        response = yield (
-                            "request",
-                            client,
-                            method,
-                            case.path,
-                            case.params or None,
-                            merged_headers or None,
-                            case.json_body,
+                try:
+                    response = yield (
+                        "request",
+                        client,
+                        method,
+                        case.path,
+                        case.params or None,
+                        merged_headers or None,
+                        case.json_body,
+                        not role_aware,
+                        all_role_header_keys,
+                        isolate_cookies,
+                    )
+                except httpx.HTTPError as exc:
+                    safe_err = redact_text(scrub_secret_values(str(exc), all_secret_values))
+                    message = f"Authorization probe transport error for role '{role}' on {method} {safe_case_path}: {type(exc).__name__}: {safe_err}"
+                else:
+                    rec = getattr(response, "record", None)
+                    if isinstance(rec, NetworkRecord):
+                        rec.is_negative_probe = True
+                    actual_status = response.status_code
+                    passed = actual_status in expected_set
+                    recorded_headers = (
+                        rec.request_headers
+                        if isinstance(rec, NetworkRecord) and rec.request_headers
+                        else merged_headers
+                    )
+                    redacted_req_headers = redact_headers(
+                        recorded_headers, extra_secret_names=all_role_header_keys
+                    )
+                    if passed:
+                        predicates = _resolve_body_predicates(
+                            case, case_name=case_name, role=role, body_predicate=body_predicate
                         )
-                    except httpx.HTTPError as exc:
-                        safe_err = redact_text(_scrub_secret_values(str(exc), all_secret_values))
-                        message = (
-                            f"Authorization probe transport error for role '{role}' on "
-                            f"{method} {safe_case_path}: {type(exc).__name__}: {safe_err}"
-                        )
-                    else:
-                        rec = getattr(response, "record", None)
-                        if isinstance(rec, NetworkRecord):
-                            rec.is_negative_probe = True
-                        actual_status = response.status_code
-                        passed = actual_status in expected_set
-                        recorded_headers = (
-                            rec.request_headers
-                            if isinstance(rec, NetworkRecord) and rec.request_headers
-                            else merged_headers
-                        )
-                        redacted_req_headers = redact_headers(
-                            recorded_headers, extra_secret_names=all_role_header_keys
-                        )
-                        if passed:
-                            predicates = _resolve_body_predicates(
-                                case, case_name=case_name, role=role, body_predicate=body_predicate
+                        for pred_fn, from_mapping in predicates:
+                            pred_ok, pred_reason = yield (
+                                "predicate",
+                                pred_fn,
+                                case,
+                                role,
+                                response,
+                                from_mapping,
                             )
-                            for pred_fn, from_mapping in predicates:
-                                pred_ok, pred_reason = yield (
-                                    "predicate",
-                                    pred_fn,
-                                    case,
-                                    role,
-                                    response,
-                                    from_mapping,
+                            if not pred_ok:
+                                passed = False
+                                safe_reason = (
+                                    redact_text(scrub_secret_values(pred_reason, all_secret_values))
+                                    if pred_reason
+                                    else "body_predicate returned False"
                                 )
-                                if not pred_ok:
-                                    passed = False
-                                    safe_reason = (
-                                        redact_text(
-                                            _scrub_secret_values(pred_reason, all_secret_values)
-                                        )
-                                        if pred_reason
-                                        else "body_predicate returned False"
-                                    )
-                                    predicate_failure_detail = safe_reason
-                                    message = (
-                                        f"Authorization body predicate violation for role '{role}' "
-                                        f"on {method} {safe_case_path} (status {actual_status}): {safe_reason}."
-                                    )
-                                    break
-                            else:
-                                message = (
-                                    f"Role '{role}' received allowed status {actual_status} for "
-                                    f"{method} {safe_case_path} (expected one of {expected_sorted})."
-                                )
+                                predicate_failure_detail = safe_reason
+                                message = f"Authorization body predicate violation for role '{role}' on {method} {safe_case_path} (status {actual_status}): {safe_reason}."
+                                break
                         else:
-                            message = (
-                                f"Authorization violation for role '{role}' on {method} "
-                                f"{safe_case_path}: expected status in {expected_sorted}, got {actual_status}."
-                            )
+                            message = f"Role '{role}' received allowed status {actual_status} for {method} {safe_case_path} (expected one of {expected_sorted})."
+                    else:
+                        message = f"Authorization violation for role '{role}' on {method} {safe_case_path}: expected status in {expected_sorted}, got {actual_status}."
 
                 finding = AuthMatrixFinding(
                     case_name=case_name,
@@ -424,7 +350,7 @@ def _gen_auth_matrix(
         total_checks=total_checks,
         passed_checks=total_checks - failed_checks,
         failed_checks=failed_checks,
-        passed=(failed_checks == 0),
+        passed=(total_checks > 0 and failed_checks == 0),
         results=results,
         violations=violations,
         security_findings=security_findings,
@@ -449,19 +375,45 @@ def run_auth_matrix(
 ) -> AuthMatrixReport:
     """Execute a deterministic OWASP API #1 (BOLA/IDOR) authorization matrix probe."""
 
+    _validate_sync_predicates(body_predicate, name="body_predicate")
+    for case in cases:
+        _validate_sync_predicates(getattr(case, "body_predicate", None), name="case.body_predicate")
+
     def _dispatch(effect: tuple[Any, ...]) -> Any:
         kind = effect[0]
         if kind == "factory":
             return _call_client_factory_raw(effect[1], effect[2], effect[3])
         if kind == "request":
-            _, client, method, path, params, headers, json_body = effect
-            return client.request(method, path, params=params, headers=headers, json=json_body)
+            (
+                _,
+                client,
+                method,
+                path,
+                params,
+                headers,
+                json_body,
+                strip_auth,
+                secret_keys,
+                iso_cookies,
+            ) = effect
+            with _scoped_client_headers(
+                client,
+                strip_default_auth=strip_auth,
+                extra_secret_names=secret_keys,
+                isolate_cookies=iso_cookies,
+                acquire_lock=True,
+            ):
+                return client.request(method, path, params=params, headers=headers, json=json_body)
         if kind == "predicate":
             _, pred_fn, case, role, response, from_mapping = effect
+            assert_sync_callable(
+                pred_fn, name="body_predicate", hint="Use arun_auth_matrix() instead."
+            )
+            raw = _call_body_predicate_raw(
+                pred_fn, case=case, role=role, response=response, from_mapping=from_mapping
+            )
             return _normalize_predicate_outcome(
-                _call_body_predicate_raw(
-                    pred_fn, case=case, role=role, response=response, from_mapping=from_mapping
-                )
+                reject_awaitable(raw, name="body_predicate", hint="Use arun_auth_matrix() instead.")
             )
         if kind == "close":
             if callable(close_fn := getattr(effect[1], "close", None)):
@@ -501,14 +453,35 @@ async def arun_auth_matrix(
             raw_client, role_aware = _call_client_factory_raw(effect[1], effect[2], effect[3])
             return await maybe_await(raw_client), role_aware
         if kind == "request":
-            _, client, method, path, params, headers, json_body = effect
-            req_fn = client.request
-            if inspect.iscoroutinefunction(req_fn) or isinstance(client, AsyncReinwrightAPIClient):
-                return await req_fn(method, path, params=params, headers=headers, json=json_body)
-            raw_resp = await asyncio.to_thread(
-                req_fn, method, path, params=params, headers=headers, json=json_body
-            )
-            return await maybe_await(raw_resp)
+            (
+                _,
+                client,
+                method,
+                path,
+                params,
+                headers,
+                json_body,
+                strip_auth,
+                secret_keys,
+                iso_cookies,
+            ) = effect
+            async with _scoped_async_client_headers(
+                client,
+                strip_default_auth=strip_auth,
+                extra_secret_names=secret_keys,
+                isolate_cookies=iso_cookies,
+            ):
+                req_fn = client.request
+                if inspect.iscoroutinefunction(req_fn) or isinstance(
+                    client, AsyncReinwrightAPIClient
+                ):
+                    return await req_fn(
+                        method, path, params=params, headers=headers, json=json_body
+                    )
+                raw_resp = await asyncio.to_thread(
+                    req_fn, method, path, params=params, headers=headers, json=json_body
+                )
+                return await maybe_await(raw_resp)
         if kind == "predicate":
             _, pred_fn, case, role, response, from_mapping = effect
             raw = _call_body_predicate_raw(
@@ -672,6 +645,10 @@ def run_idempotency_probe(
     """Fire *concurrency* simultaneous identical requests to detect race/idempotency bugs."""
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
+    if state_check is not None:
+        assert_sync_callable(
+            state_check, name="state_check", hint="Use arun_idempotency_probe() instead."
+        )
     upper_method = method.upper()
     req_headers = _merge_headers(
         headers, {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
@@ -711,6 +688,15 @@ def run_idempotency_probe(
             client._negative_probe_depth = max(0, client._negative_probe_depth - 1)
         _cleanup_isolated_sync_workers(worker_clients)
 
+    state_check_passed = (
+        bool(
+            reject_awaitable(
+                state_check(), name="state_check", hint="Use arun_idempotency_probe() instead."
+            )
+        )
+        if state_check is not None
+        else None
+    )
     return _build_idempotency_report(
         upper_method=upper_method,
         path=path,
@@ -719,7 +705,7 @@ def run_idempotency_probe(
         id_json_path=id_json_path,
         outcomes=outcomes,
         state_check=state_check,
-        state_check_passed=bool(state_check()) if state_check is not None else None,
+        state_check_passed=state_check_passed,
         allowed_statuses=allowed_statuses,
         duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
     )

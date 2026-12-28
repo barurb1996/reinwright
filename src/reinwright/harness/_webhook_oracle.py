@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError
 
+from reinwright._sans_io import assert_sync_callable, reject_awaitable
 from reinwright.harness._http_server_common import (
     DEFAULT_MAX_BODY_BYTES as _DEFAULT_MAX_WEBHOOK_BODY_BYTES,
 )
@@ -370,6 +371,8 @@ class WebhookCaptureServer:
         poll_interval_ms: int = 50,
     ) -> AssertionResult:
         _validate_polling_options(timeout_s, poll_interval_ms)
+        if predicate is not None:
+            assert_sync_callable(predicate, name="predicate")
         if timeout_s == 0.0:
             result = expect_webhook(
                 self.calls,
@@ -436,6 +439,8 @@ def expect_webhook(
         raise ValueError("min_calls must be >= 0.")
     if max_calls is not None and max_calls < 0:
         raise ValueError("max_calls must be >= 0.")
+    if predicate is not None:
+        assert_sync_callable(predicate, name="predicate")
 
     expected_method = method.upper() if method is not None else None
     method_prefix = f"{expected_method} " if expected_method else ""
@@ -459,14 +464,14 @@ def expect_webhook(
             schema_errors.append(f"{prefix}: schema({_schema_name(schema)}) failed: {schema_err}")
         if predicate is not None:
             try:
-                ok = bool(predicate(call))
+                raw_ok = predicate(call)
             except Exception as exc:
                 call_valid = False
                 predicate_errors.append(
                     f"{prefix}: predicate raised {type(exc).__name__}: {redact_inline_secrets(str(exc))}"
                 )
             else:
-                if not ok:
+                if not bool(reject_awaitable(raw_ok, name="predicate")):
                     call_valid = False
                     predicate_rejections += 1
         if call_valid:

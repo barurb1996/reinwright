@@ -25,9 +25,23 @@ def check_web_vitals_invariants(
         ("max_ttfb_ms", "ttfb_ms", invariants.max_ttfb_ms, "ms"),
         ("max_transfer_kb", "transfer_kb", invariants.max_transfer_kb, "KB"),
     )
-    for rule_name, field_name, threshold, unit in checks:
-        if threshold is None:
-            continue
+    active_checks = [(r, f, t, u) for r, f, t, u in checks if t is not None]
+    if not active_checks:
+        return
+    if not web_vitals:
+        names = ", ".join(rule_name for rule_name, _, _, _ in active_checks)
+        violations.append(
+            InvariantViolation(
+                rule="missing_telemetry:web_vitals",
+                message=(
+                    f"Web Vitals budget(s) configured ({names}) but zero WebVitalsReport "
+                    "entries were collected (fail-closed)."
+                ),
+                details={"budgets": [rule_name for rule_name, _, _, _ in active_checks]},
+            )
+        )
+        return
+    for rule_name, field_name, threshold, unit in active_checks:
         breaches: list[dict[str, Any]] = []
         for report in web_vitals:
             val = getattr(report, field_name, None)

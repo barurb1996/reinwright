@@ -1048,13 +1048,15 @@ def verify_flow(
 
     evidence_path = resolved_ev_dir / "evidence.json"
     evidence_jsonl_path = resolved_ev_dir / "evidence.jsonl"
+    active_ev = (
+        evidence_jsonl_path
+        if evidence_jsonl_path.is_file()
+        else (evidence_path if evidence_path.is_file() else None)
+    )
     evidences: list[TestEvidence] = []
-    if evidence_path.is_file():
+    if active_ev is not None:
         with contextlib.suppress(Exception):
-            evidences = _load_summary_evidences(evidence_path)
-    elif evidence_jsonl_path.is_file():
-        with contextlib.suppress(Exception):
-            evidences = _load_summary_evidences(evidence_jsonl_path)
+            evidences = _load_summary_evidences(active_ev)
 
     trace_paths = _discover_trace_paths(
         resolved_ev_dir,
@@ -1112,7 +1114,7 @@ def verify_flow(
         "failures": failures,
         "trace_paths": trace_paths,
         "primary_trace_path": trace_paths[0] if trace_paths else None,
-        "evidence_path": str(evidence_path) if evidence_path.is_file() else None,
+        "evidence_path": str(active_ev) if active_ev is not None else None,
         "stdout_tail": _redact_strict_text(stdout_tail),
         "stderr_tail": _redact_strict_text(stderr_tail),
     }

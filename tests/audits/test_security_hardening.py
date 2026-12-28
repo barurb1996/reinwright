@@ -350,3 +350,86 @@ def test_security_audits_ws_mixed_content_weak_headers_and_url_secret_redaction(
     )
     assert "superpass" not in rep.url
     assert "secret_token_99999" not in rep.url
+
+
+def test_run_security_audit_min_severity_option_b_retains_low_findings() -> None:
+    headers_missing_referrer_only = {
+        "strict-transport-security": "max-age=31536000; includeSubDomains",
+        "content-security-policy": "default-src 'self'",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+    }
+    records = [
+        NetworkRecord(
+            method="GET",
+            url="https://app.example.test/",
+            status=200,
+            resource_type="document",
+            response_headers=headers_missing_referrer_only,
+        )
+    ]
+    cookies = [{"name": "session_id", "value": "x", "secure": True, "httpOnly": True}]
+
+    default_rep = run_security_audit(
+        url="https://app.example.test/",
+        network_records=records,
+        cookies=cookies,
+    )
+    assert {f.rule_id for f in default_rep.findings} == {
+        "missing-header-referrer-policy",
+        "cookie-missing-samesite",
+    }
+    assert all(f.severity == SecuritySeverity.LOW for f in default_rep.findings)
+    assert default_rep.passed is True
+
+    strict_rep = run_security_audit(
+        url="https://app.example.test/",
+        network_records=records,
+        cookies=cookies,
+        min_severity="low",
+    )
+    assert strict_rep.passed is False
+    assert {f.rule_id for f in strict_rep.findings} == {
+        "missing-header-referrer-policy",
+        "cookie-missing-samesite",
+    }
+
+
+def test_run_security_audit_httponly_scoped_to_auth_cookies_by_default() -> None:
+    cookies = [
+        {"name": "_ga", "value": "1", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "theme", "value": "dark", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "locale", "value": "en", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "lang", "value": "pl", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "consent", "value": "yes", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "session_id", "value": "s", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "auth_token", "value": "t", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "connect.sid", "value": "c", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "JSESSIONID", "value": "j", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "PHPSESSID", "value": "p", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+    ]
+
+    default_rep = run_security_audit(
+        url="https://app.example.test/",
+        cookies=cookies,
+        check_headers=False,
+        check_secrets=False,
+    )
+    assert default_rep.passed is False
+    assert {f.location for f in default_rep.findings} == {
+        "cookie:session_id",
+        "cookie:auth_token",
+        "cookie:connect.sid",
+        "cookie:JSESSIONID",
+        "cookie:PHPSESSID",
+    }
+
+    strict_rep = run_security_audit(
+        url="https://app.example.test/",
+        cookies=cookies,
+        check_headers=False,
+        check_secrets=False,
+        require_httponly_all=True,
+    )
+    assert strict_rep.passed is False
+    assert {f.location for f in strict_rep.findings} == {f"cookie:{c['name']}" for c in cookies}

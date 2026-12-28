@@ -21,7 +21,11 @@ from pydantic import ValidationError
 
 from reinwright.reporter.html_report import generate_html_report
 from reinwright.reporter.junit import generate_junit_report
-from reinwright.reporter.merge import _sanitize_worker_id, save_worker_evidence
+from reinwright.reporter.merge import (
+    _sanitize_worker_id,
+    dedup_and_sort_evidences,
+    save_worker_evidence,
+)
 from reinwright.reporter.sarif import generate_sarif_report
 from reinwright.reporter.sections import _DEFAULT_JPEG_QUALITY, _DEFAULT_MAX_WIDTH
 from reinwright.reporter.summary import (
@@ -267,7 +271,8 @@ def merge_worker_shards(
     """Load all discovered shards + *local_evidences*, deduplicate reruns, and sort deterministically.
 
     Deduplicates by ``ev.test_name``, keeping the final attempt (latest
-    ``(ev.finished_at, ev.started_at)``), and sorts by ``(ev.started_at, ev.test_name)``.
+    ``(ev.finished_at is not None, ev.finished_at or ev.started_at, ev.started_at)``),
+    and sorts by ``(ev.started_at, ev.test_name)``.
     """
     raw_items: list[TestEvidence] = []
     for shard_path in discover_worker_shards(report_dir):
@@ -281,17 +286,7 @@ def merge_worker_shards(
             )
             continue
     raw_items.extend(local_evidences)
-
-    deduped: dict[str, TestEvidence] = {}
-    for ev in raw_items:
-        existing = deduped.get(ev.test_name)
-        if existing is None or (ev.finished_at, ev.started_at) >= (
-            existing.finished_at,
-            existing.started_at,
-        ):
-            deduped[ev.test_name] = ev
-
-    return sorted(deduped.values(), key=lambda ev: (ev.started_at, ev.test_name))
+    return dedup_and_sort_evidences(raw_items)
 
 
 def generate_merged_reports(

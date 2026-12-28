@@ -307,9 +307,11 @@ def check_network_invariants(
                 )
             )
 
-    # 7. Forbidden URL patterns across visited URLs and network requests
+    # 7. Forbidden URL patterns across current URL, visited URLs, and network requests
     if invariants.forbidden_url_patterns:
         candidate_urls: list[str] = []
+        if current_url:
+            candidate_urls.append(current_url)
         for step in steps:
             for url in (step.url_before, step.url_after):
                 if url:
@@ -327,7 +329,7 @@ def check_network_invariants(
                     forbidden_hits.append(
                         {
                             "url": _maybe_redact(url, redact=redact_secrets),
-                            "pattern": pattern,
+                            "pattern": _maybe_redact(pattern, redact=redact_secrets),
                         }
                     )
 

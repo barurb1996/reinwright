@@ -8,6 +8,8 @@ strictly control the final PASS/FAIL verdict.
 
 from __future__ import annotations
 
+import warnings
+
 import pytest
 from pydantic import BaseModel
 
@@ -385,3 +387,64 @@ class TestDeterministicStateAssertionsAndEvidence:
 
         assert exc_info.value.report is not None
         assert len(exc_info.value.report.all_failures) >= 3
+
+
+class TestClassCFailClosedOraclesAndTelemetry:
+    def test_expect_network_rejects_async_predicates_without_runtime_warning(self) -> None:
+        async def _async_pred(_rec: NetworkRecord) -> bool:
+            return True
+
+        async def _async_val(_body: object) -> bool:
+            return True
+
+        rec = NetworkRecord(
+            method="POST",
+            url="https://app.example.com/api/orders",
+            status=201,
+            request_body={"sku": "A"},
+            response_body={"ok": True},
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for kwargs in (
+                {"predicate": _async_pred},
+                {"predicate": lambda r: _async_pred(r)},
+                {"request_validator": _async_val},
+                {"response_validator": _async_val},
+                {"response_validator": lambda b: _async_val(b)},
+            ):
+                driver = FakeBrowserDriver()
+                harness = AssertionHarness(driver, test_name="test_async_net_pred")
+                driver.emit_network(rec)
+                harness.expect_network("/api/orders", **kwargs)  # type: ignore[arg-type]
+                with pytest.raises(TypeError, match="async|awaitable|coroutine"):
+                    harness.evaluate()
+        assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+    def test_forbidden_url_patterns_catches_current_url_with_zero_steps_or_records(self) -> None:
+        secret_tok = "sk-live-patternsecret9999999999"
+        driver = FakeBrowserDriver(url=f"https://app.example.com/admin?token={secret_tok}")
+        harness = AssertionHarness(driver, test_name="test_forbidden_current_url")
+        harness.invariants(forbidden_url_patterns=[f"/admin\\?token={secret_tok}"])
+
+        report = harness.evaluate()
+        assert report.passed is False
+        hits = [v for v in report.invariant_violations if v.rule == "forbidden_url_patterns"]
+        assert len(hits) == 1
+        assert secret_tok not in report.model_dump_json()
+
+    def test_missing_telemetry_fails_closed_for_a11y_and_security_headers(self) -> None:
+        # Bare harness (no driver, zero reports, zero network records)
+        h_a11y = AssertionHarness(test_name="test_missing_a11y")
+        h_a11y.invariants(no_a11y_violations=True)
+        rep_a11y = h_a11y.evaluate()
+        assert rep_a11y.passed is False
+        assert any(v.rule == "missing_telemetry:a11y" for v in rep_a11y.invariant_violations)
+
+        h_sec = AssertionHarness(test_name="test_missing_sec_headers")
+        h_sec.invariants(require_security_headers=True)
+        rep_sec = h_sec.evaluate()
+        assert rep_sec.passed is False
+        assert any(
+            v.rule == "missing_telemetry:security_headers" for v in rep_sec.invariant_violations
+        )

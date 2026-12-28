@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 from pydantic import TypeAdapter, ValidationError
 
+from reinwright._sans_io import assert_sync_callable, reject_awaitable
 from reinwright.redaction import (
     mask_inline_secrets as _redact_inline_secrets,
 )
@@ -305,8 +306,16 @@ class ZeroTrustEvaluator:
             violations=violations,
         )
 
-        # 11. Web Vitals budgets
-        if web_vitals:
+        # 11. Web Vitals budgets (including fail-closed check when budgets are set)
+        if web_vitals or any(
+            v is not None
+            for v in (
+                invariants.max_lcp_ms,
+                invariants.max_cls,
+                invariants.max_ttfb_ms,
+                invariants.max_transfer_kb,
+            )
+        ):
             self._check_web_vitals_invariants(invariants, web_vitals, violations)
 
         # 12. Accessibility invariant (web)
@@ -390,6 +399,13 @@ class ZeroTrustEvaluator:
         from reinwright.harness.invariants._common import matches_pattern
 
         exp = rule.expectation
+        for v_name, v_fn in (
+            ("request_validator", rule.request_validator),
+            ("response_validator", rule.response_validator),
+            ("predicate", rule.predicate),
+        ):
+            if v_fn is not None:
+                assert_sync_callable(v_fn, name=v_name)
         method_prefix = f"{exp.method.upper()} " if exp.method else ""
         safe_url_pattern = redact_inline_secrets(redact_url(exp.url_pattern))
         label = (
@@ -464,40 +480,22 @@ class ZeroTrustEvaluator:
                         f"{redact_inline_secrets(schema_err)}"
                     )
 
-            if rule.request_validator is not None:
+            for v_name, v_fn, v_arg in (
+                ("request_validator", rule.request_validator, raw_rec.request_body),
+                ("response_validator", rule.response_validator, raw_rec.response_body),
+                ("predicate", rule.predicate, raw_rec),
+            ):
+                if v_fn is None:
+                    continue
                 try:
-                    ok = bool(rule.request_validator(raw_rec.request_body))
+                    raw_ok = v_fn(v_arg)
                 except Exception as exc:
                     errors.append(
-                        f"{prefix}: request_validator raised {type(exc).__name__}: "
-                        f"{_format_exc_chain(exc)}"
+                        f"{prefix}: {v_name} raised {type(exc).__name__}: {_format_exc_chain(exc)}"
                     )
                 else:
-                    if not ok:
-                        errors.append(f"{prefix}: request_validator returned False")
-
-            if rule.response_validator is not None:
-                try:
-                    ok = bool(rule.response_validator(raw_rec.response_body))
-                except Exception as exc:
-                    errors.append(
-                        f"{prefix}: response_validator raised {type(exc).__name__}: "
-                        f"{_format_exc_chain(exc)}"
-                    )
-                else:
-                    if not ok:
-                        errors.append(f"{prefix}: response_validator returned False")
-
-            if rule.predicate is not None:
-                try:
-                    ok = bool(rule.predicate(raw_rec))
-                except Exception as exc:
-                    errors.append(
-                        f"{prefix}: predicate raised {type(exc).__name__}: {_format_exc_chain(exc)}"
-                    )
-                else:
-                    if not ok:
-                        errors.append(f"{prefix}: predicate returned False")
+                    if not bool(reject_awaitable(raw_ok, name=v_name)):
+                        errors.append(f"{prefix}: {v_name} returned False")
 
         expected_summary: dict[str, Any] = {
             "url_pattern": safe_url_pattern,

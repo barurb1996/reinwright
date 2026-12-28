@@ -808,18 +808,6 @@ def format_markdown_summary(
     return "\n".join(lines) + "\n"
 
 
-def _dedup_and_sort_evidences(raw_items: Sequence[TestEvidence]) -> list[TestEvidence]:
-    deduped: dict[str, TestEvidence] = {}
-    for ev in raw_items:
-        existing = deduped.get(ev.test_name)
-        if existing is None or (ev.finished_at, ev.started_at) >= (
-            existing.finished_at,
-            existing.started_at,
-        ):
-            deduped[ev.test_name] = ev
-    return sorted(deduped.values(), key=lambda ev: (ev.started_at, ev.test_name))
-
-
 def load_summary_evidences(target: Path | str) -> list[TestEvidence]:
     """Load and merge evidence records for summary/CLI output.
 
@@ -827,6 +815,8 @@ def load_summary_evidences(target: Path | str) -> list[TestEvidence]:
     (``evidence.*.jsonl``, ``evidence.*.json``, ``workers/*.jsonl``, ``workers/*.json``),
     or directories containing unified ``evidence.jsonl`` / ``evidence.json``.
     """
+    from reinwright.reporter.merge import dedup_and_sort_evidences
+
     path = Path(target)
     if not path.exists():
         raise FileNotFoundError(f"Evidence path does not exist: {path}")
@@ -845,7 +835,7 @@ def load_summary_evidences(target: Path | str) -> list[TestEvidence]:
                         exc,
                     )
                     continue
-            return _dedup_and_sort_evidences(raw_items)
+            return dedup_and_sort_evidences(raw_items)
 
         if path.name == "workers":
             worker_items = [
@@ -856,7 +846,7 @@ def load_summary_evidences(target: Path | str) -> list[TestEvidence]:
                 for ev in _load_evidence_file(wf)
             ]
             if worker_items:
-                return _dedup_and_sort_evidences(worker_items)
+                return dedup_and_sort_evidences(worker_items)
 
         for name in ("evidence.jsonl", "evidence.json"):
             if (candidate := path / name).is_file():

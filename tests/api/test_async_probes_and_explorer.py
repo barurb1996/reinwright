@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import warnings
 from typing import Any
 
 import httpx
 import pytest
 
 from reinwright.api import (
+    AIAPIExplorer,
     AsyncAIAPIExplorer,
     AsyncReinwrightAPIClient,
     ReinwrightAPIClient,
     arun_auth_matrix,
     arun_idempotency_probe,
     bearer_auth,
+    run_auth_matrix,
+    run_idempotency_probe,
 )
+from reinwright.core.providers import MockProvider
 from reinwright.exceptions import AIOracleForbiddenError
 from reinwright.types import (
     AuthMatrixCase,
@@ -533,3 +538,276 @@ def test_async_ai_api_explorer_zero_trust_guardrails_providers_and_redaction() -
             assert sync_report.token_usage.total_tokens == 80
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 5. Class C Fail-Closed Auth Matrix, Sync Async-Predicate Rejection,
+#    BasicAuth Stripping, Async Concurrency Lock & Explorer Hardening
+# ---------------------------------------------------------------------------
+
+
+def test_auth_matrix_fails_closed_when_total_checks_is_zero() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    mismatched_case = AuthMatrixCase(
+        name="admin_only",
+        method="GET",
+        path="/admin",
+        expected_statuses={"admin": {200}},
+    )
+    with ReinwrightAPIClient(
+        base_url="https://api.example.test",
+        transport=httpx.MockTransport(_handler),
+    ) as client:
+        r_mismatch = run_auth_matrix(client, roles={"viewer": {}}, cases=[mismatched_case])
+        assert r_mismatch.total_checks == 0
+        assert r_mismatch.passed is False
+
+        r_empty = run_auth_matrix(client, roles={"viewer": {}}, cases=[])
+        assert r_empty.total_checks == 0
+        assert r_empty.passed is False
+
+    async def _run_async() -> None:
+        async with AsyncReinwrightAPIClient(
+            base_url="https://api.example.test",
+            transport=httpx.MockTransport(_handler),
+        ) as aclient:
+            ar_mismatch = await arun_auth_matrix(
+                aclient, roles={"viewer": {}}, cases=[mismatched_case]
+            )
+            assert ar_mismatch.total_checks == 0
+            assert ar_mismatch.passed is False
+
+            ar_empty = await arun_auth_matrix(aclient, roles={"viewer": {}}, cases=[])
+            assert ar_empty.total_checks == 0
+            assert ar_empty.passed is False
+
+    asyncio.run(_run_async())
+
+
+def test_sync_security_probes_reject_async_predicates_without_runtime_warning() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "1"})
+
+    async def _async_body_pred(_case: AuthMatrixCase, _role: str, _resp: Any) -> bool:
+        return True
+
+    async def _async_state_check() -> bool:
+        return True
+
+    case = AuthMatrixCase(
+        name="ok_case",
+        method="GET",
+        path="/item",
+        expected_statuses={"user": {200}},
+    )
+
+    class _SubCase(AuthMatrixCase):
+        body_predicate: Any = None
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with ReinwrightAPIClient(
+            base_url="https://api.example.test",
+            transport=httpx.MockTransport(_handler),
+        ) as client:
+            with pytest.raises(TypeError, match="async|awaitable|coroutine"):
+                run_auth_matrix(
+                    client,
+                    roles={"user": {}},
+                    cases=[case],
+                    body_predicate=_async_body_pred,  # type: ignore[arg-type]
+                )
+            with pytest.raises(TypeError, match="async|awaitable|coroutine"):
+                run_auth_matrix(
+                    client,
+                    roles={"user": {}},
+                    cases=[case],
+                    body_predicate=lambda _c, _r, _resp: _async_body_pred(_c, _r, _resp),  # type: ignore[arg-type]
+                )
+            with pytest.raises(TypeError, match="async|awaitable|coroutine"):
+                run_auth_matrix(
+                    client,
+                    roles={"user": {}},
+                    cases=[
+                        _SubCase(
+                            name="sub",
+                            method="GET",
+                            path="/item",
+                            expected_statuses={"user": {200}},
+                            body_predicate={"user": _async_body_pred},
+                        )
+                    ],
+                )
+            with pytest.raises(TypeError, match="async|awaitable|coroutine"):
+                run_idempotency_probe(
+                    client,
+                    "POST",
+                    "/orders",
+                    concurrency=2,
+                    state_check=_async_state_check,  # type: ignore[arg-type]
+                )
+            with pytest.raises(TypeError, match="async|awaitable|coroutine"):
+                run_idempotency_probe(
+                    client,
+                    "POST",
+                    "/orders",
+                    concurrency=2,
+                    state_check=lambda: _async_state_check(),  # type: ignore[arg-type]
+                )
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+def test_scoped_client_strips_and_restores_basic_auth_and_serializes_async_probes() -> None:
+    seen_auth: list[str | None] = []
+    secret_pw = "super-secret-basic-pw-99"
+
+    def _sync_handler(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers.get("authorization"))
+        if request.headers.get("authorization"):
+            return httpx.Response(200, json={"owner": "admin"})
+        return httpx.Response(401, json={"error": "unauthorized"})
+
+    case = AuthMatrixCase(
+        name="private_doc",
+        method="GET",
+        path="/doc",
+        expected_statuses={"anonymous": {401}},
+    )
+    with ReinwrightAPIClient(
+        base_url="https://api.example.test",
+        transport=httpx.MockTransport(_sync_handler),
+    ) as client:
+        client._client.auth = httpx.BasicAuth("admin", secret_pw)
+        report = run_auth_matrix(client, roles={"anonymous": {}}, cases=[case])
+        assert report.passed is True
+        assert seen_auth == [None]
+        assert isinstance(client._client.auth, httpx.BasicAuth)
+        # After probe completes, BasicAuth is restored for subsequent calls
+        after = client.get("/doc")
+        assert after.status_code == 200
+        assert seen_auth[-1] is not None and seen_auth[-1].startswith("Basic ")
+        assert secret_pw not in report.model_dump_json()
+
+    async def _run_async() -> None:
+        in_flight = 0
+        max_in_flight = 0
+        seen_async_headers: list[tuple[str | None, str | None]] = []
+
+        async def _async_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.02)
+                seen_async_headers.append(
+                    (request.headers.get("authorization"), request.headers.get("x-role"))
+                )
+                if request.headers.get("authorization"):
+                    return httpx.Response(200, json={"ok": True})
+                return httpx.Response(401, json={"error": "unauthorized"})
+            finally:
+                in_flight -= 1
+
+        async with AsyncReinwrightAPIClient(
+            base_url="https://api.example.test",
+            transport=httpx.MockTransport(_async_handler),
+        ) as aclient:
+            aclient._client.auth = httpx.BasicAuth("admin", secret_pw)
+            r1, r2 = await asyncio.gather(
+                arun_auth_matrix(aclient, roles={"anonymous": {}}, cases=[case]),
+                arun_auth_matrix(
+                    aclient,
+                    roles={"user": {"Authorization": "Bearer user-tok", "X-Role": "user"}},
+                    cases=[
+                        AuthMatrixCase(
+                            name="user_doc",
+                            method="GET",
+                            path="/doc",
+                            expected_statuses={"user": {200}},
+                        )
+                    ],
+                ),
+            )
+            assert r1.passed is True
+            assert r2.passed is True
+            assert max_in_flight == 1
+            assert isinstance(aclient._client.auth, httpx.BasicAuth)
+            assert (None, None) in seen_async_headers
+            assert ("Bearer user-tok", "user") in seen_async_headers
+
+    asyncio.run(_run_async())
+
+
+def test_ai_api_explorer_fails_closed_on_deep_percent_encoding_and_pre_record_error() -> None:
+    calls = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if request.url.path == "/v1/ok":
+            return httpx.Response(200, json={"ok": True})
+        raise httpx.ConnectError("pre-record failure", request=request)
+
+    encoded_seg = "%2e"
+    for _ in range(11):
+        encoded_seg = encoded_seg.replace("%", "%25")
+    deeply_encoded = f"/v1/{encoded_seg}{encoded_seg}/admin"
+    with ReinwrightAPIClient(
+        base_url="https://api.example.test",
+        transport=httpx.MockTransport(_handler),
+    ) as client:
+        # 1. >10 percent-encoding layers fails closed without sending any request
+        enc_provider = MockProvider(
+            extractions=[{"method": "GET", "path": deeply_encoded, "done": False}]
+        )
+        enc_report = AIAPIExplorer(client, enc_provider).explore(
+            "Probe v1 endpoints",
+            allowed_methods=("GET",),
+            allowed_paths=("/v1/*",),
+            max_requests=2,
+            max_rejections=1,
+        )
+        assert enc_report.requests_sent == 0
+        assert calls == 0
+        assert enc_report.stopped_reason.startswith("disallowed_path:")
+
+        # 2. Transport error that does NOT append a new client record does not duplicate prior record
+        class _PreRecordFailClient:
+            base_url = "https://api.example.test"
+
+            def __init__(self) -> None:
+                self.records: list[NetworkRecord] = []
+
+            def request(self, method: str, path: str, **kwargs: Any) -> Any:
+                if path == "/v1/ok":
+                    rec = NetworkRecord(method=method, url=f"{self.base_url}{path}", status=200)
+                    self.records.append(rec)
+
+                    class _Resp:
+                        status_code = 200
+                        body = {"ok": True}
+                        text = '{"ok": true}'
+                        record = rec
+
+                    return _Resp()
+                raise httpx.ConnectError("boom before recording")
+
+        fake_client = _PreRecordFailClient()
+        err_provider = MockProvider(
+            extractions=[
+                {"method": "GET", "path": "/v1/ok", "done": False},
+                {"method": "GET", "path": "/v1/fail", "done": False},
+                {"done": True, "reason": "done"},
+            ]
+        )
+        err_report = AIAPIExplorer(fake_client, err_provider).explore(  # type: ignore[arg-type]
+            "Probe ok then failing endpoint",
+            allowed_methods=("GET",),
+            allowed_paths=("/v1/*",),
+            max_requests=3,
+        )
+        assert err_report.requests_sent == 2
+        assert len(err_report.records) == 1
+        assert err_report.records[0].url == "https://api.example.test/v1/ok"

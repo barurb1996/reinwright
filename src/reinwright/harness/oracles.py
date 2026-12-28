@@ -17,7 +17,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from reinwright._sans_io import maybe_await, run_async, run_sync
+from reinwright._sans_io import (
+    assert_sync_callable,
+    maybe_await,
+    reject_awaitable,
+    run_async,
+    run_sync,
+)
 from reinwright.harness._webhook_oracle import (
     WebhookCall,
     WebhookCaptureServer,
@@ -39,6 +45,8 @@ __all__ = [
     "expect_webhook",
 ]
 
+_ASYNC_SQL_HINT = "Use SQLOracle.aquery_rows() or aexpect_sql_row()."
+_ASYNC_PRED_HINT = "Use SQLOracle.aexpect_row() or aexpect_sql_row() instead."
 _TRANSIENT_SQL_MARKERS = (
     "no such table",
     "relation ",
@@ -98,12 +106,6 @@ def _is_non_transient_sql_error(exc: Exception) -> bool:
         return False
     mro_names = {cls.__name__ for cls in type(exc).__mro__}
     return "ProgrammingError" in mro_names or any("SyntaxError" in name for name in mro_names)
-
-
-def _close_unawaited_coroutine(obj: Any) -> None:
-    if inspect.iscoroutine(obj):
-        with contextlib.suppress(Exception):
-            obj.close()
 
 
 def _column_name(col: Any) -> str:
@@ -184,13 +186,7 @@ def _gen_query_sqlalchemy(
 def _sync_sa_dispatch(effect: tuple[Any, ...]) -> Any:
     kind = effect[0]
     if kind == "call":
-        res = effect[1](*effect[2])
-        if inspect.isawaitable(res):
-            _close_unawaited_coroutine(res)
-            raise TypeError(
-                "Async SQL handle requires SQLOracle.aquery_rows() or aexpect_sql_row()."
-            )
-        return res
+        return reject_awaitable(effect[1](*effect[2]), name="SQL handle", hint=_ASYNC_SQL_HINT)
     if kind == "close_result":
         if not inspect.iscoroutinefunction(effect[1]):
             with contextlib.suppress(Exception):
@@ -217,23 +213,15 @@ def _query_dbapi_cursor_sync(
     try:
         cursor = conn.cursor()
         if (
-            inspect.isawaitable(cursor)
-            or (hasattr(cursor, "__aenter__") and not hasattr(cursor, "__enter__"))
-            or inspect.iscoroutinefunction(getattr(cursor, "execute", None))
-        ):
-            _close_unawaited_coroutine(cursor)
+            hasattr(cursor, "__aenter__") and not hasattr(cursor, "__enter__")
+        ) or inspect.iscoroutinefunction(getattr(cursor, "execute", None)):
             cursor = None
-            raise TypeError(
-                "Async SQL connection requires SQLOracle.aquery_rows() or aexpect_sql_row()."
-            )
+            raise TypeError(f"Async SQL connection requires {_ASYNC_SQL_HINT}")
+        reject_awaitable(cursor, name="cursor", hint=_ASYNC_SQL_HINT)
         exec_res = (
             cursor.execute(query) if _is_empty_params(params) else cursor.execute(query, params)
         )
-        if inspect.isawaitable(exec_res):
-            _close_unawaited_coroutine(exec_res)
-            raise TypeError(
-                "Async SQL connection requires SQLOracle.aquery_rows() or aexpect_sql_row()."
-            )
+        reject_awaitable(exec_res, name="cursor.execute", hint=_ASYNC_SQL_HINT)
         if not (description := getattr(cursor, "description", None)):
             return []
         return _rows_to_dicts([_column_name(col) for col in description], cursor.fetchall())
@@ -408,13 +396,9 @@ class SQLOracle:
             return _query_sqlalchemy_conn_or_session_sync(connection_or_path, query, params)
         if callable(connect_fn := getattr(connection_or_path, "connect", None)):
             cm = connect_fn()
-            if (hasattr(cm, "__aenter__") and not hasattr(cm, "__enter__")) or inspect.isawaitable(
-                cm
-            ):
-                _close_unawaited_coroutine(cm)
-                raise TypeError(
-                    "Async SQL engine requires SQLOracle.aquery_rows() or aexpect_sql_row()."
-                )
+            if hasattr(cm, "__aenter__") and not hasattr(cm, "__enter__"):
+                raise TypeError(f"Async SQL engine requires {_ASYNC_SQL_HINT}")
+            reject_awaitable(cm, name="engine.connect", hint=_ASYNC_SQL_HINT)
             if hasattr(cm, "__enter__") and hasattr(cm, "__exit__"):
                 with cm as checked_out:
                     return SQLOracle._query_checked_out_sync(checked_out, query, params)
@@ -695,6 +679,7 @@ class SQLOracle:
         timeout_s: float,
         poll_interval_ms: int,
         rollback_on_retry: bool | None,
+        sync_mode: bool = True,
     ) -> Generator[Any, Any, AssertionResult]:
         label, expected_summary = cls._prepare_expectation(
             query,
@@ -730,11 +715,15 @@ class SQLOracle:
             pred_ok: bool | None = None
             if predicate is not None:
                 try:
-                    pred_ok = bool((yield ("predicate", predicate, matched)))
+                    raw_pred = yield ("predicate", predicate, matched)
                 except Exception as exc:
                     pred_err = (
                         f"predicate raised {type(exc).__name__}: {redact_inline_secrets(str(exc))}"
                     )
+                else:
+                    if sync_mode:
+                        reject_awaitable(raw_pred, name="predicate", hint=_ASYNC_PRED_HINT)
+                    pred_ok = bool(raw_pred)
             return (
                 cls._build_rows_assertion_result(
                     rows,
@@ -793,6 +782,8 @@ class SQLOracle:
         rollback_on_retry: bool | None = False,
     ) -> AssertionResult:
         """Execute *query* and deterministically assert row content, counts, and predicates."""
+        if predicate is not None:
+            assert_sync_callable(predicate, name="predicate", hint=_ASYNC_PRED_HINT)
 
         def _dispatch(effect: tuple[Any, ...]) -> Any:
             kind = effect[0]
@@ -877,6 +868,7 @@ class SQLOracle:
                 timeout_s=timeout_s,
                 poll_interval_ms=poll_interval_ms,
                 rollback_on_retry=rollback_on_retry,
+                sync_mode=False,
             ),
             _adispatch,
         )

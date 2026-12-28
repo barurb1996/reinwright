@@ -15,7 +15,8 @@ from reinwright.audits.web_vitals import (
     parse_web_vitals,
 )
 from reinwright.exceptions import ReinwrightError
-from reinwright.types import WebVitalsReport
+from reinwright.harness.evaluator import ZeroTrustEvaluator
+from reinwright.types import InvariantConfig, WebVitalsReport
 from tests.fakes import FakeDriverWrapper, FakePage, PrivatePageDriverWrapper
 
 
@@ -200,3 +201,53 @@ class TestWebVitalsHardening:
             bad, max_lcp_ms=None, max_cls=None, max_inp_ms=None, max_ttfb_ms=1500.0
         )
         assert relaxed.passed is True
+
+    def test_zero_trust_evaluator_missing_telemetry_web_vitals_review_focus_3(self) -> None:
+        evaluator = ZeroTrustEvaluator()
+        inv = InvariantConfig(max_lcp_ms=2500.0)
+
+        # 0 reports with an active Web Vitals budget -> fail closed
+        missing = evaluator.evaluate(
+            invariants=inv,
+            network_records=[],
+            network_rules=[],
+            console_errors=[],
+            page_errors=[],
+            steps=[],
+            assertions=[],
+            web_vitals=[],
+        )
+        assert missing.passed is False
+        assert any(
+            v.rule == "missing_telemetry:web_vitals" for v in missing.invariant_violations
+        )
+
+        # Collected report with lcp_ms=1200 and inp_ms=None -> passes cleanly
+        collected = evaluator.evaluate(
+            invariants=inv,
+            network_records=[],
+            network_rules=[],
+            console_errors=[],
+            page_errors=[],
+            steps=[],
+            assertions=[],
+            web_vitals=[WebVitalsReport(url="https://app.test/", lcp_ms=1200.0, inp_ms=None)],
+        )
+        assert collected.passed is True
+        assert collected.invariant_violations == []
+
+        # Collected report with None metrics never triggers missing_telemetry:web_vitals
+        partial = evaluator.evaluate(
+            invariants=inv,
+            network_records=[],
+            network_rules=[],
+            console_errors=[],
+            page_errors=[],
+            steps=[],
+            assertions=[],
+            web_vitals=[WebVitalsReport(url="https://app.test/", lcp_ms=None, inp_ms=None)],
+        )
+        assert partial.passed is True
+        assert not any(
+            v.rule == "missing_telemetry:web_vitals" for v in partial.invariant_violations
+        )

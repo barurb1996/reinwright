@@ -136,7 +136,7 @@ def _discover_screenshot_paths(evidence_dir: Path, ev: TestEvidence) -> list[str
             _add(ev.metadata["screenshot_path"])
 
     for step in ev.steps:
-        sp = getattr(getattr(step, "outcome", None), "screenshot_path", None)
+        sp = step.screenshot_path
         if isinstance(sp, str) and sp.strip():
             _add(sp)
 

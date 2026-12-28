@@ -50,6 +50,9 @@ from reinwright.types import (
     A11yImpact,
     A11yReport,
     A11yViolation,
+    ActionOutcome,
+    ActionType,
+    AgentAction,
     AssertionResult,
     AuthMatrixFinding,
     AuthMatrixReport,
@@ -60,6 +63,7 @@ from reinwright.types import (
     SecurityFinding,
     SecurityReport,
     SecuritySeverity,
+    StepRecord,
     TestEvidence,
     TestStatus,
     VerificationReport,
@@ -114,7 +118,11 @@ class _CleanVerifyDriver(FakeBrowserDriver):
                 "dom_nodes": 42,
                 "transfer_kb": 18.2,
             }
-        return {"checked_rules": ["img-alt", "html-has-lang"], "violations": []}
+        return {
+            "url": self._url,
+            "passes": [{"id": "image-alt"}, {"id": "html-has-lang"}],
+            "violations": [],
+        }
 
 
 class _BuggyVerifyDriver(FakeBrowserDriver):
@@ -179,14 +187,24 @@ class _BuggyVerifyDriver(FakeBrowserDriver):
                 "transfer_kb": 420.0,
             }
         return {
-            "checked_rules": ["img-alt", "color-contrast"],
+            "url": self._url,
+            "passes": [{"id": "color-contrast"}],
             "violations": [
                 {
-                    "rule_id": "img-alt",
-                    "wcag": "2.1-A",
+                    "id": "image-alt",
                     "impact": "serious",
-                    "selector": "img.product-thumb",
-                    "message": "Image element is missing an alt attribute",
+                    "tags": ["wcag2a", "wcag21a", "wcag111"],
+                    "help": "Images must have alternate text",
+                    "description": "Ensure <img> elements have alternate text",
+                    "helpUrl": "https://dequeuniversity.com/rules/axe/4.9/image-alt",
+                    "nodes": [
+                        {
+                            "impact": "serious",
+                            "target": ["img.product-thumb"],
+                            "html": '<img class="product-thumb">',
+                            "failureSummary": "Fix any of the following:\n  Element does not have an alt attribute",
+                        }
+                    ],
                 }
             ],
         }
@@ -601,6 +619,9 @@ class TestVerifyUrlTool:
         assert len(res["page_errors"]) == 1
         assert res["a11y"]["passed"] is False
         assert res["a11y"]["violation_count"] == 1
+        assert res["a11y"]["items"][0]["rule_id"] == "image-alt"
+        assert res["a11y"]["items"][0]["selector"] == "img.product-thumb"
+        assert "alternate text" in res["a11y"]["items"][0]["message"].lower()
         assert res["security_headers"]["passed"] is False
         assert len(res["web_vitals"]["budget_violations"]) == 2
         categories = {item["category"] for item in res["actionable_issues"]}
@@ -1513,3 +1534,58 @@ class TestP0SdkAsyncAndToolFixes:
         t2_cats = {f["category"] for f in t2["actionable_fixes"]}
         assert "http_4xx" not in t2_cats
         assert "assertion_failure" in t2_cats
+
+    def test_verify_flow_returns_jsonl_evidence_path_when_jsonl_exists(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
+        ev_dir = tmp_path / ".rw-jsonl-report"
+        ev_jsonl = ev_dir / "evidence.jsonl"
+
+        def _jsonl_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            ev = TestEvidence(
+                test_name="tests/test_stream.py::test_jsonl",
+                status=TestStatus.FAILED,
+                error_message="boom jsonl",
+            )
+            ev_jsonl.write_text(ev.model_dump_json() + "\n", encoding="utf-8")
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=1, stdout="FAILED test_jsonl\n", stderr=""
+            )
+
+        monkeypatch.setattr(mcp_server.subprocess, "run", _jsonl_run)
+        result = verify_flow(target="tests/test_stream.py::test_jsonl", evidence_dir=".rw-jsonl-report")
+        assert result["gate_status"] == "FAIL"
+        assert result["evidence_path"] == str(ev_jsonl)
+        assert any("boom jsonl" in f["message"] for f in result["failures"])
+
+    def test_inspect_failure_discovers_step_record_screenshot_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
+        shot = tmp_path / "assets" / "step_001.png"
+        shot.parent.mkdir(parents=True, exist_ok=True)
+        shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        ev = TestEvidence(
+            test_name="tests/test_shots.py::test_step_shot",
+            status=TestStatus.FAILED,
+            error_message="step failed",
+            steps=[
+                StepRecord(
+                    step_index=1,
+                    goal="Click pay",
+                    url_before="https://app.example.com/cart",
+                    url_after="https://app.example.com/pay",
+                    action=AgentAction(action=ActionType.CLICK, mark_id=1, reason="pay"),
+                    outcome=ActionOutcome(success=False, error="timeout"),
+                    screenshot_path=str(shot),
+                )
+            ],
+        )
+        ev_file = tmp_path / "step_shot_evidence.json"
+        save_evidence([ev], ev_file)
+
+        diag = inspect_failure(evidence_path=str(ev_file))
+        assert diag["tests"][0]["artifacts"]["screenshot_paths"] == [str(shot.resolve())]
