@@ -52,14 +52,6 @@ class ActionType(StrEnum):
     UPLOAD_FILE = "upload_file"
     HANDLE_DIALOG = "handle_dialog"
     SWITCH_TAB = "switch_tab"
-    TAP = "tap"
-    LONG_PRESS = "long_press"
-    SWIPE = "swipe"
-    PINCH = "pinch"
-    PRESS_BACK = "press_back"
-    HIDE_KEYBOARD = "hide_keyboard"
-    DEEP_LINK = "deep_link"
-    BACKGROUND_APP = "background_app"
 
 
 class TestStatus(StrEnum):
@@ -229,10 +221,6 @@ class ElementMark(BaseModel):
     in_shadow_dom: bool = False
     options: list[dict[str, str | bool]] = Field(default_factory=list)
     context: str = ""
-    accessibility_id: str | None = None
-    resource_id: str | None = None
-    element_class: str | None = None
-    platform_xpath: str | None = None
 
 
 class PageSnapshot(BaseModel):
@@ -927,7 +915,6 @@ class InvariantConfig(BaseModel):
     ignore_failure_patterns: list[str] = Field(default_factory=list)
     ignore_http_urls: list[str] = Field(default_factory=list)
     ignore_console_patterns: list[str] = Field(default_factory=list)
-    plugin_options: dict[str, Any] = Field(default_factory=dict)
 
 
 class InvariantViolation(BaseModel):
@@ -1079,7 +1066,6 @@ class TestEvidence(BaseModel):
     fuzz_reports: list[FuzzReport] = Field(default_factory=list)
     idempotency_reports: list[IdempotencyReport] = Field(default_factory=list)
     oracle_violations: list[OracleGuardEvent] = Field(default_factory=list)
-    extensions: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="before")
     @classmethod

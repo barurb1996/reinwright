@@ -57,23 +57,10 @@ _VALUE_PYTEST_FLAGS = frozenset(
         "--reinwright-device",
         "--reinwright-api-base-url",
         "--reinwright-model",
-        "--reinwright-platform",
         *_PATH_PYTEST_FLAGS,
         *_ENUM_PYTEST_FLAGS.keys(),
     }
 )
-
-
-def _allowed_platforms() -> frozenset[str]:
-    """Return ``'web'`` plus any platform registered via ``reinwright.plugins``."""
-    platforms: set[str] = {"web"}
-    from reinwright.plugins import list_registered_platforms
-
-    with contextlib.suppress(Exception):
-        for name in list_registered_platforms():
-            if isinstance(name, str) and name.strip():
-                platforms.add(name.strip().lower())
-    return frozenset(platforms)
 
 
 _BLOCKED_METADATA_HOSTS = frozenset(
@@ -689,13 +676,6 @@ def _validate_flag_value(flag: str, value: str, *, allow_private_network: bool =
         raise ValueError(f"Disallowed characters in value for {flag!r}: {cleaned!r}")
     if _has_path_traversal(cleaned):
         raise ValueError(f"Path traversal ('..') is forbidden in value for {flag!r}: {cleaned!r}")
-    if flag == "--reinwright-platform":
-        allowed_platforms = _allowed_platforms()
-        if (candidate := cleaned.lower()) not in allowed_platforms:
-            raise ValueError(
-                f"Flag {flag!r} must be one of {sorted(allowed_platforms)}, got {cleaned!r}"
-            )
-        return candidate
     if flag in _ENUM_PYTEST_FLAGS:
         allowed, normalize_lower = _ENUM_PYTEST_FLAGS[flag]
         candidate = cleaned.lower() if normalize_lower else cleaned

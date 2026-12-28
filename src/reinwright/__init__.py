@@ -297,24 +297,6 @@ if TYPE_CHECKING:
     from reinwright.perf.load_runner import LoadRunner as LoadRunner
     from reinwright.perf.sla import SLAGate as SLAGate
     from reinwright.perf.sla import compare_perf_baselines as compare_perf_baselines
-    from reinwright.plugins import (
-        PluginHTMLSection as PluginHTMLSection,
-    )
-    from reinwright.plugins import (
-        PluginSARIFEntry as PluginSARIFEntry,
-    )
-    from reinwright.plugins import (
-        ReinwrightPlugin as ReinwrightPlugin,
-    )
-    from reinwright.plugins import (
-        discover_plugins as discover_plugins,
-    )
-    from reinwright.plugins import (
-        get_plugins as get_plugins,
-    )
-    from reinwright.plugins import (
-        register_plugin as register_plugin,
-    )
     from reinwright.protocols import (
         APIClientProtocol as APIClientProtocol,
     )
@@ -567,13 +549,6 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # Oracle Guard
     "OracleGuardMode": ("reinwright.oracle_guard", "OracleGuardMode"),
     "validate_no_ai_oracle": ("reinwright.oracle_guard", "validate_no_ai_oracle"),
-    # Plugins
-    "ReinwrightPlugin": ("reinwright.plugins", "ReinwrightPlugin"),
-    "PluginHTMLSection": ("reinwright.plugins", "PluginHTMLSection"),
-    "PluginSARIFEntry": ("reinwright.plugins", "PluginSARIFEntry"),
-    "discover_plugins": ("reinwright.plugins", "discover_plugins"),
-    "register_plugin": ("reinwright.plugins", "register_plugin"),
-    "get_plugins": ("reinwright.plugins", "get_plugins"),
     # Protocols
     "BrowserDriver": ("reinwright.protocols", "BrowserDriver"),
     "AsyncBrowserDriver": ("reinwright.protocols", "AsyncBrowserDriver"),

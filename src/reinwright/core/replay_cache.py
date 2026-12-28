@@ -722,8 +722,6 @@ def is_sensitive_fill_target(
         "selector",
         "text",
         "context",
-        "accessibility_id",
-        "resource_id",
     ):
         raw_val = fp.get(field)
         if (
@@ -1047,17 +1045,6 @@ def _compute_context_hash(
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _extract_native_ids(marks: Sequence[ElementMark]) -> list[str]:
-    """Return sorted unique non-empty native mobile identifiers across `marks`."""
-    found: set[str] = set()
-    for m in marks:
-        if m.accessibility_id and m.accessibility_id.strip():
-            found.add(f"a11y:{m.accessibility_id.strip()}")
-        if m.resource_id and m.resource_id.strip():
-            found.add(f"res:{m.resource_id.strip()}")
-    return sorted(found)
-
-
 def _sanitize_url_for_meta(url: str) -> str:
     """Return a cache-safe URL string with userinfo, sensitive/volatile query params, and inline secrets stripped."""
     raw = str(url or "").strip()
@@ -1213,7 +1200,7 @@ def _sanitize_frame_path_segment(segment: str) -> str:
 
 
 def element_fingerprint(mark: ElementMark) -> dict[str, Any]:
-    """Build a deterministic attribute fingerprint for a web or mobile `ElementMark`."""
+    """Build a deterministic attribute fingerprint for a web `ElementMark`."""
     return {
         "tag": mark.tag,
         "role": mark.role,
@@ -1225,10 +1212,6 @@ def element_fingerprint(mark: ElementMark) -> dict[str, Any]:
         "selector": mark.selector,
         "context": mark.context,
         "frame_path": [_sanitize_frame_path_segment(seg) for seg in mark.frame_path],
-        "accessibility_id": mark.accessibility_id or "",
-        "resource_id": mark.resource_id or "",
-        "element_class": mark.element_class or "",
-        "platform_xpath": mark.platform_xpath or "",
     }
 
 
@@ -1264,10 +1247,6 @@ def _as_fingerprint_dict(item: ElementMark | Mapping[str, Any]) -> dict[str, str
         "selector": str(raw.get("selector") or "").strip(),
         "context": str(raw.get("context") or "").strip().lower(),
         "frame_path": frame_path_str,
-        "accessibility_id": str(raw.get("accessibility_id") or "").strip(),
-        "resource_id": str(raw.get("resource_id") or "").strip(),
-        "element_class": str(raw.get("element_class") or "").strip(),
-        "platform_xpath": str(raw.get("platform_xpath") or "").strip(),
     }
 
 
@@ -1319,18 +1298,15 @@ def compute_mark_similarity(
 ) -> float:
     """Compute a deterministic `[0.0, 1.0]` similarity score between two marks.
 
-    Strong weight is given to exact mobile `accessibility_id` and `resource_id`
-    matches as well as `element_class`, while still supporting web selectors
-    (normalized for ephemeral IDs), container `context`, `frame_path`, and
-    accessible names/text.
+    Scores web selectors (normalized for ephemeral IDs), container `context`,
+    `frame_path`, and accessible names/text.
 
     Safety invariants (fail-closed):
     - Conflicting ``data-testid`` / ``data-test-id`` / ``data-test`` attributes
       immediately disqualify the candidate (returns ``0.0``).
     - Normalized/partial credit for dynamic text fields (e.g. counter/price
       changes in ``context`` or ``text``) is granted ONLY when a strong identity
-      field (``accessibility_id``, ``resource_id``, ``data-test*``, or an exact
-      specific selector) also matches.
+      field (``data-test*`` or an exact specific selector) also matches.
     - Conflicting non-empty ``context`` values without a strong identity match
       disqualify the candidate so a single remaining row never silently absorbs
       a click recorded for a deleted/missing sibling row.
@@ -1344,9 +1320,7 @@ def compute_mark_similarity(
         return 0.0
 
     strong_identity_match = bool(
-        (a["accessibility_id"] and a["accessibility_id"] == b["accessibility_id"])
-        or (a["resource_id"] and a["resource_id"] == b["resource_id"])
-        or (tid_a is not None and tid_a == tid_b)
+        (tid_a is not None and tid_a == tid_b)
         or (
             a["selector"]
             and a["selector"] == b["selector"]
@@ -1358,12 +1332,9 @@ def compute_mark_similarity(
         return 0.0
 
     weighted_fields: tuple[tuple[str, float], ...] = (
-        ("accessibility_id", 0.45),
-        ("resource_id", 0.40),
         ("selector", 0.25),
         ("context", 0.20),
         ("frame_path", 0.15),
-        ("element_class", 0.15),
         ("name", 0.15),
         ("text", 0.15),
         ("aria_label", 0.12),
@@ -1418,23 +1389,6 @@ def find_matching_mark(
     if not candidates:
         return None
     ref = _as_fingerprint_dict(reference)
-    ref_a11y = ref["accessibility_id"]
-    ref_res = ref["resource_id"]
-
-    # Immediate exact match on strong mobile identifiers when unambiguous.
-    if ref_a11y:
-        a11y_matches = [c for c in candidates if (c.accessibility_id or "").strip() == ref_a11y]
-        if len(a11y_matches) == 1:
-            return a11y_matches[0]
-        if len(a11y_matches) > 1:
-            candidates = a11y_matches
-
-    if ref_res:
-        res_matches = [c for c in candidates if (c.resource_id or "").strip() == ref_res]
-        if len(res_matches) == 1:
-            return res_matches[0]
-        if len(res_matches) > 1:
-            candidates = res_matches
 
     scored: list[tuple[float, ElementMark]] = [
         (compute_mark_similarity(ref, candidate), candidate) for candidate in candidates
@@ -1470,7 +1424,7 @@ def find_matching_mark(
 
 def _legacy_mark_signature(mark: ElementMark) -> tuple[Any, ...]:
     """Legacy v1 raw mark signature kept for backward-compatible key calculation."""
-    base: tuple[Any, ...] = (
+    return (
         mark.mark_id,
         mark.tag,
         mark.role,
@@ -1483,23 +1437,11 @@ def _legacy_mark_signature(mark: ElementMark) -> tuple[Any, ...]:
         mark.in_shadow_dom,
         tuple(mark.frame_path),
     )
-    if (
-        mark.accessibility_id is not None
-        or mark.resource_id is not None
-        or mark.element_class is not None
-    ):
-        return (
-            *base,
-            mark.accessibility_id or "",
-            mark.resource_id or "",
-            mark.element_class or "",
-        )
-    return base
 
 
 def _mark_signature(mark: ElementMark) -> tuple[Any, ...]:
     """Stable v2 structural mark signature tolerant of dynamic badges, timestamps, and ephemeral IDs."""
-    base: tuple[Any, ...] = (
+    return (
         mark.mark_id,
         mark.tag.strip().lower(),
         mark.role.strip().lower(),
@@ -1512,18 +1454,6 @@ def _mark_signature(mark: ElementMark) -> tuple[Any, ...]:
         mark.in_shadow_dom,
         tuple(_normalize_frame_path_segment(seg) for seg in mark.frame_path),
     )
-    if (
-        mark.accessibility_id is not None
-        or mark.resource_id is not None
-        or mark.element_class is not None
-    ):
-        return (
-            *base,
-            mark.accessibility_id or "",
-            mark.resource_id or "",
-            mark.element_class or "",
-        )
-    return base
 
 
 class ReplayCacheStore:
@@ -1850,12 +1780,8 @@ class ReplayCacheStore:
         ctx_hash = _compute_context_hash(context=context, data=data)
         if ctx_hash is not None:
             meta["context_hash"] = ctx_hash
-        if marks is not None:
-            native_ids = _extract_native_ids(marks)
-            if native_ids:
-                meta["native_ids"] = native_ids
-            if action.mark_id is None:
-                meta["page_fingerprints"] = [element_fingerprint(m) for m in marks[:60]]
+        if marks is not None and action.mark_id is None:
+            meta["page_fingerprints"] = [element_fingerprint(m) for m in marks[:60]]
         if secret_meta:
             meta.update(secret_meta)
         if meta:
@@ -1946,7 +1872,6 @@ class ReplayCacheStore:
             return None
 
         candidates.sort(key=lambda item: item[0], reverse=True)
-        current_native_ids = set(_extract_native_ids(marks))
 
         for _, entry_key, meta in candidates:
             raw_action = entries.get(entry_key)
@@ -1958,13 +1883,6 @@ class ReplayCacheStore:
                 continue
             if cached_action.action == ActionType.FAIL:
                 continue
-
-            rec_native_ids = set(meta.get("native_ids") or ())
-            if rec_native_ids and current_native_ids:
-                missing_ids = rec_native_ids - current_native_ids
-                added_ids = current_native_ids - rec_native_ids
-                if missing_ids and added_ids:
-                    continue
 
             if cached_action.mark_id is not None:
                 target_fp = meta.get("target_fingerprint")

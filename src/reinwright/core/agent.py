@@ -19,9 +19,6 @@ from reinwright.core._agent_helpers import (
     _BATCHABLE_ACTIONS as _BATCHABLE_ACTIONS,
 )
 from reinwright.core._agent_helpers import (
-    _FORBIDDEN_DEEP_LINK_SCHEMES as _FORBIDDEN_DEEP_LINK_SCHEMES,
-)
-from reinwright.core._agent_helpers import (
     _RAF_SETTLE_JS,
     _run_sync,
 )

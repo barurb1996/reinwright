@@ -19,10 +19,6 @@ from reinwright.api.security_probes import (
     run_auth_matrix,
     run_idempotency_probe,
 )
-from reinwright.core.agent import AIDriver
-from reinwright.core.async_agent import AsyncAIDriver
-from reinwright.core.async_driver import AsyncPlaywrightDriver
-from reinwright.core.driver import PlaywrightDriver
 from reinwright.core.providers.mock import MockProvider
 from reinwright.core.providers.openai import OpenAIProvider
 from reinwright.harness.assertions import AssertionHarness
@@ -177,79 +173,6 @@ def test_p0_async_harness_stale_report_invalidated_and_browser_invariants_flagge
         assert rep2.passed is False
 
     asyncio.run(_run())
-
-
-def test_p0_deep_link_enforces_origin_allowlist_and_redacts_url_in_sync_and_async() -> None:
-    secret = "tok_deep_link_secret_1234567890"
-    evil_url = f"https://evil.example/exfil?api_key={secret}"
-    ok_url = f"https://app.example.com/cb?api_key={secret}"
-
-    async def _run_async() -> None:
-        fake_page = _FakeAsyncPage()
-        drv = AsyncPlaywrightDriver(
-            fake_page,
-            allowed_navigate_origins=["https://app.example.com"],
-        )
-        blocked = await drv.execute_action(
-            AgentAction(action=ActionType.DEEP_LINK, url=evil_url), []
-        )
-        assert blocked.success is False
-        assert secret not in (blocked.error or "")
-        assert not fake_page.gotos
-
-        allowed = await drv.execute_action(
-            AgentAction(action=ActionType.DEEP_LINK, url=ok_url), []
-        )
-        assert allowed.success is True
-        assert secret not in (allowed.target_description or "")
-
-        # AsyncAIDriver guardrail blocks evil DEEP_LINK before driver call
-        agent_drv = _FakeAsyncAgentDriver()
-        provider = MockProvider(
-            actions=[
-                AgentAction(action=ActionType.DEEP_LINK, url=evil_url),
-                AgentAction(action=ActionType.DONE, reason="done"),
-            ]
-        )
-        ai = AsyncAIDriver(
-            agent_drv,
-            provider,
-            allowed_navigate_origins=["https://app.example.com"],
-        )
-        res = await ai.achieve("Open partner page")
-        assert res.steps[0].outcome.success is False
-        assert "DEEP_LINK blocked" in (res.steps[0].outcome.error or "")
-        assert secret not in (res.steps[0].outcome.error or "")
-
-    asyncio.run(_run_async())
-
-    # Sync PlaywrightDriver & AIDriver parity
-    sync_page = _FakeSyncPage()
-    sdrv = PlaywrightDriver(sync_page, allowed_navigate_origins=["https://app.example.com"])
-    s_blocked = sdrv.execute_action(AgentAction(action=ActionType.DEEP_LINK, url=evil_url), [])
-    assert s_blocked.success is False
-    assert secret not in (s_blocked.error or "")
-
-    s_allowed = sdrv.execute_action(AgentAction(action=ActionType.DEEP_LINK, url=ok_url), [])
-    assert s_allowed.success is True
-    assert secret not in (s_allowed.target_description or "")
-
-    sync_agent_drv = _FakeSyncAgentDriver()
-    s_provider = MockProvider(
-        actions=[
-            AgentAction(action=ActionType.DEEP_LINK, url=evil_url),
-            AgentAction(action=ActionType.DONE, reason="done"),
-        ]
-    )
-    sai = AIDriver(
-        sync_agent_drv,
-        s_provider,
-        allowed_navigate_origins=["https://app.example.com"],
-    )
-    s_res = sai.achieve("Open partner page")
-    assert s_res.steps[0].outcome.success is False
-    assert "DEEP_LINK blocked" in (s_res.steps[0].outcome.error or "")
-    assert secret not in (s_res.steps[0].outcome.error or "")
 
 
 def test_p0_locust_host_injection_rejected_and_path_secrets_redacted_in_k6_and_locust() -> None:

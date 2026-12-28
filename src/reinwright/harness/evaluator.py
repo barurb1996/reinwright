@@ -40,7 +40,6 @@ from reinwright.types import (
     NetworkRecord,
     SecurityReport,
     StepRecord,
-    TestEvidence,
     TokenUsage,
     VerificationReport,
     VisualDiffResult,
@@ -156,10 +155,9 @@ class ZeroTrustEvaluator:
         current_url: str = "",
         local_storage: Mapping[str, str] | None = None,
         session_storage: Mapping[str, str] | None = None,
-        extensions: Mapping[str, Any] | None = None,
         extra_invariant_violations: Sequence[InvariantViolation] = (),
     ) -> VerificationReport:
-        """Evaluate all invariants, network contracts, pillars, plugins, and human assertions."""
+        """Evaluate all invariants, network contracts, pillars, and human assertions."""
         invariant_violations = self._evaluate_invariants(
             invariants=invariants,
             network_records=network_records,
@@ -177,7 +175,6 @@ class ZeroTrustEvaluator:
             current_url=current_url,
             local_storage=local_storage,
             session_storage=session_storage,
-            extensions=extensions,
         )
         if extra_invariant_violations:
             invariant_violations.extend(extra_invariant_violations)
@@ -241,7 +238,6 @@ class ZeroTrustEvaluator:
         current_url: str = "",
         local_storage: Mapping[str, str] | None = None,
         session_storage: Mapping[str, str] | None = None,
-        extensions: Mapping[str, Any] | None = None,
     ) -> list[InvariantViolation]:
         from reinwright.harness.invariants import (
             check_a11y_invariants,
@@ -251,7 +247,6 @@ class ZeroTrustEvaluator:
             check_network_invariants,
         )
         from reinwright.harness.invariants._common import _is_ignored, _merge_patterns
-        from reinwright.plugins import evaluate_plugin_invariants, get_plugins
 
         violations: list[InvariantViolation] = []
         redact_secrets = bool(invariants.no_secret_leaks)
@@ -341,27 +336,6 @@ class ZeroTrustEvaluator:
                 session_storage=session_storage,
                 violations=violations,
             )
-
-        # 14. Plugin-contributed deterministic invariants (skip synthetic view if no plugins/errors)
-        has_plugin_errors = isinstance(extensions, Mapping) and bool(
-            extensions.get("_plugin_errors")
-        )
-        if get_plugins() or has_plugin_errors:
-            evidence_view = TestEvidence(
-                test_name="evaluator_view",
-                network=[rec.without_raw_snapshot() for rec in network_records],
-                console_errors=list(console_errors),
-                page_errors=list(page_errors),
-                steps=list(steps),
-                invariants=invariants,
-                token_usage=token_usage,
-                web_vitals=list(web_vitals),
-                a11y_reports=list(a11y_reports),
-                security_reports=list(security_reports),
-                extensions=dict(extensions) if extensions is not None else {},
-                metadata={"current_url": current_url} if current_url else {},
-            )
-            violations.extend(evaluate_plugin_invariants(evidence_view, invariants))
 
         return violations
 

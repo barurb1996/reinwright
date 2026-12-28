@@ -91,14 +91,11 @@ pytest examples/test_hybrid_ui_api_perf.py \
   --reinwright-sarif=.reinwright-report/results.sarif
 ```
 
-### Mobile Web Emulation & Native Android/iOS
+### Mobile Web Emulation
 
 ```bash
-# Mobile Web emulation in Playwright (no Appium required)
-pytest examples/test_saucedemo.py --reinwright-platform=web --reinwright-device="iPhone 15"
-
-# Native Android / iOS via Appium W3C
-pytest tests/ --reinwright-platform=android --reinwright-app=./app-debug.apk --reinwright-udid=emulator-5554
+# Mobile Web emulation in Playwright
+pytest examples/test_saucedemo.py --reinwright-device="iPhone 15"
 ```
 
 ## CLI Commands (v2.1.0)

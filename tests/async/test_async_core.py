@@ -624,35 +624,6 @@ class TestAsyncPlaywrightDriverOffline:
                     AgentAction(action=ActionType.DRAG_AND_DROP, mark_id=1, target_mark_id=2), marks
                 )
             ).success
-            assert (
-                await driver.execute_action(
-                    AgentAction(action=ActionType.SWIPE, direction="up", amount=150), marks
-                )
-            ).success
-            assert (
-                await driver.execute_action(AgentAction(action=ActionType.TAP, mark_id=1), marks)
-            ).success
-            assert (
-                await driver.execute_action(
-                    AgentAction(action=ActionType.LONG_PRESS, mark_id=1, duration_ms=50), marks
-                )
-            ).success
-            assert (
-                await driver.execute_action(
-                    AgentAction(action=ActionType.PINCH, direction="in"), marks
-                )
-            ).success
-            assert (
-                await driver.execute_action(AgentAction(action=ActionType.HIDE_KEYBOARD), marks)
-            ).success
-            assert (
-                await driver.execute_action(AgentAction(action=ActionType.PRESS_BACK), marks)
-            ).success
-            assert (
-                await driver.execute_action(
-                    AgentAction(action=ActionType.BACKGROUND_APP, duration_ms=5), marks
-                )
-            ).success
 
             # Navigate allowed vs blocked
             ok_nav = await driver.execute_action(

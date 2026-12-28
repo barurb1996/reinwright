@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
-import json
 import re
 import time
 import warnings
@@ -202,10 +201,6 @@ class AsyncAssertionHarness:
     def _sync_state_snapshot_key(self) -> tuple[Any, ...]:
         s = self._sync
         with s._lock:
-            try:
-                ext_key = json.dumps(s._extensions, sort_keys=True, default=repr)
-            except (TypeError, ValueError):
-                ext_key = repr(s._extensions)
             return (
                 *(
                     len(getattr(s, a))
@@ -236,7 +231,6 @@ class AsyncAssertionHarness:
                         "_extractions",
                     )
                 ),
-                ext_key,
                 tuple(s._ignore_http_urls),
                 tuple(s._ignore_console_patterns),
                 s.invariant_config.model_dump_json(),
@@ -382,10 +376,6 @@ class AsyncAssertionHarness:
     @property
     def token_usage(self) -> TokenUsage | None:
         return self._sync.token_usage
-
-    @property
-    def extensions(self) -> dict[str, Any]:
-        return self._sync.extensions
 
     def _resolve_active_page(self) -> Any | None:
         if self._page is not None:
@@ -1013,7 +1003,6 @@ class AsyncAssertionHarness:
         probe_violations: list[InvariantViolation] = []
         with self._sync._lock:
             should_auto_a11y = inv.no_a11y_violations and not self._sync._a11y_reports
-            driver = self._async_driver or self._sync._driver
         if should_auto_a11y:
             await self._probe_async_state(
                 self.audit_a11y(min_impact=inv.a11y_min_impact),
@@ -1065,7 +1054,6 @@ class AsyncAssertionHarness:
             violations=probe_violations,
         )
 
-        self._sync._merge_plugin_extensions(driver)
         report = self._sync._evaluate_with_browser_state(
             current_url=current_url,
             cookies=cookies,
@@ -1203,7 +1191,6 @@ class AsyncAssertionHarness:
         merge_ignores: bool = True,
         ignore_aborted_requests: bool | None = None,
         ignore_failure_patterns: Sequence[str] | None = None,
-        plugin_options: Mapping[str, Any] | None = None,
     ) -> AsyncAssertionHarness:
         self._sync.invariants(**_fwd(locals()))
         return self
@@ -1229,13 +1216,6 @@ class AsyncAssertionHarness:
     ) -> AsyncAssertionHarness:
         self._sync.expect_network(**_fwd(locals()))
         return self
-
-    def set_extension(self, namespace: str, value: Any) -> AsyncAssertionHarness:
-        self._sync.set_extension(namespace, value)
-        return self
-
-    def get_extension(self, namespace: str, default: Any = None) -> Any:
-        return self._sync.get_extension(namespace, default)
 
     def ensure_default_invariants(self, **kwargs: Any) -> None:
         self._sync.ensure_default_invariants(**kwargs)

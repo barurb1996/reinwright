@@ -2,7 +2,7 @@
 
 Enforces:
 1. Foundation isolation (`__init__.py` top-level, `types.py`, `protocols.py`, `exceptions.py`,
-   `oracle_guard.py`, `redaction.py`, `plugins.py`).
+   `oracle_guard.py`, `redaction.py`).
 2. Strict acyclicity across the 6 independent pillars (`core`, `api`, `contracts`, `perf`,
    `audits`, `reporter`) — none may import each other or `harness` anywhere in the AST,
    including nested subpackages (e.g. `core/mobile/`, `reporter/sections/`) and dynamic
@@ -43,7 +43,7 @@ SRC_ROOT = REPO_ROOT / "src" / "reinwright"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 
 FOUNDATION_MODULES = frozenset(
-    {"types", "protocols", "exceptions", "oracle_guard", "redaction", "plugins"}
+    {"types", "protocols", "exceptions", "oracle_guard", "redaction"}
 )
 INDEPENDENT_PILLARS = frozenset({"core", "api", "contracts", "perf", "audits", "reporter"})
 FORBIDDEN_ZERO_TRUST_NAMES = frozenset(
@@ -798,7 +798,68 @@ _FORBIDDEN_CORE_IDENT_RE = re.compile(
 
 
 def test_core_has_zero_mobile_or_xml_safe_references() -> None:
-    """Core `src/reinwright/` must contain zero native mobile or `xml_safe` code/imports."""
+    """Core `src/reinwright/` must contain zero native mobile, `plugins.py`, or `xml_safe` code/imports."""
+    from reinwright.core import DEVICE_PROFILES
+    from reinwright.harness.plugin import options as plugin_options_mod
+    from reinwright.types import ActionType, ElementMark, InvariantConfig, TestEvidence
+
+    assert not (REPO_ROOT / "packages" / "reinwright-mobile").exists(), (
+        "Native mobile package packages/reinwright-mobile must be removed"
+    )
+    assert not (SRC_ROOT / "plugins.py").exists(), "src/reinwright/plugins.py must be removed"
+    assert not (
+        {a.value for a in ActionType}
+        & {
+            "tap",
+            "long_press",
+            "swipe",
+            "pinch",
+            "press_back",
+            "hide_keyboard",
+            "deep_link",
+            "background_app",
+        }
+    ), "Native mobile ActionType members must be removed"
+    assert {
+        "accessibility_id",
+        "resource_id",
+        "element_class",
+        "platform_xpath",
+    }.isdisjoint(ElementMark.model_fields), "Native mobile ElementMark fields must be removed"
+    assert "extensions" not in TestEvidence.model_fields, (
+        "TestEvidence.extensions must be removed"
+    )
+    assert "plugin_options" not in InvariantConfig.model_fields, (
+        "InvariantConfig.plugin_options must be removed"
+    )
+    assert len(DEVICE_PROFILES) > 0, "Playwright DEVICE_PROFILES must be preserved"
+
+    class _FakeGroup:
+        def __init__(self) -> None:
+            self.flags: set[str] = set()
+
+        def addoption(self, *names: str, **_kwargs: object) -> None:
+            self.flags.update(names)
+
+    class _FakeParser:
+        def __init__(self) -> None:
+            self.group = _FakeGroup()
+
+        def getgroup(self, *_args: object, **_kwargs: object) -> _FakeGroup:
+            return self.group
+
+        def addini(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+    fake_parser = _FakeParser()
+    plugin_options_mod.pytest_addoption(fake_parser)  # type: ignore[arg-type]
+    assert "--reinwright-device" in fake_parser.group.flags, (
+        "--reinwright-device must remain registered"
+    )
+    assert "--reinwright-platform" not in fake_parser.group.flags, (
+        "--reinwright-platform must be removed"
+    )
+
     for path in _FORBIDDEN_CORE_MOBILE_PATHS:
         assert not path.exists(), f"Removed mobile module still exists in core: {path}"
 

@@ -10,7 +10,6 @@ and enforces Zero-Trust verification via lazily-instantiated subsystems.
 from __future__ import annotations
 
 import contextlib
-import copy
 import fnmatch
 import inspect
 import threading
@@ -215,7 +214,6 @@ class AssertionHarness:
         self._fuzz_reports: list[FuzzReport] = []
         self._idempotency_reports: list[IdempotencyReport] = []
         self._oracle_violations: list[OracleGuardEvent] = []
-        self._extensions: dict[str, Any] = {}
 
         self._evaluator = ZeroTrustEvaluator()
         self._last_report: VerificationReport | None = None
@@ -458,7 +456,6 @@ class AssertionHarness:
         merge_ignores: bool = True,
         ignore_aborted_requests: bool | None = None,
         ignore_failure_patterns: Sequence[str] | None = None,
-        plugin_options: Mapping[str, Any] | None = None,
     ) -> AssertionHarness:
         """Configure background runtime invariants enforced during verification."""
         updates: dict[str, Any] = {}
@@ -502,15 +499,6 @@ class AssertionHarness:
             updates["ignore_failure_patterns"] = list(ignore_failure_patterns)
 
         with self._lock:
-            if plugin_options is not None:
-                merged_opts = copy.deepcopy(self._invariants.plugin_options)
-                for key, val in plugin_options.items():
-                    merged_opts[key] = (
-                        {**merged_opts[key], **copy.deepcopy(dict(val))}
-                        if isinstance(merged_opts.get(key), dict) and isinstance(val, Mapping)
-                        else copy.deepcopy(val)
-                    )
-                updates["plugin_options"] = merged_opts
             for attr, raw_items in (
                 ("_ignore_http_urls", ignore_http_urls),
                 ("_ignore_console_patterns", ignore_console_patterns),
@@ -777,20 +765,6 @@ class AssertionHarness:
     @property
     def idempotency_reports(self) -> list[IdempotencyReport]:
         return self._locked_copy("_idempotency_reports")
-
-    @property
-    def extensions(self) -> dict[str, Any]:
-        with self._lock:
-            return dict(self._extensions)
-
-    def set_extension(self, namespace: str, value: Any) -> AssertionHarness:
-        with self._lock:
-            self._extensions[namespace] = value
-        return self
-
-    def get_extension(self, namespace: str, default: Any = None) -> Any:
-        with self._lock:
-            return self._extensions.get(namespace, default)
 
     @property
     def token_usage(self) -> TokenUsage | None:
@@ -1271,7 +1245,6 @@ class AssertionHarness:
             security_reports_snap = list(self._security_reports)
             visual_diffs_snap = list(self._visual_diffs)
             load_results_snap = list(self._load_results)
-            extensions_snap = copy.deepcopy(self._extensions)
             auth_matrix_snap = list(self._auth_matrix_reports)
             fuzz_reports_snap = list(self._fuzz_reports)
             idempotency_snap = list(self._idempotency_reports)
@@ -1300,25 +1273,11 @@ class AssertionHarness:
             current_url=current_url,
             local_storage=local_storage,
             session_storage=session_storage,
-            extensions=extensions_snap,
             extra_invariant_violations=extra_probe_violations,
         )
         with self._lock:
             self._last_report = report
         return report
-
-    def _merge_plugin_extensions(self, driver: Any) -> None:
-        from reinwright.plugins import collect_plugin_extensions
-
-        with self._lock:
-            existing_ext = copy.deepcopy(self._extensions)
-        if collected_ext := collect_plugin_extensions(driver, existing_ext):
-            with self._lock:
-                for ns, val in collected_ext.items():
-                    if isinstance(val, Mapping) and isinstance(self._extensions.get(ns), Mapping):
-                        self._extensions[ns] = {**self._extensions[ns], **val}
-                    else:
-                        self._extensions[ns] = val
 
     def _probe_sync_state(
         self,
@@ -1357,7 +1316,6 @@ class AssertionHarness:
                 inv.no_a11y_violations and not self._a11y_reports and driver is not None
             )
 
-        self._merge_plugin_extensions(driver)
         if should_auto_a11y:
             self._probe_sync_state(
                 lambda: self.audit_a11y(min_impact=inv.a11y_min_impact),
@@ -1620,7 +1578,6 @@ class AssertionHarness:
                 fuzz_reports=list(report.fuzz_reports),
                 idempotency_reports=list(report.idempotency_reports),
                 oracle_violations=list(self._oracle_violations),
-                extensions=copy.deepcopy(self._extensions),
             )
 
 

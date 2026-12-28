@@ -352,36 +352,6 @@ jobs:
             tests/audits/test_audits_hardening.py \
             -v
 
-  reinwright-mobile:
-    name: Plugin Package (reinwright-mobile)
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install core and reinwright-mobile plugin
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,web]"
-          pip install --no-deps -e packages/reinwright-mobile
-
-      - name: Type-check reinwright-mobile with Mypy
-        env:
-          MYPYPATH: src:packages/reinwright-mobile/src
-        run: mypy packages/reinwright-mobile/src
-
-      - name: Verify entry-point discovery and run reinwright-mobile tests
-        run: |
-          python -c 'from reinwright.plugins import discover_plugins; names = [p.name for p in discover_plugins(reload=True)]; assert "mobile" in names, names'
-          pytest --rootdir=packages/reinwright-mobile packages/reinwright-mobile/tests -v
-
   browser-integration:
     name: Browser Integration (Headless Chromium)
     runs-on: ubuntu-latest

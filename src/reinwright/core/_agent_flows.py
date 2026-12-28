@@ -24,7 +24,6 @@ from reinwright.core.extraction_recipes import (
     synthesize_extraction_recipe_with_diagnostics,
 )
 from reinwright.core.loop_guard import apply_loop_guard
-from reinwright.core.providers.base import is_native_snapshot
 from reinwright.core.replay_cache import find_matching_mark, resolve_cached_action_secrets
 from reinwright.exceptions import (
     MaxStepsExceededError,
@@ -65,7 +64,7 @@ def _gen_execute_batch(
         candidate.action == ActionType.DONE
         and state.steps
         and state.steps[-1].action.action
-        in (ActionType.CLICK, ActionType.TAP, ActionType.DOUBLE_CLICK, ActionType.RIGHT_CLICK)
+        in (ActionType.CLICK, ActionType.DOUBLE_CLICK, ActionType.RIGHT_CLICK)
     ):
         state.pending_batch.clear()
         return None, snapshot
@@ -79,8 +78,6 @@ def _gen_execute_batch(
             return (
                 m.tag,
                 m.selector,
-                m.accessibility_id,
-                m.resource_id,
                 m.name,
                 m.text,
                 m.disabled,
@@ -399,24 +396,18 @@ def _gen_plan_llm_step(
             )
             if batched:
                 chosen_action, step_token_usage = batched[0], batch_usage
-                native_screen = is_native_snapshot(snapshot)
                 if (
                     len(batched) > 1
                     and chosen_action.action in _BATCHABLE_ACTIONS
                     and chosen_action.action
                     not in (ActionType.DONE, ActionType.FAIL, ActionType.SELECT)
-                    and not (
-                        native_screen and chosen_action.action in (ActionType.CLICK, ActionType.TAP)
-                    )
                 ):
                     safe_tail: list[AgentAction] = []
                     for next_act in batched[1:]:
                         if next_act.action not in _BATCHABLE_ACTIONS:
                             break
                         safe_tail.append(next_act)
-                        if next_act.action == ActionType.DONE or (
-                            native_screen and next_act.action in (ActionType.CLICK, ActionType.TAP)
-                        ):
+                        if next_act.action == ActionType.DONE:
                             break
                     if safe_tail:
                         state.pending_batch = deque(safe_tail)
@@ -581,10 +572,6 @@ def _gen_achieve(
             not outcome.success
             or url_after != plan.url_before
             or plan.action.action == ActionType.SELECT
-            or (
-                is_native_snapshot(plan.snapshot)
-                and plan.action.action in (ActionType.CLICK, ActionType.TAP)
-            )
         ):
             state.pending_batch.clear()
 

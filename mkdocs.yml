@@ -84,7 +84,6 @@ nav:
       - Performance, SLA & Load Export: perf-and-sla.md
   - Ecosystem & Agents:
       - MCP Verification Gate: mcp-verification-gate.md
-      - Plugins & Mobile: plugins-and-mobile.md
   - Upgrading:
       - Migration Guide (v2 to v3): migration.md
   - Benchmarks: https://barurb1996.github.io/reinwright/benchmarks/

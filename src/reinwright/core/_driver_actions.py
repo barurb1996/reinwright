@@ -5,15 +5,13 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from reinwright.core._driver_common import (
     _ActionContext,
     compute_scroll_delta,
-    compute_swipe_endpoints,
     resolve_action_target,
     resolve_drag_destination,
 )
@@ -30,16 +28,10 @@ from reinwright.core._driver_security import (
     validate_navigate_url,
     validate_upload_paths,
 )
-from reinwright.redaction import redact_inline_secrets, redact_url
+from reinwright.redaction import redact_inline_secrets
 from reinwright.types import ActionOutcome, ActionType, AgentAction, ElementMark
 
 _LOGGER = logging.getLogger("reinwright.core.driver")
-
-_BLUR_ACTIVE_ELEMENT_JS = (
-    "() => { if (document.activeElement && "
-    "typeof document.activeElement.blur === 'function') "
-    "document.activeElement.blur(); }"
-)
 
 
 def _gen_action_click(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
@@ -302,115 +294,6 @@ def _gen_action_switch_tab(driver: Any, ctx: _ActionContext) -> Generator[Any, A
     return ctx.target_desc or f"switch_tab[{ctx.action.tab_index}]"
 
 
-def _gen_action_tap(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
-    if ctx.target_x is None or ctx.target_y is None:
-        raise ValueError("TAP action requires a valid mark_id or (x, y) coordinates")
-    touchscreen = getattr(driver._page, "touchscreen", None)
-    tap_fn = getattr(touchscreen, "tap", None)
-    tapped = False
-    if callable(tap_fn):
-        try:
-            yield ("call", tap_fn, (ctx.target_x, ctx.target_y), {})
-            tapped = True
-        except Exception:
-            tapped = False
-    if not tapped:
-        yield ("call", driver._page.mouse.click, (ctx.target_x, ctx.target_y), {})
-    yield from _gen_settle_after_navigation(driver)
-    return None
-
-
-def _gen_action_long_press(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
-    if ctx.target_x is None or ctx.target_y is None:
-        raise ValueError("LONG_PRESS action requires a valid mark_id or (x, y) coordinates")
-    hold_ms = max(50, int(ctx.action.duration_ms if ctx.action.duration_ms is not None else 800))
-    yield ("call", driver._page.mouse.move, (ctx.target_x, ctx.target_y), {})
-    yield ("call", driver._page.mouse.down, (), {})
-    wait_fn = getattr(driver._page, "wait_for_timeout", None)
-    if callable(wait_fn):
-        yield ("call", wait_fn, (hold_ms,), {})
-    else:
-        yield ("sleep_ms", hold_ms)
-    yield ("call", driver._page.mouse.up, (), {})
-    return None
-
-
-def _gen_action_swipe(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
-    viewport = getattr(driver._page, "viewport_size", None)
-    sx, sy, ex, ey, direction = compute_swipe_endpoints(
-        ctx.action,
-        ctx.marks,
-        ctx.target_x,
-        ctx.target_y,
-        viewport if isinstance(viewport, Mapping) else None,
-    )
-    yield ("call", driver._page.mouse.move, (sx, sy), {})
-    yield ("call", driver._page.mouse.down, (), {})
-    try:
-        yield ("call", driver._page.mouse.move, (ex, ey), {"steps": 10})
-    except TypeError:
-        yield ("call", driver._page.mouse.move, (ex, ey), {})
-    yield ("call", driver._page.mouse.up, (), {})
-    return ctx.target_desc or f"swipe:{direction}"
-
-
-def _gen_action_press_back(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
-    go_back = getattr(driver._page, "go_back", None)
-    if not callable(go_back):
-        raise ValueError("PRESS_BACK is not supported on this page")
-    try:
-        yield ("call", go_back, (), {"timeout": driver._action_timeout_ms})
-    except TypeError:
-        yield ("call", go_back, (), {})
-    yield from _gen_settle_after_navigation(driver)
-    return ctx.target_desc or "press_back"
-
-
-def _gen_action_deep_link(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
-    url = (ctx.action.url or ctx.action.text or "").strip()
-    if not url:
-        raise ValueError("DEEP_LINK action requires `url`")
-    parsed_dl = urlparse(url)
-    if parsed_dl.scheme.lower() not in ("http", "https"):
-        raise ValueError(
-            f"DEEP_LINK action only permits http/https URLs on web driver, got scheme {parsed_dl.scheme!r}"
-        )
-    validate_navigate_url(
-        url,
-        allowed_origins=driver._allowed_navigate_origins,
-        allowed_domains=driver._allowed_navigate_domains,
-    )
-    yield ("goto", url)
-    return ctx.target_desc or f"deep_link:{redact_url(url)}"
-
-
-def _gen_action_hide_keyboard(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
-    if callable(eval_fn := getattr(driver._page, "evaluate", None)):
-        with contextlib.suppress(Exception):
-            yield ("call", eval_fn, (_BLUR_ACTIVE_ELEMENT_JS,), {})
-    return ctx.target_desc or "hide_keyboard"
-
-
-def _gen_action_pinch(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
-    direction = (ctx.action.direction or ctx.action.text or "out").strip().lower()
-    delta_y = -120 if direction in ("in", "zoom_in", "expand") else 120
-    with contextlib.suppress(Exception):
-        yield ("call", driver._page.mouse.wheel, (0, delta_y), {})
-    return ctx.target_desc or f"pinch:{direction}"
-
-
-def _gen_action_background_app(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
-    ms = max(
-        0, min(int(ctx.action.duration_ms if ctx.action.duration_ms is not None else 200), 5000)
-    )
-    wait_fn = getattr(driver._page, "wait_for_timeout", None)
-    if callable(wait_fn):
-        yield ("call", wait_fn, (ms,), {})
-    elif ms > 0:
-        yield ("sleep_ms", ms)
-    return ctx.target_desc or f"background_app:{ms}ms"
-
-
 _ACTION_GEN_HANDLERS: dict[
     ActionType, Callable[[Any, _ActionContext], Generator[Any, Any, str | None]]
 ] = {
@@ -429,14 +312,6 @@ _ACTION_GEN_HANDLERS: dict[
     ActionType.UPLOAD_FILE: _gen_action_upload_file,
     ActionType.HANDLE_DIALOG: _gen_action_handle_dialog,
     ActionType.SWITCH_TAB: _gen_action_switch_tab,
-    ActionType.TAP: _gen_action_tap,
-    ActionType.LONG_PRESS: _gen_action_long_press,
-    ActionType.SWIPE: _gen_action_swipe,
-    ActionType.PRESS_BACK: _gen_action_press_back,
-    ActionType.DEEP_LINK: _gen_action_deep_link,
-    ActionType.HIDE_KEYBOARD: _gen_action_hide_keyboard,
-    ActionType.PINCH: _gen_action_pinch,
-    ActionType.BACKGROUND_APP: _gen_action_background_app,
 }
 
 

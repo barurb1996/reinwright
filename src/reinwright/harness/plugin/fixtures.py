@@ -35,7 +35,6 @@ from reinwright.harness.plugin.options import (
     _resolve_max_steps,
     _resolve_model,
     _resolve_oracle_guard_mode,
-    _resolve_platform,
     _resolve_provider_name,
     _resolve_screenshot_setting,
     _resolve_timeout,
@@ -242,29 +241,7 @@ def reinwright_driver(
     request: pytest.FixtureRequest,
     reinwright_agent_config: AgentConfig,
 ) -> Generator[BrowserDriver, None, None]:
-    """Lazily launch a Playwright browser or delegate non-web platforms to registered plugins."""
-    platform = _resolve_platform(request.config)
-    if platform != "web":
-        from reinwright.plugins import get_platform_driver_factory
-
-        factory = get_platform_driver_factory(platform)
-        if factory is None:
-            raise ValueError(
-                f"No Reinwright plugin registered for platform {platform!r}. "
-                "Install a matching plugin package (e.g. reinwright-mobile)."
-            )
-        plugin_driver = factory(request=request, config=request.config)
-        owns_driver = bool(getattr(plugin_driver, "_reinwright_plugin_owned", False))
-        try:
-            yield plugin_driver
-        finally:
-            if owns_driver:
-                close_fn = getattr(plugin_driver, "close", None)
-                if callable(close_fn):
-                    with contextlib.suppress(Exception):
-                        close_fn()
-        return
-
+    """Lazily launch a Playwright browser driver."""
     from reinwright.core.driver import PlaywrightDriver
 
     browser_name = _resolve_browser(request.config)

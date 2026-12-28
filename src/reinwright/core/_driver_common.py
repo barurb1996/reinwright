@@ -519,35 +519,6 @@ def compute_scroll_delta(action: AgentAction) -> tuple[int, int]:
     }.get(direction, (0, amount))
 
 
-def compute_swipe_endpoints(
-    action: AgentAction,
-    marks: Sequence[ElementMark],
-    target_x: float | None,
-    target_y: float | None,
-    viewport: Mapping[str, Any] | None,
-) -> tuple[float, float, float, float, str]:
-    vw = int(viewport.get("width") or 390) if isinstance(viewport, Mapping) else 390
-    vh = int(viewport.get("height") or 844) if isinstance(viewport, Mapping) else 844
-    has_explicit_dest = action.target_mark_id is not None or (
-        action.target_x is not None and action.target_y is not None
-    )
-    direction = (action.direction or action.text or "up").strip().lower()
-    if target_x is not None and target_y is not None and has_explicit_dest:
-        ex, ey = resolve_drag_destination(action, marks)
-        return target_x, target_y, ex, ey, direction
-    sx = target_x if target_x is not None else vw / 2.0
-    sy = target_y if target_y is not None else vh / 2.0
-    distance = int(action.amount) if action.amount is not None else max(40, int(min(vw, vh) * 0.45))
-    endpoints = {
-        "up": (sx, max(10.0, sy - distance)),
-        "down": (sx, min(float(vh - 10), sy + distance)),
-        "left": (max(10.0, sx - distance), sy),
-        "right": (min(float(vw - 10), sx + distance), sy),
-    }
-    ex, ey = endpoints.get(direction, (sx, max(10.0, sy - distance)))
-    return sx, sy, ex, ey, direction
-
-
 def annotate_action_screenshot_bytes(
     png_bytes: bytes,
     action: AgentAction,

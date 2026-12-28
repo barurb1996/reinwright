@@ -19,7 +19,6 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
 
 import httpx
 from pydantic import ValidationError
@@ -407,7 +406,7 @@ def estimate_cost_usd(
 
 
 ACTION_SYSTEM_PROMPT = """You are Reinwright's UI actuator ("AI Drives, Human Judges").
-Your job is ONLY to drive the browser or mobile app UI step-by-step toward the user's goal.
+Your job is ONLY to drive the browser UI step-by-step toward the user's goal.
 You NEVER judge whether a test passed or failed; deterministic human code performs verification.
 
 You receive:
@@ -417,16 +416,16 @@ You receive:
 
 Return ONLY a single valid JSON object matching this exact schema (no markdown prose):
 {
-  "action": "click" | "fill" | "type" | "select" | "press" | "scroll" | "navigate" | "wait" | "hover" | "double_click" | "right_click" | "drag_and_drop" | "upload_file" | "handle_dialog" | "switch_tab" | "tap" | "long_press" | "swipe" | "pinch" | "press_back" | "hide_keyboard" | "deep_link" | "background_app" | "done" | "fail",
-  "mark_id": <int or null, required for element actions such as click/tap/long_press/fill/select/hover/double_click/right_click/upload_file>,
+  "action": "click" | "fill" | "type" | "select" | "press" | "scroll" | "navigate" | "wait" | "hover" | "double_click" | "right_click" | "drag_and_drop" | "upload_file" | "handle_dialog" | "switch_tab" | "done" | "fail",
+  "mark_id": <int or null, required for element actions such as click/fill/select/hover/double_click/right_click/upload_file>,
   "x": <float or null, fallback viewport coordinate if mark_id unavailable>,
   "y": <float or null, fallback viewport coordinate if mark_id unavailable>,
   "text": <string or null, required for fill/type/select>,
   "key": <string or null, e.g. "Enter", "Tab", "Escape" for press>,
-  "url": <string or null, required for navigate/deep_link>,
-  "direction": <"down" | "up" | "left" | "right" | "in" | "out" or null, for scroll/swipe/pinch>,
-  "amount": <int pixels (typically 400 to 600, e.g. 500) or null, for scroll/swipe/pinch>,
-  "duration_ms": <int ms or null, for wait/long_press/background_app>,
+  "url": <string or null, required for navigate>,
+  "direction": <"down" | "up" | "left" | "right" or null, for scroll>,
+  "amount": <int pixels (typically 400 to 600, e.g. 500) or null, for scroll>,
+  "duration_ms": <int ms or null, for wait>,
   "target_mark_id": <int or null, destination element mark for drag_and_drop>,
   "target_x": <float or null, destination coordinate for drag_and_drop>,
   "target_y": <float or null, destination coordinate for drag_and_drop>,
@@ -442,7 +441,7 @@ Rules:
 - Prefer `mark_id` from the grounded element list over raw `(x, y)` coordinates.
 - For `<select>` dropdowns, NEVER use `"click"` to open them; always use `action: "select"` with `mark_id` and `text` set to one of the listed option labels or values.
 - Prefer primary `<button>` or `<input type="submit">` [CTA] controls over navigational `<a>` [LINK] elements when triggering an action or submitting a form, using `(in: "...")` container context to pick the right instance.
-- If the exact target control is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) or `action: "swipe"` on mobile to bring it into view rather than clicking a different element.
+- If the exact target control is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) to bring it into view rather than clicking a different element.
 - If the desired control is listed under OFF-SCREEN BELOW VIEWPORT, IMMEDIATELY scroll down to reveal it (or scroll up if listed under OFF-SCREEN ABOVE VIEWPORT).
 - Verify from the visible text and recent history that all requested steps are complete before returning `action: "done"`.
 - Use `fill` to replace text in an input field; use `type` to append keystrokes.
@@ -452,7 +451,7 @@ Rules:
 """
 
 BATCH_ACTION_SYSTEM_PROMPT = """You are Reinwright's UI actuator ("AI Drives, Human Judges").
-Your job is ONLY to drive the browser or mobile app UI toward the user's goal.
+Your job is ONLY to drive the browser UI toward the user's goal.
 You NEVER judge whether a test passed or failed; deterministic human code performs verification.
 
 You may return a short sequence of 1 to max_actions (typically 2-4) deterministic same-page actions that can execute consecutively on the CURRENT page (such as `fill` + `fill` + `click` submit on a form).
@@ -462,15 +461,15 @@ Return ONLY a valid JSON object matching this exact schema (no markdown prose):
 {
   "actions": [
     {
-      "action": "click" | "fill" | "type" | "select" | "press" | "scroll" | "navigate" | "wait" | "hover" | "double_click" | "right_click" | "drag_and_drop" | "upload_file" | "handle_dialog" | "switch_tab" | "tap" | "long_press" | "swipe" | "pinch" | "press_back" | "hide_keyboard" | "deep_link" | "background_app" | "done" | "fail",
+      "action": "click" | "fill" | "type" | "select" | "press" | "scroll" | "navigate" | "wait" | "hover" | "double_click" | "right_click" | "drag_and_drop" | "upload_file" | "handle_dialog" | "switch_tab" | "done" | "fail",
       "mark_id": <int or null>,
       "x": <float or null>,
       "y": <float or null>,
       "text": <string or null>,
       "key": <string or null>,
       "url": <string or null>,
-      "direction": <"down" | "up" | "left" | "right" | "in" | "out" or null>,
-      "amount": <int pixels (typically 400 to 600, e.g. 500) or null, for scroll/swipe/pinch>,
+      "direction": <"down" | "up" | "left" | "right" or null>,
+      "amount": <int pixels (typically 400 to 600, e.g. 500) or null, for scroll>,
       "duration_ms": <int or null>,
       "target_mark_id": <int or null>,
       "target_x": <float or null>,
@@ -489,40 +488,18 @@ Rules:
 - Prefer `mark_id` from the grounded element list over raw `(x, y)` coordinates.
 - For `<select>` dropdowns, NEVER use `"click"` to open them; always use `action: "select"` with `mark_id` and `text` set to one of the listed option labels or values.
 - Prefer primary `<button>` or `<input type="submit">` [CTA] controls over navigational `<a>` [LINK] elements when triggering an action or submitting a form, using `(in: "...")` container context to pick the right instance.
-- If the exact target control is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) or `action: "swipe"` on mobile to bring it into view rather than clicking a different element.
+- If the exact target control is NOT listed in the current viewport elements, ALWAYS use `action: "scroll"` (direction `"down"` or `"up"`, `amount` 500) to bring it into view rather than clicking a different element.
 - If the desired control is listed under OFF-SCREEN BELOW VIEWPORT, IMMEDIATELY scroll down to reveal it (or scroll up if listed under OFF-SCREEN ABOVE VIEWPORT).
 - Verify from the visible text and recent history that all requested steps are complete before returning `action: "done"`.
 - Use `fill` to replace text in an input field; use `type` to append keystrokes.
 - Only include actions whose target `mark_id` already exists on the current page.
 """
 
-_WEB_SCHEMES: frozenset[str] = frozenset({"", "http", "https", "about", "data", "file", "blob"})
-
-
-def is_native_snapshot(snapshot: PageSnapshot) -> bool:
-    """Return True when `snapshot` represents a non-web native app view hierarchy."""
-    if snapshot.url:
-        scheme = urlparse(snapshot.url.strip()).scheme.lower()
-        if scheme not in _WEB_SCHEMES:
-            return True
-    return any(
-        mark.accessibility_id is not None
-        or mark.resource_id is not None
-        or mark.element_class is not None
-        or mark.platform_xpath is not None
-        for mark in snapshot.marks
-    )
-
 
 def build_action_system_prompt(snapshot: PageSnapshot, *, batch: bool = False) -> str:
-    """Return the action system prompt, appending any registered plugin prompt addenda."""
-    from reinwright.plugins import get_plugin_prompt_addenda
-
-    base = BATCH_ACTION_SYSTEM_PROMPT if batch else ACTION_SYSTEM_PROMPT
-    addenda = get_plugin_prompt_addenda(snapshot)
-    if addenda:
-        return "\n".join([base, *addenda])
-    return base
+    """Return the action system prompt for web browser driving."""
+    del snapshot
+    return BATCH_ACTION_SYSTEM_PROMPT if batch else ACTION_SYSTEM_PROMPT
 
 
 EXTRACT_SYSTEM_PROMPT = """You are Reinwright's typed page data sensor.

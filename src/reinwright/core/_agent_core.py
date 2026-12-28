@@ -88,7 +88,6 @@ class _BaseAIDriver:
         self._driver_supports_capture_screenshot = False
         self._driver_supports_execute_timeout_s = False
         self._driver_supports_goto_wait_until = False
-        self._driver_supports_open_deep_link = False
         self._refresh_driver_capabilities()
 
         self._cached_provider_ref: Any = None
@@ -130,7 +129,6 @@ class _BaseAIDriver:
         (self._driver_supports_goto_wait_until,) = _inspect_accepted_kwargs(
             getattr(driver, "goto", None), ("wait_until",)
         )
-        self._driver_supports_open_deep_link = callable(getattr(driver, "open_deep_link", None))
         self._cached_driver_ref = driver
 
     def _ensure_driver_capabilities(self) -> None:
@@ -410,7 +408,6 @@ class _BaseAIDriver:
             allowed_upload_dirs=self.config.allowed_upload_dirs,
             allowed_navigate_origins=self._allowed_navigate_origins,
             allowed_navigate_domains=self._allowed_navigate_domains,
-            driver_supports_open_deep_link=self._driver_supports_open_deep_link,
         )
         if guardrail_err is not None:
             cur = (yield ("current_url",)) or url_before

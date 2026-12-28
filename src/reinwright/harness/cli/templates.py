@@ -84,7 +84,6 @@ REINWRIGHT_PROVIDER=openai
 # REINWRIGHT_API_BASE_URL=http://localhost:8000
 
 # Optional viewport / device emulation preset for Playwright
-# REINWRIGHT_PLATFORM=web
 # REINWRIGHT_DEVICE=iPhone 15
 
 # Provider API keys (only the key matching REINWRIGHT_PROVIDER is required)

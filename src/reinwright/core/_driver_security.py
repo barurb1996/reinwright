@@ -250,8 +250,6 @@ _DISABLED_GUARDED_ACTIONS: frozenset[ActionType] = frozenset(
         ActionType.RIGHT_CLICK,
         ActionType.SELECT,
         ActionType.DRAG_AND_DROP,
-        ActionType.TAP,
-        ActionType.LONG_PRESS,
         ActionType.PRESS,
         ActionType.UPLOAD_FILE,
     }

@@ -340,8 +340,6 @@ class TestLocatorFirstExecution:
             AgentAction(action=ActionType.RIGHT_CLICK, mark_id=4),
             AgentAction(action=ActionType.SELECT, mark_id=4, text="Option A"),
             AgentAction(action=ActionType.DRAG_AND_DROP, mark_id=4, target_mark_id=1),
-            AgentAction(action=ActionType.TAP, mark_id=4),
-            AgentAction(action=ActionType.LONG_PRESS, mark_id=4),
             AgentAction(action=ActionType.PRESS, mark_id=4, key="Enter"),
             AgentAction(action=ActionType.UPLOAD_FILE, mark_id=4, file_paths=["/tmp/a.txt"]),
         ],

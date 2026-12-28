@@ -65,7 +65,7 @@ def test_site_app_js_snippets_match_live_api_and_v3_scope() -> None:
         assert forbidden not in app_js, f"Broken/stale token in site/app.js: {forbidden!r}"
 
     snippets = _extract_js_code_snippets(app_js)
-    for key in ("backend", "dropin", "e2e", "mobile", "ollama"):
+    for key in ("backend", "dropin", "e2e", "ollama"):
         code = snippets[key]
         tree = ast.parse(code, filename=f"site/app.js:{key}")
         for node in ast.walk(tree):

@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from reinwright.plugins import collect_plugin_sarif_entries
 from reinwright.protocols import EvidenceSink
 from reinwright.redaction import (
     redact_body as _redact_body,
@@ -478,30 +477,6 @@ def render_sarif_report(
                     "suggestion": safe_suggestion,
                     "test_name": safe_test_name,
                 },
-            )
-
-        for entry in collect_plugin_sarif_entries(ev):
-            safe_rule_id = _redact_inline_secrets(entry.rule_id)
-            safe_level = entry.level if entry.level in ("error", "warning", "note") else "warning"
-            raw_entry_uri = _redact_artifact_uri(entry.uri or ev.test_name)
-            safe_msg = _redact_inline_secrets(entry.message)
-            safe_props = _redact_body(dict(entry.properties)) if entry.properties else {}
-            if not isinstance(safe_props, dict):
-                safe_props = {}
-            safe_props.setdefault("test_name", safe_test_name)
-            _append_result(
-                rule_id=safe_rule_id,
-                rule_name=_redact_inline_secrets(entry.rule_name),
-                short_desc=_redact_inline_secrets(entry.short_description),
-                level=safe_level,
-                tags=[_redact_inline_secrets(t) for t in entry.tags] if entry.tags else None,
-                message=f"[{safe_test_name}] {safe_msg}",
-                artifact_uri=_normalize_artifact_uri(
-                    entry.uri or ev.test_name, fallback_file=test_file_uri, repo_root=resolved_root
-                ),
-                test_name=safe_test_name,
-                discriminator=f"{raw_entry_uri}|{safe_msg}",
-                properties=safe_props,
             )
 
         if ver is not None:

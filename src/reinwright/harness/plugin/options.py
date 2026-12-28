@@ -8,7 +8,6 @@ from typing import Any, Literal, TypeVar, cast
 import pytest
 
 from reinwright.oracle_guard import OracleGuardMode
-from reinwright.plugins import list_registered_platforms
 from reinwright.types import CacheMode, ProviderName, TestEvidence, VerificationReport
 
 _T = TypeVar("_T")
@@ -74,7 +73,6 @@ _REINWRIGHT_CLI_OPTIONS: tuple[str, ...] = (
     "--reinwright-sarif",
     "--reinwright-no-auto-verify",
     "--reinwright-oracle-guard",
-    "--reinwright-platform",
     "--reinwright-device",
 )
 
@@ -93,7 +91,6 @@ _REINWRIGHT_INI_OPTIONS: tuple[str, ...] = (
     "reinwright_junit",
     "reinwright_sarif",
     "reinwright_oracle_guard",
-    "reinwright_platform",
     "reinwright_device",
     "reinwright_zero_trust",
 )
@@ -161,16 +158,9 @@ def _get_ini_str(config: pytest.Config, name: str) -> str:
     return str(value).strip() if value else ""
 
 
-def _allowed_platforms() -> tuple[str, ...]:
-    """Return ``'web'`` plus any platforms registered by installed Reinwright plugins."""
-    extra = list_registered_platforms()
-    return ("web", *(p for p in extra if p != "web"))
-
-
 def pytest_addoption(parser: pytest.Parser) -> None:
     """Register Reinwright CLI flags and pytest ini options."""
     group = parser.getgroup("reinwright", "Reinwright Zero-Trust AI E2E testing")
-    available_platforms = _allowed_platforms()
 
     flag_specs: tuple[tuple[str, dict[str, Any]], ...] = (
         (
@@ -365,14 +355,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             },
         ),
         (
-            "--reinwright-platform",
-            {
-                "action": "store",
-                "default": None,
-                "help": f"Target execution platform: {', '.join(available_platforms)} (plus any platform registered via reinwright.plugins; env: REINWRIGHT_PLATFORM, default: web).",
-            },
-        ),
-        (
             "--reinwright-device",
             {
                 "action": "store",
@@ -413,10 +395,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         ("reinwright_junit", "Default output path for JUnit XML report."),
         ("reinwright_sarif", "Default output path for SARIF 2.1.0 report."),
         ("reinwright_oracle_guard", "Default Zero-Trust AI Oracle Guard mode (strict, warn, off)."),
-        (
-            "reinwright_platform",
-            "Default execution platform ('web' or any platform registered via reinwright.plugins).",
-        ),
         ("reinwright_device", "Default mobile web emulation preset name."),
         (
             "reinwright_zero_trust",
@@ -636,30 +614,6 @@ def _resolve_oracle_guard_mode(config: pytest.Config) -> OracleGuardMode:
             f"Invalid Reinwright oracle guard mode {raw!r}; expected one of: strict, warn, off."
         )
     return normalized  # type: ignore[return-value]
-
-
-def _resolve_platform(config: pytest.Config) -> str:
-    """Resolve execution platform: CLI > env > ini > 'web'."""
-    raw: str | None = None
-    for candidate in (
-        config.getoption("--reinwright-platform"),
-        os.environ.get("REINWRIGHT_PLATFORM"),
-        _get_ini_str(config, "reinwright_platform"),
-    ):
-        if candidate is not None:
-            cleaned = str(candidate).strip()
-            if cleaned:
-                raw = cleaned
-                break
-    if raw is None:
-        return "web"
-    normalized = raw.lower()
-    allowed = _allowed_platforms()
-    if normalized not in allowed:
-        raise ValueError(
-            f"Unsupported Reinwright platform {raw!r}. Available platforms: {', '.join(allowed)}."
-        )
-    return normalized
 
 
 def _resolve_device(config: pytest.Config) -> str | None:

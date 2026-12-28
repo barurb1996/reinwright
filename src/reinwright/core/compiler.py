@@ -1545,7 +1545,6 @@ def _normalize_mark_lookup(
 
 _POINTER_ACTION_SPECS: dict[str, tuple[str, str, str, str, str]] = {
     ActionType.CLICK.value: (".click()", "page.mouse.click({x}, {y})", "click", "click", "click"),
-    ActionType.TAP.value: (".click()", "page.mouse.click({x}, {y})", "click", "click", "click"),
     ActionType.DOUBLE_CLICK.value: (
         ".dblclick()",
         "page.mouse.dblclick({x}, {y})",
@@ -1766,16 +1765,6 @@ def _compile_single_test(
             )
             continue
 
-        if action_name == ActionType.DEEP_LINK.value:
-            raw_link = (action.url if action is not None and action.url else "") or step.url_after
-            if link_url := _rewrite_url(raw_link, options.base_url):
-                body_lines.append(f"{await_prefix}page.goto({_py_str(link_url)})")
-                current_url = link_url
-            else:
-                body_lines.append("# Skipped deep_link: missing URL")
-                warnings.append(f"{func_name} step {idx}: deep_link missing URL")
-            continue
-
         if action_name == ActionType.HANDLE_DIALOG.value:
             dlg_action = (
                 (action.dialog_action if action is not None and action.dialog_action else "accept")
@@ -1959,7 +1948,7 @@ def _compile_single_test(
 
         else:
             body_lines.append(
-                f"# Unsupported/mobile action {_sanitize_comment(action_name)} — manual review required"
+                f"# Unsupported action {_sanitize_comment(action_name)} — manual review required"
             )
             warnings.append(f"{func_name} step {idx}: action {action_name!r} emitted as comment")
 

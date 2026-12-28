@@ -645,9 +645,9 @@ class TestResilientCacheKeysAndFuzzyMatching:
 # ---------------------------------------------------------------------------
 
 
-class TestProviderPromptsAndMobileAddendum:
-    def test_system_prompts_include_mobile_actions_and_remove_ecommerce_heuristics(self) -> None:
-        mobile_actions = (
+class TestProviderPromptsAndSchema:
+    def test_system_prompts_web_only_and_remove_ecommerce_heuristics(self) -> None:
+        removed_mobile_actions = (
             "tap",
             "long_press",
             "swipe",
@@ -666,41 +666,16 @@ class TestProviderPromptsAndMobileAddendum:
             "Complete order",
         )
         for prompt in (ACTION_SYSTEM_PROMPT, BATCH_ACTION_SYSTEM_PROMPT):
-            for act in mobile_actions:
-                assert f'"{act}"' in prompt
+            for act in removed_mobile_actions:
+                assert f'"{act}"' not in prompt
             for phrase in forbidden_ecommerce_phrases:
                 assert phrase not in prompt
 
-    def test_build_action_system_prompt_appends_plugin_addendum_for_matching_snapshot(
+    def test_build_action_system_prompt_returns_web_prompts(
         self, sample_snapshot: PageSnapshot
     ) -> None:
-        from reinwright.plugins import (
-            BaseReinwrightPlugin,
-            clear_registered_plugins,
-            register_plugin,
-        )
-
-        class _AddendumPlugin(BaseReinwrightPlugin):
-            name = "test-addendum"
-
-            def prompt_addendum(self, snapshot: PageSnapshot | None = None) -> str | None:
-                if snapshot is not None and snapshot.url.startswith("custom://"):
-                    return "CUSTOM_PLUGIN_ADDENDUM"
-                return None
-
-        clear_registered_plugins()
-        try:
-            assert build_action_system_prompt(sample_snapshot, batch=False) == ACTION_SYSTEM_PROMPT
-            assert (
-                build_action_system_prompt(sample_snapshot, batch=True) == BATCH_ACTION_SYSTEM_PROMPT
-            )
-            register_plugin(_AddendumPlugin())
-            custom_snap = PageSnapshot(url="custom://home", title="Home")
-            assert "CUSTOM_PLUGIN_ADDENDUM" in build_action_system_prompt(custom_snap, batch=False)
-            assert "CUSTOM_PLUGIN_ADDENDUM" in build_action_system_prompt(custom_snap, batch=True)
-            assert "CUSTOM_PLUGIN_ADDENDUM" not in build_action_system_prompt(sample_snapshot)
-        finally:
-            clear_registered_plugins()
+        assert build_action_system_prompt(sample_snapshot, batch=False) == ACTION_SYSTEM_PROMPT
+        assert build_action_system_prompt(sample_snapshot, batch=True) == BATCH_ACTION_SYSTEM_PROMPT
 
 
 class TestGeminiThinkingConfigAndResponseSchema:
@@ -836,7 +811,8 @@ class TestGeminiThinkingConfigAndResponseSchema:
         provider.decide_action(goal="Done", snapshot=sample_snapshot, history=[])
         schema = captured["body"]["generationConfig"]["responseSchema"]
         assert schema["type"] == "object"
-        assert "tap" in schema["properties"]["action"]["enum"]
+        assert "click" in schema["properties"]["action"]["enum"]
+        assert "tap" not in schema["properties"]["action"]["enum"]
         assert "$defs" not in schema
         assert "additionalProperties" not in schema
 

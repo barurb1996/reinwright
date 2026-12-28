@@ -438,8 +438,8 @@ def test_oracle_guard_recursive_root_model_does_not_crash() -> None:
 
 
 @pytest.mark.asyncio
-async def test_async_harness_snapshot_key_invalidates_on_late_rules_tokens_and_extensions() -> None:
-    """Late realtime rules, OpenAPI validators, token usage, and extensions must invalidate stale async report."""
+async def test_async_harness_snapshot_key_invalidates_on_late_rules_and_tokens() -> None:
+    """Late realtime rules, OpenAPI validators, and token usage must invalidate stale async report."""
     from reinwright.types import TokenUsage
 
     class _FakePage:
@@ -477,12 +477,6 @@ async def test_async_harness_snapshot_key_invalidates_on_late_rules_tokens_and_e
     h2.expect_ws_message("/ws", min_messages=1)
     assert h2.has_fresh_async_report() is False
     assert h2.evidence.verification is not None and h2.evidence.verification.passed is False
-
-    h3 = AsyncAssertionHarness(test_name="late_extension_invalidation")
-    h3.attach_async_page(_FakePage())
-    assert (await h3.aevaluate()).passed is True
-    h3.set_extension("custom_plugin", {"failed": True})
-    assert h3.has_fresh_async_report() is False
 
 
 @pytest.mark.asyncio
@@ -680,13 +674,3 @@ def test_redact_body_multipart_preamble_dashes_and_boundary_ending_with_double_d
         "--abc----"
     )
     assert "BoundaryEndsDashSecret" not in redact_body(dash_boundary_payload)
-
-
-@pytest.mark.asyncio
-async def test_async_harness_aevaluate_handles_mixed_type_keys_in_extensions() -> None:
-    """AsyncAssertionHarness snapshot key must not crash with TypeError on mixed int/str keys in extensions."""
-    h = AsyncAssertionHarness(test_name="mixed_ext_keys")
-    h.set_extension("custom", {1: "a", "b": 2})
-    rep = await h.aevaluate()
-    assert rep.passed is True
-    assert h.has_fresh_async_report() is True

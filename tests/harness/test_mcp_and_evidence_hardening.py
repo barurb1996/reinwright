@@ -293,7 +293,6 @@ class TestMCPTraceAndFlags:
 
         expected_new_flags = {
             "--reinwright-oracle-guard",
-            "--reinwright-platform",
             "--reinwright-device",
             "--reinwright-api-base-url",
             "--reinwright-cache-dir",
@@ -312,7 +311,6 @@ class TestMCPTraceAndFlags:
         validated = _validate_extra_args(
             [
                 "--reinwright-oracle-guard=strict",
-                "--reinwright-platform=web",
                 "--reinwright-device",
                 "Pixel 8",
                 "--reinwright-api-base-url=http://127.0.0.1:8000",
@@ -328,7 +326,6 @@ class TestMCPTraceAndFlags:
         )
         assert validated == [
             "--reinwright-oracle-guard=strict",
-            "--reinwright-platform=web",
             "--reinwright-device=Pixel 8",
             "--reinwright-api-base-url=http://127.0.0.1:8000",
             "--reinwright-cache-dir=.reinwright-cache",
@@ -347,7 +344,6 @@ class TestMCPTraceAndFlags:
         # Invalid values for new flags must be rejected
         for bad_args in (
             ["--reinwright-oracle-guard=disabled"],
-            ["--reinwright-platform=windows"],
             ["--reinwright-provider=unknown_llm"],
             ["--reinwright-api-base-url=http://169.254.169.254/latest/meta-data/"],
             ["--reinwright-api-base-url=file:///etc/passwd"],

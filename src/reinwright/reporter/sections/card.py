@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from reinwright.plugins import render_plugin_html_sections
 from reinwright.reporter.sections.api_waterfall import (
     _collect_load_results,
     _render_network_section,
@@ -239,11 +238,6 @@ def _render_test_card(
     oracle_html = _render_oracle_section(ev)
     oracle_guard_html = _render_oracle_guard_section(ev)
     runtime_err_html = _render_runtime_errors_section(ev)
-    plugin_sections = render_plugin_html_sections(ev)
-    plugin_body_html = "".join(
-        section.html for section in plugin_sections if section.placement == "body"
-    )
-    plugin_tab_sections = [section for section in plugin_sections if section.placement == "tab"]
     timeline_html = _render_timeline_section(
         ev,
         test_idx,
@@ -301,15 +295,6 @@ def _render_test_card(
         ("visual", "Visual Diff", str(visual_count), visual_html),
         ("llm-cost", "LLM Cost", f"${agg_tokens.cost_usd:.4f}", llm_cost_html),
     ]
-    for p_sec in plugin_tab_sections:
-        tabs.append(
-            (
-                p_sec.section_id,
-                p_sec.title,
-                str(p_sec.badge_count) if p_sec.badge_count != "" else "",
-                p_sec.html,
-            )
-        )
 
     tab_buttons: list[str] = []
     tab_panels: list[str] = []
@@ -361,7 +346,6 @@ def _render_test_card(
         f"{oracle_html}"
         f"{oracle_guard_html}"
         f"{runtime_err_html}"
-        f"{plugin_body_html}"
         f"{tabs_html}"
         "</div>"
         "</details>"

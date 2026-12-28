@@ -5,8 +5,6 @@ from __future__ import annotations
 import ast
 from typing import Any
 
-import pytest
-
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.harness.evaluator import ZeroTrustEvaluator
 from reinwright.harness.plugin.lifecycle import _build_evidence_with_cached_report
@@ -59,22 +57,11 @@ def test_k6_and_locust_replace_redacted_placeholders_with_env_vars_and_add_corre
     assert "TODO: correlate dynamic IDs" in locust_script
 
 
-def test_evaluator_scans_session_storage_and_skips_synthetic_evidence_when_no_plugins(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """ZeroTrustEvaluator scans session_storage via security_a11y and skips TestEvidence construction when 0 plugins."""
-    constructed = 0
+def test_evaluator_scans_session_storage_and_skips_synthetic_evidence() -> None:
+    """ZeroTrustEvaluator scans session_storage via security_a11y and no longer constructs TestEvidence."""
     import reinwright.harness.evaluator as eval_mod
 
-    orig_cls = eval_mod.TestEvidence
-
-    def _counting_evidence(*args: Any, **kwargs: Any) -> Any:
-        nonlocal constructed
-        constructed += 1
-        return orig_cls(*args, **kwargs)
-
-    monkeypatch.setattr("reinwright.plugins.get_plugins", lambda: ())
-    monkeypatch.setattr(eval_mod, "TestEvidence", _counting_evidence)
+    assert not hasattr(eval_mod, "TestEvidence")
 
     evaluator = ZeroTrustEvaluator()
     report = evaluator.evaluate(
@@ -89,7 +76,6 @@ def test_evaluator_scans_session_storage_and_skips_synthetic_evidence_when_no_pl
     )
     assert report.passed is False
     assert any(v.rule == "no_secret_leaks" for v in report.invariant_violations)
-    assert constructed == 0, "ZeroTrustEvaluator must skip synthetic TestEvidence allocation when get_plugins() is empty"
 
 
 def test_lifecycle_build_evidence_with_cached_report_does_not_monkeypatch_evaluate() -> None:

@@ -289,7 +289,7 @@ def _diagnose_single_failure(
             evidence_excerpt=f"expected={_redact_strict_nested(cv.expected)} actual={_redact_strict_nested(cv.actual)}",
         )
 
-    # 4. Security & Web A11y (plugin-provided diagnostics flow through extensions)
+    # 4. Security & Web A11y
     for finding, rep_url in _iter_unique_finding_pairs(
         _dedup_items(ev.security_reports, ver.security_reports if ver else ()), "findings", "url"
     ):

@@ -17,8 +17,6 @@ from reinwright.types import ActionType, StepRecord
 _NON_TEXT_ACTIONS: frozenset[ActionType] = frozenset(
     {
         ActionType.CLICK,
-        ActionType.TAP,
-        ActionType.LONG_PRESS,
         ActionType.HOVER,
         ActionType.DOUBLE_CLICK,
         ActionType.RIGHT_CLICK,
@@ -29,7 +27,6 @@ _NON_TEXT_ACTIONS: frozenset[ActionType] = frozenset(
 _SCROLL_ACTIONS: frozenset[ActionType] = frozenset(
     {
         ActionType.SCROLL,
-        ActionType.SWIPE,
     }
 )
 _SCROLL_WARN_THRESHOLD = 6

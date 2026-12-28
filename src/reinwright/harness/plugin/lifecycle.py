@@ -45,7 +45,6 @@ from reinwright.harness.plugin.options import (
     _resolve_browser,
     _resolve_device,
     _resolve_junit_path,
-    _resolve_platform,
     _resolve_provider_name,
     _resolve_report_dir,
     _resolve_report_html_path,
@@ -277,13 +276,11 @@ def _finalize_item_evidence(
         "none" if (is_dropin and not uses_llm) else _resolve_provider_name(item.config).value
     )
 
-    platform = _resolve_platform(item.config)
     device = _resolve_device(item.config)
     metadata: dict[str, Any] = {
         "nodeid": item.nodeid,
         "provider": provider_label,
         "browser": _resolve_browser(item.config),
-        "platform": platform,
     }
     if device:
         metadata["device"] = device

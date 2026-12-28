@@ -630,11 +630,8 @@ def _prepare_evidence_for_storage(
         for attr in ("test_name", "error_message"):
             if (val := getattr(working, attr)) and (red_val := _redact_inline_secrets(val)) != val:
                 changed, ev_updates[attr] = True, red_val
-        for attr in ("metadata", "extensions"):
-            if (mapping := getattr(working, attr)) and (
-                red_map := _sanitize_metadata(mapping)
-            ) != mapping:
-                changed, ev_updates[attr] = True, red_map
+        if (mapping := working.metadata) and (red_map := _sanitize_metadata(mapping)) != mapping:
+            changed, ev_updates["metadata"] = True, red_map
 
     if working.visual_diffs:
         vd, vd_ch = _sanitize_visual_diffs(

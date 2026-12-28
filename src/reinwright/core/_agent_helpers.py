@@ -11,7 +11,6 @@ from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
 
 from reinwright.core._driver_security import validate_navigate_url, validate_upload_paths
 from reinwright.core._sans_io import (
@@ -49,7 +48,6 @@ _BATCHABLE_ACTIONS: frozenset[ActionType] = frozenset(
         ActionType.DONE,
     }
 )
-_FORBIDDEN_DEEP_LINK_SCHEMES: frozenset[str] = frozenset({"javascript", "data", "vbscript", "file"})
 _IMPLICIT_REGEX_META_RE = re.compile(r"[\^$*+{}\[\]|()\\]")
 _RAF_SETTLE_JS = (
     "() => new Promise(resolve => requestAnimationFrame("
@@ -287,9 +285,8 @@ def _validate_action_guardrails(
     allowed_upload_dirs: Sequence[str] | None,
     allowed_navigate_origins: tuple[str, ...] | None,
     allowed_navigate_domains: tuple[str, ...] | None,
-    driver_supports_open_deep_link: bool,
 ) -> tuple[AgentAction, str | None]:
-    """Validate Zero-Trust guardrails for upload, navigate, and deep-link actions.
+    """Validate Zero-Trust guardrails for upload and navigate actions.
 
     Returns ``(sanitized_action, error_message)`` where ``error_message`` is
     non-None if the action must be rejected before hitting the driver.
@@ -315,31 +312,6 @@ def _validate_action_guardrails(
             )
         return action, None
 
-    if action.action == ActionType.DEEP_LINK:
-        raw_url = (action.url or action.text or "").strip()
-        scheme = urlparse(raw_url).scheme.lower() if raw_url else ""
-        if not raw_url or "\x00" in raw_url or not scheme or scheme in _FORBIDDEN_DEEP_LINK_SCHEMES:
-            return (
-                action,
-                f"DEEP_LINK blocked by Zero-Trust guardrail: scheme {scheme!r} is not allowed",
-            )
-        if not driver_supports_open_deep_link and scheme not in ("http", "https"):
-            return (
-                action,
-                f"DEEP_LINK blocked by Zero-Trust guardrail: scheme {scheme!r} is not allowed on web drivers (only http/https)",
-            )
-        if scheme in ("http", "https"):
-            try:
-                validate_navigate_url(
-                    raw_url,
-                    allowed_origins=allowed_navigate_origins,
-                    allowed_domains=allowed_navigate_domains,
-                )
-            except ValueError as exc:
-                return (
-                    action,
-                    f"DEEP_LINK blocked by Zero-Trust guardrail: {redact_inline_secrets(str(exc))}",
-                )
     return action, None
 
 
