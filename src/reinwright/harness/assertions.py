@@ -3,7 +3,7 @@
 Observes the real browser runtime via :class:`BrowserDriver`, records every AI step,
 typed extraction, and token usage through :class:`HarnessHook`, exposes
 deterministic browser-state assertions, network contracts, visual regression
-diffs, Core Web Vitals, load SLA tests, accessibility & security audits, and
+diffs, Core Web Vitals, accessibility & security audits, and
 enforces Zero-Trust verification via lazily-instantiated subsystems.
 """
 
@@ -24,7 +24,6 @@ from reinwright.exceptions import (
     NetworkContractError,
     ReinwrightError,
     SecurityViolationError,
-    SLABudgetError,
     VisualRegressionError,
     ZeroTrustViolationError,
 )
@@ -42,15 +41,11 @@ from reinwright.types import (
     IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
-    LoadTarget,
-    LoadTestConfig,
-    LoadTestResult,
     MaskRegion,
     NetworkExpectation,
     NetworkRecord,
     OracleGuardEvent,
     SecurityReport,
-    SLABudget,
     StepRecord,
     TestEvidence,
     TestStatus,
@@ -118,31 +113,6 @@ def _matches_probe_url(record: NetworkRecord, pattern: str | None) -> bool:
     return False
 
 
-def _aggregate_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
-    if not usages:
-        return None
-    prompt_tokens = sum(u.prompt_tokens for u in usages)
-    completion_tokens = sum(u.completion_tokens for u in usages)
-    total_tokens = sum(u.total_tokens for u in usages)
-    cost_usd = sum(u.cost_usd for u in usages)
-    cache_creation_tokens = sum(u.cache_creation_tokens for u in usages)
-    cache_read_tokens = sum(u.cache_read_tokens for u in usages)
-    model = next((u.model for u in reversed(usages) if u.model), "")
-    provider = next((u.provider for u in reversed(usages) if u.provider), "")
-    all_cached = all(u.cached for u in usages)
-    return TokenUsage(
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        total_tokens=total_tokens,
-        cost_usd=cost_usd,
-        model=model,
-        provider=provider,
-        cached=all_cached,
-        cache_creation_tokens=cache_creation_tokens,
-        cache_read_tokens=cache_read_tokens,
-    )
-
-
 class AssertionHarness:
     """Deterministic human oracle and runtime observer for Reinwright tests.
 
@@ -192,7 +162,6 @@ class AssertionHarness:
         self._token_usages: list[TokenUsage] = []
         self._visual_diffs: list[VisualDiffResult] = []
         self._web_vitals: list[WebVitalsReport] = []
-        self._load_results: list[LoadTestResult] = []
         self._a11y_reports: list[A11yReport] = []
         self._security_reports: list[SecurityReport] = []
         self._auth_matrix_reports: list[AuthMatrixReport] = []
@@ -546,36 +515,6 @@ class AssertionHarness:
         """Clear all registered route mocks on the active driver if supported."""
         return self.net.clear_network_mocks()
 
-    def run_load_test(
-        self,
-        targets: Sequence[LoadTarget] | LoadTarget | None = None,
-        config: LoadTestConfig | None = None,
-        *,
-        sla: SLABudget | None = None,
-        name: str = "load_test",
-        transport: Any | None = None,
-        transport_factory: Callable[[], Any] | None = None,
-        expected_statuses: Collection[int] | None = None,
-        lock_shared_transport: bool = True,
-        include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
-        exclude_static: bool = True,
-        url_filter: str | None = None,
-    ) -> LoadTestResult:
-        """Run a concurrent HTTP load test (explicit targets or bridged from traffic)."""
-        return self.net.run_load_test(
-            targets,
-            config,
-            sla=sla,
-            name=name,
-            transport=transport,
-            transport_factory=transport_factory,
-            expected_statuses=expected_statuses,
-            lock_shared_transport=lock_shared_transport,
-            include_methods=include_methods,
-            exclude_static=exclude_static,
-            url_filter=url_filter,
-        )
-
     # ------------------------------------------------------------------
     # Browser state inspection helpers
     # ------------------------------------------------------------------
@@ -688,10 +627,6 @@ class AssertionHarness:
     @property
     def web_vitals(self) -> list[WebVitalsReport]:
         return self._locked_copy("_web_vitals")
-
-    @property
-    def load_results(self) -> list[LoadTestResult]:
-        return self._locked_copy("_load_results")
 
     @property
     def visual_diffs(self) -> list[VisualDiffResult]:
@@ -1100,14 +1035,14 @@ class AssertionHarness:
     def _aggregated_token_usage(self) -> TokenUsage | None:
         with self._lock:
             if self._token_usages:
-                return _aggregate_usages(list(self._token_usages))
+                return TokenUsage.sum(list(self._token_usages))
             fallback: list[TokenUsage] = [
                 step.token_usage for step in self._steps if step.token_usage is not None
             ]
             fallback.extend(
                 ext.token_usage for ext in self._extractions if ext.token_usage is not None
             )
-        return _aggregate_usages(fallback)
+        return TokenUsage.sum(fallback)
 
     def _evaluate_with_browser_state(
         self,
@@ -1133,7 +1068,6 @@ class AssertionHarness:
             a11y_reports_snap = list(self._a11y_reports)
             security_reports_snap = list(self._security_reports)
             visual_diffs_snap = list(self._visual_diffs)
-            load_results_snap = list(self._load_results)
             auth_matrix_snap = list(self._auth_matrix_reports)
             idempotency_snap = list(self._idempotency_reports)
 
@@ -1154,7 +1088,6 @@ class AssertionHarness:
             auth_matrix_reports=auth_matrix_snap,
             idempotency_reports=idempotency_snap,
             visual_diffs=visual_diffs_snap,
-            sla_results=load_results_snap,
             cookies=cookies,
             current_url=current_url,
             local_storage=local_storage,
@@ -1274,7 +1207,6 @@ class AssertionHarness:
         failed_network = [r for r in report.network_results if not r.passed]
         failed_assertions = [r for r in report.assertion_results if not r.passed]
         failed_visuals = [v for v in report.visual_diffs if not v.passed]
-        failed_sla = [s for s in report.sla_results if not s.sla_passed]
         failed_a11y_reports = [r for r in report.a11y_reports if not r.passed]
         failed_sec_reports = [r for r in report.security_reports if not r.passed]
         failed_auth_matrix = [r for r in report.auth_matrix_reports if not r.passed]
@@ -1287,7 +1219,6 @@ class AssertionHarness:
                 ("network", bool(failed_network)),
                 ("assertions", bool(failed_assertions)),
                 ("visual", bool(failed_visuals)),
-                ("sla", bool(failed_sla)),
                 ("a11y", bool(failed_a11y_reports)),
                 (
                     "security",
@@ -1314,13 +1245,6 @@ class AssertionHarness:
             raise VisualRegressionError(
                 message,
                 diffs=failed_visuals,
-                report=report,
-            )
-        if active_buckets == ["sla"]:
-            sla_msgs = [v for s in failed_sla for v in s.sla_violations]
-            raise SLABudgetError(
-                message,
-                violations=sla_msgs,
                 report=report,
             )
         if active_buckets == ["a11y"] or (
@@ -1436,7 +1360,6 @@ class AssertionHarness:
                 metadata=resolved_metadata,
                 token_usage=self._aggregated_token_usage(),
                 web_vitals=list(self._web_vitals),
-                load_results=list(self._load_results),
                 visual_diffs=list(report.visual_diffs),
                 a11y_reports=list(report.a11y_reports),
                 security_reports=list(report.security_reports),

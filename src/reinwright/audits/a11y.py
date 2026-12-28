@@ -23,59 +23,11 @@ from reinwright.types import A11yImpact, A11yReport, A11yViolation
 
 A11yEngine = Literal["axe"]
 
-CHECKED_A11Y_RULES: tuple[str, ...] = (
-    "img-alt",
-    "form-label",
-    "button-name",
-    "link-name",
-    "html-has-lang",
-    "duplicate-id",
-    "heading-order",
-    "color-contrast",
-    "document-title",
-    "frame-title",
-    "meta-viewport",
-    "aria-hidden-focus",
-    "aria-valid-attr-value",
-)
-
 _IMPACT_ORDER: dict[A11yImpact, int] = {
     A11yImpact.MINOR: 0,
     A11yImpact.MODERATE: 1,
     A11yImpact.SERIOUS: 2,
     A11yImpact.CRITICAL: 3,
-}
-
-_RULE_WCAG: dict[str, str] = {
-    "img-alt": "2.1-A",
-    "form-label": "2.1-A",
-    "button-name": "2.1-A",
-    "link-name": "2.1-A",
-    "html-has-lang": "2.1-A",
-    "duplicate-id": "2.1-A",
-    "heading-order": "2.1-AA",
-    "color-contrast": "2.1-AA",
-    "document-title": "2.1-A",
-    "frame-title": "2.1-A",
-    "meta-viewport": "2.1-AA",
-    "aria-hidden-focus": "2.1-A",
-    "aria-valid-attr-value": "2.1-A",
-}
-
-_RULE_HELP_URLS: dict[str, str] = {
-    "img-alt": "https://dequeuniversity.com/rules/axe/4.9/image-alt",
-    "form-label": "https://dequeuniversity.com/rules/axe/4.9/label",
-    "button-name": "https://dequeuniversity.com/rules/axe/4.9/button-name",
-    "link-name": "https://dequeuniversity.com/rules/axe/4.9/link-name",
-    "html-has-lang": "https://dequeuniversity.com/rules/axe/4.9/html-has-lang",
-    "duplicate-id": "https://dequeuniversity.com/rules/axe/4.9/duplicate-id",
-    "heading-order": "https://dequeuniversity.com/rules/axe/4.9/heading-order",
-    "color-contrast": "https://dequeuniversity.com/rules/axe/4.9/color-contrast",
-    "document-title": "https://dequeuniversity.com/rules/axe/4.9/document-title",
-    "frame-title": "https://dequeuniversity.com/rules/axe/4.9/frame-title",
-    "meta-viewport": "https://dequeuniversity.com/rules/axe/4.9/meta-viewport",
-    "aria-hidden-focus": "https://dequeuniversity.com/rules/axe/4.9/aria-hidden-focus",
-    "aria-valid-attr-value": "https://dequeuniversity.com/rules/axe/4.9/aria-valid-attr-value",
 }
 
 _AXE_TAG_TO_WCAG: tuple[tuple[str, str], ...] = (
@@ -120,14 +72,14 @@ def _normalize_impact(value: Any) -> A11yImpact:
         return A11yImpact.SERIOUS
 
 
-def _map_axe_tags_to_wcag(tags: Any, rule_id: str = "") -> str:
+def _map_axe_tags_to_wcag(tags: Any) -> str:
     """Map axe-core rule ``tags`` (e.g. ``wcag21aa``, ``wcag22aa``) to a WCAG label."""
     if isinstance(tags, Sequence) and not isinstance(tags, (str, bytes, bytearray)):
         normalized = {str(tag).strip().lower() for tag in tags if str(tag).strip()}
         for axe_tag, wcag_label in _AXE_TAG_TO_WCAG:
             if axe_tag in normalized:
                 return wcag_label
-    return _RULE_WCAG.get(rule_id, "best-practice")
+    return "best-practice"
 
 
 def _flatten_axe_target(target: Any) -> str:
@@ -269,12 +221,8 @@ def evaluate_axe_results(
             continue
         rule_id = str(raw_violation.get("id") or "unknown").strip() or "unknown"
         checked_rule_ids.add(rule_id)
-        wcag = _map_axe_tags_to_wcag(raw_violation.get("tags"), rule_id)
-        help_url = str(
-            raw_violation.get("helpUrl")
-            or raw_violation.get("help_url")
-            or _RULE_HELP_URLS.get(rule_id, "")
-        )
+        wcag = _map_axe_tags_to_wcag(raw_violation.get("tags"))
+        help_url = str(raw_violation.get("helpUrl") or raw_violation.get("help_url") or "")
 
         raw_nodes = raw_violation.get("nodes")
         node_entries: list[Mapping[str, Any] | None] = []
@@ -309,155 +257,6 @@ def evaluate_axe_results(
         min_impact=resolved_min,
         passed=len(violations) == 0,
         checked_rules=sorted(checked_rule_ids),
-    )
-
-
-def _prefix_selector(prefix: str, selector: str) -> str:
-    if not prefix:
-        return selector
-    if not selector:
-        return prefix
-    if selector.startswith(prefix):
-        return selector
-    sep = " " if prefix.endswith(">>>") else " > "
-    return f"{prefix}{sep}{selector}"
-
-
-def _dedupe_raw_findings(raw_findings: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[tuple[str, str, str]] = set()
-    deduped: list[dict[str, Any]] = []
-    for item in raw_findings:
-        if not isinstance(item, Mapping):
-            continue
-        key = (
-            str(item.get("rule_id") or item.get("id") or "unknown"),
-            str(item.get("selector") or ""),
-            str(item.get("message") or ""),
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(dict(item))
-    return deduped
-
-
-def evaluate_a11y_findings(
-    raw_findings: Sequence[Mapping[str, Any]],
-    *,
-    url: str = "",
-    min_impact: A11yImpact = A11yImpact.SERIOUS,
-    checked_rules: Sequence[str] | None = None,
-) -> A11yReport:
-    """Filter raw accessibility findings deterministically by ``min_impact`` severity.
-
-    Severity order: ``minor < moderate < serious < critical``.
-    ``passed`` is ``True`` only when zero violations meet or exceed ``min_impact``.
-    """
-    resolved_min = _normalize_impact(min_impact)
-    threshold_rank = _IMPACT_ORDER[resolved_min]
-
-    violations: list[A11yViolation] = []
-    for item in raw_findings:
-        if not isinstance(item, Mapping):
-            continue
-        rule_id = str(item.get("rule_id") or item.get("id") or "unknown")
-        impact = _normalize_impact(item.get("impact"))
-        if _IMPACT_ORDER[impact] < threshold_rank:
-            continue
-        wcag = str(item.get("wcag") or _RULE_WCAG.get(rule_id, "2.1-A"))
-        selector = str(item.get("selector") or "")
-        html_snippet = str(item.get("html_snippet") or item.get("html") or "")[:250]
-        message = str(item.get("message") or f"Accessibility rule {rule_id!r} violated.")
-        help_url = str(item.get("help_url") or _RULE_HELP_URLS.get(rule_id, ""))
-        violations.append(
-            A11yViolation(
-                rule_id=rule_id,
-                wcag=wcag,
-                impact=impact,
-                selector=selector,
-                html_snippet=html_snippet,
-                message=message,
-                help_url=help_url,
-            )
-        )
-
-    return A11yReport(
-        url=url,
-        violations=violations,
-        min_impact=resolved_min,
-        passed=len(violations) == 0,
-        checked_rules=(
-            list(checked_rules) if checked_rules is not None else list(CHECKED_A11Y_RULES)
-        ),
-    )
-
-
-def _extract_findings_from_payload(
-    raw_result: Any,
-    *,
-    frame_prefix: str = "",
-) -> tuple[str, list[dict[str, Any]]]:
-    url = ""
-    extracted: list[dict[str, Any]] = []
-
-    if isinstance(raw_result, Mapping):
-        url = str(raw_result.get("url") or "")
-        candidate = raw_result.get("findings")
-        if candidate is None:
-            candidate = raw_result.get("violations", [])
-        if isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes, bytearray)):
-            for item in candidate:
-                if isinstance(item, Mapping):
-                    copied = dict(item)
-                    if frame_prefix:
-                        copied["selector"] = _prefix_selector(
-                            frame_prefix, str(copied.get("selector") or "")
-                        )
-                    extracted.append(copied)
-    elif isinstance(raw_result, Sequence) and not isinstance(raw_result, (str, bytes, bytearray)):
-        for item in raw_result:
-            if isinstance(item, Mapping):
-                copied = dict(item)
-                if frame_prefix:
-                    copied["selector"] = _prefix_selector(
-                        frame_prefix, str(copied.get("selector") or "")
-                    )
-                extracted.append(copied)
-
-    return url, extracted
-
-
-def merge_frame_a11y_results(
-    frame_results: Sequence[Mapping[str, Any] | Sequence[dict[str, Any]]],
-    *,
-    url: str = "",
-    min_impact: A11yImpact = A11yImpact.SERIOUS,
-) -> A11yReport:
-    """Merge multi-frame raw accessibility finding payloads into a single report."""
-    resolved_url = url
-    combined: list[dict[str, Any]] = []
-
-    for idx, frame_payload in enumerate(frame_results):
-        frame_prefix = ""
-        if isinstance(frame_payload, Mapping):
-            explicit_prefix = str(frame_payload.get("frame_prefix") or "").strip()
-            frame_name = str(frame_payload.get("frame_name") or "").strip()
-            if explicit_prefix:
-                frame_prefix = explicit_prefix
-            elif idx > 0 and frame_name:
-                frame_prefix = f"iframe[{frame_name}] >>>"
-        payload_url, items = _extract_findings_from_payload(
-            frame_payload,
-            frame_prefix=frame_prefix,
-        )
-        if not resolved_url and idx == 0 and payload_url:
-            resolved_url = payload_url
-        combined.extend(items)
-
-    return evaluate_a11y_findings(
-        _dedupe_raw_findings(combined),
-        url=resolved_url,
-        min_impact=min_impact,
     )
 
 
@@ -557,7 +356,6 @@ def run_a11y_audit(
     tags: Sequence[str] | None = None,
     context: str | list[Any] | dict[str, Any] | None = None,
     options: Mapping[str, Any] | None = None,
-    frame_results: Sequence[Mapping[str, Any] | Sequence[dict[str, Any]]] | None = None,
     include_frames: bool = True,
 ) -> A11yReport:
     """Run a deterministic ``axe-core`` accessibility audit on a Playwright Page or BrowserDriver.
@@ -571,8 +369,6 @@ def run_a11y_audit(
             forwarded to ``axe.run`` via ``options["runOnly"]``.
         context: Optional axe-core context selector/object (include/exclude).
         options: Optional raw axe-core ``options`` mapping.
-        frame_results: Optional pre-collected raw finding payloads (used when
-            ``page_or_driver is None``).
         include_frames: When ``True`` (default), injects/evaluates accessible
             child frames as well.
 
@@ -584,9 +380,6 @@ def run_a11y_audit(
     """
     if engine != "axe":
         raise ValueError(f"Unsupported a11y engine {engine!r}; only 'axe' is supported.")
-
-    if page_or_driver is None and frame_results is not None:
-        return merge_frame_a11y_results(frame_results, min_impact=min_impact)
 
     return _run_axe_audit(
         page_or_driver,
@@ -606,7 +399,6 @@ def audit_accessibility(
     tags: Sequence[str] | None = None,
     context: str | list[Any] | dict[str, Any] | None = None,
     options: Mapping[str, Any] | None = None,
-    frame_results: Sequence[Mapping[str, Any] | Sequence[dict[str, Any]]] | None = None,
     include_frames: bool = True,
 ) -> A11yReport:
     """Alias for :func:`run_a11y_audit`."""
@@ -617,17 +409,13 @@ def audit_accessibility(
         tags=tags,
         context=context,
         options=options,
-        frame_results=frame_results,
         include_frames=include_frames,
     )
 
 
 __all__ = [
-    "CHECKED_A11Y_RULES",
     "A11yEngine",
     "audit_accessibility",
-    "evaluate_a11y_findings",
     "evaluate_axe_results",
-    "merge_frame_a11y_results",
     "run_a11y_audit",
 ]

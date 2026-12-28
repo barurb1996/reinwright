@@ -28,68 +28,8 @@ from reinwright.reporter.sections import (
     _total_evidence_screenshot_bytes,
     esc,
 )
-from reinwright.reporter.sections import (
-    _build_invariant_rows as _build_invariant_rows,
-)
-from reinwright.reporter.sections import (
-    _compress_image_b64_to_jpeg as _compress_image_b64_to_jpeg,
-)
-from reinwright.reporter.sections import (
-    _content_type_from_headers as _content_type_from_headers,
-)
-from reinwright.reporter.sections import (
-    _detect_image_mime as _detect_image_mime,
-)
-from reinwright.reporter.sections import (
-    _esc as _esc,
-)
-from reinwright.reporter.sections import (
-    _format_compact_value as _format_compact_value,
-)
-from reinwright.reporter.sections import (
-    _format_json_pretty as _format_json_pretty,
-)
-from reinwright.reporter.sections import (
-    _image_dimensions as _image_dimensions,
-)
-from reinwright.reporter.sections import (
-    _is_sensitive_input as _is_sensitive_input,
-)
-from reinwright.reporter.sections import (
-    _match_network_contracts as _match_network_contracts,
-)
-from reinwright.reporter.sections import (
-    _png_dimensions as _png_dimensions,
-)
-from reinwright.reporter.sections import (
-    _render_extractions_section as _render_extractions_section,
-)
-from reinwright.reporter.sections import (
-    _render_network_section as _render_network_section,
-)
-from reinwright.reporter.sections import (
-    _render_oracle_section as _render_oracle_section,
-)
-from reinwright.reporter.sections import (
-    _render_runtime_errors_section as _render_runtime_errors_section,
-)
-from reinwright.reporter.sections import (
-    _render_step_card as _render_step_card,
-)
-from reinwright.reporter.sections import (
-    _render_svg_overlay as _render_svg_overlay,
-)
-from reinwright.reporter.sections import (
-    _render_timeline_section as _render_timeline_section,
-)
-from reinwright.reporter.sections import (
-    _sanitize_b64 as _sanitize_b64,
-)
 from reinwright.reporter.styles import REPORT_CSS
 from reinwright.types import TestEvidence, TestStatus
-
-_CSS = REPORT_CSS
-_JS = REPORT_JS
 
 AUTO_DIRECTORY_TEST_THRESHOLD = 25
 AUTO_DIRECTORY_BYTES_THRESHOLD = 10 * 1024 * 1024

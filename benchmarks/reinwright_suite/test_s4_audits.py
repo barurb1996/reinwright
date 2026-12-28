@@ -15,7 +15,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from reinwright import A11yImpact, AssertionHarness
+from reinwright import AssertionHarness
+from reinwright.types import A11yImpact
 
 
 def _login_and_measure_ms(page: Any, username: str) -> float:

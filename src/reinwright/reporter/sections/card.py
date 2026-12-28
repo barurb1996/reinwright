@@ -6,7 +6,6 @@ import re
 from pathlib import Path
 
 from reinwright.reporter.sections.api_waterfall import (
-    _collect_load_results,
     _render_network_section,
     _render_performance_section,
 )
@@ -257,7 +256,7 @@ def _render_test_card(
     )
     llm_cost_html = _render_llm_cost_section(ev)
 
-    perf_count = len(ev.web_vitals) + len(_collect_load_results(ev))
+    perf_count = len(ev.web_vitals)
     a11y_sec_count = (
         sum(len(r.violations) for r in _collect_a11y_reports(ev))
         + sum(len(r.findings) for r in _collect_security_reports(ev))

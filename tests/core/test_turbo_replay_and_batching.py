@@ -10,7 +10,8 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import BaseModel
 
-from reinwright.core.agent import AIDriver, _aggregate_token_usage, _sum_token_usages, _url_matches
+from reinwright.core._agent_helpers import _url_matches
+from reinwright.core.agent import AIDriver
 from reinwright.core.driver import PlaywrightDriver
 from reinwright.core.providers import MockProvider
 from reinwright.exceptions import ReplayCacheError, ZeroTrustViolationError
@@ -840,7 +841,7 @@ class TestUntilUrlAndAntiLoop:
             model="claude-haiku-4-5",
             provider="anthropic",
         )
-        summed = _sum_token_usages([u1, u2])
+        summed = TokenUsage.sum([u1, u2])
         assert summed is not None
         assert summed.cache_creation_tokens == 500
         assert summed.cache_read_tokens == 500
@@ -867,7 +868,7 @@ class TestUntilUrlAndAntiLoop:
             outcome=ActionOutcome(success=True),
             token_usage=u2,
         )
-        agg = _aggregate_token_usage([step1, step2])
+        agg = TokenUsage.sum([s.token_usage for s in (step1, step2) if s.token_usage is not None])
         assert agg is not None
         assert agg.cache_creation_tokens == 500
         assert agg.cache_read_tokens == 500
@@ -885,7 +886,7 @@ class TestSafeFormActionBatching:
         assert AgentConfig().enable_action_batching is True
         assert AgentConfig().batching_enabled is True
         assert AgentConfig(enable_action_batching=False).batching_enabled is False
-        assert AgentConfig(enable_batching=False).batching_enabled is False
+        assert AgentConfig(enable_action_batching=False).batching_enabled is False
 
         cache_dir = tmp_path / "batch-cache"
 

@@ -473,36 +473,10 @@ def test_legacy_assert_aliases_emit_deprecation_warnings_and_stay_functional() -
         harness.attach_async_page(page)
         harness.record_network(NetworkRecord(method="GET", url="https://app.example.test/ok", status=200))
 
-        with pytest.warns(DeprecationWarning, match="expect_url"):
-            await harness.assert_url("https://app.example.test/legacy")
-        with pytest.warns(DeprecationWarning, match="expect_title"):
-            await harness.assert_title("Legacy Title")
-        with pytest.warns(DeprecationWarning, match="expect_text"):
-            await harness.assert_text_visible("Legacy Visible Text")
-        with pytest.warns(DeprecationWarning, match="expect_selector_visible"):
-            await harness.assert_selector_visible("#legacy")
-        with pytest.warns(DeprecationWarning, match="expect_cookie"):
-            await harness.assert_cookie("legacy_c", value="val")
-        with pytest.warns(DeprecationWarning, match="expect_local_storage"):
-            await harness.assert_local_storage("legacy_ls", value="1")
-        with pytest.warns(DeprecationWarning, match="expect_session_storage"):
-            await harness.assert_session_storage("legacy_ss", value="2")
-        with pytest.warns(DeprecationWarning, match="expect_no_5xx"):
-            harness.assert_no_5xx()
-        with pytest.warns(DeprecationWarning, match="expect_no_console_errors"):
-            harness.assert_no_console_errors()
-        with pytest.warns(DeprecationWarning, match="expect_no_page_errors"):
-            harness.assert_no_page_errors()
-        with pytest.warns(DeprecationWarning, match="expect_network_called"):
-            harness.assert_network_called("/ok", status=200)
-
-        async with AsyncReinwrightAPIClient(
-            base_url="https://api.example.test",
-            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"id": 1})),
-        ) as api:
-            resp = await api.get("/item")
-            with pytest.warns(DeprecationWarning, match="expect_api"):
-                harness.assert_api(resp, status=200, json_path=("id", 1))
+        with pytest.raises(AttributeError):
+            _ = harness.assert_url  # type: ignore[attr-defined]
+        with pytest.raises(AttributeError):
+            _ = harness.assert_no_5xx  # type: ignore[attr-defined]
 
         harness._detach_sync()
 

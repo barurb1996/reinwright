@@ -38,7 +38,6 @@ from reinwright.types import (
     AssertionResult,
     AuthMatrixReport,
     IdempotencyReport,
-    LoadTestResult,
     SecurityFinding,
     SecurityReport,
     TestEvidence,
@@ -201,34 +200,6 @@ def _sanitize_idempotency_reports(
         return rep, False
 
     return _sanitize_seq(reports, _one)
-
-
-def _sanitize_load_results(results: Sequence[LoadTestResult]) -> tuple[list[LoadTestResult], bool]:
-    def _one(res: LoadTestResult) -> tuple[LoadTestResult, bool]:
-        red_name = _redact_inline_secrets(res.name)
-        red_viols = [_redact_inline_secrets(v) for v in res.sla_violations]
-        red_buckets: dict[str, int] = {}
-        for k, count in res.error_buckets.items():
-            red_k = _redact_inline_secrets(k)
-            red_buckets[red_k] = red_buckets.get(red_k, 0) + count
-        if (
-            red_name != res.name
-            or red_viols != res.sla_violations
-            or red_buckets != res.error_buckets
-        ):
-            return (
-                res.model_copy(
-                    update={
-                        "name": red_name,
-                        "sla_violations": red_viols,
-                        "error_buckets": red_buckets,
-                    }
-                ),
-                True,
-            )
-        return res, False
-
-    return _sanitize_seq(results, _one)
 
 
 def _sanitize_metadata_value(value: Any) -> Any:
@@ -479,7 +450,6 @@ def _sanitize_verification(
             ),
             ("network_results", _sanitize_assertion_results),
             ("assertion_results", _sanitize_assertion_results),
-            ("sla_results", _sanitize_load_results),
             ("a11y_reports", _sanitize_a11y_reports),
             ("security_reports", _sanitize_security_reports),
             ("auth_matrix_reports", _sanitize_auth_matrix_reports),
@@ -554,7 +524,6 @@ def _prepare_evidence_for_storage(
                 "web_vitals",
                 lambda xs: _sanitize_seq(xs, lambda v: _redact_fields(v, (("url", _redact_url),))),
             ),
-            ("load_results", _sanitize_load_results),
             ("a11y_reports", _sanitize_a11y_reports),
             ("security_reports", _sanitize_security_reports),
             ("auth_matrix_reports", _sanitize_auth_matrix_reports),

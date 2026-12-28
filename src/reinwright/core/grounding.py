@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from PIL import ImageFont
 
-from reinwright.core._sans_io import _maybe_await, _run_async, _run_sync
+from reinwright._sans_io import maybe_await, run_async, run_sync
 from reinwright.types import BoundingBox, ElementMark, PageSnapshot
 
 
@@ -669,13 +669,13 @@ def _grounding_sync_dispatch(effect: tuple[Any, ...]) -> Any:
 
 
 async def _grounding_async_dispatch(effect: tuple[Any, ...]) -> Any:
-    return await _maybe_await(effect[1](*effect[2], **(effect[3] if len(effect) > 3 else {})))
+    return await maybe_await(effect[1](*effect[2], **(effect[3] if len(effect) > 3 else {})))
 
 
 def _frame_segment_selector(
     cur: Any, parent: Any, main_frame: Any, fallback_idx: int, all_frames: Sequence[Any] | None
 ) -> str:
-    return _run_sync(
+    return run_sync(
         _gen_frame_segment_selector(cur, parent, main_frame, fallback_idx, all_frames),
         _grounding_sync_dispatch,
     )
@@ -684,7 +684,7 @@ def _frame_segment_selector(
 def _compute_frame_path(
     frame: Any, main_frame: Any, fallback_idx: int = 0, *, all_frames: Sequence[Any] | None = None
 ) -> list[str]:
-    return _run_sync(
+    return run_sync(
         _gen_compute_frame_path(frame, main_frame, fallback_idx, all_frames=all_frames),
         _grounding_sync_dispatch,
     )
@@ -693,7 +693,7 @@ def _compute_frame_path(
 async def _frame_segment_selector_async(
     cur: Any, parent: Any, main_frame: Any, fallback_idx: int, all_frames: Sequence[Any] | None
 ) -> str:
-    return await _run_async(
+    return await run_async(
         _gen_frame_segment_selector(cur, parent, main_frame, fallback_idx, all_frames),
         _grounding_async_dispatch,
     )
@@ -702,7 +702,7 @@ async def _frame_segment_selector_async(
 async def _compute_frame_path_async(
     frame: Any, main_frame: Any, fallback_idx: int = 0, *, all_frames: Sequence[Any] | None = None
 ) -> list[str]:
-    return await _run_async(
+    return await run_async(
         _gen_compute_frame_path(frame, main_frame, fallback_idx, all_frames=all_frames),
         _grounding_async_dispatch,
     )
@@ -1040,7 +1040,7 @@ def extract_page_snapshot(
         screenshot_quality=screenshot_quality,
         screenshot_max_width=screenshot_max_width,
     )
-    return _run_sync(gen, _grounding_sync_dispatch)
+    return run_sync(gen, _grounding_sync_dispatch)
 
 
 async def extract_page_snapshot_async(
@@ -1069,4 +1069,4 @@ async def extract_page_snapshot_async(
         screenshot_quality=screenshot_quality,
         screenshot_max_width=screenshot_max_width,
     )
-    return await _run_async(gen, _grounding_async_dispatch)
+    return await run_async(gen, _grounding_async_dispatch)

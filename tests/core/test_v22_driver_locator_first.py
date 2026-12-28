@@ -10,11 +10,13 @@ from typing import Any
 
 import pytest
 
-from reinwright.core.chaos import MAX_CHAOS_DELAY_MS, simulate_network
-from reinwright.core.driver import (
+from reinwright.core._driver_security import (
     _SELECT_BY_POINT_JS,
     _SPA_ACTIVITY_TRACKER_JS,
     _SPA_SETTLE_JS,
+)
+from reinwright.core.chaos import MAX_CHAOS_DELAY_MS, simulate_network
+from reinwright.core.driver import (
     MAX_ROUTE_DELAY_MS,
     PlaywrightDriver,
 )

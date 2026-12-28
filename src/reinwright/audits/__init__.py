@@ -1,10 +1,8 @@
-"""Deterministic accessibility (WCAG 2.1 A/AA) and security audits."""
+"""Deterministic accessibility (WCAG), security, and Core Web Vitals audits."""
 
 from __future__ import annotations
 
 from reinwright.audits.a11y import (
-    CHECKED_A11Y_RULES,
-    evaluate_a11y_findings,
     evaluate_axe_results,
     run_a11y_audit,
 )
@@ -19,18 +17,42 @@ from reinwright.audits.security import (
     run_security_audit,
     scan_secrets,
 )
+from reinwright.audits.web_vitals import (
+    DEFAULT_MAX_CLS,
+    DEFAULT_MAX_INP_MS,
+    DEFAULT_MAX_LCP_MS,
+    DEFAULT_MAX_TTFB_MS,
+    WEB_VITALS_JS,
+    WebVitalsSLAResult,
+    collect_web_vitals,
+    compute_cls_session_window,
+    compute_inp_p98,
+    compute_ttfb_ms,
+    evaluate_web_vitals,
+    parse_web_vitals,
+)
 
 __all__ = [
-    "CHECKED_A11Y_RULES",
     "DEFAULT_HTTPONLY_EXEMPT_COOKIES",
+    "DEFAULT_MAX_CLS",
+    "DEFAULT_MAX_INP_MS",
+    "DEFAULT_MAX_LCP_MS",
+    "DEFAULT_MAX_TTFB_MS",
     "REQUIRED_SECURITY_HEADERS",
+    "WEB_VITALS_JS",
+    "WebVitalsSLAResult",
     "audit_cookies",
     "audit_cors_headers",
     "audit_mixed_content",
     "audit_security_headers",
-    "evaluate_a11y_findings",
+    "collect_web_vitals",
+    "compute_cls_session_window",
+    "compute_inp_p98",
+    "compute_ttfb_ms",
     "evaluate_axe_results",
+    "evaluate_web_vitals",
     "mask_secret_match",
+    "parse_web_vitals",
     "run_a11y_audit",
     "run_security_audit",
     "scan_secrets",

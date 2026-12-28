@@ -115,7 +115,7 @@ Core `reinwright` declares strictly **2 direct dependencies** (`pydantic`, `http
 
 ## Documentation, Starters & Benchmarks
 
-- **Documentation Site (MkDocs Material):** [barurb1996.github.io/reinwright](https://barurb1996.github.io/reinwright/) · [Quickstart](docs/quickstart.md) · [Drop-In Playwright](docs/drop-in-playwright.md) · [Zero-Trust API & Oracles](docs/api-zero-trust.md) · [True Async Parity](docs/async-parity.md) · [AI Actuator & Eject](docs/ai-actuator-eject.md) · [MCP Verification Gate](docs/mcp-verification-gate.md) · [Perf, SLA & k6/Locust](docs/perf-and-sla.md) · [GitHub Action](docs/github-action.md)
+- **Documentation Site (MkDocs Material):** [barurb1996.github.io/reinwright](https://barurb1996.github.io/reinwright/) · [Quickstart](docs/quickstart.md) · [Drop-In Playwright](docs/drop-in-playwright.md) · [Zero-Trust API & Oracles](docs/api-zero-trust.md) · [True Async Parity](docs/async-parity.md) · [AI Actuator & Eject](docs/ai-actuator-eject.md) · [MCP Verification Gate](docs/mcp-verification-gate.md) · [GitHub Action](docs/github-action.md)
 - **Production Starters (`examples/starters/`):** [FastAPI / Async ASGI](examples/starters/fastapi_async_zero_trust/README.md) · [Drop-In Playwright](examples/starters/playwright_dropin_zero_trust/README.md) · [MCP Coding Agent](examples/starters/mcp_coding_agent/README.md)
 - **Benchmarks & Releases:** [Interactive Benchmark Dashboard](https://barurb1996.github.io/reinwright/benchmarks/) · [Benchmark Report](benchmarks/BENCHMARK_REPORT.md) (`v3.0.0` offline `eject` suite + historical `v1.4.0`/`v1.5.0` live runs) · [Migration Guide (`v2 -> v3`)](MIGRATION.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 

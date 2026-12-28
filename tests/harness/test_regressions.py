@@ -1498,7 +1498,7 @@ class TestRW08GroundingContextBatchingAndFailFastUrl:
         ai = AIDriver(
             driver,
             provider,
-            config=AgentConfig(enable_batching=True, max_batch_size=4, step_delay_ms=0),
+            config=AgentConfig(enable_action_batching=True, max_batch_size=4, step_delay_ms=0),
         )
         res = ai.achieve("Sign in")
         assert res.completed is True
@@ -1546,7 +1546,7 @@ class TestRW08GroundingContextBatchingAndFailFastUrl:
         ai2 = AIDriver(
             driver2,
             p2,
-            config=AgentConfig(enable_batching=True, step_delay_ms=0),
+            config=AgentConfig(enable_action_batching=True, step_delay_ms=0),
         )
         res2 = ai2.achieve("Fill and finish")
         assert res2.completed is True

@@ -26,7 +26,8 @@ from typing import TYPE_CHECKING
 
 from playwright.sync_api import sync_playwright
 
-from reinwright import A11yImpact, AssertionHarness
+from reinwright import AssertionHarness
+from reinwright.types import A11yImpact
 
 if TYPE_CHECKING:
     from playwright.sync_api import Page

@@ -25,7 +25,6 @@ from reinwright.types import (
     AgentAction,
     AssertionResult,
     ExtractionRecord,
-    LoadTestResult,
     StepRecord,
     TestEvidence,
     TestStatus,
@@ -67,7 +66,7 @@ def _write_four_synthetic_runs(tmp_path: Path) -> list[Path]:
     ]
 
     paths: list[Path] = []
-    for idx, (fname, dur, cost, p95, lcp, cls_val, flaky_st, partial_st, zt_passed) in enumerate(run_specs):
+    for idx, (fname, dur, cost, _p95, lcp, cls_val, flaky_st, partial_st, zt_passed) in enumerate(run_specs):
         evidences = [
             # 1. Stable passing test with direct token_usage, load_results, and web_vitals
             TestEvidence(
@@ -80,7 +79,6 @@ def _write_four_synthetic_runs(tmp_path: Path) -> list[Path]:
                     total_tokens=700,
                     cost_usd=cost,
                 ),
-                load_results=[LoadTestResult(name="checkout_api", p95_ms=p95, sla_passed=True)],
                 web_vitals=[WebVitalsReport(url="http://localhost/checkout", lcp_ms=lcp, cls=cls_val)],
             ),
             # 2. Stable failing test with cost summed from steps + extractions (ev.token_usage=None)
@@ -90,10 +88,7 @@ def _write_four_synthetic_runs(tmp_path: Path) -> list[Path]:
                 duration_ms=500.0,
                 steps=[_make_step_with_cost(0.0040)],
                 extractions=[_make_extraction_with_cost(0.0010)],
-                verification=VerificationReport(
-                    passed=False,
-                    sla_results=[LoadTestResult(name="broken_sla", p95_ms=300.0 + idx * 25.0, sla_passed=False)],
-                ),
+                verification=VerificationReport(passed=False),
             ),
             # 3. Maximally flaky test: PASS -> FAIL -> PASS -> FAIL (flakiness = 1.0)
             TestEvidence(
@@ -169,9 +164,6 @@ def test_compute_trends_flakiness_deltas_and_zero_trust(tmp_path: Path) -> None:
     assert stable.latest_cost_usd == pytest.approx(0.0200)
     assert stable.cost_delta_usd == pytest.approx(0.0100)
     assert stable.cost_delta_pct == pytest.approx(100.0)
-    assert stable.first_p95_ms == pytest.approx(120.0)
-    assert stable.latest_p95_ms == pytest.approx(180.0)
-    assert stable.p95_delta_ms == pytest.approx(60.0)
     assert stable.first_lcp_ms == pytest.approx(1500.0)
     assert stable.latest_lcp_ms == pytest.approx(2100.0)
     assert stable.lcp_delta_ms == pytest.approx(600.0)
@@ -179,7 +171,7 @@ def test_compute_trends_flakiness_deltas_and_zero_trust(tmp_path: Path) -> None:
     assert stable.latest_cls == pytest.approx(0.125)
     assert stable.cls_delta == pytest.approx(0.075)
 
-    # Stable failing test + summed step/extraction cost + verification.sla_results p95
+    # Stable failing test + summed step/extraction cost
     broken = by_name["test_always_broken"]
     assert broken.pass_rate == pytest.approx(0.0)
     assert broken.flakiness_score == pytest.approx(0.0)
@@ -187,9 +179,6 @@ def test_compute_trends_flakiness_deltas_and_zero_trust(tmp_path: Path) -> None:
     assert broken.first_cost_usd == pytest.approx(0.0050)
     assert broken.latest_cost_usd == pytest.approx(0.0050)
     assert broken.cost_delta_usd == pytest.approx(0.0)
-    assert broken.first_p95_ms == pytest.approx(300.0)
-    assert broken.latest_p95_ms == pytest.approx(375.0)
-    assert broken.p95_delta_ms == pytest.approx(75.0)
 
     # Maximally flaky: PASS -> FAIL -> PASS -> FAIL
     flaky = by_name["test_flaky_alternating"]
@@ -337,7 +326,6 @@ def test_format_markdown_json_and_offline_html_with_xss_escaping(tmp_path: Path)
                 started_at=t0,
                 duration_ms=400.0,
                 token_usage=TokenUsage(cost_usd=0.010),
-                load_results=[LoadTestResult(name="api", p95_ms=100.0)],
                 web_vitals=[WebVitalsReport(lcp_ms=1200.0, cls=0.04)],
             )
         ],
@@ -351,7 +339,6 @@ def test_format_markdown_json_and_offline_html_with_xss_escaping(tmp_path: Path)
                 started_at=t0 + timedelta(hours=1),
                 duration_ms=500.0,
                 token_usage=TokenUsage(cost_usd=0.015),
-                load_results=[LoadTestResult(name="api", p95_ms=125.0)],
                 web_vitals=[WebVitalsReport(lcp_ms=1500.0, cls=0.08)],
             )
         ],
@@ -365,7 +352,6 @@ def test_format_markdown_json_and_offline_html_with_xss_escaping(tmp_path: Path)
                 started_at=t0 + timedelta(hours=2),
                 duration_ms=600.0,
                 token_usage=TokenUsage(cost_usd=0.020),
-                load_results=[LoadTestResult(name="api", p95_ms=150.0)],
                 web_vitals=[WebVitalsReport(lcp_ms=1800.0, cls=0.11)],
             )
         ],
@@ -377,10 +363,9 @@ def test_format_markdown_json_and_offline_html_with_xss_escaping(tmp_path: Path)
     # Markdown formatting
     md = format_trends_markdown(report)
     assert f"# {xss_title}" in md
-    assert "| Test | Runs | Pass Rate | Flakiness | Duration Δ | Cost Δ | p95 Δ | LCP / CLS Δ |" in md
+    assert "| Test | Runs | Pass Rate | Flakiness | Duration Δ | Cost Δ | LCP / CLS Δ |" in md
     assert "## Flaky Tests" in md
     assert "+200ms (+50.0%)" in md
-    assert "+50ms" in md
     assert "LCP +600ms / CLS +0.070" in md
 
     # JSON round-trip

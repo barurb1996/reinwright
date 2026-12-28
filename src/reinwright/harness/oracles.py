@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from reinwright.core._sans_io import _maybe_await, _run_async, _run_sync
+from reinwright._sans_io import maybe_await, run_async, run_sync
 from reinwright.harness._webhook_oracle import (
     WebhookCall,
     WebhookCaptureServer,
@@ -202,10 +202,10 @@ def _sync_sa_dispatch(effect: tuple[Any, ...]) -> Any:
 async def _async_sa_dispatch(effect: tuple[Any, ...]) -> Any:
     kind = effect[0]
     if kind == "call":
-        return await _maybe_await(effect[1](*effect[2]))
+        return await maybe_await(effect[1](*effect[2]))
     if kind == "close_result":
         with contextlib.suppress(Exception):
-            await _maybe_await(effect[1]())
+            await maybe_await(effect[1]())
         return None
     raise AssertionError(f"Unknown async SQL effect: {kind!r}")  # pragma: no cover
 
@@ -249,13 +249,13 @@ def _query_dbapi_cursor_sync(
 def _query_sqlalchemy_conn_or_session_sync(
     target: Any, query: str, params: Sequence[Any] | Mapping[str, Any]
 ) -> list[dict[str, Any]]:
-    return _run_sync(_gen_query_sqlalchemy(target, query, params), _sync_sa_dispatch)
+    return run_sync(_gen_query_sqlalchemy(target, query, params), _sync_sa_dispatch)
 
 
 async def _aquery_sqlalchemy_conn_or_session(
     target: Any, query: str, params: Sequence[Any] | Mapping[str, Any]
 ) -> list[dict[str, Any]]:
-    return await _run_async(_gen_query_sqlalchemy(target, query, params), _async_sa_dispatch)
+    return await run_async(_gen_query_sqlalchemy(target, query, params), _async_sa_dispatch)
 
 
 async def _aquery_asyncpg_conn(
@@ -267,15 +267,15 @@ async def _aquery_asyncpg_conn(
             f"Expected asyncpg-compatible connection exposing .fetch(), got {type(conn).__name__}"
         )
     if _is_empty_params(params):
-        raw_rows = await _maybe_await(fetch_fn(query))
+        raw_rows = await maybe_await(fetch_fn(query))
     elif isinstance(params, Mapping):
         raise TypeError(
             "asyncpg connections require positional sequence parameters (e.g. $1, $2), not a mapping."
         )
     elif isinstance(params, Sequence) and not isinstance(params, (str, bytes, bytearray)):
-        raw_rows = await _maybe_await(fetch_fn(query, *params))
+        raw_rows = await maybe_await(fetch_fn(query, *params))
     else:
-        raw_rows = await _maybe_await(fetch_fn(query, params))
+        raw_rows = await maybe_await(fetch_fn(query, params))
 
     rows: list[dict[str, Any]] = []
     for raw in raw_rows or ():
@@ -292,7 +292,7 @@ async def _aextract_cursor_rows(cur: Any) -> list[dict[str, Any]]:
     if not (description := getattr(cur, "description", None)):
         return []
     return _rows_to_dicts(
-        [_column_name(col) for col in description], await _maybe_await(cur.fetchall())
+        [_column_name(col) for col in description], await maybe_await(cur.fetchall())
     )
 
 
@@ -302,15 +302,15 @@ async def _aquery_async_cursor_obj(
     empty = _is_empty_params(params)
     if hasattr(cur_or_cm, "__aenter__") and hasattr(cur_or_cm, "__aexit__"):
         async with cur_or_cm as cur:
-            await _maybe_await(cur.execute(query) if empty else cur.execute(query, params))
+            await maybe_await(cur.execute(query) if empty else cur.execute(query, params))
             return await _aextract_cursor_rows(cur)
-    cur = await _maybe_await(cur_or_cm)
+    cur = await maybe_await(cur_or_cm)
     try:
-        await _maybe_await(cur.execute(query) if empty else cur.execute(query, params))
+        await maybe_await(cur.execute(query) if empty else cur.execute(query, params))
         return await _aextract_cursor_rows(cur)
     finally:
         if callable(close_fn := getattr(cur, "close", None)):
-            await _maybe_await(close_fn())
+            await maybe_await(close_fn())
 
 
 def _is_async_handle(obj: Any) -> bool:
@@ -450,12 +450,12 @@ class SQLOracle:
             if hasattr(acquired, "__aenter__") and hasattr(acquired, "__aexit__"):
                 async with acquired as conn:
                     return await _aquery_asyncpg_conn(conn, query, params)
-            conn = await _maybe_await(acquired)
+            conn = await maybe_await(acquired)
             try:
                 return await _aquery_asyncpg_conn(conn, query, params)
             finally:
                 if callable(release_fn := getattr(connection_or_path, "release", None)):
-                    await _maybe_await(release_fn(conn))
+                    await maybe_await(release_fn(conn))
         if callable(getattr(connection_or_path, "fetch", None)):
             return await _aquery_asyncpg_conn(connection_or_path, query, params)
         if callable(cursor_fn := getattr(connection_or_path, "cursor", None)):
@@ -558,7 +558,7 @@ class SQLOracle:
                     return await SQLOracle._aquery_checked_out(conn, query, params)
                 finally:
                     if callable(close_fn := getattr(conn, "close", None)):
-                        await _maybe_await(close_fn())
+                        await maybe_await(close_fn())
             if hasattr(cm, "__enter__") and hasattr(cm, "__exit__"):
 
                 def _run_sync_cm() -> list[dict[str, Any]]:
@@ -810,7 +810,7 @@ class SQLOracle:
                 return None
             raise AssertionError(f"Unknown sync oracle effect: {kind!r}")  # pragma: no cover
 
-        return _run_sync(
+        return run_sync(
             cls._gen_expect_row(
                 connection_or_path,
                 query,
@@ -850,21 +850,21 @@ class SQLOracle:
             if kind == "query":
                 return await cls.aquery_rows(effect[1], effect[2], effect[3])
             if kind == "predicate":
-                return await _maybe_await(effect[1](effect[2]))
+                return await maybe_await(effect[1](effect[2]))
             if kind == "rollback":
                 if callable(rb := getattr(effect[1], "rollback", None)):
                     with contextlib.suppress(Exception):
                         if inspect.iscoroutinefunction(rb):
                             await rb()
                         else:
-                            await _maybe_await(await _run_sync_with_thread_fallback(rb))
+                            await maybe_await(await _run_sync_with_thread_fallback(rb))
                 return None
             if kind == "sleep":
                 await asyncio.sleep(effect[1])
                 return None
             raise AssertionError(f"Unknown async oracle effect: {kind!r}")  # pragma: no cover
 
-        return await _run_async(
+        return await run_async(
             cls._gen_expect_row(
                 connection_or_path,
                 query,

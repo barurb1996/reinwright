@@ -28,7 +28,6 @@ from reinwright.reporter.sections import (
 )
 from reinwright.types import (
     A11yReport,
-    LoadTestResult,
     SecurityReport,
     TestEvidence,
     TestStatus,
@@ -70,29 +69,9 @@ def _dedup_items(primary: Sequence[Any], secondary: Sequence[Any]) -> list[Any]:
 def _ev_token_usage(ev: TestEvidence) -> TokenUsage:
     if ev.token_usage is not None:
         return ev.token_usage
-    prompt = 0
-    completion = 0
-    total = 0
-    cost = 0.0
-    cache_creation = 0
-    cache_read = 0
     usages: list[TokenUsage] = [s.token_usage for s in ev.steps if s.token_usage is not None]
     usages.extend(e.token_usage for e in ev.extractions if e.token_usage is not None)
-    for tu in usages:
-        prompt += tu.prompt_tokens
-        completion += tu.completion_tokens
-        total += tu.total_tokens or (tu.prompt_tokens + tu.completion_tokens)
-        cost += tu.cost_usd
-        cache_creation += tu.cache_creation_tokens
-        cache_read += tu.cache_read_tokens
-    return TokenUsage(
-        prompt_tokens=prompt,
-        completion_tokens=completion,
-        total_tokens=total,
-        cost_usd=cost,
-        cache_creation_tokens=cache_creation,
-        cache_read_tokens=cache_read,
-    )
+    return TokenUsage.sum(usages) or TokenUsage()
 
 
 def save_evidence(
@@ -404,7 +383,6 @@ def format_terminal_summary(
 
     a11y_reports: list[A11yReport] = []
     sec_reports: list[SecurityReport] = []
-    sla_results: list[LoadTestResult] = []
     for ev in items:
         a11y_reports.extend(
             _dedup_items(
@@ -416,12 +394,6 @@ def format_terminal_summary(
             _dedup_items(
                 ev.security_reports,
                 ev.verification.security_reports if ev.verification is not None else (),
-            )
-        )
-        sla_results.extend(
-            _dedup_items(
-                ev.load_results,
-                ev.verification.sla_results if ev.verification is not None else (),
             )
         )
 
@@ -465,13 +437,6 @@ def format_terminal_summary(
         lines.append(
             f"Audits: A11y {len(a11y_reports)} audit(s) ({a11y_violations} violation(s))"
             f" | Security {len(sec_reports)} audit(s) ({sec_findings} finding(s))"
-        )
-
-    if sla_results:
-        sla_passed = sum(1 for r in sla_results if r.sla_passed)
-        max_p95 = max((r.p95_ms for r in sla_results), default=0.0)
-        lines.append(
-            f"SLA / Load: {sla_passed}/{len(sla_results)} passed | Peak p95: {max_p95:.1f}ms"
         )
 
     lines.append("-" * 72)
@@ -580,10 +545,6 @@ def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
                 v.name,
                 v.message or f"mismatch {v.mismatch_ratio:.2%} > {v.threshold:.2%}",
             )
-
-    for s in _dedup_items(ev.load_results, ver.sla_results if ver is not None else ()):
-        if not s.sla_passed:
-            _add("sla", s.name, "; ".join(s.sla_violations) or "SLA threshold exceeded")
 
     seen_a11y: set[str] = set()
     for report in _dedup_items(ev.a11y_reports, ver.a11y_reports if ver is not None else ()):

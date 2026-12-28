@@ -23,8 +23,8 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from reinwright.core.agent import (
-    AIDriver,
+from reinwright.core.agent import AIDriver
+from reinwright.core.extraction_recipes import (
     _coerce_extracted_scalar,
     _value_regex_for_kind,
 )

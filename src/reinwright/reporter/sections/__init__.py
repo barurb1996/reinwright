@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from reinwright.reporter.sections.api_waterfall import (
-    _collect_load_results,
     _content_type_from_headers,
     _match_network_contracts,
     _render_network_section,
@@ -105,7 +104,6 @@ __all__ = [
     "_collect_a11y_reports",
     "_collect_auth_matrix_reports",
     "_collect_idempotency_reports",
-    "_collect_load_results",
     "_collect_security_reports",
     "_collect_visual_diffs",
     "_compress_image_b64_for_external",

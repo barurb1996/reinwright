@@ -15,6 +15,7 @@ from reinwright.audits.security import (
     audit_security_headers,
     run_security_audit,
 )
+from reinwright.audits.web_vitals import WEB_VITALS_JS
 from reinwright.core.agent import AIDriver
 from reinwright.core.driver import PlaywrightDriver
 from reinwright.core.providers.mock import MockProvider
@@ -24,9 +25,6 @@ from reinwright.exceptions import (
     SecurityViolationError,
 )
 from reinwright.harness.assertions import AssertionHarness
-from reinwright.perf.journey_bridge import records_to_load_targets
-from reinwright.perf.load_runner import LoadRunner
-from reinwright.perf.web_vitals import WEB_VITALS_JS
 from reinwright.reporter.summary import save_evidence
 from reinwright.types import (
     A11yImpact,
@@ -36,9 +34,6 @@ from reinwright.types import (
     ActionType,
     AgentAction,
     AgentConfig,
-    LoadProfile,
-    LoadTarget,
-    LoadTestConfig,
     MockRouteConfig,
     NetworkRecord,
     PageSnapshot,
@@ -183,45 +178,6 @@ def test_reinwright_api_client_redacts_custom_auth_headers() -> None:
         resp = client.get("/items", headers={"X-Session-Token": "tok-12345"})
         assert resp.record.request_headers["x-custom-tenant-key"] == "[REDACTED]"
         assert resp.record.request_headers["x-session-token"] == "[REDACTED]"
-
-
-def test_load_runner_does_not_close_shared_transport_and_bridge_strips_redacted() -> None:
-    class _CountingTransport(httpx.BaseTransport):
-        def __init__(self) -> None:
-            self.closed = 0
-            self.calls = 0
-
-        def handle_request(self, request: httpx.Request) -> httpx.Response:
-            assert self.closed == 0, "Shared transport was closed while still in use!"
-            self.calls += 1
-            return httpx.Response(200, json={"ok": True})
-
-        def close(self) -> None:
-            self.closed += 1
-
-    transport = _CountingTransport()
-    runner = LoadRunner(transport=transport)
-    target = LoadTarget(method="GET", url="https://api.example.test/health")
-    cfg = LoadTestConfig(profile=LoadProfile.FIXED_ITERATIONS, vus=4, iterations=12)
-
-    r1 = runner.run(target, cfg)
-    r2 = runner.run(target, cfg)
-    assert r1.success_count == 12
-    assert r2.success_count == 12
-    assert transport.closed == 0
-
-    targets = records_to_load_targets(
-        [
-            NetworkRecord(
-                method="GET",
-                url="https://api.example.test/orders",
-                status=200,
-                request_headers={"authorization": "[REDACTED]", "accept": "application/json"},
-            )
-        ]
-    )
-    assert "authorization" not in targets[0].headers
-    assert targets[0].headers["accept"] == "application/json"
 
 
 def test_web_vitals_js_uses_buffered_performance_observer() -> None:

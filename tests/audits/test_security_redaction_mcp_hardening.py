@@ -50,7 +50,6 @@ from reinwright.types import (
     AuthMatrixFinding,
     AuthMatrixReport,
     IdempotencyReport,
-    LoadTestResult,
     NetworkExpectation,
     NetworkRecord,
     OracleGuardEvent,
@@ -352,14 +351,6 @@ class TestReporterRedaction:
                     passed=False,
                     baseline_path=f"baselines/home_{aws_key}.png",
                     message=f"Mismatch on {db_uri}",
-                )
-            ],
-            load_results=[
-                LoadTestResult(
-                    name=f"load_{sk_secret}",
-                    sla_passed=False,
-                    error_buckets={f"ConnectError {db_uri}": 3},
-                    sla_violations=[f"Timeout on {aws_key}"],
                 )
             ],
             auth_matrix_reports=[

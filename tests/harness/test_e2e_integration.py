@@ -31,34 +31,29 @@ import pytest
 from pydantic import BaseModel, Field
 
 from reinwright import (
-    A11yImpact,
-    AgentAction,
     AgentConfig,
     AIDriver,
     AssertionHarness,
-    CacheMode,
     HTMLReportSink,
     JUnitXMLSink,
-    LoadProfile,
-    LoadTestConfig,
-    MockProvider,
-    MockRouteConfig,
     NetworkRecord,
     ReinwrightAPIClient,
-    ReplayCacheStore,
     SARIFSink,
-    SecurityViolationError,
-    SLABudget,
-    SLAGate,
     TestEvidence,
-    TestStatus,
-    TokenUsage,
-    compare_perf_baselines,
-    merge_evidences,
 )
 from reinwright.api import bearer_auth
-from reinwright.perf import records_to_load_targets
-from reinwright.reporter.merge import save_worker_evidence
+from reinwright.core.providers import MockProvider
+from reinwright.core.replay_cache import ReplayCacheStore
+from reinwright.exceptions import SecurityViolationError
+from reinwright.reporter.merge import merge_evidences, save_worker_evidence
+from reinwright.types import (
+    A11yImpact,
+    AgentAction,
+    CacheMode,
+    MockRouteConfig,
+    TestStatus,
+    TokenUsage,
+)
 from tests.conftest import FakeBrowserDriver, make_png_bytes
 
 _SECURITY_HEADERS = {
@@ -372,29 +367,11 @@ def test_full_cross_pillar_e2e_offline(tmp_path: Path) -> None:
     assert diff_check.passed is True
 
     # ------------------------------------------------------------------
-    # 3. Performance: Web Vitals + Journey Bridge + LoadRunner + SLA Gate
+    # 3. Core Web Vitals
     # ------------------------------------------------------------------
     vitals = harness.collect_web_vitals()
     assert vitals.lcp_ms == 1150.0
     assert vitals.cls == 0.02
-
-    targets = records_to_load_targets(harness.network_records)
-    assert len(targets) == 2
-
-    sla_budget = SLABudget(max_p95_ms=500.0, max_error_rate=0.0, min_rps=1.0)
-    load_res = harness.run_load_test(
-        targets,
-        LoadTestConfig(profile=LoadProfile.FIXED_ITERATIONS, vus=2, iterations=6),
-        sla=sla_budget,
-        name="orders_journey_load",
-        transport=_build_api_transport(),
-    )
-    gated = SLAGate().evaluate(load_res, sla_budget)
-    assert gated.sla_passed is True
-    assert gated.total_requests == 6
-
-    perf_diff = compare_perf_baselines(load_res, gated)
-    assert perf_diff.regressed is False
 
     # ------------------------------------------------------------------
     # 5. Audits: A11y + Security + Secret Leak Redaction Proof

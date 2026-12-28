@@ -5,12 +5,10 @@ from __future__ import annotations
 import pytest
 
 from reinwright.audits import (
-    CHECKED_A11Y_RULES,
     REQUIRED_SECURITY_HEADERS,
     audit_cookies,
     audit_mixed_content,
     audit_security_headers,
-    evaluate_a11y_findings,
     mask_secret_match,
     run_a11y_audit,
     run_security_audit,
@@ -23,114 +21,6 @@ from tests.fakes import FakeDriverWrapper, FakePage
 # ---------------------------------------------------------------------------
 # Accessibility (WCAG 2.1 A/AA) tests
 # ---------------------------------------------------------------------------
-
-
-def test_evaluate_a11y_findings_covers_all_rules_and_impact_filtering() -> None:
-    raw_findings = [
-        {
-            "rule_id": "img-alt",
-            "wcag": "2.1-A",
-            "impact": "critical",
-            "selector": "img.hero",
-            "html_snippet": '<img src="/hero.png">',
-            "message": "<img> element is missing an alt attribute.",
-        },
-        {
-            "rule_id": "form-label",
-            "wcag": "2.1-A",
-            "impact": "critical",
-            "selector": "#email",
-            "message": "Form control missing label.",
-        },
-        {
-            "rule_id": "button-name",
-            "wcag": "2.1-A",
-            "impact": "critical",
-            "selector": "button.icon",
-            "message": "Button missing accessible name.",
-        },
-        {
-            "rule_id": "link-name",
-            "wcag": "2.1-A",
-            "impact": "serious",
-            "selector": "a.more",
-            "message": "Link missing discernible text.",
-        },
-        {
-            "rule_id": "html-has-lang",
-            "wcag": "2.1-A",
-            "impact": "serious",
-            "selector": "html",
-            "message": "<html> missing lang attribute.",
-        },
-        {
-            "rule_id": "color-contrast",
-            "wcag": "2.1-AA",
-            "impact": "serious",
-            "selector": "p.muted",
-            "message": "Insufficient color contrast 2.10:1.",
-        },
-        {
-            "rule_id": "duplicate-id",
-            "wcag": "2.1-A",
-            "impact": "moderate",
-            "selector": "#dup",
-            "message": "Duplicate id attribute value.",
-        },
-        {
-            "rule_id": "heading-order",
-            "wcag": "2.1-AA",
-            "impact": "minor",
-            "selector": "h4",
-            "message": "Heading level skipped from h1 to h4.",
-        },
-    ]
-
-    minor_report = evaluate_a11y_findings(
-        raw_findings, url="https://app.example.com", min_impact=A11yImpact.MINOR
-    )
-    assert not minor_report.passed
-    assert len(minor_report.violations) == 8
-    assert {v.rule_id for v in minor_report.violations} <= set(CHECKED_A11Y_RULES)
-
-    moderate_report = evaluate_a11y_findings(
-        raw_findings, url="https://app.example.com", min_impact=A11yImpact.MODERATE
-    )
-    assert not moderate_report.passed
-    assert len(moderate_report.violations) == 7
-    assert "heading-order" not in {v.rule_id for v in moderate_report.violations}
-
-    serious_report = evaluate_a11y_findings(
-        raw_findings, url="https://app.example.com", min_impact=A11yImpact.SERIOUS
-    )
-    assert not serious_report.passed
-    assert len(serious_report.violations) == 6
-    assert all(
-        v.impact in (A11yImpact.SERIOUS, A11yImpact.CRITICAL) for v in serious_report.violations
-    )
-
-    critical_report = evaluate_a11y_findings(
-        raw_findings, url="https://app.example.com", min_impact=A11yImpact.CRITICAL
-    )
-    assert not critical_report.passed
-    assert len(critical_report.violations) == 3
-    assert all(v.impact == A11yImpact.CRITICAL for v in critical_report.violations)
-
-
-def test_evaluate_a11y_findings_passes_when_below_threshold_or_empty() -> None:
-    only_minor = [
-        {
-            "rule_id": "heading-order",
-            "wcag": "2.1-AA",
-            "impact": "minor",
-            "selector": "h3",
-            "message": "Skipped heading level",
-        }
-    ]
-    report = evaluate_a11y_findings(only_minor, min_impact=A11yImpact.SERIOUS)
-    assert report.passed is True
-    assert report.violations == []
-    assert report.checked_rules == list(CHECKED_A11Y_RULES)
 
 
 def test_run_a11y_audit_supports_page_driver_list_and_fake_driver() -> None:

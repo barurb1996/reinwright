@@ -81,7 +81,6 @@ nav:
       - Zero-Trust API & Oracles: api-zero-trust.md
       - True Async Parity: async-parity.md
       - AI Actuator, Replay & Eject: ai-actuator-eject.md
-      - Performance, SLA & Load Export: perf-and-sla.md
   - Ecosystem & Agents:
       - MCP Verification Gate: mcp-verification-gate.md
   - Upgrading:

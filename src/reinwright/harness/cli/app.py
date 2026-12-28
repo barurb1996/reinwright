@@ -10,7 +10,6 @@ from reinwright import __version__
 from reinwright.harness.cli.cmd_doctor import _cmd_doctor
 from reinwright.harness.cli.cmd_eject import _cmd_eject
 from reinwright.harness.cli.cmd_init import _cmd_init
-from reinwright.harness.cli.cmd_perf import _cmd_perf_compare
 from reinwright.harness.cli.cmd_report import _cmd_report, _cmd_summary
 from reinwright.harness.cli.cmd_trends import _cmd_trends
 
@@ -227,39 +226,6 @@ def build_parser() -> argparse.ArgumentParser:
                         "action": "store_true",
                         "default": False,
                         "help": "Exit 0 even when tests failed or violated Zero-Trust invariants.",
-                    },
-                ),
-            ),
-        ),
-        (
-            "perf-compare",
-            "Compare baseline and current load test JSON results for regressions.",
-            _cmd_perf_compare,
-            (
-                (("baseline_json",), {"help": "Path to baseline LoadTestResult JSON."}),
-                (("current_json",), {"help": "Path to current LoadTestResult JSON."}),
-                (
-                    ("--max-p95-pct",),
-                    {
-                        "type": float,
-                        "default": 20.0,
-                        "help": "Maximum allowed p95 latency regression percentage (default: 20.0).",
-                    },
-                ),
-                (
-                    ("--max-rps-drop-pct",),
-                    {
-                        "type": float,
-                        "default": 20.0,
-                        "help": "Maximum allowed throughput (RPS) drop percentage (default: 20.0).",
-                    },
-                ),
-                (
-                    ("--max-error-rate-increase",),
-                    {
-                        "type": float,
-                        "default": 0.02,
-                        "help": "Maximum allowed absolute error-rate increase (default: 0.02).",
                     },
                 ),
             ),

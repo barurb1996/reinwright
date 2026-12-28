@@ -12,7 +12,8 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from reinwright.core.agent import AIDriver, _annotate_step_screenshot
+from reinwright.core._agent_helpers import _annotate_step_screenshot
+from reinwright.core.agent import AIDriver
 from reinwright.core.driver import (
     PlaywrightDriver,
     validate_navigate_url,
@@ -593,7 +594,7 @@ class TestAgentAndDriverReliability:
 
         # When snapshot has NO screenshots, outcome.screenshot_b64 is returned as-is (0 draw calls)
         snap_no_shot = PageSnapshot(url="https://app.example.com", title="Test")
-        with patch("reinwright.core.agent.draw_action_marker") as mock_draw:
+        with patch("reinwright.core._agent_helpers.draw_action_marker") as mock_draw:
             result = _annotate_step_screenshot(snap_no_shot, action, outcome)
             assert result == raw_b64
             mock_draw.assert_not_called()
@@ -605,7 +606,7 @@ class TestAgentAndDriverReliability:
             screenshot_b64=raw_b64,
         )
         with patch(
-            "reinwright.core.agent.draw_action_marker", return_value=make_png_bytes()
+            "reinwright.core._agent_helpers.draw_action_marker", return_value=make_png_bytes()
         ) as mock_draw2:
             result2 = _annotate_step_screenshot(snap_with_shot, action, outcome)
             assert result2 is not None

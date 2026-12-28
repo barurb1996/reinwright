@@ -12,7 +12,8 @@ from pydantic import BaseModel, TypeAdapter
 
 from reinwright.core import extraction_recipes as extraction_recipes_mod
 from reinwright.core import grounding as grounding_mod
-from reinwright.core.agent import AIDriver, _prepare_step_screenshots
+from reinwright.core._agent_helpers import _prepare_step_screenshots
+from reinwright.core.agent import AIDriver
 from reinwright.core.extraction_recipes import (
     RecipeSynthesisResult,
     check_schema_field_complexity,
@@ -389,7 +390,7 @@ class TestSinglePassScreenshotPipeline:
         )
 
         with patch(
-            "reinwright.core.agent.encode_compressed_screenshot",
+            "reinwright.core._agent_helpers.encode_compressed_screenshot",
             wraps=grounding_mod.encode_compressed_screenshot,
         ) as spy_compress:
             raw_out, ann_out, _clean_outcome = _prepare_step_screenshots(snap, action, outcome, cfg)

@@ -57,6 +57,18 @@ jobs:
           from pathlib import Path
 
           from reinwright import (
+              JUnitXMLSink,
+              NetworkRecord,
+              SARIFSink,
+              TestEvidence,
+              VerificationReport,
+          )
+          from reinwright.reporter.summary import (
+              format_terminal_summary,
+              load_evidence,
+              save_evidence,
+          )
+          from reinwright.types import (
               A11yImpact,
               A11yReport,
               A11yViolation,
@@ -66,25 +78,16 @@ jobs:
               AssertionResult,
               ExtractionRecord,
               InvariantViolation,
-              JUnitXMLSink,
-              LoadProfile,
-              LoadTestResult,
-              NetworkRecord,
-              SARIFSink,
               SecurityFinding,
               SecurityReport,
               SecuritySeverity,
               StepRecord,
-              TestEvidence,
               TestStatus,
               TokenUsage,
-              VerificationReport,
               WebVitalsReport,
-              format_terminal_summary,
-              generate_html_report,
-              load_evidence,
-              save_evidence,
           )
+
+          from reinwright.reporter.html_report import generate_html_report
 
           tiny_png = base64.b64encode(
               b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
@@ -120,19 +123,6 @@ jobs:
                   )
               ],
           )
-          load_res = LoadTestResult(
-              name="ci_smoke_load",
-              profile=LoadProfile.CONSTANT_VUS,
-              total_requests=20,
-              success_count=20,
-              rps=40.0,
-              p50_ms=12.0,
-              p90_ms=22.0,
-              p95_ms=28.0,
-              p99_ms=35.0,
-              sla_passed=True,
-          )
-
           evidences = [
               TestEvidence(
                   test_name="tests/test_ci_smoke.py::test_pass_flow",
@@ -192,7 +182,6 @@ jobs:
                           ttfb_ms=75.0,
                       )
                   ],
-                  load_results=[load_res],
                   token_usage=TokenUsage(
                       prompt_tokens=100,
                       completion_tokens=20,
@@ -213,7 +202,6 @@ jobs:
                               message="Matched 1 call(s)",
                           )
                       ],
-                      sla_results=[load_res],
                   ),
                   metadata={"provider": "mock", "model": "ci-smoke"},
               ),
@@ -329,7 +317,7 @@ jobs:
             tests/api/test_asgi_and_explorer_hardening.py \
             tests/api/test_async_probes_and_explorer.py \
             tests/api/test_v21_api_regressions.py \
-            tests/perf/ \
+            tests/audits/test_web_vitals.py \
             tests/reporter/test_historical_trends.py \
             tests/reporter/test_reporter_redaction_and_version.py \
             tests/reporter/test_reporter_trends_hardening.py \

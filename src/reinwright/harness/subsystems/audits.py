@@ -56,7 +56,7 @@ class AuditsSubsystem:
 
     def collect_web_vitals(self) -> WebVitalsReport:
         """Capture Core Web Vitals and resource telemetry from the active browser."""
-        from reinwright.perf.web_vitals import collect_web_vitals as _collect_web_vitals
+        from reinwright.audits.web_vitals import collect_web_vitals as _collect_web_vitals
 
         report = _collect_web_vitals(self._harness._require_driver())
         with self._harness._lock:

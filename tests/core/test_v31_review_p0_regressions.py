@@ -15,14 +15,12 @@ from reinwright.exceptions import AIOracleForbiddenError, ZeroTrustViolationErro
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.harness.async_harness import AsyncAssertionHarness
 from reinwright.oracle_guard import validate_no_ai_oracle
-from reinwright.perf.journey_bridge import records_to_k6_script
 from reinwright.redaction import redact_body
 from reinwright.types import (
     ActionOutcome,
     ActionType,
     AgentAction,
     ElementMark,
-    NetworkRecord,
     PageSnapshot,
     StepRecord,
 )
@@ -78,12 +76,6 @@ def test_redact_body_non_form_data_content_disposition_still_scrubs_secrets() ->
     assert isinstance(out, str)
     assert tok not in out
     assert "TopSecret999" not in out
-
-    k6 = records_to_k6_script(
-        [NetworkRecord(method="POST", url="https://a.test/u", status=200, request_body=raw)]
-    )
-    assert tok not in k6
-    assert "TopSecret999" not in k6
 
 
 # ---------------------------------------------------------------------------

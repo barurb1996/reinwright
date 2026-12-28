@@ -43,7 +43,6 @@ from reinwright.types import (
     AuthMatrixCase,
     InvariantConfig,
     InvariantViolation,
-    LoadTestResult,
     NetworkRecord,
     StepRecord,
     TestEvidence,
@@ -762,49 +761,6 @@ class TestCLIHardening:
         out = capsys.readouterr().out
         assert "1 total" in out or "Tests recorded: 1" in out or "1 failed" in out
         assert "2 total" not in out
-
-    def test_perf_compare_scans_all_test_evidence_entries_for_load_results(
-        self,
-        tmp_path: Path,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        ev_ui_no_load = TestEvidence(test_name="test_ui_only", status=TestStatus.PASSED)
-        base_load = LoadTestResult(
-            name="api_load",
-            total_requests=100,
-            success_count=100,
-            rps=100.0,
-            p95_ms=50.0,
-            error_rate=0.0,
-        )
-        curr_load = LoadTestResult(
-            name="api_load",
-            total_requests=100,
-            success_count=100,
-            rps=98.0,
-            p95_ms=52.0,
-            error_rate=0.0,
-        )
-        ev_base = TestEvidence(
-            test_name="test_load",
-            status=TestStatus.PASSED,
-            load_results=[base_load],
-        )
-        ev_curr = TestEvidence(
-            test_name="test_load",
-            status=TestStatus.PASSED,
-            load_results=[curr_load],
-        )
-
-        base_file = tmp_path / "baseline_evidence.json"
-        curr_file = tmp_path / "current_evidence.json"
-        save_evidence([ev_ui_no_load, ev_base], base_file)
-        save_evidence([ev_ui_no_load, ev_curr], curr_file)
-
-        rc = cli_main(["perf-compare", str(base_file), str(curr_file)])
-        assert rc == 0
-        out = capsys.readouterr().out
-        assert "Verdict    : OK" in out
 
     def test_doctor_exits_nonzero_on_missing_core_dep_and_reports_chromium(
         self,

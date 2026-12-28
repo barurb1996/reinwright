@@ -14,13 +14,13 @@ from typing import Any
 
 import pytest
 
+from reinwright.audits.web_vitals import WEB_VITALS_JS
 from reinwright.exceptions import InvariantViolationError
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.harness.playwright_bridge import (
     PlaywrightZeroTrustBridge,
     attach_playwright_page,
 )
-from reinwright.perf.web_vitals import WEB_VITALS_JS
 from reinwright.reporter.html_report import HTMLReportSink
 from reinwright.reporter.junit import JUnitXMLSink
 from reinwright.reporter.sarif import SARIFSink

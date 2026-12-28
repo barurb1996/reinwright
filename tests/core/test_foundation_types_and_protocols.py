@@ -29,7 +29,6 @@ from reinwright.protocols import (
 from reinwright.types import (
     APIExploreReport,
     InvariantConfig,
-    LoadTestResult,
     NetworkRecord,
     TestEvidence,
     TestStatus,
@@ -345,48 +344,6 @@ class TestTestEvidenceV170RoundTripAndCompat:
         assert ev.network[0].is_negative_probe is False
         assert ev.network[0].source_service is None
         assert ev.network[0].trace_id is None
-
-
-class TestLoadTestResultV170:
-    """Defaults, JSON round-trip, and backward compatibility for LoadTestResult.error_buckets."""
-
-    def test_defaults_and_round_trip(self) -> None:
-        empty_a = LoadTestResult()
-        empty_b = LoadTestResult()
-        assert empty_a.error_buckets == {}
-        empty_a.error_buckets["timeout"] = 1
-        assert empty_b.error_buckets == {}
-
-        res = LoadTestResult(
-            name="checkout_load",
-            total_requests=10,
-            success_count=6,
-            error_count=4,
-            error_rate=0.4,
-            status_counts={"200": 6, "503": 2, "error": 2},
-            error_buckets={"timeout": 1, "connect_error": 1, "status_5xx": 2},
-        )
-        restored = LoadTestResult.model_validate_json(res.model_dump_json())
-        assert restored == res
-        assert restored.error_buckets == {"timeout": 1, "connect_error": 1, "status_5xx": 2}
-
-    def test_backward_compat_legacy_payload_without_error_buckets(self) -> None:
-        legacy_payload = json.dumps(
-            {
-                "name": "legacy_load",
-                "profile": "constant_vus",
-                "total_requests": 5,
-                "success_count": 5,
-                "error_count": 0,
-                "error_rate": 0.0,
-                "status_counts": {"200": 5},
-                "sla_passed": True,
-                "sla_violations": [],
-            }
-        )
-        restored = LoadTestResult.model_validate_json(legacy_payload)
-        assert restored.error_buckets == {}
-        assert restored.status_counts == {"200": 5}
 
 
 class TestProtocolsAlignmentV170:

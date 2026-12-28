@@ -9,7 +9,7 @@ from typing import Any, Self
 
 import httpx
 
-from reinwright.core._sans_io import _run_async
+from reinwright._sans_io import run_async
 from reinwright.core.providers.base import (
     DEFAULT_HTTP_BACKOFF_BASE_S,
     DEFAULT_HTTP_BACKOFF_MAX_S,
@@ -159,7 +159,7 @@ class AsyncBaseHTTPProvider(_ProviderCore):
             await sleeper(op[1])
             return None
 
-        return await _run_async(
+        return await run_async(
             self._gen_post_json(
                 url,
                 headers=headers,

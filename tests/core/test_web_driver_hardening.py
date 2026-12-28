@@ -17,11 +17,11 @@ from typing import Any
 import pytest
 from PIL import Image, ImageDraw
 
+from reinwright.core._driver_security import _default_upload_roots
 from reinwright.core.chaos import simulate_network
 from reinwright.core.driver import (
     MAX_RESPONSE_BODY_BYTES,
     PlaywrightDriver,
-    _default_upload_roots,
 )
 from reinwright.core.visual import compare_screenshots
 from reinwright.types import (

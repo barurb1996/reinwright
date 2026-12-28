@@ -6,7 +6,7 @@ import pytest
 from playwright.sync_api import Page
 
 from reinwright.audits.a11y import run_a11y_audit
-from reinwright.perf.web_vitals import WEB_VITALS_JS, collect_web_vitals
+from reinwright.audits.web_vitals import WEB_VITALS_JS, collect_web_vitals
 from reinwright.types import A11yImpact
 
 pytestmark = pytest.mark.browser

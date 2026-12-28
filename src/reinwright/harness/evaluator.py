@@ -2,7 +2,7 @@
 
 Evaluates runtime browser invariants, declarative network contracts (including
 Pydantic v2 request/response schema validation and latency budgets), LLM token/cost
-budgets, Web Vitals, accessibility, security hygiene, visual diffs, load SLAs,
+budgets, Web Vitals, accessibility, security hygiene, visual diffs,
 auth matrices, idempotency, and explicit human assertions without ever trusting
 AI self-reported completion.
 """
@@ -33,7 +33,6 @@ from reinwright.types import (
     IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
-    LoadTestResult,
     NetworkExpectation,
     NetworkRecord,
     SecurityReport,
@@ -146,7 +145,6 @@ class ZeroTrustEvaluator:
         auth_matrix_reports: Sequence[AuthMatrixReport] | None = None,
         idempotency_reports: Sequence[IdempotencyReport] | None = None,
         visual_diffs: Sequence[VisualDiffResult] = (),
-        sla_results: Sequence[LoadTestResult] = (),
         cookies: Sequence[Mapping[str, Any]] = (),
         current_url: str = "",
         local_storage: Mapping[str, str] | None = None,
@@ -179,7 +177,6 @@ class ZeroTrustEvaluator:
         ]
         assertion_results = list(assertions)
         visuals_list = list(visual_diffs)
-        sla_list = list(sla_results)
         a11y_list = list(a11y_reports)
         security_list = list(security_reports)
         auth_matrix_list = list(auth_matrix_reports) if auth_matrix_reports is not None else []
@@ -190,7 +187,6 @@ class ZeroTrustEvaluator:
             and all(result.passed for result in network_results)
             and all(result.passed for result in assertion_results)
             and all(diff.passed for diff in visuals_list)
-            and all(res.sla_passed for res in sla_list)
             and all(rep.passed for rep in a11y_list)
             and all(rep.passed for rep in security_list)
             and all(rep.passed for rep in auth_matrix_list)
@@ -202,7 +198,6 @@ class ZeroTrustEvaluator:
             network_results=network_results,
             assertion_results=assertion_results,
             visual_diffs=visuals_list,
-            sla_results=sla_list,
             a11y_reports=a11y_list,
             security_reports=security_list,
             auth_matrix_reports=auth_matrix_list,

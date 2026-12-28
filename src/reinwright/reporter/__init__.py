@@ -42,7 +42,6 @@ from reinwright.reporter.summary import (
 )
 from reinwright.reporter.svg_charts import (
     render_network_waterfall_svg,
-    render_percentile_bar_svg,
     render_web_vitals_cards_html,
 )
 
@@ -68,7 +67,6 @@ __all__ = [
     "render_html_report",
     "render_junit_xml",
     "render_network_waterfall_svg",
-    "render_percentile_bar_svg",
     "render_sarif_report",
     "render_web_vitals_cards_html",
     "save_evidence",

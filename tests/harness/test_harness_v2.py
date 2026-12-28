@@ -8,7 +8,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
 import pytest
 
 from reinwright.exceptions import (
@@ -17,7 +16,6 @@ from reinwright.exceptions import (
     NetworkContractError,
     ReinwrightError,
     SecurityViolationError,
-    SLABudgetError,
     VisualRegressionError,
 )
 from reinwright.harness.assertions import AssertionHarness
@@ -30,13 +28,9 @@ from reinwright.types import (
     ActionType,
     AgentAction,
     InvariantConfig,
-    LoadProfile,
-    LoadTestConfig,
-    LoadTestResult,
     MaskRegion,
     MockRouteConfig,
     NetworkRecord,
-    SLABudget,
     StepRecord,
     TestEvidence,
     TestStatus,
@@ -213,24 +207,6 @@ def test_web_vitals_invariants_and_load_sla_enforcement() -> None:
     with pytest.raises(InvariantViolationError) as exc_info:
         harness.verify()
     assert any(v.rule == "max_lcp_ms" for v in exc_info.value.violations)
-
-    # Load test bridged from captured network traffic with failing SLA
-    transport = httpx.MockTransport(lambda req: httpx.Response(500, json={"err": True}))
-    h_load = AssertionHarness(test_name="test_load_sla")
-    h_load.record_network(
-        NetworkRecord(method="GET", url="https://api.example.com/items", status=200)
-    )
-    res = h_load.run_load_test(
-        config=LoadTestConfig(profile=LoadProfile.FIXED_ITERATIONS, vus=2, iterations=4),
-        sla=SLABudget(max_error_rate=0.0),
-        transport=transport,
-    )
-    assert res.sla_passed is False
-    with pytest.raises(SLABudgetError) as sla_exc:
-        h_load.verify()
-    assert sla_exc.value.violations
-    ev = h_load.build_evidence()
-    assert len(ev.load_results) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -710,57 +686,6 @@ def test_cli_init_templates(tmp_path: Path) -> None:
     assert cli_main(["init", str(full_dir), "--template", "full"]) == 0
     assert (full_dir / "tests" / "test_reinwright_example.py").exists()
     assert (full_dir / "tests" / "test_reinwright_api_example.py").exists()
-
-
-def test_cli_perf_compare(tmp_path: Path) -> None:
-    baseline = LoadTestResult(
-        name="baseline",
-        total_requests=100,
-        success_count=100,
-        rps=100.0,
-        p95_ms=50.0,
-        error_rate=0.0,
-    )
-    ok_current = LoadTestResult(
-        name="current_ok",
-        total_requests=100,
-        success_count=100,
-        rps=95.0,
-        p95_ms=55.0,
-        error_rate=0.0,
-    )
-    bad_current = LoadTestResult(
-        name="current_bad",
-        total_requests=100,
-        success_count=90,
-        error_count=10,
-        rps=40.0,
-        p95_ms=150.0,
-        error_rate=0.10,
-    )
-    base_path = tmp_path / "base.json"
-    ok_path = tmp_path / "ok.json"
-    bad_path = tmp_path / "bad.json"
-    base_path.write_text(baseline.model_dump_json(), encoding="utf-8")
-    ok_path.write_text(ok_current.model_dump_json(), encoding="utf-8")
-    bad_path.write_text(bad_current.model_dump_json(), encoding="utf-8")
-
-    assert cli_main(["perf-compare", str(base_path), str(ok_path)]) == 0
-    assert (
-        cli_main(
-            [
-                "perf-compare",
-                str(base_path),
-                str(bad_path),
-                "--max-p95-pct",
-                "20.0",
-                "--max-rps-drop-pct",
-                "20.0",
-            ]
-        )
-        == 1
-    )
-    assert cli_main(["perf-compare", str(tmp_path / "missing.json"), str(ok_path)]) == 2
 
 
 def test_cli_doctor_never_prints_secret_values(

@@ -183,7 +183,6 @@ def validate_all() -> list[str]:
     for doc_path in (
         REPO_ROOT / "README.md",
         BENCHMARKS_DIR / "BENCHMARK_REPORT.md",
-        BENCHMARKS_DIR / "API_FRAMEWORKS_BENCHMARK.md",
     ):
         text = doc_path.read_text(encoding="utf-8")
         for match in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):

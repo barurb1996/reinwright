@@ -14,7 +14,8 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
-from reinwright.core.agent import AIDriver, _url_matches
+from reinwright.core._agent_helpers import _url_matches
+from reinwright.core.agent import AIDriver
 from reinwright.core.extraction_recipes import (
     anchor_in_text,
     coerce_float_string,

@@ -8,13 +8,11 @@ from typing import Any, Literal
 
 from reinwright.core._agent_helpers import (
     _AchieveState,
-    _aggregate_token_usage,
     _inspect_accepted_kwargs,
     _iter_data_text_fragments,
     _merge_context,
     _prepare_step_screenshots,
     _StepPlan,
-    _sum_token_usages,
     _url_matches,
     _validate_action_guardrails,
 )
@@ -461,7 +459,7 @@ class _BaseAIDriver:
                 if is_new and cur_usage is not None:
                     yield ("hook", "on_token_usage", cur_usage)
                     usages.append(cur_usage)
-            return result, _sum_token_usages(usages)
+            return result, TokenUsage.sum(usages)
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _gen_decide_action(
@@ -613,7 +611,7 @@ class _BaseAIDriver:
             duration_ms=(time.perf_counter() - goal_start) * 1000.0,
             final_reason=final_reason,
             steps=list(steps),
-            token_usage=_aggregate_token_usage(steps),
+            token_usage=TokenUsage.sum([s.token_usage for s in steps if s.token_usage is not None]),
             cache_hits=cache_hits,
             healed_steps=healed_steps,
         )

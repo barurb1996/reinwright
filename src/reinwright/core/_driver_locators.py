@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from typing import Any
 
-from reinwright.core._agent_helpers import _maybe_await
+from reinwright._sans_io import maybe_await
 from reinwright.core._driver_common import _mark_observed_obj
 from reinwright.core._driver_security import (
     _FRAME_INDEX_RE,
@@ -42,10 +42,10 @@ async def _acall_locator_with_timeout(
     fn: Callable[..., Any], *args: Any, timeout_ms: int, **kwargs: Any
 ) -> Any:
     try:
-        return await _maybe_await(fn(*args, timeout=timeout_ms, **kwargs))
+        return await maybe_await(fn(*args, timeout=timeout_ms, **kwargs))
     except TypeError as exc:
         if "timeout" in str(exc):
-            return await _maybe_await(fn(*args, **kwargs))
+            return await maybe_await(fn(*args, **kwargs))
         raise
 
 

@@ -104,12 +104,6 @@ async def test_async_expect_url_and_title_default_substring_and_deprecated_asser
     with pytest.raises(ZeroTrustViolationError):
         await harness.expect_url("/orders/42", contains=False)
 
-    # Deprecated assert_url / assert_title preserve v3.0 exact-match default
-    with pytest.warns(DeprecationWarning), pytest.raises(ZeroTrustViolationError):
-        await harness.assert_url("/orders/42")
-    with pytest.warns(DeprecationWarning), pytest.raises(ZeroTrustViolationError):
-        await harness.assert_title("Order #42")
-
     # expect_text supports explicit `name=`
     r_txt = await harness.expect_text("Hello world", name="greeting")
     assert r_txt.passed is True

@@ -1,4 +1,4 @@
-"""Core Web Vitals and page resource telemetry collection."""
+"""Core Web Vitals telemetry collection and deterministic budget evaluation."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import functools
 import importlib.resources
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from reinwright.exceptions import ReinwrightError
@@ -14,12 +15,27 @@ from reinwright.types import WebVitalsReport
 _CLS_MAX_GAP_MS = 1000.0
 _CLS_MAX_WINDOW_MS = 5000.0
 
+DEFAULT_MAX_LCP_MS: float = 2500.0
+DEFAULT_MAX_CLS: float = 0.1
+DEFAULT_MAX_INP_MS: float = 200.0
+DEFAULT_MAX_TTFB_MS: float = 800.0
+
+
+@dataclass(frozen=True, slots=True)
+class WebVitalsSLAResult:
+    """Deterministic SLA evaluation result for a `WebVitalsReport`."""
+
+    passed: bool
+    violations: list[str]
+    checked_metrics: dict[str, float | None]
+    thresholds: dict[str, float | None]
+
 
 @functools.lru_cache(maxsize=1)
 def _load_web_vitals_js() -> str:
     """Load the Core Web Vitals collection script from package assets."""
     return (
-        importlib.resources.files("reinwright.perf")
+        importlib.resources.files("reinwright.audits")
         .joinpath("assets/web_vitals.js")
         .read_text(encoding="utf-8")
         .strip()
@@ -228,3 +244,74 @@ def collect_web_vitals(driver_or_page: Any) -> WebVitalsReport:
     raw_dict = raw if isinstance(raw, dict) else {}
     explicit_url = "" if raw_dict.get("url") else fallback_url
     return parse_web_vitals(raw_dict, url=explicit_url)
+
+
+def evaluate_web_vitals(
+    report: WebVitalsReport,
+    *,
+    max_lcp_ms: float | None = DEFAULT_MAX_LCP_MS,
+    max_cls: float | None = DEFAULT_MAX_CLS,
+    max_inp_ms: float | None = DEFAULT_MAX_INP_MS,
+    max_ttfb_ms: float | None = DEFAULT_MAX_TTFB_MS,
+    max_fcp_ms: float | None = None,
+    require_metrics: bool = False,
+) -> WebVitalsSLAResult:
+    """Evaluate a `WebVitalsReport` against deterministic Core Web Vitals thresholds.
+
+    Defaults follow Google's Core Web Vitals "Good" budgets:
+    ``LCP <= 2500ms``, ``CLS <= 0.1``, ``INP <= 200ms``, and ``TTFB <= 800ms``.
+    Pass ``None`` for any metric threshold to skip checking that metric.
+    """
+    violations: list[str] = []
+    checks: tuple[tuple[str, float | None, float | None, str], ...] = (
+        ("lcp_ms", report.lcp_ms, max_lcp_ms, "ms"),
+        ("cls", report.cls, max_cls, ""),
+        ("inp_ms", report.inp_ms, max_inp_ms, "ms"),
+        ("ttfb_ms", report.ttfb_ms, max_ttfb_ms, "ms"),
+        ("fcp_ms", report.fcp_ms, max_fcp_ms, "ms"),
+    )
+
+    checked_metrics: dict[str, float | None] = {}
+    thresholds: dict[str, float | None] = {}
+
+    for metric_name, actual, limit, unit in checks:
+        if limit is None:
+            continue
+        checked_metrics[metric_name] = actual
+        thresholds[metric_name] = limit
+        if actual is None:
+            if require_metrics:
+                violations.append(
+                    f"{metric_name} metric was missing (required <= {limit:.4g}{unit})"
+                )
+            continue
+        if actual > limit:
+            if unit:
+                violations.append(
+                    f"{metric_name} {actual:.2f}{unit} exceeded budget {limit:.2f}{unit}"
+                )
+            else:
+                violations.append(f"{metric_name} {actual:.4f} exceeded budget {limit:.4f}")
+
+    return WebVitalsSLAResult(
+        passed=len(violations) == 0,
+        violations=violations,
+        checked_metrics=checked_metrics,
+        thresholds=thresholds,
+    )
+
+
+__all__ = [
+    "DEFAULT_MAX_CLS",
+    "DEFAULT_MAX_INP_MS",
+    "DEFAULT_MAX_LCP_MS",
+    "DEFAULT_MAX_TTFB_MS",
+    "WEB_VITALS_JS",
+    "WebVitalsSLAResult",
+    "collect_web_vitals",
+    "compute_cls_session_window",
+    "compute_inp_p98",
+    "compute_ttfb_ms",
+    "evaluate_web_vitals",
+    "parse_web_vitals",
+]

@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from reinwright.reporter.sections.common import (
-    _dedup_models,
     _format_duration,
     _format_json_pretty,
     _is_ignored_network_error,
@@ -18,11 +17,9 @@ from reinwright.reporter.sections.common import (
 )
 from reinwright.reporter.svg_charts import (
     render_network_waterfall_svg,
-    render_percentile_bar_svg,
     render_web_vitals_cards_html,
 )
 from reinwright.types import (
-    LoadTestResult,
     NetworkExpectation,
     NetworkRecord,
     TestEvidence,
@@ -48,11 +45,6 @@ def _match_network_contracts(
             label = exp.description or f"{exp.method or 'ANY'} {exp.url_pattern}"
             matched.append(f"#{idx} {label}")
     return matched
-
-
-def _collect_load_results(ev: TestEvidence) -> list[LoadTestResult]:
-    extra = ev.verification.sla_results if ev.verification is not None else ()
-    return _dedup_models(ev.load_results, extra)
 
 
 def _render_network_section(ev: TestEvidence) -> str:
@@ -200,64 +192,27 @@ def _render_network_section(ev: TestEvidence) -> str:
 
 
 def _render_performance_section(ev: TestEvidence) -> str:
-    load_results = _collect_load_results(ev)
-    if not ev.web_vitals and not load_results:
+    if not ev.web_vitals:
         return (
             '<section class="evidence-section">'
-            '<div class="section-header"><h3>Performance, Web Vitals &amp; SLA</h3></div>'
-            '<p class="empty-state">No Web Vitals or load test SLA results recorded.</p>'
+            '<div class="section-header"><h3>Performance &amp; Core Web Vitals</h3></div>'
+            '<p class="empty-state">No Core Web Vitals captured.</p>'
             "</section>"
         )
 
-    parts: list[str] = []
-    if ev.web_vitals:
-        safe_vitals = [v.model_copy(update={"url": _redact_url(v.url)}) for v in ev.web_vitals]
-        parts.append(
-            '<div class="section-header">'
-            "<h3>Core Web Vitals</h3>"
-            f'<span class="section-meta">{len(safe_vitals)} capture(s)</span>'
-            "</div>"
-            f"{render_web_vitals_cards_html(safe_vitals)}"
-        )
-
-    if load_results:
-        load_blocks: list[str] = []
-        for res in load_results:
-            sla_badge = (
-                '<span class="badge badge-pass">SLA PASS</span>'
-                if res.sla_passed
-                else '<span class="badge badge-fail">SLA FAIL</span>'
-            )
-            viol_html = ""
-            if res.sla_violations:
-                v_items = "".join(
-                    f"<li>{esc(_redact_inline_secrets(v))}</li>" for v in res.sla_violations
-                )
-                viol_html = f'<div class="error-box"><strong>SLA Violations</strong><ul>{v_items}</ul></div>'
-            load_blocks.append(
-                '<div class="audit-card">'
-                '<div class="audit-header">'
-                f'<div><strong>{esc(res.name)}</strong> <span class="cat-pill">{esc(res.profile.value)}</span></div>'
-                f'<div>{sla_badge} <span class="chip mono">{res.total_requests} reqs · '
-                f"{res.rps:.1f} RPS · err {res.error_rate:.2%}</span></div>"
-                "</div>"
-                f"{viol_html}"
-                f"{render_percentile_bar_svg(res)}"
-                "</div>"
-            )
-        parts.append(
-            '<div class="section-header" style="margin-top:16px;">'
-            "<h3>HTTP Load &amp; SLA Results</h3>"
-            f'<span class="section-meta">{len(load_results)} run(s)</span>'
-            "</div>"
-            f"{''.join(load_blocks)}"
-        )
-
-    return f'<section class="evidence-section">{"".join(parts)}</section>'
+    safe_vitals = [v.model_copy(update={"url": _redact_url(v.url)}) for v in ev.web_vitals]
+    return (
+        '<section class="evidence-section">'
+        '<div class="section-header">'
+        "<h3>Core Web Vitals</h3>"
+        f'<span class="section-meta">{len(safe_vitals)} capture(s)</span>'
+        "</div>"
+        f"{render_web_vitals_cards_html(safe_vitals)}"
+        "</section>"
+    )
 
 
 __all__ = [
-    "_collect_load_results",
     "_content_type_from_headers",
     "_match_network_contracts",
     "_render_network_section",

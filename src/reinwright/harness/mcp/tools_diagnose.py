@@ -302,25 +302,7 @@ def _diagnose_single_failure(
             evidence_excerpt=f"selector={viol.selector} impact={viol.impact.value}",
         )
 
-    # 4. Deduplicated Perf/SLA violations
-    seen_sla: set[tuple[str, str]] = set()
-    for lr in _dedup_items(ev.load_results, ver.sla_results if ver else ()):
-        if not lr.sla_passed:
-            for sv in lr.sla_violations:
-                if (lr.name or ev.test_name, sv) in seen_sla:
-                    continue
-                seen_sla.add((lr.name or ev.test_name, sv))
-                _record(
-                    f"Performance SLA violation: {sv}",
-                    priority="medium",
-                    category="perf_budget",
-                    target=lr.name or ev.test_name,
-                    problem=sv,
-                    suggested_fix="Optimize slow endpoint/query latency or reduce error rate to meet the SLA budget.",
-                    evidence_excerpt=sv,
-                )
-
-    # 5. Visual diffs, Auth Matrix, Idempotency
+    # 4. Visual diffs, Auth Matrix, Idempotency
     for vd in _dedup_items(ev.visual_diffs, ver.visual_diffs if ver else ()):
         if not vd.passed:
             msg = (

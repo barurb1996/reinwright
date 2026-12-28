@@ -20,9 +20,9 @@ from urllib.parse import parse_qsl, unquote, urlparse
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from reinwright._sans_io import run_async, run_sync
 from reinwright.api.async_client import AsyncReinwrightAPIClient
 from reinwright.api.client import ReinwrightAPIClient
-from reinwright.api.security_probes import _run_gen_async, _run_gen_sync
 from reinwright.exceptions import ProviderError
 from reinwright.oracle_guard import OracleGuardMode, validate_no_ai_oracle
 from reinwright.protocols import LLMProvider
@@ -100,24 +100,6 @@ def _build_redacted_body_preview(body: Any, text: str, *, max_chars: int = 200) 
     elif text:
         rendered = str(redact_body(text))
     return _redact_preview_text(rendered)[:max_chars] if rendered else ""
-
-
-def _aggregate_token_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
-    if not usages:
-        return None
-    if len(usages) == 1:
-        return usages[0]
-    return TokenUsage(
-        prompt_tokens=sum(u.prompt_tokens for u in usages),
-        completion_tokens=sum(u.completion_tokens for u in usages),
-        total_tokens=sum(u.total_tokens for u in usages),
-        cost_usd=sum(u.cost_usd for u in usages),
-        model=next((u.model for u in reversed(usages) if u.model), ""),
-        provider=next((u.provider for u in reversed(usages) if u.provider), ""),
-        cached=all(u.cached for u in usages),
-        cache_creation_tokens=sum(u.cache_creation_tokens for u in usages),
-        cache_read_tokens=sum(u.cache_read_tokens for u in usages),
-    )
 
 
 def _is_path_allowed(raw_path: str, allowed_paths: Sequence[str]) -> bool:
@@ -424,7 +406,7 @@ class _BaseAPIExplorer:
             endpoints_probed=endpoints_probed,
             stopped_reason=_redact_preview_text(stopped_reason),
             records=records,
-            token_usage=_aggregate_token_usages(step_usages),
+            token_usage=TokenUsage.sum(step_usages),
         )
 
 
@@ -467,7 +449,7 @@ class AIAPIExplorer(_BaseAPIExplorer):
         max_llm_calls: int | None = None,
     ) -> APIExploreReport:
         """Probe API endpoints toward *goal* within deterministic safety guardrails."""
-        return _run_gen_sync(
+        return run_sync(
             self._gen_explore(
                 goal,
                 allowed_methods=allowed_methods,
@@ -538,7 +520,7 @@ class AsyncAIAPIExplorer(_BaseAPIExplorer):
         max_llm_calls: int | None = None,
     ) -> APIExploreReport:
         """Asynchronously probe API endpoints toward *goal* within deterministic guardrails."""
-        return await _run_gen_async(
+        return await run_async(
             self._gen_explore(
                 goal,
                 allowed_methods=allowed_methods,

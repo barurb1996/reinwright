@@ -36,7 +36,8 @@ class OrderListDTO(BaseModel):
 def test_public_exports_and_protocols() -> None:
     assert reinwright.ReinwrightAPIClient is ReinwrightAPIClient
     assert reinwright.APIResponse is APIResponse
-    assert reinwright.AIAPIExplorer is AIAPIExplorer
+    assert not hasattr(reinwright, "AIAPIExplorer")
+    assert AIAPIExplorer is not None
 
     transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"ok": True}))
     with ReinwrightAPIClient(base_url="https://api.example.com", transport=transport) as client:

@@ -22,7 +22,6 @@ from reinwright.reporter import (
     render_html_report,
     render_junit_xml,
     render_network_waterfall_svg,
-    render_percentile_bar_svg,
     render_sarif_report,
     render_web_vitals_cards_html,
     save_evidence,
@@ -35,8 +34,6 @@ from reinwright.types import (
     ActionOutcome,
     ActionType,
     AgentAction,
-    LoadProfile,
-    LoadTestResult,
     NetworkRecord,
     PageSnapshot,
     SecurityFinding,
@@ -105,27 +102,6 @@ def _build_rich_v2_evidences() -> list[TestEvidence]:
                 redacted_evidence="missing:strict-transport-security",
             ),
         ],
-    )
-
-    load_res = LoadTestResult(
-        name="checkout_load_<script>alert(2)</script>",
-        profile=LoadProfile.CONSTANT_VUS,
-        total_requests=100,
-        success_count=96,
-        error_count=4,
-        error_rate=0.04,
-        rps=48.5,
-        duration_ms=2060.0,
-        min_ms=12.0,
-        max_ms=340.0,
-        mean_ms=54.2,
-        p50_ms=42.0,
-        p90_ms=115.0,
-        p95_ms=210.0,
-        p99_ms=310.0,
-        status_counts={"200": 96, "500": 4},
-        sla_passed=False,
-        sla_violations=["p95_ms 210.0 > max_p95_ms 150.0"],
     )
 
     visual_diff = VisualDiffResult(
@@ -235,7 +211,6 @@ def _build_rich_v2_evidences() -> list[TestEvidence]:
                 transfer_kb=312.4,
             )
         ],
-        load_results=[load_res],
         visual_diffs=[visual_diff],
         a11y_reports=[a11y_rep],
         security_reports=[sec_rep],
@@ -250,7 +225,6 @@ def _build_rich_v2_evidences() -> list[TestEvidence]:
         verification=VerificationReport(
             passed=False,
             visual_diffs=[visual_diff],
-            sla_results=[load_res],
             a11y_reports=[a11y_rep],
             security_reports=[sec_rep],
         ),
@@ -309,12 +283,6 @@ class TestSVGCharts:
         assert "<script>alert(1)</script>" not in waterfall_svg
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in waterfall_svg
 
-        pct_svg = render_percentile_bar_svg(ev.load_results[0])
-        assert "<svg" in pct_svg
-        assert "SLA FAIL" in pct_svg
-        assert "p95" in pct_svg
-        assert "<script>alert(2)</script>" not in pct_svg
-
         vitals_html = render_web_vitals_cards_html(ev.web_vitals)
         assert "1850 ms" in vitals_html
         assert "0.045" in vitals_html
@@ -345,7 +313,6 @@ class TestHTML5V2Report:
         assert "CACHE HIT" in html_doc
         assert "HEALED" in html_doc
         assert "rw-waterfall-svg" in html_doc
-        assert "rw-percentile-svg" in html_doc
         assert "data:image/png;base64," in html_doc
         assert "$0.0042" in html_doc
         assert "CreateOrder" in html_doc
@@ -488,11 +455,10 @@ class TestXdistMergeAndSummary:
         assert "Healed: 1" in summary
         assert "Audits: A11y 1 audit(s) (1 violation(s))" in summary
         assert "Security 1 audit(s) (2 finding(s))" in summary
-        assert "SLA / Load: 0/1 passed" in summary
-        assert "Peak p95: 210.0ms" in summary
         assert _RAW_SECRET not in summary
 
-        # Lazy exports on top-level package
+        # Curated exports on top-level package; merge_evidences lives in reinwright.reporter
         assert reinwright.JUnitXMLSink is JUnitXMLSink
         assert reinwright.SARIFSink is SARIFSink
-        assert reinwright.merge_evidences is merge_evidences
+        assert not hasattr(reinwright, "merge_evidences")
+        assert merge_evidences is not None

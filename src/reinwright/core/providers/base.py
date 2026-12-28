@@ -23,7 +23,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import ValidationError
 
-from reinwright.core._sans_io import _run_sync
+from reinwright._sans_io import run_sync
 from reinwright.core.grounding import compress_vision_screenshot_b64, format_marks_for_prompt
 from reinwright.exceptions import ProviderError
 from reinwright.redaction import redact_inline_secrets, redact_secret
@@ -1209,7 +1209,7 @@ class BaseHTTPProvider(_ProviderCore):
             sleeper(op[1])
             return None
 
-        return _run_sync(
+        return run_sync(
             self._gen_post_json(
                 url,
                 headers=headers,

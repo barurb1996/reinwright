@@ -28,7 +28,6 @@ from reinwright.core.loop_guard import (
     apply_loop_guard,
     count_consecutive_repeats,
     count_oscillation_cycles,
-    normalize_target_description,
 )
 from reinwright.core.replay_cache import (
     FileLock,
@@ -1050,8 +1049,3 @@ class TestLoopGuardVolatileAlignment:
             for i in range(4)
         ]
         assert count_oscillation_cycles(osc_steps, "https://shop.example.com/list?ts=104") == 2
-
-    def test_normalize_target_description_aligns_with_replay_cache(self) -> None:
-        d1 = normalize_target_description("[4] <button> Inbox (3) #mui-12345 2026-04-12T10:00:00Z")
-        d2 = normalize_target_description("[9] <button> Inbox (12) #mui-98431 2026-12-20T21:58:39Z")
-        assert d1 == d2

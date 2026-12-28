@@ -113,7 +113,7 @@ We executed a direct live benchmark against **`browser-use 1.0.12`** (in an isol
 
 ## 0D. Backend & API Zero-Trust Comparison (`S9`: Reinwright `v1.5.0` vs `pytest + httpx`, `$0.00`, `N=3`)
 
-For **`v1.5.0`**, we ran a deterministic, browserless backend benchmark **`S9`** (`N=3` runs per suite, **`0` Chromium launches** verified by setting `PLAYWRIGHT_BROWSERS_PATH` to a nonexistent directory, **`0` LLM calls**, **`$0.00000 USD`**; results: [backend_v150_h2h.json](results/backend_v150_h2h.json), app: [benchmarks/s9_app.py](s9_app.py)).
+For **`v1.5.0`**, we ran a deterministic, browserless backend benchmark **`S9`** (`N=3` runs per suite, **`0` Chromium launches** verified by setting `PLAYWRIGHT_BROWSERS_PATH` to a nonexistent directory, **`0` LLM calls**, **`$0.00000 USD`**; results: [backend_v150_h2h.json](results/backend_v150_h2h.json), historical app: `benchmarks/s9_app.py`, removed in `v4.0`).
 
 The shared ASGI 3.0 application (orders + payments + SQLite + upstream gateway) in **`buggy`** mode injected **4 subtle production defects**:
 1. **BOLA / IDOR (OWASP API #1):** `GET /orders/ord-100` returns `200` to `user_b` instead of `403`.

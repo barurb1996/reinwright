@@ -10,7 +10,7 @@ import html
 from collections.abc import Sequence
 from typing import Any
 
-from reinwright.types import LoadTestResult, NetworkRecord, WebVitalsReport
+from reinwright.types import NetworkRecord, WebVitalsReport
 
 
 def _esc(value: Any) -> str:
@@ -119,65 +119,6 @@ def render_network_waterfall_svg(records: Sequence[NetworkRecord]) -> str:
     return "".join(elements)
 
 
-def render_percentile_bar_svg(result: LoadTestResult) -> str:
-    """Render an inline SVG horizontal latency percentile chart for a `LoadTestResult`."""
-    metrics: list[tuple[str, float, str]] = [
-        ("Min", float(result.min_ms), "#64748b"),
-        ("Mean", float(result.mean_ms), "#3b82f6"),
-        ("p50", float(result.p50_ms), "#16a34a"),
-        ("p90", float(result.p90_ms), "#0ea5e9"),
-        ("p95", float(result.p95_ms), "#d97706" if not result.sla_passed else "#2563eb"),
-        ("p99", float(result.p99_ms), "#dc2626" if not result.sla_passed else "#7c3aed"),
-        ("Max", float(result.max_ms), "#475569"),
-    ]
-    max_val = max((val for _, val, _ in metrics), default=0.0)
-    if max_val <= 0.0:
-        max_val = 1.0
-
-    row_h = 26
-    top_pad = 34
-    bottom_pad = 16
-    label_w = 72
-    chart_w = 480
-    value_w = 90
-    total_w = label_w + chart_w + value_w
-    total_h = top_pad + len(metrics) * row_h + bottom_pad
-
-    sla_status = "SLA PASS" if result.sla_passed else "SLA FAIL"
-    header_label = f"{result.name} ({sla_status} · {result.rps:.1f} RPS)"
-
-    parts: list[str] = [
-        f'<svg class="rw-svg-chart rw-percentile-svg" viewBox="0 0 {total_w} {total_h}" '
-        f'role="img" aria-label="{_esc(header_label)}">',
-        f'<rect x="0" y="0" width="{total_w}" height="{total_h}" rx="8" fill="var(--surface-alt)" />',
-        f'<text x="12" y="21" fill="var(--text)" font-size="12" font-weight="700">'
-        f"{_esc(header_label)}</text>",
-    ]
-
-    for idx, (label, val, color) in enumerate(metrics):
-        y = top_pad + idx * row_h
-        bar_w = max(3.0, (max(0.0, val) / max_val) * chart_w)
-        parts.append(
-            f'<text x="14" y="{y + 16}" fill="var(--text)" font-size="11.5" '
-            f'font-family="monospace" font-weight="600">{_esc(label)}</text>'
-        )
-        parts.append(
-            f'<rect x="{label_w}" y="{y + 5}" width="{chart_w}" height="14" rx="3" '
-            'fill="rgba(148,163,184,0.18)" />'
-        )
-        parts.append(
-            f'<rect x="{label_w}" y="{y + 5}" width="{bar_w:.1f}" height="14" rx="3" '
-            f'fill="{color}"><title>{_esc(label)}: {val:.2f} ms</title></rect>'
-        )
-        parts.append(
-            f'<text x="{label_w + chart_w + 10}" y="{y + 16}" fill="var(--text-muted)" '
-            f'font-size="11" font-family="monospace">{val:.1f} ms</text>'
-        )
-
-    parts.append("</svg>")
-    return "".join(parts)
-
-
 def _vital_rating_cls(value: float | None, good_max: float, warn_max: float) -> str:
     if value is None:
         return "badge-neutral"
@@ -257,6 +198,5 @@ def render_web_vitals_cards_html(vitals: Sequence[WebVitalsReport]) -> str:
 
 __all__ = [
     "render_network_waterfall_svg",
-    "render_percentile_bar_svg",
     "render_web_vitals_cards_html",
 ]

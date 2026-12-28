@@ -14,9 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from reinwright.core import cache as cache_facade
-from reinwright.core import replay_cache
-from reinwright.core.cache import (
+from reinwright.core.replay_cache import (
     FileLock,
     ReplayCacheStore,
     atomic_write_json,
@@ -180,12 +178,7 @@ def _make_rich_evidences() -> list[TestEvidence]:
 
 
 class TestAtomicCrossProcessReplayCache:
-    def test_cache_facade_reexports_identical_symbols(self) -> None:
-        assert cache_facade.FileLock is replay_cache.FileLock
-        assert cache_facade.atomic_write_json is replay_cache.atomic_write_json
-        assert cache_facade.ReplayCacheStore is replay_cache.ReplayCacheStore
-        assert cache_facade.sanitize_test_name is replay_cache.sanitize_test_name
-        assert cache_facade.compute_extraction_key is replay_cache.compute_extraction_key
+    def test_replay_cache_key_helpers(self) -> None:
         assert sanitize_test_name("tests/a.py::test_one") == "tests_a.py_test_one"
         assert len(compute_extraction_key(prompt="read", url="/x", schema_json={})) == 64
 
@@ -271,7 +264,7 @@ class TestAtomicCrossProcessReplayCache:
 
         worker_code = """
 import sys
-from reinwright.core.cache import ReplayCacheStore
+from reinwright.core.replay_cache import ReplayCacheStore
 from reinwright.types import ActionType, AgentAction
 
 cache_dir, proc_id, count, test_name = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]

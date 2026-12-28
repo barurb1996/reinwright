@@ -1,4 +1,4 @@
-"""CLI for Reinwright (`init`, `report`, `summary`, `trends`, `eject`, `perf-compare`, `doctor`, `mcp`)."""
+"""CLI for Reinwright (`init`, `report`, `summary`, `trends`, `eject`, `doctor`, `mcp`)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from reinwright.harness.cli.cmd_doctor import (
 )
 from reinwright.harness.cli.cmd_eject import _cmd_eject
 from reinwright.harness.cli.cmd_init import _cmd_init, _write_scaffold_file
-from reinwright.harness.cli.cmd_perf import _cmd_perf_compare, _load_load_test_result
 from reinwright.harness.cli.cmd_report import (
     _cmd_report,
     _cmd_summary,
@@ -35,13 +34,11 @@ __all__ = [
     "_cmd_eject",
     "_cmd_init",
     "_cmd_mcp",
-    "_cmd_perf_compare",
     "_cmd_report",
     "_cmd_summary",
     "_cmd_trends",
     "_collect_test_violations",
     "_default_playwright_browsers_dir",
-    "_load_load_test_result",
     "_load_summary_evidences",
     "_locate_default_evidence",
     "_locate_default_summary_evidence",

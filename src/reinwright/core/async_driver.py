@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from reinwright.core._agent_helpers import _maybe_await, _run_async
+from reinwright._sans_io import maybe_await, run_async
 from reinwright.core._driver_actions import (
     _gen_clear_routes,
     _gen_execute_action,
@@ -262,9 +262,9 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
                 for res in (context, browser):
                     if res is not None:
                         with contextlib.suppress(Exception):
-                            await _maybe_await(res.close())
+                            await maybe_await(res.close())
                 with contextlib.suppress(Exception):
-                    await _maybe_await(pw.stop())
+                    await maybe_await(pw.stop())
                 raise
 
             self._page, self._owned_context, self._owned_browser, self._owned_playwright = (
@@ -322,7 +322,7 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
     async def _adispatch(self, effect: tuple[Any, ...]) -> Any:
         kind = effect[0]
         if kind == "call":
-            return await _maybe_await(effect[1](*effect[2], **effect[3]))
+            return await maybe_await(effect[1](*effect[2], **effect[3]))
         if kind == "locator_call":
             return await _acall_locator_with_timeout(
                 effect[1], *effect[2], timeout_ms=effect[4], **effect[3]
@@ -353,7 +353,7 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
         effective_timeout = (
             self._action_timeout_ms if timeout_ms is None else max(1, int(timeout_ms))
         )
-        await _maybe_await(page.goto(url, wait_until=wait_until, timeout=effective_timeout))
+        await maybe_await(page.goto(url, wait_until=wait_until, timeout=effective_timeout))
 
     async def snapshot(
         self,
@@ -387,26 +387,26 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
     async def title(self) -> str:
         page = await self._ensure_started()
         with contextlib.suppress(Exception):
-            return str((await _maybe_await(page.title())) or "")
+            return str((await maybe_await(page.title())) or "")
         return ""
 
     async def page_text(self) -> str:
         page = await self._ensure_started()
         with contextlib.suppress(Exception):
-            return str((await _maybe_await(page.evaluate(_PAGE_TEXT_JS))) or "")
+            return str((await maybe_await(page.evaluate(_PAGE_TEXT_JS))) or "")
         return ""
 
     async def cookies(self) -> list[dict[str, Any]]:
         page = await self._ensure_started()
         with contextlib.suppress(Exception):
             if (context := getattr(page, "context", None)) is not None:
-                return [dict(c) for c in await _maybe_await(context.cookies())]
+                return [dict(c) for c in await maybe_await(context.cookies())]
         return []
 
     async def local_storage(self) -> dict[str, str]:
         page = await self._ensure_started()
         try:
-            result = await _maybe_await(page.evaluate(_LOCAL_STORAGE_JS))
+            result = await maybe_await(page.evaluate(_LOCAL_STORAGE_JS))
             if isinstance(result, dict):
                 return {str(k): str(v) for k, v in result.items()}
         except Exception as exc:
@@ -423,7 +423,7 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
         ):
             return None
         try:
-            raw_png = await _maybe_await(self._page.screenshot(type="png"))
+            raw_png = await maybe_await(self._page.screenshot(type="png"))
             if not isinstance(raw_png, (bytes, bytearray)):
                 return None
             png_bytes = bytes(raw_png)
@@ -448,7 +448,7 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
     ) -> ActionOutcome:
         """Asynchronously execute a single proposed `AgentAction` on the Playwright page."""
         await self._ensure_started()
-        return await _run_async(
+        return await run_async(
             _gen_execute_action(
                 self,
                 action,
@@ -461,49 +461,49 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
         )
 
     async def _match_child_frame_in_tree(self, parent_frame: Any, segment: str) -> Any | None:
-        return await _run_async(
+        return await run_async(
             _gen_match_child_frame_in_tree(self, parent_frame, segment), self._adispatch
         )
 
     async def _resolve_frame_scope(self, frame_path: Sequence[str] | None) -> Any:
-        return await _run_async(_gen_resolve_frame_scope(self, frame_path), self._adispatch)
+        return await run_async(_gen_resolve_frame_scope(self, frame_path), self._adispatch)
 
     async def _resolve_raw_locator(
         self, selector: str, frame_path: Sequence[str] | None = None
     ) -> Any:
-        return await _run_async(
+        return await run_async(
             _gen_resolve_raw_locator(self, selector, frame_path), self._adispatch
         )
 
     async def _resolve_locator(self, selector: str, frame_path: Sequence[str] | None = None) -> Any:
-        return await _run_async(_gen_resolve_locator(self, selector, frame_path), self._adispatch)
+        return await run_async(_gen_resolve_locator(self, selector, frame_path), self._adispatch)
 
     async def _disambiguate_locator_by_bbox(
         self, raw_locator: Any, mark: ElementMark
     ) -> Any | None:
-        return await _run_async(
+        return await run_async(
             _gen_disambiguate_locator_by_bbox(raw_locator, mark), self._adispatch
         )
 
     async def _resolve_mark_locator(
         self, mark: ElementMark | None, *, required_methods: tuple[str, ...]
     ) -> Any | None:
-        return await _run_async(
+        return await run_async(
             _gen_resolve_mark_locator(self, mark, required_methods=required_methods),
             self._adispatch,
         )
 
     async def _resolve_upload_locator(self, mark: ElementMark | None) -> Any:
-        return await _run_async(_gen_resolve_upload_locator(self, mark), self._adispatch)
+        return await run_async(_gen_resolve_upload_locator(self, mark), self._adispatch)
 
     async def _select_option_on_locator(self, loc: Any, option: str) -> None:
-        await _run_async(_gen_select_option_on_locator(self, loc, option), self._adispatch)
+        await run_async(_gen_select_option_on_locator(self, loc, option), self._adispatch)
 
     async def _arm_spa_activity_tracker(self) -> None:
-        await _run_async(_gen_arm_spa_activity_tracker(self), self._adispatch)
+        await run_async(_gen_arm_spa_activity_tracker(self), self._adispatch)
 
     async def _settle_after_navigation(self) -> None:
-        await _run_async(_gen_settle_after_navigation(self), self._adispatch)
+        await run_async(_gen_settle_after_navigation(self), self._adispatch)
 
     async def mock_route(self, config: MockRouteConfig) -> None:
         """Register a deterministic async Playwright route mock or abort rule."""
@@ -516,7 +516,7 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
             req_method = str(getattr(req, "method", "") or "").upper()
             if desired_method and req_method and req_method != desired_method:
                 fallback = getattr(route, "fallback", None)
-                await _maybe_await(fallback() if callable(fallback) else route.continue_())
+                await maybe_await(fallback() if callable(fallback) else route.continue_())
                 return
             if config.delay_ms > 0:
                 await asyncio.sleep(min(int(config.delay_ms), MAX_ROUTE_DELAY_MS) / 1000.0)
@@ -530,7 +530,7 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
             self._mark_request_mocked(req)
 
             if config.abort:
-                await _maybe_await(route.abort())
+                await maybe_await(route.abort())
                 record = build_failed_network_record(
                     request=req,
                     raw_url=raw_url,
@@ -546,7 +546,7 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
                 )
             else:
                 resp_headers, body_str, resp_body, _ = _build_mock_route_fulfillment(config)
-                await _maybe_await(
+                await maybe_await(
                     route.fulfill(status=config.status, headers=resp_headers, body=body_str)
                 )
                 raw_resp_headers = {str(k).lower(): str(v) for k, v in resp_headers.items()}
@@ -571,12 +571,12 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
             for cb in list(self._network_callbacks):
                 cb(record)
 
-        await _maybe_await(page.route(pattern, _handle_route))
+        await maybe_await(page.route(pattern, _handle_route))
         self._registered_routes.append((pattern, _handle_route))
         self._registered_route_targets.append((page, pattern, _handle_route))
 
     async def clear_routes(self) -> None:
-        await _run_async(_gen_clear_routes(self), self._adispatch)
+        await run_async(_gen_clear_routes(self), self._adispatch)
 
     def _on_detach_extra(self) -> None:
         self._body_queue.cancel_all()
@@ -644,13 +644,13 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
         self, *, screenshots: bool = True, snapshots: bool = True, sources: bool = False
     ) -> bool:
         await self._ensure_started()
-        return await _run_async(
+        return await run_async(
             _gen_start_tracing(self, screenshots=screenshots, snapshots=snapshots, sources=sources),
             self._adispatch,
         )
 
     async def stop_tracing(self, output_path: str | Path | None = None) -> Path | None:
-        return await _run_async(_gen_stop_tracing(self, output_path), self._adispatch)
+        return await run_async(_gen_stop_tracing(self, output_path), self._adispatch)
 
     async def aclose(self) -> None:
         """Drain tasks, detach listeners, and release managed browser resources cleanly."""
@@ -667,10 +667,10 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
             for resource in (self._page, self._owned_context, self._owned_browser):
                 if resource is not None:
                     with contextlib.suppress(Exception):
-                        await _maybe_await(resource.close())
+                        await maybe_await(resource.close())
             if self._owned_playwright is not None:
                 with contextlib.suppress(Exception):
-                    await _maybe_await(self._owned_playwright.stop())
+                    await maybe_await(self._owned_playwright.stop())
         self._owned_context = self._owned_browser = self._owned_playwright = None
         self._started = False
 

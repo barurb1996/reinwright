@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from reinwright.core._agent_helpers import _run_sync
+from reinwright._sans_io import run_sync
 from reinwright.core._driver_actions import (
     _gen_clear_routes,
     _gen_execute_action,
@@ -17,24 +17,13 @@ from reinwright.core._driver_actions import (
     _gen_stop_tracing,
 )
 from reinwright.core._driver_common import (
-    _ActionContext,
     _build_mock_route_fulfillment,
     _compile_route_pattern,
-    _exceeds_byte_limit,
-    _extract_graphql_operation,
     _extract_request_body,
-    _mark_observed_obj,
     _parse_response_body_text,
-    _pop_weak_entry,
     _read_response_text_safely,
-    _record_weak_entry,
-    _redact_headers,
-    _remove_event_listener,
-    _safe_headers,
-    _safe_parse_json,
     _safe_raw_headers,
     _should_capture_body,
-    _WeakPageIdProxy,
     annotate_action_screenshot_bytes,
     build_failed_network_record,
     build_response_network_record,
@@ -55,41 +44,24 @@ from reinwright.core._driver_locators import (
     _gen_resolve_upload_locator,
     _gen_select_option_on_locator,
     _gen_settle_after_navigation,
-    _is_raw_frame_selector,
-    _is_single_match_bbox_divergent,
-    _segment_to_frame_locator_selector,
-    _select_closest_bbox_index,
 )
 from reinwright.core._driver_observers import (
     _PlaywrightObserverMixin,
     _resolve_observer_secret_scan_and_lock,
 )
 from reinwright.core._driver_security import (
-    _DISABLED_GUARDED_ACTIONS,
-    _FRAME_INDEX_RE,
-    _IFRAME_ATTR_RE,
-    _IFRAME_ID_RE,
-    _IFRAME_NTH_OF_TYPE_RE,
-    _IFRAME_NTH_RE,
     _LOCAL_STORAGE_JS,
     _NO_BODY_HTTP_STATUSES,
     _PAGE_TEXT_JS,
-    _SELECT_BY_POINT_JS,
-    _SPA_ACTIVITY_TRACKER_JS,
-    _SPA_SETTLE_JS,
-    _SPA_SETTLE_MAX_WAIT_MS,
-    _SPA_SETTLE_QUIET_MS,
     DEVICE_PROFILES,
     MAX_RESPONSE_BODY_BYTES,
     MAX_ROUTE_DELAY_MS,
-    _default_upload_roots,
-    _validate_upload_paths,
     build_device_context_options,
     resolve_device_profile,
     validate_navigate_url,
     validate_upload_paths,
 )
-from reinwright.core.grounding import draw_action_marker, extract_page_snapshot
+from reinwright.core.grounding import extract_page_snapshot
 from reinwright.types import (
     ActionOutcome,
     AgentAction,
@@ -315,7 +287,7 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         timeout_s: float | None = None,
     ) -> ActionOutcome:
         """Execute a single proposed `AgentAction` on the Playwright page."""
-        return _run_sync(
+        return run_sync(
             _gen_execute_action(
                 self, action, marks, capture_screenshot=capture_screenshot, timeout_s=timeout_s
             ),
@@ -335,34 +307,34 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         return _direct_child_frames_of(self._page, parent_frame)
 
     def _match_child_frame_in_tree(self, parent_frame: Any, segment: str) -> Any | None:
-        return _run_sync(
+        return run_sync(
             _gen_match_child_frame_in_tree(self, parent_frame, segment), self._dispatch
         )
 
     def _resolve_frame_scope(self, frame_path: Sequence[str] | None) -> Any:
-        return _run_sync(_gen_resolve_frame_scope(self, frame_path), self._dispatch)
+        return run_sync(_gen_resolve_frame_scope(self, frame_path), self._dispatch)
 
     def _resolve_raw_locator(self, selector: str, frame_path: Sequence[str] | None = None) -> Any:
-        return _run_sync(_gen_resolve_raw_locator(self, selector, frame_path), self._dispatch)
+        return run_sync(_gen_resolve_raw_locator(self, selector, frame_path), self._dispatch)
 
     def _resolve_locator(self, selector: str, frame_path: Sequence[str] | None = None) -> Any:
-        return _run_sync(_gen_resolve_locator(self, selector, frame_path), self._dispatch)
+        return run_sync(_gen_resolve_locator(self, selector, frame_path), self._dispatch)
 
     def _disambiguate_locator_by_bbox(self, raw_locator: Any, mark: ElementMark) -> Any | None:
-        return _run_sync(_gen_disambiguate_locator_by_bbox(raw_locator, mark), self._dispatch)
+        return run_sync(_gen_disambiguate_locator_by_bbox(raw_locator, mark), self._dispatch)
 
     def _resolve_mark_locator(
         self, mark: ElementMark | None, *, required_methods: tuple[str, ...]
     ) -> Any | None:
-        return _run_sync(
+        return run_sync(
             _gen_resolve_mark_locator(self, mark, required_methods=required_methods), self._dispatch
         )
 
     def _resolve_upload_locator(self, mark: ElementMark | None) -> Any:
-        return _run_sync(_gen_resolve_upload_locator(self, mark), self._dispatch)
+        return run_sync(_gen_resolve_upload_locator(self, mark), self._dispatch)
 
     def _select_option_on_locator(self, loc: Any, option: str) -> None:
-        _run_sync(_gen_select_option_on_locator(self, loc, option), self._dispatch)
+        run_sync(_gen_select_option_on_locator(self, loc, option), self._dispatch)
 
     def _select_via_locator(
         self, selector: str, option: str, *, frame_path: Sequence[str] | None = None
@@ -370,10 +342,10 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         self._select_option_on_locator(self._resolve_locator(selector, frame_path), option)
 
     def _arm_spa_activity_tracker(self) -> None:
-        _run_sync(_gen_arm_spa_activity_tracker(self), self._dispatch)
+        run_sync(_gen_arm_spa_activity_tracker(self), self._dispatch)
 
     def _settle_after_navigation(self) -> None:
-        _run_sync(_gen_settle_after_navigation(self), self._dispatch)
+        run_sync(_gen_settle_after_navigation(self), self._dispatch)
 
     def _delay_route_ms(self, delay_ms: int, *, target_page: Any | None = None) -> None:
         if delay_ms <= 0:
@@ -492,7 +464,7 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         self._registered_route_targets.append((self._page, pattern, _handle_route))
 
     def clear_routes(self) -> None:
-        _run_sync(_gen_clear_routes(self), self._dispatch)
+        run_sync(_gen_clear_routes(self), self._dispatch)
 
     def _handle_response(self, response: Any) -> None:
         if not self._network_callbacks:
@@ -555,13 +527,13 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
     def start_tracing(
         self, *, screenshots: bool = True, snapshots: bool = True, sources: bool = False
     ) -> bool:
-        return _run_sync(
+        return run_sync(
             _gen_start_tracing(self, screenshots=screenshots, snapshots=snapshots, sources=sources),
             self._dispatch,
         )
 
     def stop_tracing(self, output_path: str | Path | None = None) -> Path | None:
-        return _run_sync(_gen_stop_tracing(self, output_path), self._dispatch)
+        return run_sync(_gen_stop_tracing(self, output_path), self._dispatch)
 
     def close(self) -> None:
         """Release browser resources cleanly (idempotent)."""
@@ -587,49 +559,9 @@ __all__ = [
     "MAX_RESPONSE_BODY_BYTES",
     "MAX_ROUTE_DELAY_MS",
     "PlaywrightDriver",
-    "_ActionContext",
-    "_DISABLED_GUARDED_ACTIONS",
-    "_FRAME_INDEX_RE",
-    "_IFRAME_ATTR_RE",
-    "_IFRAME_ID_RE",
-    "_IFRAME_NTH_OF_TYPE_RE",
-    "_IFRAME_NTH_RE",
-    "_LOCAL_STORAGE_JS",
-    "_NO_BODY_HTTP_STATUSES",
-    "_PAGE_TEXT_JS",
-    "_SELECT_BY_POINT_JS",
-    "_SPA_ACTIVITY_TRACKER_JS",
-    "_SPA_SETTLE_JS",
-    "_SPA_SETTLE_MAX_WAIT_MS",
-    "_SPA_SETTLE_QUIET_MS",
-    "_WeakPageIdProxy",
-    "_build_mock_route_fulfillment",
-    "_call_locator_with_timeout",
-    "_compile_route_pattern",
-    "_default_upload_roots",
-    "_direct_child_frames_of",
-    "_exceeds_byte_limit",
-    "_extract_graphql_operation",
-    "_extract_request_body",
-    "_is_raw_frame_selector",
-    "_is_single_match_bbox_divergent",
-    "_mark_observed_obj",
-    "_parse_response_body_text",
-    "_pop_weak_entry",
-    "_read_response_text_safely",
-    "_record_weak_entry",
-    "_redact_headers",
-    "_remove_event_listener",
-    "_safe_headers",
-    "_safe_parse_json",
-    "_safe_raw_headers",
-    "_segment_to_frame_locator_selector",
-    "_select_closest_bbox_index",
-    "_validate_upload_paths",
     "annotate_action_screenshot_bytes",
     "build_device_context_options",
     "compute_scroll_delta",
-    "draw_action_marker",
     "extract_page_snapshot",
     "resolve_action_target",
     "resolve_device_profile",

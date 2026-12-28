@@ -41,9 +41,6 @@ from reinwright.types import (
     AuthMatrixReport,
     IdempotencyReport,
     InvariantConfig,
-    LoadProfile,
-    LoadTarget,
-    LoadTestConfig,
     NetworkRecord,
     SecurityFinding,
     SecurityReport,
@@ -78,7 +75,6 @@ class TestLazyHarnessImports:
     FORBIDDEN_MODULES = (
         "PIL",
         "reinwright.audits.a11y",
-        "reinwright.perf.load_runner",
         "reinwright.core.chaos",
         "reinwright.core.visual",
         "reinwright.core.driver",
@@ -233,17 +229,6 @@ class TestLazySubsystemsAndParity:
         assert len(driver.mocked_routes) == 1
         harness.clear_network_mocks()
         assert len(driver.mocked_routes) == 0
-
-        transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"ok": True}))
-        load_res = harness.net.run_load_test(
-            LoadTarget(url="https://api.test/ping", method="GET"),
-            LoadTestConfig(profile=LoadProfile.FIXED_ITERATIONS, vus=1, iterations=2),
-            transport=transport,
-            name="ping_load",
-        )
-        assert load_res.total_requests == 2
-        assert len(harness.load_results) == 1
-        assert harness.net.load_results == harness.load_results
 
     def test_oracles_subsystem_delegate_parity(self) -> None:
         driver = FakeBrowserDriver(
@@ -822,38 +807,6 @@ class TestSwarm55HarnessHardening:
             auth_token_response_paths=["/custom/token"],
         )
         assert sec_rep.passed is True
-
-        # 3. run_load_test(transport_factory, expected_statuses, lock_shared_transport)
-        factory_calls = {"n": 0}
-
-        def _make_transport() -> httpx.BaseTransport:
-            factory_calls["n"] += 1
-            return httpx.MockTransport(lambda req: httpx.Response(202, json={"queued": True}))
-
-        load_res = h.run_load_test(
-            LoadTarget(url="https://api.test/jobs", method="POST"),
-            LoadTestConfig(profile=LoadProfile.FIXED_ITERATIONS, vus=2, iterations=2),
-            transport_factory=_make_transport,
-            expected_statuses={202},
-            lock_shared_transport=False,
-        )
-        assert load_res.total_requests == 2
-        assert load_res.status_counts == {"202": 2}
-        assert load_res.error_buckets == {}
-        assert load_res.sla_passed is True
-        assert factory_calls["n"] >= 1
-
-        # Also verify direct NetworkSubsystem.run_load_test signature parity
-        net_res = h.net.run_load_test(
-            LoadTarget(url="https://api.test/jobs", method="POST"),
-            LoadTestConfig(profile=LoadProfile.FIXED_ITERATIONS, vus=2, iterations=2),
-            transport_factory=_make_transport,
-            expected_statuses={202},
-            lock_shared_transport=False,
-        )
-        assert net_res.total_requests == 2
-        assert net_res.status_counts == {"202": 2}
-        assert net_res.sla_passed is True
 
     def test_bridge_detach_listener_leak_driver_clear_and_oracles_hardening(self) -> None:
         import inspect

@@ -148,20 +148,6 @@ class ProviderError(ReinwrightError):
         self.retryable = retryable
 
 
-class SLABudgetError(ZeroTrustViolationError):
-    """Raised when a load test or Web Vitals budget breaches its deterministic SLA."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        violations: list[str] | None = None,
-        report: VerificationReport | None = None,
-    ) -> None:
-        super().__init__(message, report=report)
-        self.violations = violations or []
-
-
 class AccessibilityViolationError(ZeroTrustViolationError):
     """Raised when deterministic WCAG accessibility checks detect violations."""
 

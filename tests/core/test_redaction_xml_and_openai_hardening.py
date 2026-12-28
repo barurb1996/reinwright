@@ -227,56 +227,6 @@ def test_p0_redaction_tokens_apostrophe_inline_kv_url_header_and_mask_sync() -> 
     assert is_sensitive_header_name("WWW-Authenticate") is True
 
 
-def test_p0_k6_journey_bridge_always_redacts_json_and_raw_bodies() -> None:
-    """P0 exit gate: records_to_k6_script redacts 100% of secrets in json_body and raw_body."""
-    from reinwright.perf.journey_bridge import records_to_k6_script
-    from reinwright.types import NetworkRecord
-
-    records = [
-        NetworkRecord(
-            method="POST",
-            url="https://app.example.test/api/login",
-            status=200,
-            resource_type="fetch",
-            request_body={
-                "email": "alice@example.test",
-                "password": "don't-leak-k6-password",
-                "access_tokens": ["k6-secret-tok-1"],
-                "note": "key=sk_" + "live_51AbCdEfGhIjKlMnOpQrStUvWx",
-            },
-        ),
-        NetworkRecord(
-            method="POST",
-            url="https://app.example.test/api/form",
-            status=200,
-            resource_type="fetch",
-            request_body="user=alice&password=FormSecretPass99&cvv=321",
-        ),
-        NetworkRecord(
-            method="POST",
-            url="https://app.example.test/api/raw",
-            status=200,
-            resource_type="fetch",
-            request_body='{"api_key":"raw-json-secret-42"}',
-        ),
-    ]
-
-    for redact_headers_flag in (True, False):
-        script = records_to_k6_script(records, redact_auth_headers=redact_headers_flag)
-        for leaked in (
-            "don't-leak-k6-password",
-            "k6-secret-tok-1",
-            "sk_" + "live_51AbCdEfGhIjKlMnOpQrStUvWx",
-            "FormSecretPass99",
-            "321",
-            "raw-json-secret-42",
-        ):
-            assert leaked not in script
-        assert "alice@example.test" in script
-        assert "[REDACTED]" not in script
-        assert "__ENV.API_TOKEN" in script
-
-
 def test_p0_replay_cache_legacy_migration_and_heal_stale_cleanup(tmp_path: Any) -> None:
     """First write migrates legacy unhashed cache file (no eclipse); replace_stale removes old step entry."""
     from reinwright.core.replay_cache import ReplayCacheStore, sanitize_test_name

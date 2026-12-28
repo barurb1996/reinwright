@@ -6,22 +6,12 @@ import base64
 import inspect
 import json
 import re
-import sys
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from reinwright.core._driver_security import validate_navigate_url, validate_upload_paths
-from reinwright.core._sans_io import (
-    _maybe_await as _maybe_await,
-)
-from reinwright.core._sans_io import (
-    _run_async as _run_async,
-)
-from reinwright.core._sans_io import (
-    _run_sync as _run_sync,
-)
 from reinwright.core.grounding import draw_action_marker, encode_compressed_screenshot
 from reinwright.core.replay_cache import ReplayCacheStore
 from reinwright.redaction import redact_inline_secrets
@@ -121,11 +111,6 @@ def _merge_context(context: str | None, data: dict[str, Any] | None) -> str | No
     return "\n\n".join(parts) if parts else None
 
 
-def _resolve_agent_hook_fn(name: str, default: Any) -> Any:
-    mod = sys.modules.get("reinwright.core.agent")
-    return getattr(mod, name, default) if mod is not None else default
-
-
 def _annotate_step_screenshot(
     snapshot: PageSnapshot,
     action: AgentAction,
@@ -153,7 +138,7 @@ def _annotate_step_screenshot_with_state(
     if outcome.target_x is None or outcome.target_y is None:
         return snapshot.annotated_screenshot_b64 or outcome.screenshot_b64, False
     try:
-        draw_fn = _resolve_agent_hook_fn("draw_action_marker", draw_action_marker)
+        draw_fn = draw_action_marker
         raw_png = base64.b64decode(snapshot_b64)
         label = (
             f"{action.action.value.upper()} #{action.mark_id}"
@@ -202,35 +187,14 @@ def _inspect_accepted_kwargs(fn: Any, names: Sequence[str]) -> tuple[bool, ...]:
     return tuple(name in sig.parameters for name in names)
 
 
-def _sum_token_usages(usages: Sequence[TokenUsage]) -> TokenUsage | None:
-    if not usages:
-        return None
-    if len(usages) == 1:
-        return usages[0]
-    return TokenUsage(
-        prompt_tokens=sum(u.prompt_tokens for u in usages),
-        completion_tokens=sum(u.completion_tokens for u in usages),
-        total_tokens=sum(u.total_tokens for u in usages),
-        cost_usd=sum(u.cost_usd for u in usages),
-        model=next((u.model for u in reversed(usages) if u.model), ""),
-        provider=next((u.provider for u in reversed(usages) if u.provider), ""),
-        cached=all(u.cached for u in usages),
-        cache_creation_tokens=sum(u.cache_creation_tokens for u in usages),
-        cache_read_tokens=sum(u.cache_read_tokens for u in usages),
-    )
-
-
 def _compress_b64_screenshot(b64_data: str | None, config: AgentConfig) -> str | None:
     if not b64_data:
         return None
     if config.screenshot_format == "png" and config.screenshot_max_width is None:
         return b64_data
     try:
-        enc_fn = _resolve_agent_hook_fn(
-            "encode_compressed_screenshot", encode_compressed_screenshot
-        )
         return str(
-            enc_fn(
+            encode_compressed_screenshot(
                 base64.b64decode(b64_data),
                 fmt=config.screenshot_format,
                 quality=config.screenshot_quality,
@@ -273,10 +237,6 @@ def _prepare_step_screenshots(
         else outcome
     )
     return raw_b64, ann_b64, clean_outcome
-
-
-def _aggregate_token_usage(steps: Sequence[StepRecord]) -> TokenUsage | None:
-    return _sum_token_usages([s.token_usage for s in steps if s.token_usage is not None])
 
 
 def _validate_action_guardrails(

@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import pytest
 
-from reinwright import AIDriver, AssertionHarness, InvariantViolationError
+from reinwright import AIDriver, AssertionHarness
+from reinwright.exceptions import InvariantViolationError
 
 
 def test_form_authentication_and_secure_area(ai: AIDriver, harness: AssertionHarness) -> None:

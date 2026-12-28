@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import sqlite3
 from pathlib import Path
@@ -24,7 +23,6 @@ from reinwright.core.providers.openai import OpenAIProvider
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.harness.async_harness import AsyncAssertionHarness
 from reinwright.harness.oracles import SQLOracle, WebhookCall, expect_webhook
-from reinwright.perf.journey_bridge import records_to_k6_script, records_to_locust_file
 from reinwright.types import (
     ActionType,
     AgentAction,
@@ -173,23 +171,6 @@ def test_p0_async_harness_stale_report_invalidated_and_browser_invariants_flagge
         assert rep2.passed is False
 
     asyncio.run(_run())
-
-
-def test_p0_locust_host_injection_rejected_and_path_secrets_redacted_in_k6_and_locust() -> None:
-    with pytest.raises(ValueError, match="newlines"):
-        records_to_locust_file([], host="api.example.com\nimport os; os.system('id')", redact_auth_headers=False)
-
-    secret = "sk-proj-PathSecret1234567890abcdef"
-    rec = NetworkRecord(
-        method="GET",
-        url=f"https://api.example.com/v1/key/{secret}",
-        status=200,
-    )
-    locust_code = records_to_locust_file([rec])
-    k6_code = records_to_k6_script([rec])
-    ast.parse(locust_code)
-    assert secret not in locust_code
-    assert secret not in k6_code
 
 
 def test_p0_sql_oracle_and_webhook_and_async_harness_redact_inline_secrets() -> None:

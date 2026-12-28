@@ -1,20 +1,16 @@
-"""Network expectations, route mocking, and HTTP load-testing subsystem."""
+"""Network expectations and route mocking subsystem."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 from reinwright.exceptions import ReinwrightError
 from reinwright.harness.evaluator import RegisteredNetworkRule
 from reinwright.types import (
-    LoadTarget,
-    LoadTestConfig,
-    LoadTestResult,
     MockRouteConfig,
     NetworkExpectation,
     NetworkRecord,
-    SLABudget,
 )
 
 if TYPE_CHECKING:
@@ -31,7 +27,7 @@ def _schema_name(schema: Any) -> str | None:
 
 
 class NetworkSubsystem:
-    """Lazily-instantiated network contract, mocking, and load SLA subsystem."""
+    """Lazily-instantiated network contract and route mocking subsystem."""
 
     def __init__(self, harness: AssertionHarness) -> None:
         self._harness = harness
@@ -45,11 +41,6 @@ class NetworkSubsystem:
     def expectations(self) -> list[NetworkExpectation]:
         """Return all registered serializable network expectations."""
         return self._harness.network_expectations
-
-    @property
-    def load_results(self) -> list[LoadTestResult]:
-        """Return all recorded load test results."""
-        return self._harness.load_results
 
     def expect_network(
         self,
@@ -155,59 +146,6 @@ class NetworkSubsystem:
         if callable(clear_fn):
             clear_fn()
         return self._harness
-
-    def run_load_test(
-        self,
-        targets: Sequence[LoadTarget] | LoadTarget | None = None,
-        config: LoadTestConfig | None = None,
-        *,
-        sla: SLABudget | None = None,
-        name: str = "load_test",
-        transport: Any | None = None,
-        transport_factory: Callable[[], Any] | None = None,
-        expected_statuses: Collection[int] | None = None,
-        lock_shared_transport: bool = True,
-        include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
-        exclude_static: bool = True,
-        url_filter: str | None = None,
-    ) -> LoadTestResult:
-        """Run a concurrent HTTP load test (explicit targets or bridged from traffic)."""
-        resolved_targets: Sequence[LoadTarget] | LoadTarget
-        if targets is None:
-            from reinwright.perf.journey_bridge import records_to_load_targets
-
-            with self._harness._lock:
-                records_snapshot = list(self._harness._network_records)
-            bridged = records_to_load_targets(
-                records_snapshot,
-                include_methods=include_methods,
-                exclude_static=exclude_static,
-                url_filter=url_filter,
-            )
-            if not bridged:
-                raise ReinwrightError(
-                    "No HTTP requests captured to bridge into LoadTargets for run_load_test()."
-                )
-            resolved_targets = bridged
-        else:
-            resolved_targets = targets
-
-        from reinwright.perf.load_runner import LoadRunner
-
-        result = LoadRunner(
-            transport=transport,
-            transport_factory=transport_factory,
-            expected_statuses=expected_statuses,
-            lock_shared_transport=lock_shared_transport,
-        ).run(
-            resolved_targets,
-            config,
-            sla=sla,
-            name=name,
-        )
-        with self._harness._lock:
-            self._harness._load_results.append(result)
-        return result
 
 
 __all__ = ["NetworkSubsystem"]

@@ -2,9 +2,9 @@
 
 Enforces:
 1. Foundation isolation (`__init__.py` top-level, `types.py`, `protocols.py`, `exceptions.py`,
-   `oracle_guard.py`, `redaction.py`).
-2. Strict acyclicity across the 5 independent pillars (`core`, `api`, `perf`,
-   `audits`, `reporter`) — none may import each other or `harness` anywhere in the AST,
+   `oracle_guard.py`, `redaction.py`, `_sans_io.py`).
+2. Strict acyclicity across the 4 independent pillars (`core`, `api`, `audits`,
+   `reporter`) — none may import each other or `harness` anywhere in the AST,
    including nested subpackages (e.g. `core/providers/`, `reporter/sections/`) and dynamic
    `importlib.import_module(...)` / `__import__(...)` calls.
 3. Zero-Trust separation of powers — `core/` and `api/` (including `AIDriver` and
@@ -16,8 +16,8 @@ Enforces:
    `dev`) are declared in `[project.optional-dependencies]` (with `openapi`/`contracts`
    removed), PyPI status is Beta (`Development Status :: 4 - Beta`), optional libraries
    are never eagerly imported at module top-level outside `if TYPE_CHECKING:`, and
-   `reinwright.__all__` stays slim (~25 curated entrypoints) while keeping legacy
-   top-level imports backward-compatible via `__getattr__`.
+   `reinwright.__all__` stays slim (<= 30 curated entrypoints) with zero
+   `_COMPAT_LAZY_EXPORTS` shims.
 """
 
 from __future__ import annotations
@@ -42,9 +42,9 @@ SRC_ROOT = REPO_ROOT / "src" / "reinwright"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 
 FOUNDATION_MODULES = frozenset(
-    {"types", "protocols", "exceptions", "oracle_guard", "redaction"}
+    {"types", "protocols", "exceptions", "oracle_guard", "redaction", "_sans_io"}
 )
-INDEPENDENT_PILLARS = frozenset({"core", "api", "perf", "audits", "reporter"})
+INDEPENDENT_PILLARS = frozenset({"core", "api", "audits", "reporter"})
 FORBIDDEN_ZERO_TRUST_NAMES = frozenset(
     {
         "assert_that",
@@ -77,7 +77,6 @@ LAZY_ONLY_OPTIONAL_MODULES = frozenset(
         "asyncpg",
         "psycopg",
         "psycopg2",
-        "locust",
     }
 )
 INIT_FORBIDDEN_OPTIONAL_MODULES = LAZY_ONLY_OPTIONAL_MODULES
@@ -422,7 +421,7 @@ def test_foundation_isolation() -> None:
 
 
 def test_independent_pillars_are_acyclic_and_never_import_siblings_or_harness() -> None:
-    """Each of the 5 pillars must never import sibling pillars or `harness`."""
+    """Each of the 4 pillars must never import sibling pillars or `harness`."""
     all_py_files = sorted(SRC_ROOT.rglob("*.py"))
     assert all_py_files, "No Python files discovered under src/reinwright"
 
@@ -532,11 +531,64 @@ def test_zero_bloat_pyproject_dependencies_and_version() -> None:
     assert "contracts" not in optional_deps
 
 
-def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
-    """`reinwright.__all__` stays curated (~25 entrypoints) while legacy exports remain resolvable."""
+def test_perf_pillar_removed_and_web_vitals_relocated_to_audits() -> None:
+    """`perf/` load pillar and `core/cache.py` are removed; `web_vitals` & `_sans_io` are relocated."""
+    from reinwright.harness.async_harness import AsyncAssertionHarness
+    from reinwright.types import AgentConfig, TestEvidence
+
+    assert not (SRC_ROOT / "perf").exists(), "src/reinwright/perf/ must be removed"
+    assert (SRC_ROOT / "audits" / "web_vitals.py").is_file()
+    assert (SRC_ROOT / "audits" / "assets" / "web_vitals.js").is_file()
+    assert not (SRC_ROOT / "core" / "_sans_io.py").exists()
+    assert (SRC_ROOT / "_sans_io.py").is_file()
+    assert not (SRC_ROOT / "core" / "cache.py").exists()
+    assert not (SRC_ROOT / "harness" / "cli" / "cmd_perf.py").exists()
+    assert "locust" not in LAZY_ONLY_OPTIONAL_MODULES
+    assert "enable_batching" not in AgentConfig.model_fields
+    assert "load_results" not in TestEvidence.model_fields
+    assert not hasattr(TestEvidence, "_drop_legacy_fields")
+
+    removed_assert_aliases = (
+        "assert_no_5xx",
+        "assert_no_console_errors",
+        "assert_no_page_errors",
+        "assert_network_called",
+        "assert_api",
+        "assert_url",
+        "assert_title",
+        "assert_text_visible",
+        "assert_selector_visible",
+        "assert_cookie",
+        "assert_local_storage",
+        "assert_session_storage",
+    )
+    for alias in removed_assert_aliases:
+        assert not hasattr(AsyncAssertionHarness, alias), (
+            f"Legacy alias AsyncAssertionHarness.{alias} must be removed in v4"
+        )
+
+    sans_io_file = SRC_ROOT / "_sans_io.py"
+    dup_re = re.compile(r"^\s*(?:async\s+)?def\s+(?:_run_gen_sync|_run_gen_async|_run_sync|_run_async|_maybe_await)\s*\(", re.MULTILINE)
+    for py_file in sorted(SRC_ROOT.rglob("*.py")):
+        if py_file == sans_io_file:
+            continue
+        match = dup_re.search(py_file.read_text(encoding="utf-8"))
+        assert match is None, (
+            f"Duplicate sans-io helper in {py_file.relative_to(REPO_ROOT)}: {match.group(0).strip()!r}"
+        )
+
+
+def test_slim_public_api_all_and_zero_compat_lazy_exports() -> None:
+    """`reinwright.__all__` stays curated (<= 30 entrypoints) with zero `_COMPAT_LAZY_EXPORTS`."""
+    init_lines = (SRC_ROOT / "__init__.py").read_text(encoding="utf-8").splitlines()
+    assert len(init_lines) <= 200, f"src/reinwright/__init__.py has {len(init_lines)} LOC (> 200)"
+    assert not hasattr(reinwright, "_COMPAT_LAZY_EXPORTS"), (
+        "_COMPAT_LAZY_EXPORTS must be removed in v4"
+    )
+
     public_all = reinwright.__all__
-    assert 15 <= len(public_all) <= 35, (
-        f"Expected slim curated __all__ (15..35 symbols), got {len(public_all)}"
+    assert 15 <= len(public_all) <= 30, (
+        f"Expected slim curated __all__ (15..30 symbols), got {len(public_all)}"
     )
     assert len(public_all) == len(set(public_all)), "Duplicate entries found in reinwright.__all__"
 
@@ -551,7 +603,6 @@ def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
         "TestEvidence",
         "VerificationReport",
         "NetworkRecord",
-        "SLABudget",
         "A11yReport",
         "SecurityReport",
         "AIDriver",
@@ -559,8 +610,6 @@ def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
         "create_provider",
         "ReinwrightAPIClient",
         "APIResponse",
-        "LoadRunner",
-        "SLAGate",
         "AssertionHarness",
         "ZeroTrustEvaluator",
         "HTMLReportSink",
@@ -575,7 +624,19 @@ def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
         resolved = getattr(reinwright, symbol)
         assert resolved is not None, f"Curated __all__ symbol {symbol!r} resolved to None"
 
-    legacy_compat_symbols = (
+    removed_top_level_symbols = (
+        "SLABudget",
+        "LoadRunner",
+        "SLAGate",
+        "SLABudgetError",
+        "LoadProfile",
+        "LoadTarget",
+        "LoadTestConfig",
+        "LoadTestResult",
+        "PerfRegressionDiff",
+        "compare_perf_baselines",
+        "records_to_k6_script",
+        "records_to_locust_file",
         "MockProvider",
         "ChaosConfig",
         "TrendReport",
@@ -586,14 +647,14 @@ def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
         "BrowserDriver",
         "validate_no_ai_oracle",
         "ReplayCacheStore",
-        "compare_perf_baselines",
         "merge_evidences",
         "ReinwrightMCPServer",
         "PlaywrightZeroTrustBridge",
     )
-    for symbol in legacy_compat_symbols:
-        assert symbol not in public_all, f"Legacy symbol {symbol!r} should not bloat __all__"
-        assert getattr(reinwright, symbol) is not None
+    for symbol in removed_top_level_symbols:
+        assert symbol not in public_all, f"Removed symbol {symbol!r} must not be in __all__"
+        with pytest.raises(AttributeError):
+            _ = getattr(reinwright, symbol)
 
     with pytest.raises(AttributeError):
         _ = reinwright.__getattr__("__nonexistent_reinwright_symbol__")
@@ -772,7 +833,7 @@ class EagerClass:
 
 def test_init_getattr_caches_resolved_attribute_and_docstring_matches_all() -> None:
     """`reinwright.__getattr__` caches resolved symbols in module globals and docstring lists `__all__`."""
-    symbol = "SLAGate"
+    symbol = "AssertionHarness"
     reinwright.__dict__.pop(symbol, None)
     resolved = getattr(reinwright, symbol)
     assert symbol in reinwright.__dict__
@@ -895,49 +956,39 @@ def test_core_has_zero_mobile_or_xml_safe_references() -> None:
 # v3.1+ Zero-Bloat Formatted LOC + AST Statement Ratchet, Parity & Blocking Guards
 # ---------------------------------------------------------------------------
 
-_MAX_TOTAL_SRC_LOC = 62_050
-_MAX_TOTAL_AST_STMTS = 28_200
+_MAX_TOTAL_SRC_LOC = 49_500
+_MAX_TOTAL_AST_STMTS = 22_800
 _MAX_ASSETS_LOC = 3_750
 _NEW_FILE_MAX_LOC = 600
-_MAX_COMPAT_LAZY_EXPORTS = 150
+_MAX_COMPAT_LAZY_EXPORTS = 0
 
 # Ratchet ceilings for existing `ruff format`-compliant files > 600 LOC (must only decrease over time).
 _LEGACY_LARGE_FILE_CEILINGS: dict[str, int] = {
-    "core/compiler.py": 2256,
-    "core/replay_cache.py": 2105,
-    "harness/async_harness.py": 1829,
-    "harness/assertions.py": 1628,
-    "core/providers/base.py": 1281,
+    "core/compiler.py": 2245,
+    "core/replay_cache.py": 2023,
+    "harness/async_harness.py": 1572,
+    "harness/assertions.py": 1373,
+    "core/providers/base.py": 1258,
     "audits/security.py": 1212,
     "harness/mcp/tools_verify.py": 1121,
-    "types.py": 1112,
-    "reporter/trends.py": 1087,
     "core/grounding.py": 1072,
+    "reporter/trends.py": 1053,
     "oracle_guard.py": 999,
     "harness/oracles.py": 942,
-    "reporter/summary.py": 934,
     "redaction.py": 904,
     "core/extraction_recipes.py": 893,
-    "perf/journey_bridge.py": 880,
-    "api/security_probes.py": 856,
-    "core/_agent_flows.py": 830,
-    "core/_agent_core.py": 806,
-    "reporter/sections/common.py": 806,
-    "harness/mcp/ssrf.py": 788,
-    "__init__.py": 787,
-    "harness/plugin/lifecycle.py": 775,
-    "core/async_driver.py": 761,
-    "harness/plugin/fixtures.py": 754,
-    "core/driver.py": 695,
-    "reporter/_sanitize.py": 680,
-    "harness/plugin/options.py": 676,
-    "core/_driver_common.py": 664,
-    "core/_driver_observers.py": 662,
-    "core/_driver_actions.py": 647,
-    "audits/a11y.py": 633,
-    "harness/mcp/tools_diagnose.py": 615,
+    "types.py": 890,
+    "reporter/summary.py": 889,
+    "core/_agent_flows.py": 817,
+    "api/security_probes.py": 813,
+    "core/_agent_core.py": 801,
+    "reporter/sections/common.py": 790,
+    "harness/plugin/lifecycle.py": 768,
+    "harness/mcp/ssrf.py": 768,
+    "harness/plugin/fixtures.py": 721,
+    "core/async_driver.py": 706,
+    "harness/plugin/options.py": 621,
     "core/chaos.py": 607,
-    "reporter/sarif.py": 603,
 }
 
 # Methods on AssertionHarness that AsyncAssertionHarness must mirror with

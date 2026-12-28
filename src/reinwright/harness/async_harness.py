@@ -12,11 +12,11 @@ import contextlib
 import inspect
 import re
 import time
-import warnings
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from reinwright._sans_io import maybe_await
 from reinwright.core.chaos import AsyncNetworkChaosController
 from reinwright.exceptions import (
     ReinwrightError,
@@ -42,7 +42,6 @@ from reinwright.types import (
     IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
-    LoadTestResult,
     MaskRegion,
     MockRouteConfig,
     NetworkExpectation,
@@ -131,18 +130,6 @@ def _is_async_api_client(client: Any) -> bool:
     )
 
 
-def _warn_deprecated(old: str, new: str) -> None:
-    warnings.warn(
-        f"AsyncAssertionHarness.{old}() is deprecated in v3.0.0; use {new}() instead.",
-        DeprecationWarning,
-        stacklevel=3,
-    )
-
-
-async def _maybe_await(value: Any) -> Any:
-    return (await value) if inspect.isawaitable(value) else value
-
-
 def _fwd(ns: dict[str, Any], *drop: str) -> dict[str, Any]:
     return {k: v for k, v in ns.items() if k != "self" and k not in drop}
 
@@ -191,7 +178,6 @@ class AsyncAssertionHarness:
                         "_idempotency_reports",
                         "_oracle_violations",
                         "_web_vitals",
-                        "_load_results",
                         "_visual_diffs",
                         "_steps",
                         "_goals",
@@ -304,10 +290,6 @@ class AsyncAssertionHarness:
         return self._sync.web_vitals
 
     @property
-    def load_results(self) -> list[LoadTestResult]:
-        return self._sync.load_results
-
-    @property
     def visual_diffs(self) -> list[VisualDiffResult]:
         return self._sync.visual_diffs
 
@@ -375,7 +357,7 @@ class AsyncAssertionHarness:
             adrain_fn := getattr(self._async_driver, "adrain", None)
         ):
             with contextlib.suppress(Exception):
-                await _maybe_await(adrain_fn())
+                await maybe_await(adrain_fn())
 
     def _detach_api_clients(self) -> None:
         clients, self._attached_api_clients = list(self._attached_api_clients), []
@@ -462,7 +444,7 @@ class AsyncAssertionHarness:
                         frame_eval := getattr(frame, "evaluate", None)
                     ):
                         with contextlib.suppress(Exception):
-                            await _maybe_await(frame_eval(axe_script))
+                            await maybe_await(frame_eval(axe_script))
         axe_results = await axe.run(
             page,
             context=context,
@@ -540,7 +522,7 @@ class AsyncAssertionHarness:
         return report
 
     async def collect_web_vitals(self, *, timeout_s: float = 0.0) -> WebVitalsReport:
-        from reinwright.perf.web_vitals import WEB_VITALS_JS, parse_web_vitals
+        from reinwright.audits.web_vitals import WEB_VITALS_JS, parse_web_vitals
 
         target = self._require_page()
         eval_fn = getattr(target, "evaluate", None)
@@ -551,7 +533,7 @@ class AsyncAssertionHarness:
             raise ReinwrightError(
                 "collect_web_vitals requires an attached async page exposing .evaluate(js)."
             )
-        coro = _maybe_await(eval_fn(WEB_VITALS_JS))
+        coro = maybe_await(eval_fn(WEB_VITALS_JS))
         raw = await (asyncio.wait_for(coro, timeout=timeout_s) if timeout_s > 0.0 else coro)
         raw_dict = raw if isinstance(raw, dict) else {}
         report = parse_web_vitals(
@@ -577,13 +559,13 @@ class AsyncAssertionHarness:
         if self._async_driver is not None and callable(
             snap_fn := getattr(self._async_driver, "snapshot", None)
         ):
-            snap = await _maybe_await(snap_fn())
+            snap = await maybe_await(snap_fn())
             if callable(dec := getattr(snap, "decode_screenshot", None)):
                 png_bytes = dec(annotated=False)
         if png_bytes is None and callable(
             ss_fn := getattr(self._require_page(), "screenshot", None)
         ):
-            raw = await _maybe_await(ss_fn(type="png"))
+            raw = await maybe_await(ss_fn(type="png"))
             if isinstance(raw, (bytes, bytearray)):
                 png_bytes = bytes(raw)
         if png_bytes is None:
@@ -786,7 +768,7 @@ class AsyncAssertionHarness:
             delay_ms=delay_ms,
             abort=abort,
         )
-        await _maybe_await(mock_fn(cfg))
+        await maybe_await(mock_fn(cfg))
         return self
 
     async def clear_network_mocks(self) -> AsyncAssertionHarness:
@@ -796,7 +778,7 @@ class AsyncAssertionHarness:
                 "clear_network_mocks() requires an attached async driver via attach_async_driver(driver)."
             )
         if callable(clear_fn := getattr(driver, "clear_routes", None)):
-            await _maybe_await(clear_fn())
+            await maybe_await(clear_fn())
         return self
 
     def simulate_network(
@@ -1213,7 +1195,7 @@ class AsyncAssertionHarness:
             max(0.005, float(interval_s)),
         )
         while True:
-            ok, actual = await _maybe_await(check_fn())
+            ok, actual = await maybe_await(check_fn())
             if ok:
                 return True, actual
             remaining = deadline - time.monotonic()
@@ -1248,13 +1230,13 @@ class AsyncAssertionHarness:
 
     async def _read_page_url(self, page: Any) -> str:
         if callable(fn := getattr(page, "current_url", None)):
-            return str(await _maybe_await(fn()) or "")
+            return str(await maybe_await(fn()) or "")
         raw = getattr(page, "url", "")
-        return str((await _maybe_await(raw()) if callable(raw) else raw) or "")
+        return str((await maybe_await(raw()) if callable(raw) else raw) or "")
 
     async def _read_page_title(self, page: Any) -> str:
         raw = getattr(page, "title", "")
-        return str((await _maybe_await(raw()) if callable(raw) else raw) or "")
+        return str((await maybe_await(raw()) if callable(raw) else raw) or "")
 
     async def _read_page_text(self, page: Any) -> str:
         for attr, args in (
@@ -1265,7 +1247,7 @@ class AsyncAssertionHarness:
         ):
             if callable(fn := getattr(page, attr, None)):
                 with contextlib.suppress(Exception):
-                    if isinstance(text := await _maybe_await(fn(*args)), str):
+                    if isinstance(text := await maybe_await(fn(*args)), str):
                         return text
         return ""
 
@@ -1274,13 +1256,13 @@ class AsyncAssertionHarness:
             with contextlib.suppress(Exception):
                 loc = locator_fn(selector)
                 if callable(vis_fn := getattr(getattr(loc, "first", loc), "is_visible", None)):
-                    return bool(await _maybe_await(vis_fn()))
+                    return bool(await maybe_await(vis_fn()))
         if callable(vis_fn := getattr(page, "is_visible", None)):
             with contextlib.suppress(Exception):
-                return bool(await _maybe_await(vis_fn(selector)))
+                return bool(await maybe_await(vis_fn(selector)))
         if callable(eval_fn := getattr(page, "evaluate", None)):
             with contextlib.suppress(Exception):
-                return bool(await _maybe_await(eval_fn(_SELECTOR_VISIBLE_JS, selector)))
+                return bool(await maybe_await(eval_fn(_SELECTOR_VISIBLE_JS, selector)))
         return False
 
     async def _read_cookies(self, page: Any) -> list[dict[str, Any]]:
@@ -1288,15 +1270,15 @@ class AsyncAssertionHarness:
         fn = (getattr(ctx, "cookies", None) if ctx is not None else None) or getattr(
             page, "cookies", None
         )
-        return [dict(c) for c in ((await _maybe_await(fn())) or ())] if callable(fn) else []
+        return [dict(c) for c in ((await maybe_await(fn())) or ())] if callable(fn) else []
 
     async def _read_storage(self, page: Any, js: str, attr: str) -> dict[str, str]:
         if callable(eval_fn := getattr(page, "evaluate", None)) and isinstance(
-            raw := await _maybe_await(eval_fn(js)), Mapping
+            raw := await maybe_await(eval_fn(js)), Mapping
         ):
             return {str(k): str(v) for k, v in raw.items()}
         obj = getattr(page, attr, None)
-        raw = await _maybe_await(obj()) if callable(obj) else obj
+        raw = await maybe_await(obj()) if callable(obj) else obj
         return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, Mapping) else {}
 
     async def _read_local_storage(self, page: Any) -> dict[str, str]:
@@ -1567,7 +1549,7 @@ class AsyncAssertionHarness:
         )
         while True:
             try:
-                if result := await _maybe_await(predicate()):
+                if result := await maybe_await(predicate()):
                     return result
                 last_exc = None
             except Exception as exc:
@@ -1583,90 +1565,6 @@ class AsyncAssertionHarness:
                     f"Timed out after {timeout_s:.2f}s waiting for {description}{detail}."
                 )
             await asyncio.sleep(min(sleep_step, remaining))
-
-    # ------------------------------------------------------------------
-    # Deprecated v2.x assert_* aliases (kept for v3.x semver compat)
-    # ------------------------------------------------------------------
-
-    def assert_no_5xx(self) -> AssertionResult:
-        _warn_deprecated("assert_no_5xx", "expect_no_5xx")
-        return self.expect_no_5xx()
-
-    def assert_no_console_errors(self) -> AssertionResult:
-        _warn_deprecated("assert_no_console_errors", "expect_no_console_errors")
-        return self.expect_no_console_errors()
-
-    def assert_no_page_errors(self) -> AssertionResult:
-        _warn_deprecated("assert_no_page_errors", "expect_no_page_errors")
-        return self.expect_no_page_errors()
-
-    def assert_network_called(
-        self,
-        url_pattern: str,
-        *,
-        method: str | None = None,
-        status: int | Iterable[int] | None = None,
-        status_range: tuple[int, int] | None = None,
-        min_calls: int = 1,
-        max_calls: int | None = None,
-    ) -> AssertionResult:
-        _warn_deprecated("assert_network_called", "expect_network_called")
-        return self.expect_network_called(**_fwd(locals()))
-
-    def assert_api(
-        self,
-        response: APIResponse | Any,
-        *,
-        status: int | Sequence[int] | range | None = None,
-        schema: Any | None = None,
-        json_path: str | tuple[str, Any] | Mapping[str, Any] | None = None,
-        headers: Mapping[str, str | None] | None = None,
-        max_latency_ms: float | None = None,
-        no_graphql_errors: bool = False,
-    ) -> Any:
-        _warn_deprecated("assert_api", "expect_api")
-        return self.expect_api(**_fwd(locals()))
-
-    async def assert_url(
-        self, expected: str, *, contains: bool = False, timeout_s: float = 0.0
-    ) -> AssertionResult:
-        _warn_deprecated("assert_url", "expect_url")
-        return await self.expect_url(expected, exact=not contains, timeout_s=timeout_s)
-
-    async def assert_title(
-        self, expected: str, *, contains: bool = False, timeout_s: float = 0.0
-    ) -> AssertionResult:
-        _warn_deprecated("assert_title", "expect_title")
-        return await self.expect_title(expected, exact=not contains, timeout_s=timeout_s)
-
-    async def assert_text_visible(self, text: str, *, timeout_s: float = 0.0) -> AssertionResult:
-        _warn_deprecated("assert_text_visible", "expect_text")
-        return await self.expect_text(text, present=True, timeout_s=timeout_s)
-
-    async def assert_selector_visible(
-        self, selector: str, *, timeout_s: float = 0.0
-    ) -> AssertionResult:
-        _warn_deprecated("assert_selector_visible", "expect_selector_visible")
-        return await self.expect_selector_visible(selector, timeout_s=timeout_s)
-
-    async def assert_cookie(
-        self, name: str, *, value: str | None = None, timeout_s: float = 0.0
-    ) -> AssertionResult:
-        _warn_deprecated("assert_cookie", "expect_cookie")
-        return await self.expect_cookie(name, value=value, exists=True, timeout_s=timeout_s)
-
-    async def assert_local_storage(
-        self, key: str, *, value: str | None = None, timeout_s: float = 0.0
-    ) -> AssertionResult:
-        _warn_deprecated("assert_local_storage", "expect_local_storage")
-        return await self.expect_local_storage(key, value=value, exists=True, timeout_s=timeout_s)
-
-    async def assert_session_storage(
-        self, key: str, *, value: str | None = None, timeout_s: float = 0.0
-    ) -> AssertionResult:
-        _warn_deprecated("assert_session_storage", "expect_session_storage")
-        return await self.expect_session_storage(key, value=value, exists=True, timeout_s=timeout_s)
-
 
 __all__ = [
     "AsyncAssertionHarness",

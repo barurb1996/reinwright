@@ -13,9 +13,10 @@ import contextlib
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, TypeVar
 
+from reinwright._sans_io import maybe_await, run_async
 from reinwright.core._agent_core import _BaseAIDriver
 from reinwright.core._agent_flows import _gen_achieve, _gen_read
-from reinwright.core._agent_helpers import _RAF_SETTLE_JS, _maybe_await, _run_async
+from reinwright.core._agent_helpers import _RAF_SETTLE_JS
 from reinwright.core.providers.base import provider_timeout_budget
 from reinwright.core.replay_cache import ReplayCacheStore
 from reinwright.protocols import AsyncBrowserDriver, AsyncLLMProvider, HarnessHook, LLMProvider
@@ -61,11 +62,11 @@ class AsyncAIDriver(_BaseAIDriver):
     async def _adispatch(self, op: tuple[Any, ...]) -> Any:
         kind = op[0]
         if kind == "snapshot":
-            return await _maybe_await(
+            return await maybe_await(
                 self.driver.snapshot(**op[1]) if op[1] else self.driver.snapshot()
             )
         if kind == "current_url":
-            return await _maybe_await(self.driver.current_url())
+            return await maybe_await(self.driver.current_url())
         if kind == "execute_action":
             _, action, marks, kwargs = op
             res = (
@@ -73,17 +74,17 @@ class AsyncAIDriver(_BaseAIDriver):
                 if kwargs
                 else self.driver.execute_action(action, marks)
             )
-            return await _maybe_await(res)
+            return await maybe_await(res)
         if kind == "goto":
             _, url, kwargs = op
-            return await _maybe_await(
+            return await maybe_await(
                 self.driver.goto(url, **kwargs) if kwargs else self.driver.goto(url)
             )
         if kind == "wait_for_paint":
             page = getattr(self.driver, "page", None)
             if callable(eval_fn := getattr(page, "evaluate", None)):
                 with contextlib.suppress(Exception):
-                    await _maybe_await(eval_fn(_RAF_SETTLE_JS))
+                    await maybe_await(eval_fn(_RAF_SETTLE_JS))
             return None
         if kind == "sleep":
             await asyncio.sleep(op[1])
@@ -92,7 +93,7 @@ class AsyncAIDriver(_BaseAIDriver):
             _, method_name, arg = op
             for hook in self._hooks:
                 if callable(cb := getattr(hook, method_name, None)):
-                    await _maybe_await(cb(arg))
+                    await maybe_await(cb(arg))
             return None
         if kind == "provider_decide_action":
             _, kwargs, timeout_s = op
@@ -123,7 +124,7 @@ class AsyncAIDriver(_BaseAIDriver):
         wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] | None = None,
     ) -> None:
         """Asynchronously navigate the browser to ``url``."""
-        await _run_async(self._gen_goto(url, wait_until=wait_until), self._adispatch)
+        await run_async(self._gen_goto(url, wait_until=wait_until), self._adispatch)
 
     async def achieve(
         self,
@@ -137,7 +138,7 @@ class AsyncAIDriver(_BaseAIDriver):
         cache_key: str | None = None,
     ) -> GoalResult:
         """Asynchronously drive the browser UI toward ``goal`` within strict bounds."""
-        return await _run_async(
+        return await run_async(
             _gen_achieve(
                 self,
                 goal,
@@ -160,7 +161,7 @@ class AsyncAIDriver(_BaseAIDriver):
         cache_key: str | None = None,
     ) -> T:
         """Asynchronously extract typed data from the page and validate via Pydantic v2."""
-        return await _run_async(
+        return await run_async(
             _gen_read(
                 self, prompt, schema, include_screenshot=include_screenshot, cache_key=cache_key
             ),

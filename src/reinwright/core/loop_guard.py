@@ -9,8 +9,6 @@ from urllib.parse import urlparse, urlunparse
 from reinwright.core.replay_cache import (
     _normalize_fragment,
     _normalize_query_string,
-    normalize_selector_for_fingerprint,
-    normalize_text_for_fingerprint,
 )
 from reinwright.types import ActionType, StepRecord
 
@@ -58,14 +56,6 @@ def _normalize_url_for_loop(url: str) -> str:
     if norm_frag:
         base = f"{base}#{norm_frag}"
     return base
-
-
-def normalize_target_description(desc: str) -> str:
-    """Normalize dynamic counters/timestamps/ephemeral IDs in an ``ActionOutcome.target_description``."""
-    cleaned = str(desc or "").strip()
-    if not cleaned:
-        return ""
-    return normalize_text_for_fingerprint(normalize_selector_for_fingerprint(cleaned))
 
 
 def step_repeat_signature(step: StepRecord) -> tuple[Any, ...]:
@@ -299,6 +289,5 @@ __all__ = [
     "build_oscillation_warning",
     "count_consecutive_repeats",
     "count_oscillation_cycles",
-    "normalize_target_description",
     "step_repeat_signature",
 ]

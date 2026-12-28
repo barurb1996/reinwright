@@ -723,37 +723,21 @@ def _dedup_models(primary: Sequence[Any], secondary: Sequence[Any]) -> list[Any]
 def _aggregate_token_usage(ev: TestEvidence) -> TokenUsage:
     if ev.token_usage is not None:
         return ev.token_usage
-    prompt = 0
-    completion = 0
-    total = 0
-    cost = 0.0
-    cache_creation = 0
-    cache_read = 0
-    model = str(ev.metadata.get("model") or "")
-    provider = str(ev.metadata.get("provider") or "")
     usages: list[TokenUsage] = [s.token_usage for s in ev.steps if s.token_usage is not None]
     usages.extend(e.token_usage for e in ev.extractions if e.token_usage is not None)
-    for tu in usages:
-        prompt += tu.prompt_tokens
-        completion += tu.completion_tokens
-        total += tu.total_tokens or (tu.prompt_tokens + tu.completion_tokens)
-        cost += tu.cost_usd
-        cache_creation += tu.cache_creation_tokens
-        cache_read += tu.cache_read_tokens
-        if tu.model and not model:
-            model = tu.model
-        if tu.provider and not provider:
-            provider = tu.provider
-    return TokenUsage(
-        prompt_tokens=prompt,
-        completion_tokens=completion,
-        total_tokens=total,
-        cost_usd=cost,
-        model=model,
-        provider=provider,
-        cache_creation_tokens=cache_creation,
-        cache_read_tokens=cache_read,
-    )
+    agg = TokenUsage.sum(usages)
+    meta_model = str(ev.metadata.get("model") or "")
+    meta_provider = str(ev.metadata.get("provider") or "")
+    if agg is None:
+        return TokenUsage(model=meta_model, provider=meta_provider)
+    if (not agg.model and meta_model) or (not agg.provider and meta_provider):
+        return agg.model_copy(
+            update={
+                "model": agg.model or meta_model,
+                "provider": agg.provider or meta_provider,
+            }
+        )
+    return agg
 
 
 __all__ = [

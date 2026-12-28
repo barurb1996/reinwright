@@ -711,17 +711,18 @@ class TestAsyncPlaywrightBridgeAndHarness:
 
                 mutator = asyncio.create_task(_mutate_page_later())
                 try:
-                    await harness.assert_url("/dashboard", contains=True, timeout_s=1.0)
-                    await harness.assert_url(
+                    await harness.expect_url("/dashboard", contains=True, timeout_s=1.0)
+                    await harness.expect_url(
                         "https://app.example.com/dashboard?tab=overview",
+                        exact=True,
                         timeout_s=0.2,
                     )
-                    await harness.assert_title("Async Dashboard", contains=True, timeout_s=0.2)
-                    await harness.assert_title("Reinwright Async Dashboard", timeout_s=0.2)
-                    await harness.assert_text_visible("Welcome back, Ada!", timeout_s=0.2)
-                    await harness.assert_selector_visible("#dashboard-root", timeout_s=0.2)
-                    await harness.assert_cookie("session_id", value="abc-123", timeout_s=0.2)
-                    await harness.assert_local_storage("theme", value="dark", timeout_s=0.2)
+                    await harness.expect_title("Async Dashboard", contains=True, timeout_s=0.2)
+                    await harness.expect_title("Reinwright Async Dashboard", exact=True, timeout_s=0.2)
+                    await harness.expect_text("Welcome back, Ada!", timeout_s=0.2)
+                    await harness.expect_selector_visible("#dashboard-root", timeout_s=0.2)
+                    await harness.expect_cookie("session_id", value="abc-123", timeout_s=0.2)
+                    await harness.expect_local_storage("theme", value="dark", timeout_s=0.2)
 
                     # wait_until with sync and async predicates
                     counter = {"n": 0}
@@ -750,9 +751,9 @@ class TestAsyncPlaywrightBridgeAndHarness:
                         )
 
                     # Clean invariants pass
-                    harness.assert_no_5xx()
-                    harness.assert_no_console_errors()
-                    harness.assert_no_page_errors()
+                    harness.expect_no_5xx()
+                    harness.expect_no_console_errors()
+                    harness.expect_no_page_errors()
                 finally:
                     await mutator
 
@@ -779,7 +780,7 @@ class TestAsyncPlaywrightBridgeAndHarness:
             ):
                 harness.attach_async_api(client)
                 resp = await client.get("/health")
-                harness.assert_api(
+                harness.expect_api(
                     resp,
                     status=200,
                     schema=_HealthModel,
@@ -787,8 +788,8 @@ class TestAsyncPlaywrightBridgeAndHarness:
                     headers={"X-Service": "reinwright-async-test"},
                     max_latency_ms=5000.0,
                 )
-                harness.assert_network_called("/health", method="GET", status=200, min_calls=1)
-                harness.assert_no_5xx()
+                harness.expect_network_called("/health", method="GET", status=200, min_calls=1)
+                harness.expect_no_5xx()
                 report = harness.finalize()
                 assert report.passed is True
 
@@ -802,17 +803,17 @@ class TestAsyncPlaywrightBridgeAndHarness:
                     await client.get("/fail")
             assert any(v.rule == "no_5xx" for v in exc_info.value.violations)
 
-            # assert_network_called failure raises NetworkContractError
+            # expect_network_called failure raises NetworkContractError
             harness_missing = AsyncAssertionHarness(test_name="test_missing_call")
             with pytest.raises(NetworkContractError):
-                harness_missing.assert_network_called("/never-called")
+                harness_missing.expect_network_called("/never-called")
 
             # Failing DOM assertion raises ZeroTrustViolationError
             page = _FakeAsyncPage(url="https://app.example.com/wrong")
             harness_dom = AsyncAssertionHarness(test_name="test_dom_fail")
             harness_dom.attach_async_page(page)
             with pytest.raises(ZeroTrustViolationError):
-                await harness_dom.assert_url("https://app.example.com/expected")
+                await harness_dom.expect_url("https://app.example.com/expected", exact=True)
             harness_dom._detach_sync()
 
         asyncio.run(_run())
@@ -874,44 +875,44 @@ class TestAsyncPlaywrightBridgeAndHarness:
             h_red = AsyncAssertionHarness(test_name="async_storage_redaction")
             h_red.attach_async_page(red_page)
             with pytest.raises(ZeroTrustViolationError) as cookie_exc:
-                await h_red.assert_cookie("session_id", value="wrong-cookie-secret")
+                await h_red.expect_cookie("session_id", value="wrong-cookie-secret")
             assert "super-secret-cookie-val" not in str(cookie_exc.value)
             assert "wrong-cookie-secret" not in str(cookie_exc.value)
 
             with pytest.raises(ZeroTrustViolationError) as ls_exc:
-                await h_red.assert_local_storage("api_key", value="sk-live-expected00000000000000")
+                await h_red.expect_local_storage("api_key", value="sk-live-expected00000000000000")
             assert "sk-live-secret9999999999999999" not in str(ls_exc.value)
             assert "sk-live-expected00000000000000" not in str(ls_exc.value)
 
             with pytest.raises(ZeroTrustViolationError) as ss_exc:
-                await h_red.assert_session_storage("auth_token", value="ghp_expected00000000000000000")
+                await h_red.expect_session_storage("auth_token", value="ghp_expected00000000000000000")
             assert "ghp_1234567890abcdefghij123456" not in str(ss_exc.value)
             assert "ghp_expected00000000000000000" not in str(ss_exc.value)
             h_red._detach_sync()
 
-            # 3. assert_api records assertions even when client is NOT attached (non-None _on_assertion)
+            # 3. expect_api records assertions even when client is NOT attached (non-None _on_assertion)
             async with AsyncReinwrightAPIClient(asgi_app=app) as client:
                 resp = await client.get("/health")
                 h_unattached = AsyncAssertionHarness(test_name="assert_api_unattached")
                 assert getattr(resp, "_on_assertion", None) is not None
-                h_unattached.assert_api(resp, status=200, json_path=("status", "ok"))
+                h_unattached.expect_api(resp, status=200, json_path=("status", "ok"))
                 assert len(h_unattached.assertions) == 2
 
                 # And does not double-record when client IS attached
                 h_attached = AsyncAssertionHarness(test_name="assert_api_attached")
                 h_attached.attach_async_api(client)
                 resp2 = await client.get("/health")
-                h_attached.assert_api(resp2, status=200)
+                h_attached.expect_api(resp2, status=200)
                 assert len(h_attached.assertions) == 1
                 h_attached._detach_sync()
 
-            # 4. assert_no_5xx respects _is_expected_error_status
+            # 4. expect_no_5xx respects _is_expected_error_status
             h_5xx = AsyncAssertionHarness(test_name="expected_5xx")
             h_5xx.expect_network("/fail", status=503)
             h_5xx.record_network(
                 NetworkRecord(method="GET", url="http://testserver/fail", status=503)
             )
-            res_5xx = h_5xx.assert_no_5xx()
+            res_5xx = h_5xx.expect_no_5xx()
             assert res_5xx.passed is True
 
         asyncio.run(_run())
@@ -1185,8 +1186,8 @@ class TestZeroConfigDropInPlugin:
                 async def _run():
                     async with async_api_client as client:
                         resp = await client.get("/ok")
-                        async_harness.assert_api(resp, status=200, json_path=("ok", True))
-                        async_harness.assert_network_called("/ok", status=200)
+                        async_harness.expect_api(resp, status=200, json_path=("ok", True))
+                        async_harness.expect_network_called("/ok", status=200)
                 asyncio.run(_run())
 
             def test_async_fixtures_catch_5xx(async_harness, async_api_client):
@@ -1463,14 +1464,14 @@ class TestAsyncChromiumEndToEnd:
                     async with AsyncAssertionHarness(test_name="chromium_clean") as harness:
                         harness.attach_async_page(page)
                         await page.goto(f"{base_url}/clean", wait_until="networkidle")
-                        await harness.assert_url("/clean", contains=True)
-                        await harness.assert_title("Async Chromium Clean")
-                        await harness.assert_text_visible("Hello Async Reinwright")
-                        await harness.assert_selector_visible("#hero")
-                        await harness.assert_local_storage("rw_mode", value="async")
-                        await harness.assert_cookie("rw_session", value="ok123")
-                        harness.assert_network_called("/api/ok", status=200)
-                        harness.assert_no_5xx()
+                        await harness.expect_url("/clean", contains=True)
+                        await harness.expect_title("Async Chromium Clean", exact=True)
+                        await harness.expect_text("Hello Async Reinwright")
+                        await harness.expect_selector_visible("#hero")
+                        await harness.expect_local_storage("rw_mode", value="async")
+                        await harness.expect_cookie("rw_session", value="ok123")
+                        harness.expect_network_called("/api/ok", status=200)
+                        harness.expect_no_5xx()
 
                     assert page.is_closed() is False
 

@@ -52,9 +52,6 @@ class TestTrendSummary(BaseModel):
     latest_cost_usd: float
     cost_delta_usd: float
     cost_delta_pct: float | None = None
-    first_p95_ms: float | None = None
-    latest_p95_ms: float | None = None
-    p95_delta_ms: float | None = None
     first_lcp_ms: float | None = None
     latest_lcp_ms: float | None = None
     lcp_delta_ms: float | None = None
@@ -141,15 +138,6 @@ def _extract_cost_usd(ev: TestEvidence) -> float:
         if ext.token_usage is not None:
             total += float(ext.token_usage.cost_usd)
     return total
-
-
-def _extract_p95_ms(ev: TestEvidence) -> float | None:
-    results = list(ev.load_results)
-    if ev.verification is not None and ev.verification.sla_results:
-        results.extend(ev.verification.sla_results)
-    if not results:
-        return None
-    return max(float(r.p95_ms) for r in results)
 
 
 def _extract_lcp_ms(ev: TestEvidence) -> float | None:
@@ -405,7 +393,6 @@ def compute_trends(
     test_statuses: dict[str, list[str]] = {}
     test_durations: dict[str, list[float]] = {}
     test_costs: dict[str, list[float]] = {}
-    test_p95s: dict[str, list[float]] = {}
     test_lcps: dict[str, list[float]] = {}
     test_clss: dict[str, list[float]] = {}
 
@@ -424,7 +411,6 @@ def compute_trends(
             status = _effective_status(ev)
             dur_ms = float(ev.duration_ms)
             cost_usd = _extract_cost_usd(ev)
-            p95_ms = _extract_p95_ms(ev)
             lcp_ms = _extract_lcp_ms(ev)
             cls_val = _extract_cls(ev)
 
@@ -444,8 +430,6 @@ def compute_trends(
             test_statuses.setdefault(name, []).append(status)
             test_durations.setdefault(name, []).append(dur_ms)
             test_costs.setdefault(name, []).append(cost_usd)
-            if p95_ms is not None:
-                test_p95s.setdefault(name, []).append(p95_ms)
             if lcp_ms is not None:
                 test_lcps.setdefault(name, []).append(lcp_ms)
             if cls_val is not None:
@@ -472,7 +456,6 @@ def compute_trends(
         statuses = test_statuses[name]
         durations = test_durations[name]
         costs = test_costs[name]
-        p95s = test_p95s.get(name, [])
         lcps = test_lcps.get(name, [])
         clss = test_clss.get(name, [])
 
@@ -497,12 +480,6 @@ def compute_trends(
             first_cost,
             latest_cost,
             min_cost_delta_usd=min_cost_delta_usd,
-        )
-
-        first_p95 = p95s[0] if p95s else None
-        latest_p95 = p95s[-1] if p95s else None
-        p95_delta = (
-            (latest_p95 - first_p95) if (first_p95 is not None and latest_p95 is not None) else None
         )
 
         first_lcp = lcps[0] if lcps else None
@@ -537,9 +514,6 @@ def compute_trends(
                 latest_cost_usd=latest_cost,
                 cost_delta_usd=cost_delta,
                 cost_delta_pct=cost_delta_pct,
-                first_p95_ms=first_p95,
-                latest_p95_ms=latest_p95,
-                p95_delta_ms=p95_delta,
                 first_lcp_ms=first_lcp,
                 latest_lcp_ms=latest_lcp,
                 lcp_delta_ms=lcp_delta,
@@ -620,12 +594,6 @@ def evaluate_trend_gates(
     return failures
 
 
-def _fmt_signed_ms(delta: float | None) -> str:
-    if delta is None:
-        return "—"
-    return f"{delta:+.0f}ms"
-
-
 def _fmt_signed_pct(pct: float | None) -> str:
     if pct is None:
         return ""
@@ -673,8 +641,8 @@ def format_trends_markdown(report: TrendReport) -> str:
 
     lines.extend(
         [
-            "| Test | Runs | Pass Rate | Flakiness | Duration Δ | Cost Δ | p95 Δ | LCP / CLS Δ |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+            "| Test | Runs | Pass Rate | Flakiness | Duration Δ | Cost Δ | LCP / CLS Δ |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
         ]
     )
 
@@ -683,7 +651,7 @@ def format_trends_markdown(report: TrendReport) -> str:
         lines.append(
             f"| `{_md_cell(t.test_name)}` | {t.runs} | {t.pass_rate * 100:.1f}% | "
             f"{flaky_str} | {_fmt_duration_delta(t)} | {_fmt_cost_delta(t)} | "
-            f"{_fmt_signed_ms(t.p95_delta_ms)} | {_fmt_lcp_cls_delta(t)} |"
+            f"{_fmt_lcp_cls_delta(t)} |"
         )
 
     if report.flaky_tests:
@@ -988,7 +956,6 @@ def render_trends_html(report: TrendReport) -> str:
             f"<td>{flaky_badge}</td>"
             f'<td class="num mono">{_esc(_fmt_duration_delta(t))}</td>'
             f'<td class="num mono">{_esc(_fmt_cost_delta(t))}</td>'
-            f'<td class="num mono">{_esc(_fmt_signed_ms(t.p95_delta_ms))}</td>'
             f'<td class="mono">{_esc(_fmt_lcp_cls_delta(t))}</td>'
             "</tr>"
         )
@@ -1005,7 +972,6 @@ def render_trends_html(report: TrendReport) -> str:
             "<th>Flakiness</th>"
             '<th class="num">Duration Δ</th>'
             '<th class="num">Cost Δ</th>'
-            '<th class="num">p95 Δ</th>'
             "<th>LCP / CLS Δ</th>"
             "</tr></thead>"
             f"<tbody>{''.join(rows_html)}</tbody>"

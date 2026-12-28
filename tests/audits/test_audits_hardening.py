@@ -6,16 +6,11 @@ from typing import Any
 
 import pytest
 
-from reinwright.audits.a11y import (
-    evaluate_a11y_findings,
-    merge_frame_a11y_results,
-    run_a11y_audit,
-)
 from reinwright.audits.security import (
     run_security_audit,
     scan_secrets,
 )
-from reinwright.types import A11yImpact, NetworkRecord, SecuritySeverity
+from reinwright.types import NetworkRecord, SecuritySeverity
 
 # ===========================================================================
 # P0 #3: Security Audit — Secret Scanning, OpenAI Regex, Auth Body Filtering
@@ -312,82 +307,4 @@ class TestRunSecurityAuditAuthAndSurfaces:
 
 
 # ===========================================================================
-# P0 #13: WCAG A11y Auditor — Multi-Frame Result Merging & Compatibility
-# ===========================================================================
 
-
-class TestA11yShadowDomAndMultiFrameSupport:
-    def test_merge_frame_a11y_results_and_explicit_frame_results_deduplicate(self) -> None:
-        dup_finding = {
-            "rule_id": "img-alt",
-            "wcag": "2.1-A",
-            "impact": "critical",
-            "selector": "iframe[promo] >>> img.banner",
-            "message": "<img> element is missing an alt attribute.",
-        }
-        aria_finding = {
-            "rule_id": "aria-valid-attr-value",
-            "wcag": "2.1-A",
-            "impact": "critical",
-            "selector": "#cb",
-            "message": "Invalid ARIA attribute value.",
-        }
-        merged = merge_frame_a11y_results(
-            [
-                {"url": "https://app.example.com", "findings": [dup_finding]},
-                {"frame_name": "promo", "findings": [dup_finding]},
-                {"frame_name": "embed", "findings": [aria_finding]},
-            ],
-            min_impact=A11yImpact.SERIOUS,
-        )
-        assert merged.url == "https://app.example.com"
-        assert len(merged.violations) == 2
-        assert {v.rule_id for v in merged.violations} == {"img-alt", "aria-valid-attr-value"}
-
-        # Passing frame_results directly to run_a11y_audit(None, frame_results=...)
-        direct = run_a11y_audit(
-            frame_results=[
-                {
-                    "url": "https://app.example.com",
-                    "findings": [
-                        {
-                            "rule_id": "document-title",
-                            "wcag": "2.1-A",
-                            "impact": "serious",
-                            "selector": "head > title",
-                            "message": "Document missing title.",
-                        }
-                    ],
-                },
-                {"frame_name": "side", "findings": [aria_finding]},
-            ],
-            min_impact=A11yImpact.SERIOUS,
-        )
-        assert {v.rule_id for v in direct.violations} == {
-            "document-title",
-            "aria-valid-attr-value",
-        }
-
-    def test_existing_evaluate_a11y_findings_remains_backward_compatible(self) -> None:
-        report = evaluate_a11y_findings(
-            [
-                {
-                    "rule_id": "document-title",
-                    "impact": "serious",
-                    "selector": "head > title",
-                    "message": "Missing title",
-                },
-                {
-                    "rule_id": "heading-order",
-                    "impact": "moderate",
-                    "selector": "h4",
-                    "message": "Skipped heading",
-                },
-            ],
-            url="https://app.example.com",
-            min_impact=A11yImpact.SERIOUS,
-        )
-        assert report.passed is False
-        assert [v.rule_id for v in report.violations] == ["document-title"]
-        assert report.violations[0].help_url.endswith("/document-title")
-        assert len(report.checked_rules) == 13

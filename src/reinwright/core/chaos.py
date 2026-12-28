@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from reinwright.core._sans_io import _maybe_await
+from reinwright._sans_io import maybe_await
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -391,17 +391,17 @@ class AsyncNetworkChaosController(_BaseChaosController):
             return
         session: Any | None = None
         try:
-            session = await _maybe_await(new_cdp(self._page))
+            session = await maybe_await(new_cdp(self._page))
             send = getattr(session, "send", None)
             if not callable(send):
                 return
-            await _maybe_await(send("Network.emulateNetworkConditions", self._slow_3g_cdp_params()))
+            await maybe_await(send("Network.emulateNetworkConditions", self._slow_3g_cdp_params()))
             self._cdp_session = session
             self._cdp_attached = True
         except Exception:
             if session is not None and callable(detach := getattr(session, "detach", None)):
                 with contextlib.suppress(Exception):
-                    await _maybe_await(detach())
+                    await maybe_await(detach())
             self._cdp_session = None
             self._cdp_attached = False
 
@@ -413,17 +413,17 @@ class AsyncNetworkChaosController(_BaseChaosController):
             return
         if callable(send := getattr(session, "send", None)):
             with contextlib.suppress(Exception):
-                await _maybe_await(send("Network.emulateNetworkConditions", _CDP_RESET_PARAMS))
+                await maybe_await(send("Network.emulateNetworkConditions", _CDP_RESET_PARAMS))
         if callable(detach := getattr(session, "detach", None)):
             with contextlib.suppress(Exception):
-                await _maybe_await(detach())
+                await maybe_await(detach())
 
     async def _adelay_route_ms(self, delay_ms: int) -> None:
         if delay_ms <= 0:
             return
         capped_s = min(int(delay_ms), MAX_CHAOS_DELAY_MS) / 1000.0
         if self._sleep is not None:
-            await _maybe_await(self._sleep(capped_s))
+            await maybe_await(self._sleep(capped_s))
             return
         await asyncio.sleep(capped_s)
 
@@ -431,16 +431,16 @@ class AsyncNetworkChaosController(_BaseChaosController):
         async def _handle_route(route: Any, request: Any = None) -> None:
             if not self.active:
                 fallback = getattr(route, "fallback", None)
-                await _maybe_await((fallback if callable(fallback) else route.continue_)())
+                await maybe_await((fallback if callable(fallback) else route.continue_)())
                 return
             action, delay_ms = self._decide_route_step(route, request)
             if action == "abort":
                 try:
-                    await _maybe_await(route.abort("internetdisconnected"))
+                    await maybe_await(route.abort("internetdisconnected"))
                 except TypeError:
-                    await _maybe_await(route.abort())
+                    await maybe_await(route.abort())
             elif action == "fulfill_error":
-                await _maybe_await(
+                await maybe_await(
                     route.fulfill(
                         status=self._config.status_code,
                         content_type="application/json",
@@ -451,8 +451,8 @@ class AsyncNetworkChaosController(_BaseChaosController):
                 if delay_ms > 0:
                     await self._adelay_route_ms(delay_ms)
                 elif action == "delay_jitter" and self._sleep is not None:
-                    await _maybe_await(self._sleep(0.0))
-                await _maybe_await(route.continue_())
+                    await maybe_await(self._sleep(0.0))
+                await maybe_await(route.continue_())
 
         return _handle_route
 
@@ -465,7 +465,7 @@ class AsyncNetworkChaosController(_BaseChaosController):
             await self._aattach_slow_3g_cdp()
         handler = self._build_async_route_handler()
         try:
-            await _maybe_await(self._page.route(self._pattern, handler))
+            await maybe_await(self._page.route(self._pattern, handler))
         except Exception:
             await self._adetach_cdp()
             raise
@@ -488,7 +488,7 @@ class AsyncNetworkChaosController(_BaseChaosController):
         try:
             if handler is not None and callable(unroute := getattr(self._page, "unroute", None)):
                 try:
-                    await _maybe_await(unroute(self._pattern, handler))
+                    await maybe_await(unroute(self._pattern, handler))
                 except Exception as exc:
                     _LOGGER.debug(
                         "Ignoring error while unrouting async chaos handler for %r: %s",

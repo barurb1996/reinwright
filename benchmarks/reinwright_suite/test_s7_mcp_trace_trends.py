@@ -37,8 +37,6 @@ from reinwright.reporter.trends import (
     render_trends_html,
 )
 from reinwright.types import (
-    LoadProfile,
-    LoadTestResult,
     TestEvidence,
     TestStatus,
     TokenUsage,
@@ -169,30 +167,6 @@ def _build_historical_snapshots(history_dir: Path) -> list[Path]:
             if lcp_ms is not None
             else []
         )
-        load_results = (
-            [
-                LoadTestResult(
-                    name="s5_jsonplaceholder_load",
-                    profile=LoadProfile.FIXED_ITERATIONS,
-                    total_requests=20,
-                    success_count=20,
-                    error_count=0,
-                    error_rate=0.0,
-                    duration_ms=300.0,
-                    rps=130.0,
-                    min_ms=12.0,
-                    mean_ms=22.0,
-                    p50_ms=17.5,
-                    p90_ms=p95_ms * 0.9,
-                    p95_ms=p95_ms,
-                    p99_ms=p95_ms * 1.05,
-                    max_ms=p95_ms * 1.1,
-                    sla_passed=True,
-                )
-            ]
-            if p95_ms is not None
-            else []
-        )
         return TestEvidence(
             test_name=name,
             status=status,
@@ -203,7 +177,6 @@ def _build_historical_snapshots(history_dir: Path) -> list[Path]:
                 provider="anthropic",
             ),
             web_vitals=web_vitals,
-            load_results=load_results,
         )
 
     snapshots_data: list[tuple[str, list[TestEvidence]]] = [

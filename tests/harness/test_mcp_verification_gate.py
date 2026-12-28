@@ -56,7 +56,6 @@ from reinwright.types import (
     IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
-    LoadTestResult,
     NetworkRecord,
     SecurityFinding,
     SecurityReport,
@@ -318,13 +317,6 @@ def _build_rich_failure_evidence(tmp_path: Path) -> Path:
         page_errors=[f"TypeError: null deref with {_SECRET_BEARER}"],
         a11y_reports=[a11y_rep],
         security_reports=[sec_rep],
-        load_results=[
-            LoadTestResult(
-                name="checkout_load",
-                sla_passed=False,
-                sla_violations=["p95 latency 980ms > 500ms budget"],
-            )
-        ],
         verification=VerificationReport(
             passed=False,
             invariant_violations=[
@@ -997,7 +989,6 @@ class TestInspectFailureTool:
             "console_error",
             "a11y_violation",
             "security_header",
-            "perf_budget",
             "assertion_failure",
         } <= fix_categories
 
@@ -1158,18 +1149,8 @@ def test_mcp_allows_zero_trust_and_report_flags_and_stage5_exports() -> None:
 
     for sym in (
         "AsyncReinwrightAPIClient",
-        "AsyncStreamingResponse",
-        "SSEEvent",
         "AsyncAssertionHarness",
-        "AsyncPlaywrightZeroTrustBridge",
-        "attach_async_playwright_page",
         "compile_cache_to_playwright",
-        "compile_steps_to_playwright",
-        "EjectOptions",
-        "EjectResult",
-        "verify_url",
-        "verify_flow",
-        "inspect_failure",
     ):
         assert getattr(reinwright, sym) is not None
 
@@ -1421,11 +1402,6 @@ class TestP0SdkAsyncAndToolFixes:
     ) -> None:
         monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
 
-        sla = LoadTestResult(
-            name="api_load",
-            sla_passed=False,
-            sla_violations=["p95 latency 950ms > 500ms"],
-        )
         vis = VisualDiffResult(
             name="checkout_hero",
             passed=False,
@@ -1493,14 +1469,12 @@ class TestP0SdkAsyncAndToolFixes:
                     status=404,
                 ),
             ],
-            load_results=[sla],
             visual_diffs=[vis],
             auth_matrix_reports=[auth_rep],
             idempotency_reports=[idem_rep],
             verification=VerificationReport(
                 passed=False,
                 network_results=[net_assert],
-                sla_results=[sla],
                 visual_diffs=[vis],
                 auth_matrix_reports=[auth_rep],
                 idempotency_reports=[idem_rep],
@@ -1531,13 +1505,9 @@ class TestP0SdkAsyncAndToolFixes:
             "visual_regression",
             "auth_matrix_violation",
             "idempotency_violation",
-            "perf_budget",
         } <= t1_cats
         # Intentional 4xx (negative probe & ignored URL) NOT flagged
         assert "http_4xx" not in t1_cats
-        # SLA violation reported ONCE (not duplicated!)
-        sla_fixes = [f for f in t1["actionable_fixes"] if f["category"] == "perf_budget"]
-        assert len(sla_fixes) == 1
 
         t2 = by_name["tests/test_pillars.py::test_no4xx_disabled"]
         t2_cats = {f["category"] for f in t2["actionable_fixes"]}

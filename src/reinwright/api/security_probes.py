@@ -20,6 +20,7 @@ from typing import Any
 
 import httpx
 
+from reinwright._sans_io import maybe_await, run_async, run_sync
 from reinwright.api.assertions import _MISSING, _resolve_json_path
 from reinwright.api.async_client import AsyncReinwrightAPIClient
 from reinwright.api.client import ReinwrightAPIClient
@@ -39,50 +40,6 @@ from reinwright.types import (
     SecurityFinding,
     SecuritySeverity,
 )
-
-
-async def _maybe_await(value: Any) -> Any:
-    return (await value) if inspect.isawaitable(value) else value
-
-
-def _run_gen_sync(gen: Generator[Any, Any, Any], dispatch: Callable[[Any], Any]) -> Any:
-    try:
-        effect = next(gen)
-    except StopIteration as stop:
-        return stop.value
-    while True:
-        try:
-            result = dispatch(effect)
-        except BaseException as exc:
-            try:
-                effect = gen.throw(exc)
-            except StopIteration as stop:
-                return stop.value
-        else:
-            try:
-                effect = gen.send(result)
-            except StopIteration as stop:
-                return stop.value
-
-
-async def _run_gen_async(gen: Generator[Any, Any, Any], adispatch: Callable[[Any], Any]) -> Any:
-    try:
-        effect = next(gen)
-    except StopIteration as stop:
-        return stop.value
-    while True:
-        try:
-            result = await adispatch(effect)
-        except BaseException as exc:
-            try:
-                effect = gen.throw(exc)
-            except StopIteration as stop:
-                return stop.value
-        else:
-            try:
-                effect = gen.send(result)
-            except StopIteration as stop:
-                return stop.value
 
 
 def extract_id_by_path(payload: Any, path: str) -> str | None:
@@ -513,7 +470,7 @@ def run_auth_matrix(
             return None
         raise AssertionError(f"Unknown auth matrix effect: {kind!r}")  # pragma: no cover
 
-    return _run_gen_sync(
+    return run_sync(
         _gen_auth_matrix(
             client_factory_or_client,
             roles=roles,
@@ -542,7 +499,7 @@ async def arun_auth_matrix(
         kind = effect[0]
         if kind == "factory":
             raw_client, role_aware = _call_client_factory_raw(effect[1], effect[2], effect[3])
-            return await _maybe_await(raw_client), role_aware
+            return await maybe_await(raw_client), role_aware
         if kind == "request":
             _, client, method, path, params, headers, json_body = effect
             req_fn = client.request
@@ -551,24 +508,24 @@ async def arun_auth_matrix(
             raw_resp = await asyncio.to_thread(
                 req_fn, method, path, params=params, headers=headers, json=json_body
             )
-            return await _maybe_await(raw_resp)
+            return await maybe_await(raw_resp)
         if kind == "predicate":
             _, pred_fn, case, role, response, from_mapping = effect
             raw = _call_body_predicate_raw(
                 pred_fn, case=case, role=role, response=response, from_mapping=from_mapping
             )
-            return _normalize_predicate_outcome(await _maybe_await(raw))
+            return _normalize_predicate_outcome(await maybe_await(raw))
         if kind == "close":
             if callable(aclose_fn := getattr(effect[1], "aclose", None)):
                 with suppress(Exception):
-                    await _maybe_await(aclose_fn())
+                    await maybe_await(aclose_fn())
             elif callable(close_fn := getattr(effect[1], "close", None)):
                 with suppress(Exception):
                     close_fn()
             return None
         raise AssertionError(f"Unknown async auth matrix effect: {kind!r}")  # pragma: no cover
 
-    return await _run_gen_async(
+    return await run_async(
         _gen_auth_matrix(
             client_factory_or_client,
             roles=roles,
@@ -789,7 +746,7 @@ async def arun_idempotency_probe(
         headers, {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
     )
     if callable(astart_fn := getattr(client, "astart", None)):
-        await _maybe_await(astart_fn())
+        await maybe_await(astart_fn())
     barrier = asyncio.Barrier(concurrency)
     start = time.perf_counter()
     has_probe_depth = hasattr(client, "_negative_probe_depth")
@@ -811,11 +768,11 @@ async def arun_idempotency_probe(
                 if inspect.iscoroutinefunction(req_fn) or isinstance(
                     target_client, AsyncReinwrightAPIClient
                 ):
-                    response = await _maybe_await(
+                    response = await maybe_await(
                         req_fn(upper_method, path, headers=hdrs, json=json_body)
                     )
                 else:
-                    response = await _maybe_await(
+                    response = await maybe_await(
                         await asyncio.to_thread(
                             req_fn, upper_method, path, headers=hdrs, json=json_body
                         )
@@ -831,7 +788,7 @@ async def arun_idempotency_probe(
         _cleanup_isolated_sync_workers(isolated_sync)
 
     state_check_passed = (
-        bool(await _maybe_await(state_check())) if state_check is not None else None
+        bool(await maybe_await(state_check())) if state_check is not None else None
     )
     return _build_idempotency_report(
         upper_method=upper_method,
