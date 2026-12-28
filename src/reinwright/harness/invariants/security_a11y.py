@@ -108,13 +108,13 @@ def _check_security_headers(
         if f.category == "headers" or f.rule_id.startswith("missing-header-")
     ]
     has_checked_headers = any(bool(rep.headers_checked) for rep in security_reports)
-    if not has_checked_headers and not checked_network:
+    if not has_checked_headers and not any(rec.status is not None for rec in checked_network):
         violations.append(
             InvariantViolation(
                 rule="missing_telemetry:security_headers",
                 message=(
                     "Invariant require_security_headers=True requires header telemetry, "
-                    "but zero security header reports or network records were collected (fail-closed)."
+                    "but zero security header reports or HTTP responses were collected (fail-closed)."
                 ),
                 details={},
             )

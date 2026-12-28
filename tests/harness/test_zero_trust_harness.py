@@ -448,3 +448,23 @@ class TestClassCFailClosedOraclesAndTelemetry:
         assert any(
             v.rule == "missing_telemetry:security_headers" for v in rep_sec.invariant_violations
         )
+
+    def test_require_security_headers_fails_closed_on_status_none_records(self) -> None:
+        driver = FakeBrowserDriver()
+        harness = AssertionHarness(driver, test_name="test_status_none_sec_headers")
+        harness.invariants(require_security_headers=True, max_failed_requests=None)
+        driver.emit_network(
+            NetworkRecord(
+                method="GET",
+                url="https://app.example.com/",
+                status=None,
+                failed=True,
+                failure_text="net::ERR_NAME_NOT_RESOLVED",
+            )
+        )
+
+        report = harness.evaluate()
+        assert report.passed is False
+        assert any(
+            v.rule == "missing_telemetry:security_headers" for v in report.invariant_violations
+        )
