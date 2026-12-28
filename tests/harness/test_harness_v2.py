@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,7 +13,6 @@ import pytest
 
 from reinwright.exceptions import (
     AccessibilityViolationError,
-    ContractViolationError,
     InvariantViolationError,
     NetworkContractError,
     ReinwrightError,
@@ -44,7 +41,6 @@ from reinwright.types import (
     TestEvidence,
     TestStatus,
     TokenUsage,
-    WebSocketMessageRecord,
 )
 from tests.conftest import FakeBrowserDriver, make_png_bytes
 
@@ -52,11 +48,10 @@ pytest_plugins = ["pytester"]
 
 
 class _FullCapableDriver(FakeBrowserDriver):
-    """Fake driver implementing mock_route, clear_routes, on_ws_message, and page.evaluate."""
+    """Fake driver implementing mock_route, clear_routes, and page.evaluate."""
 
     def __init__(self, *, eval_router: Callable[[str], Any] | None = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._ws_callbacks: list[Callable[[WebSocketMessageRecord], None]] = []
         self.mocked_routes: list[MockRouteConfig] = []
         self.routes_cleared = 0
         self.attach_calls = 0
@@ -74,7 +69,6 @@ class _FullCapableDriver(FakeBrowserDriver):
         on_network: Callable[[NetworkRecord], None] | None = None,
         on_console_error: Callable[[str], None] | None = None,
         on_page_error: Callable[[str], None] | None = None,
-        on_ws_message: Callable[[WebSocketMessageRecord], None] | None = None,
     ) -> None:
         self.attach_calls += 1
         super().attach_observer(
@@ -82,12 +76,6 @@ class _FullCapableDriver(FakeBrowserDriver):
             on_console_error=on_console_error,
             on_page_error=on_page_error,
         )
-        if on_ws_message is not None:
-            self._ws_callbacks.append(on_ws_message)
-
-    def emit_ws_message(self, msg: WebSocketMessageRecord) -> None:
-        for cb in self._ws_callbacks:
-            cb(msg)
 
     def mock_route(self, config: MockRouteConfig) -> None:
         self.mocked_routes.append(config)
@@ -97,48 +85,23 @@ class _FullCapableDriver(FakeBrowserDriver):
         self.mocked_routes.clear()
 
 
-class _KwargsObserverDriver(FakeBrowserDriver):
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.received_kwargs: dict[str, Any] = {}
-
-    def attach_observer(self, **kwargs: Any) -> None:
-        self.received_kwargs = dict(kwargs)
-        super().attach_observer(
-            on_network=kwargs.get("on_network"),
-            on_console_error=kwargs.get("on_console_error"),
-            on_page_error=kwargs.get("on_page_error"),
-        )
-
-
 # ---------------------------------------------------------------------------
 # Driver attachment & idempotency
 # ---------------------------------------------------------------------------
 
 
-def test_attach_driver_inspects_signature_and_is_idempotent() -> None:
-    # Legacy 3-kwarg FakeBrowserDriver must attach cleanly without on_ws_message
+def test_attach_driver_is_idempotent() -> None:
     legacy = FakeBrowserDriver()
     h_legacy = AssertionHarness(legacy, test_name="legacy_attach")
     h_legacy.attach_driver(legacy)  # idempotent second call
     legacy.emit_console_error("err-1")
     assert h_legacy.console_errors == ["err-1"]
 
-    # WS-aware driver receives on_ws_message and is attached only once
-    ws_driver = _FullCapableDriver()
-    h_ws = AssertionHarness(test_name="ws_attach")
-    h_ws.attach_driver(ws_driver)
-    h_ws.attach_driver(ws_driver)
-    assert ws_driver.attach_calls == 1
-    ws_driver.emit_ws_message(
-        WebSocketMessageRecord(url="wss://app.example.com/ws", payload={"ping": 1})
-    )
-    assert len(h_ws.ws_messages) == 1
-
-    # **kwargs observer receives on_ws_message
-    kw_driver = _KwargsObserverDriver()
-    AssertionHarness(kw_driver, test_name="kwargs_attach")
-    assert "on_ws_message" in kw_driver.received_kwargs
+    full_driver = _FullCapableDriver()
+    h_full = AssertionHarness(test_name="full_attach")
+    h_full.attach_driver(full_driver)
+    h_full.attach_driver(full_driver)
+    assert full_driver.attach_calls == 1
 
 
 # ---------------------------------------------------------------------------
@@ -221,67 +184,6 @@ def test_expect_visual_match_baseline_mask_and_regression(tmp_path: Path) -> Non
     assert len(exc_info.value.diffs) == 1
     ev = h_fail.build_evidence()
     assert len(ev.visual_diffs) == 1
-
-
-# ---------------------------------------------------------------------------
-# Contracts: OpenAPI, CDC, WebSockets
-# ---------------------------------------------------------------------------
-
-
-def test_openapi_conformance_cdc_and_websocket_contracts(tmp_path: Path) -> None:
-    spec = {
-        "openapi": "3.0.3",
-        "info": {"title": "Orders", "version": "1.0.0"},
-        "paths": {
-            "/orders": {
-                "get": {
-                    "responses": {
-                        "200": {
-                            "description": "OK",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "type": "object",
-                                        "required": ["id"],
-                                        "properties": {"id": {"type": "integer"}},
-                                    }
-                                }
-                            },
-                        }
-                    }
-                }
-            }
-        },
-    }
-
-    driver = _FullCapableDriver()
-    harness = AssertionHarness(driver, test_name="test_contracts")
-    harness.expect_openapi_conformance(spec)
-    harness.expect_ws_message(
-        r"/ws/updates",
-        schema=dict,
-        direction="received",
-        min_messages=1,
-    )
-
-    driver.emit_network(
-        NetworkRecord(
-            method="GET",
-            url="https://api.example.com/orders",
-            status=200,
-            request_headers={"Authorization": "Bearer secret-tok-123"},
-            response_body={"id": "not-an-int"},
-        )
-    )
-    # Missing WS message + OpenAPI type mismatch -> ContractViolationError
-    with pytest.raises(ContractViolationError) as exc_info:
-        harness.verify()
-    kinds = {v.kind for v in exc_info.value.violations}
-    assert "openapi_type_mismatch" in kinds
-    assert "realtime_min_messages" in kinds
-
-    ev = harness.build_evidence()
-    assert len(ev.contract_violations) >= 2
 
 
 # ---------------------------------------------------------------------------
@@ -859,91 +761,6 @@ def test_cli_perf_compare(tmp_path: Path) -> None:
         == 1
     )
     assert cli_main(["perf-compare", str(tmp_path / "missing.json"), str(ok_path)]) == 2
-
-
-def test_cli_verify_contract_against_local_http_server(tmp_path: Path) -> None:
-    class _Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            body = json.dumps({"id": 42, "status": "ok"}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        base_url = f"http://127.0.0.1:{port}"
-        good_spec = {
-            "openapi": "3.0.3",
-            "info": {"title": "Orders API", "version": "1.0.0"},
-            "paths": {
-                "/orders/42": {
-                    "get": {
-                        "responses": {
-                            "200": {
-                                "description": "ok",
-                                "content": {
-                                    "application/json": {
-                                        "schema": {
-                                            "type": "object",
-                                            "required": ["id", "status"],
-                                            "properties": {
-                                                "id": {"type": "integer"},
-                                                "status": {"type": "string"},
-                                            },
-                                        }
-                                    }
-                                },
-                            }
-                        }
-                    }
-                }
-            },
-        }
-        good_path = tmp_path / "good_openapi.json"
-        good_path.write_text(json.dumps(good_spec), encoding="utf-8")
-        assert cli_main(["verify-contract", str(good_path), "--base-url", base_url]) == 0
-
-        bad_spec = {
-            "openapi": "3.0.3",
-            "info": {"title": "Orders API", "version": "1.0.0"},
-            "paths": {
-                "/orders/42": {
-                    "get": {
-                        "responses": {
-                            "200": {
-                                "description": "ok",
-                                "content": {
-                                    "application/json": {
-                                        "schema": {
-                                            "type": "object",
-                                            "required": ["id", "missing_field"],
-                                            "properties": {
-                                                "id": {"type": "integer"},
-                                                "missing_field": {"type": "string"},
-                                            },
-                                        }
-                                    }
-                                },
-                            }
-                        }
-                    }
-                }
-            },
-        }
-        bad_path = tmp_path / "bad_openapi.json"
-        bad_path.write_text(json.dumps(bad_spec), encoding="utf-8")
-        assert cli_main(["verify-contract", str(bad_path), "--base-url", base_url]) == 1
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def test_cli_doctor_never_prints_secret_values(

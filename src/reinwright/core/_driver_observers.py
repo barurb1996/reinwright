@@ -17,21 +17,18 @@ from reinwright.core._driver_common import (
     _extract_request_body,
     _mark_observed_obj,
     _parse_response_body_text,
-    _parse_sse_payload,
     _pop_weak_entry,
     _record_weak_entry,
     _remove_event_listener,
     _safe_raw_headers,
     _WeakPageIdProxy,
     build_failed_network_record,
-    build_ws_message_record,
     decode_body_text,
     extract_console_error_text,
-    parse_sse_frames,
 )
 from reinwright.core._driver_security import MAX_RESPONSE_BODY_BYTES
-from reinwright.redaction import redact_body, redact_inline_secrets, redact_url
-from reinwright.types import DeviceProfile, NetworkRecord, WebSocketMessageRecord
+from reinwright.redaction import redact_body, redact_inline_secrets
+from reinwright.types import DeviceProfile, NetworkRecord
 
 _LOGGER = logging.getLogger("reinwright.core.driver")
 
@@ -102,20 +99,12 @@ class _AsyncBodyTaskQueue:
         record: NetworkRecord,
         content_type: str,
         *,
-        is_sse: bool = False,
-        sse_url: str = "",
-        on_sse_text: Callable[[str, str], None] | None = None,
         lock: Any | None = None,
     ) -> None:
         raw_text = decode_body_text(raw_val, self.max_response_body_bytes)
         if raw_text is None:
             return
-        if is_sse:
-            if raw_text and on_sse_text is not None:
-                on_sse_text(sse_url, raw_text)
-            parsed: Any = raw_text[:4000] if raw_text else None
-        else:
-            parsed = _parse_response_body_text(raw_text, content_type)
+        parsed = _parse_response_body_text(raw_text, content_type)
         ctx = lock if lock is not None else contextlib.nullcontext()
         with ctx:
             record.response_body = redact_body(parsed)
@@ -131,9 +120,6 @@ class _AsyncBodyTaskQueue:
         content_type: str,
         resp_headers: Mapping[str, str],
         *,
-        is_sse: bool = False,
-        sse_url: str = "",
-        on_sse_text: Callable[[str, str], None] | None = None,
         lock: Any | None = None,
     ) -> None:
         raw_cl = resp_headers.get("content-length", "").strip()
@@ -145,21 +131,7 @@ class _AsyncBodyTaskQueue:
 
         def _handle_raw(raw_val: Any) -> None:
             if record is not None:
-                self.apply_body_to_record(
-                    raw_val,
-                    record,
-                    content_type,
-                    is_sse=is_sse,
-                    sse_url=sse_url,
-                    on_sse_text=on_sse_text,
-                    lock=lock,
-                )
-            elif (
-                is_sse
-                and on_sse_text is not None
-                and (raw_text := decode_body_text(raw_val, self.max_response_body_bytes))
-            ):
-                on_sse_text(sse_url, raw_text)
+                self.apply_body_to_record(raw_val, record, content_type, lock=lock)
 
         if not inspect.iscoroutinefunction(text_fn):
             try:
@@ -271,7 +243,6 @@ class _PlaywrightObserverMixin:
         self._network_callbacks: list[Callable[[NetworkRecord], None]] = []
         self._console_callbacks: list[Callable[[str], None]] = []
         self._page_error_callbacks: list[Callable[[str], None]] = []
-        self._ws_callbacks: list[Callable[[WebSocketMessageRecord], None]] = []
         self._listeners_attached = False
         self._listeners_requested = False
 
@@ -280,21 +251,12 @@ class _PlaywrightObserverMixin:
         self._observed_page_ids = _WeakPageIdProxy(
             self._observed_pages, self._observed_pages_fallback
         )
-        self._observed_websockets: weakref.WeakSet[Any] = weakref.WeakSet()
-        self._observed_websockets_fallback: dict[int, Any] = {}
-        self._ws_listeners: list[tuple[Any, bool, str, Callable[[Any], None]]] = []
         self._request_start_times: weakref.WeakKeyDictionary[Any, float] = (
             weakref.WeakKeyDictionary()
         )
         self._request_start_times_fallback: dict[int, tuple[Any, float]] = {}
         self._mocked_requests: weakref.WeakSet[Any] = weakref.WeakSet()
         self._mocked_requests_fallback: dict[int, Any] = {}
-        self._pending_sse_responses: weakref.WeakKeyDictionary[Any, Any] = (
-            weakref.WeakKeyDictionary()
-        )
-        self._pending_sse_responses_fallback: dict[int, tuple[Any, Any]] = {}
-        self._sse_finish_listener_pages: weakref.WeakSet[Any] = weakref.WeakSet()
-        self._sse_finish_listener_pages_fallback: dict[int, Any] = {}
         self._spa_init_script_pages: weakref.WeakSet[Any] = weakref.WeakSet()
         self._spa_init_script_pages_fallback: dict[int, Any] = {}
         self._pending_dialog_listener: tuple[Any, Callable[[Any], None], list[bool]] | None = None
@@ -347,7 +309,6 @@ class _PlaywrightObserverMixin:
         on_network: Callable[[NetworkRecord], None] | None = None,
         on_console_error: Callable[[str], None] | None = None,
         on_page_error: Callable[[str], None] | None = None,
-        on_ws_message: Callable[[WebSocketMessageRecord], None] | None = None,
     ) -> None:
         """Register deterministic runtime observers on the Playwright page."""
         if on_network is not None:
@@ -356,8 +317,6 @@ class _PlaywrightObserverMixin:
             self._console_callbacks.append(on_console_error)
         if on_page_error is not None:
             self._page_error_callbacks.append(on_page_error)
-        if on_ws_message is not None:
-            self._ws_callbacks.append(on_ws_message)
         self._listeners_requested = True
         if self._listeners_attached or self._page is None:
             return
@@ -369,7 +328,6 @@ class _PlaywrightObserverMixin:
         on_network: Callable[[NetworkRecord], None] | None = None,
         on_console_error: Callable[[str], None] | None = None,
         on_page_error: Callable[[str], None] | None = None,
-        on_ws_message: Callable[[WebSocketMessageRecord], None] | None = None,
         *,
         remove_listeners: bool = False,
     ) -> None:
@@ -384,8 +342,6 @@ class _PlaywrightObserverMixin:
             self._page_error_callbacks[:] = [
                 cb for cb in self._page_error_callbacks if cb != on_page_error
             ]
-        if on_ws_message is not None:
-            self._ws_callbacks[:] = [cb for cb in self._ws_callbacks if cb != on_ws_message]
         if remove_listeners:
             self.detach_listeners()
 
@@ -395,11 +351,8 @@ class _PlaywrightObserverMixin:
     def _handle_response(self, response: Any) -> None:
         raise NotImplementedError
 
-    def _handle_request_finished(self, request: Any) -> None:
-        raise NotImplementedError
-
     def detach_listeners(self) -> None:
-        """Idempotently detach all page, WebSocket, SSE, and dialog listeners cleanly."""
+        """Idempotently detach all page and dialog listeners cleanly."""
         pages: list[Any] = []
         seen_ids: set[int] = set()
         for cand in (
@@ -417,30 +370,17 @@ class _PlaywrightObserverMixin:
             ("requestfailed", self._handle_request_failed),
             ("console", self._handle_console),
             ("pageerror", self._handle_page_error),
-            ("websocket", self._handle_websocket),
         )
         for page in pages:
             for ev, handler in pairs:
                 _remove_event_listener(page, ev, handler)
 
-        ws_listeners = list(self._ws_listeners)
-        self._ws_listeners.clear()
-        for ws_ref, is_weak, ev, handler in ws_listeners:
-            ws_obj = ws_ref() if is_weak else ws_ref
-            if ws_obj is not None:
-                _remove_event_listener(ws_obj, ev, handler)
-
-        self._detach_sse_finish_listeners()
-        self._pending_sse_responses.clear()
-        self._pending_sse_responses_fallback.clear()
         self._clear_pending_dialog_listener()
         self._on_detach_extra()
 
         self._listeners_attached = False
         self._observed_pages.clear()
         self._observed_pages_fallback.clear()
-        self._observed_websockets.clear()
-        self._observed_websockets_fallback.clear()
         self._request_start_times.clear()
         self._request_start_times_fallback.clear()
         self._mocked_requests.clear()
@@ -488,54 +428,6 @@ class _PlaywrightObserverMixin:
         cancelled[0] = True
         _remove_event_listener(dialog_page, "dialog", handler)
 
-    def _ensure_sse_finish_listener(self, page: Any) -> None:
-        if page is None or not callable(getattr(page, "on", None)):
-            return
-        if _mark_observed_obj(
-            page, self._sse_finish_listener_pages, self._sse_finish_listener_pages_fallback
-        ):
-            page.on("requestfinished", self._handle_request_finished)
-
-    def _detach_sse_finish_listeners(self) -> None:
-        pages = list(self._sse_finish_listener_pages) + list(
-            self._sse_finish_listener_pages_fallback.values()
-        )
-        self._sse_finish_listener_pages.clear()
-        self._sse_finish_listener_pages_fallback.clear()
-        for page in pages:
-            _remove_event_listener(page, "requestfinished", self._handle_request_finished)
-
-    def _resolve_response_page(self, response: Any, request: Any) -> Any:
-        for obj in (response, request):
-            if obj is None:
-                continue
-            with contextlib.suppress(Exception):
-                frame = getattr(obj, "frame", None)
-                if callable(frame) and not inspect.iscoroutinefunction(frame):
-                    frame = frame()
-                page = getattr(frame, "page", None) if frame is not None else None
-                if callable(page) and not inspect.iscoroutinefunction(page):
-                    page = page()
-                if page is not None:
-                    return page
-        return self._page
-
-    def _track_pending_sse_response(self, request: Any, response: Any) -> None:
-        if request is None or not self._ws_callbacks:
-            return
-        _record_weak_entry(
-            request, response, self._pending_sse_responses, self._pending_sse_responses_fallback
-        )
-        self._ensure_sse_finish_listener(self._resolve_response_page(response, request))
-
-    def _pop_pending_sse_response(self, request: Any) -> Any | None:
-        res = _pop_weak_entry(
-            request, self._pending_sse_responses, self._pending_sse_responses_fallback
-        )
-        if not self._pending_sse_responses and not self._pending_sse_responses_fallback:
-            self._detach_sse_finish_listeners()
-        return res
-
     def _attach_page_listeners(self, page: Any) -> None:
         if not _mark_observed_obj(page, self._observed_pages, self._observed_pages_fallback):
             return
@@ -547,30 +439,11 @@ class _PlaywrightObserverMixin:
         on_fn("requestfailed", self._handle_request_failed)
         on_fn("console", self._handle_console)
         on_fn("pageerror", self._handle_page_error)
-        on_fn("websocket", self._handle_websocket)
 
     def _handle_request(self, request: Any) -> None:
         self._record_request_start(request, time.perf_counter())
 
-    def _emit_sse_frames(self, url: str, raw_text: str) -> None:
-        if not self._ws_callbacks or not raw_text:
-            return
-        redact = self._redact_observed_records
-        safe_url = redact_url(url) if redact else url
-        for frame in parse_sse_frames(raw_text):
-            parsed = _parse_sse_payload(frame.data)
-            record = WebSocketMessageRecord(
-                url=safe_url,
-                direction="received",
-                payload=redact_body(parsed) if redact else parsed,
-                raw_text=redact_inline_secrets(frame.data) if redact else frame.data,
-                event_type=frame.event or "sse",
-            )
-            for cb in list(self._ws_callbacks):
-                cb(record)
-
     def _handle_request_failed(self, request: Any) -> None:
-        self._pop_pending_sse_response(request)
         if not self._network_callbacks:
             return
         try:
@@ -623,40 +496,3 @@ class _PlaywrightObserverMixin:
         )
         for cb in list(self._page_error_callbacks):
             cb(rendered)
-
-    def _track_ws_listener(self, ws: Any, event_name: str, handler: Callable[[Any], None]) -> None:
-        if len(self._ws_listeners) >= 2000:
-            self._ws_listeners = [e for e in self._ws_listeners if not (e[1] and e[0]() is None)]
-        try:
-            self._ws_listeners.append((weakref.ref(ws), True, event_name, handler))
-        except TypeError:
-            self._ws_listeners.append((ws, False, event_name, handler))
-
-    def _handle_websocket(self, ws: Any) -> None:
-        if not _mark_observed_obj(
-            ws, self._observed_websockets, self._observed_websockets_fallback
-        ):
-            return
-        ws_url = str(getattr(ws, "url", "") or "")
-
-        def _emit(direction: str, raw_frame: Any) -> None:
-            if not self._ws_callbacks:
-                return
-            record = build_ws_message_record(
-                ws_url, direction, raw_frame, redact=self._redact_observed_records
-            )
-            for cb in list(self._ws_callbacks):
-                cb(record)
-
-        def _on_framesent(frame: Any) -> None:
-            _emit("sent", frame)
-
-        def _on_framereceived(frame: Any) -> None:
-            _emit("received", frame)
-
-        ws_on = getattr(ws, "on", None)
-        if callable(ws_on):
-            ws_on("framesent", _on_framesent)
-            ws_on("framereceived", _on_framereceived)
-            self._track_ws_listener(ws, "framesent", _on_framesent)
-            self._track_ws_listener(ws, "framereceived", _on_framereceived)

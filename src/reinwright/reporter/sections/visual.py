@@ -1,4 +1,4 @@
-"""OpenAPI/schema contract violations and visual regression diff renderers."""
+"""Visual regression diff report section renderers."""
 
 from __future__ import annotations
 
@@ -10,19 +10,12 @@ from reinwright.reporter.sections.common import (
     _DEFAULT_MAX_WIDTH,
     CompressMode,
     _dedup_models,
-    _format_compact_value,
-    _redact_body,
     _redact_inline_secrets,
-    _redact_url,
     _resolve_image_src,
     _sanitize_b64,
     esc,
 )
-from reinwright.types import (
-    ContractViolation,
-    TestEvidence,
-    VisualDiffResult,
-)
+from reinwright.types import TestEvidence, VisualDiffResult
 
 _WINDOWS_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
 
@@ -46,57 +39,9 @@ def _safe_baseline_path(raw_path: str) -> str:
     return _redact_inline_secrets(display)
 
 
-def _collect_contracts(ev: TestEvidence) -> list[ContractViolation]:
-    extra = ev.verification.contract_violations if ev.verification is not None else ()
-    return _dedup_models(ev.contract_violations, extra)
-
-
 def _collect_visual_diffs(ev: TestEvidence) -> list[VisualDiffResult]:
     extra = ev.verification.visual_diffs if ev.verification is not None else ()
     return _dedup_models(ev.visual_diffs, extra)
-
-
-def _render_contracts_section(ev: TestEvidence) -> str:
-    violations = _collect_contracts(ev)
-    if not violations:
-        return (
-            '<section class="evidence-section">'
-            '<div class="section-header"><h3>API &amp; Realtime Contracts</h3></div>'
-            '<p class="empty-state">No contract violations recorded.</p>'
-            "</section>"
-        )
-
-    rows: list[str] = []
-    for cv in violations:
-        sev = (cv.severity or "error").lower()
-        sev_cls = "badge-fail" if sev == "error" else "badge-warn"
-        rows.append(
-            '<tr class="row-fail">'
-            f'<td><span class="badge {sev_cls}">{esc(sev.upper())}</span></td>'
-            f'<td><span class="cat-pill mono">{esc(_redact_inline_secrets(cv.kind))}</span></td>'
-            f'<td class="mono">{esc(cv.method.upper() if cv.method else "—")} {esc(_redact_url(cv.endpoint) if cv.endpoint else "—")}</td>'
-            f'<td class="mono small">{esc(_redact_inline_secrets(cv.path) if cv.path else "—")}</td>'
-            f'<td class="mono cell-wrap">{esc(_format_compact_value(_redact_body(cv.expected)))}</td>'
-            f'<td class="mono cell-wrap">{esc(_format_compact_value(_redact_body(cv.actual)))}</td>'
-            f'<td class="cell-wrap">{esc(_redact_inline_secrets(cv.message))}</td>'
-            "</tr>"
-        )
-    table_html = (
-        '<div class="table-wrap"><table class="data-table">'
-        "<thead><tr><th>Severity</th><th>Kind</th><th>Endpoint</th>"
-        "<th>Path</th><th>Expected</th><th>Actual</th><th>Message</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table></div>"
-    )
-
-    return (
-        '<section class="evidence-section">'
-        '<div class="section-header">'
-        "<h3>API &amp; Realtime Contracts</h3>"
-        f'<span class="section-meta">{len(violations)} violation(s)</span>'
-        "</div>"
-        f"{table_html}"
-        "</section>"
-    )
 
 
 def _render_visual_diff_section(
@@ -182,8 +127,6 @@ def _render_visual_diff_section(
 
 
 __all__ = [
-    "_collect_contracts",
     "_collect_visual_diffs",
-    "_render_contracts_section",
     "_render_visual_diff_section",
 ]

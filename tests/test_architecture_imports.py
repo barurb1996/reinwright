@@ -3,20 +3,19 @@
 Enforces:
 1. Foundation isolation (`__init__.py` top-level, `types.py`, `protocols.py`, `exceptions.py`,
    `oracle_guard.py`, `redaction.py`).
-2. Strict acyclicity across the 6 independent pillars (`core`, `api`, `contracts`, `perf`,
+2. Strict acyclicity across the 5 independent pillars (`core`, `api`, `perf`,
    `audits`, `reporter`) — none may import each other or `harness` anywhere in the AST,
-   including nested subpackages (e.g. `core/mobile/`, `reporter/sections/`) and dynamic
+   including nested subpackages (e.g. `core/providers/`, `reporter/sections/`) and dynamic
    `importlib.import_module(...)` / `__import__(...)` calls.
 3. Zero-Trust separation of powers — `core/` and `api/` (including `AIDriver` and
    `AIAPIExplorer`) MUST NOT define `assert_that`, `verify`, `ai_assert`, `judge`,
-   `check_that`, `assert_page`, or `llm_judge`; `contracts/` MUST remain zero-LLM
-   and never reference `assert_that`.
+   `check_that`, `assert_page`, or `llm_judge`.
 4. Zero-Bloat Core + Optional Extras packaging — `reinwright.__version__` matches
    `pyproject.toml`'s `[project].version` (a valid semver string), core dependencies
-   contain ONLY `pydantic` and `httpx`, optional extras (`web`, `a11y`, `openapi`,
-   `contracts`, `mcp`, `all`, `dev`) are declared in `[project.optional-dependencies]`,
-   PyPI status is Beta (`Development Status :: 4 - Beta`), optional libraries are
-   never eagerly imported at module top-level outside `if TYPE_CHECKING:`, and
+   contain ONLY `pydantic` and `httpx`, optional extras (`web`, `a11y`, `mcp`, `all`,
+   `dev`) are declared in `[project.optional-dependencies]` (with `openapi`/`contracts`
+   removed), PyPI status is Beta (`Development Status :: 4 - Beta`), optional libraries
+   are never eagerly imported at module top-level outside `if TYPE_CHECKING:`, and
    `reinwright.__all__` stays slim (~25 curated entrypoints) while keeping legacy
    top-level imports backward-compatible via `__getattr__`.
 """
@@ -45,7 +44,7 @@ PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 FOUNDATION_MODULES = frozenset(
     {"types", "protocols", "exceptions", "oracle_guard", "redaction"}
 )
-INDEPENDENT_PILLARS = frozenset({"core", "api", "contracts", "perf", "audits", "reporter"})
+INDEPENDENT_PILLARS = frozenset({"core", "api", "perf", "audits", "reporter"})
 FORBIDDEN_ZERO_TRUST_NAMES = frozenset(
     {
         "assert_that",
@@ -59,13 +58,11 @@ FORBIDDEN_ZERO_TRUST_NAMES = frozenset(
 )
 EXPECTED_CORE_DEPS = frozenset({"pydantic", "httpx"})
 OPTIONAL_RUNTIME_PACKAGES = frozenset(
-    {"playwright", "pillow", "axe-playwright-python", "jsonschema", "pyyaml", "mcp"}
+    {"playwright", "pillow", "axe-playwright-python", "mcp"}
 )
 EXPECTED_OPTIONAL_GROUPS: dict[str, frozenset[str]] = {
     "web": frozenset({"playwright", "pillow", "axe-playwright-python"}),
     "a11y": frozenset({"axe-playwright-python"}),
-    "openapi": frozenset({"jsonschema", "pyyaml"}),
-    "contracts": frozenset({"jsonschema", "pyyaml"}),
     "mcp": frozenset({"mcp"}),
     "all": OPTIONAL_RUNTIME_PACKAGES,
     "dev": frozenset({"pytest", "pytest-asyncio", "ruff", "mypy"}),
@@ -75,8 +72,6 @@ LAZY_ONLY_OPTIONAL_MODULES = frozenset(
         "playwright",
         "PIL",
         "axe_playwright_python",
-        "jsonschema",
-        "yaml",
         "mcp",
         "sqlalchemy",
         "asyncpg",
@@ -427,7 +422,7 @@ def test_foundation_isolation() -> None:
 
 
 def test_independent_pillars_are_acyclic_and_never_import_siblings_or_harness() -> None:
-    """Each of the 6 pillars must never import sibling pillars or `harness`."""
+    """Each of the 5 pillars must never import sibling pillars or `harness`."""
     all_py_files = sorted(SRC_ROOT.rglob("*.py"))
     assert all_py_files, "No Python files discovered under src/reinwright"
 
@@ -471,16 +466,28 @@ def test_zero_trust_no_oracle_methods_in_core_or_api() -> None:
             )
 
 
-def test_contracts_package_remains_zero_llm_without_assert_that() -> None:
-    """`contracts/` must stay 100% deterministic and never reference `assert_that`."""
-    contracts_dir = SRC_ROOT / "contracts"
-    py_files = sorted(contracts_dir.rglob("*.py"))
-    assert py_files, "Expected Python files under src/reinwright/contracts"
-    for py_file in py_files:
-        source = py_file.read_text(encoding="utf-8")
-        assert "assert_that" not in source, (
-            f"{py_file.relative_to(REPO_ROOT)} references forbidden 'assert_that'"
-        )
+def test_contracts_pillar_and_openapi_extras_removed() -> None:
+    """`contracts/` pillar, OpenAPI extras, and `diff_api_contract` MCP tool must be removed."""
+    from reinwright.harness.mcp.framing import CORE_TOOL_DEFINITIONS
+
+    assert not (SRC_ROOT / "contracts").exists(), "src/reinwright/contracts/ must be removed"
+    data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
+    optional_deps: dict[str, list[str]] = data["project"].get("optional-dependencies", {})
+    assert "openapi" not in optional_deps, "[openapi] extra must be removed from pyproject.toml"
+    assert "contracts" not in optional_deps, (
+        "[contracts] extra must be removed from pyproject.toml"
+    )
+    assert "jsonschema" not in LAZY_ONLY_OPTIONAL_MODULES
+    assert "yaml" not in LAZY_ONLY_OPTIONAL_MODULES
+    assert len(CORE_TOOL_DEFINITIONS) == 3, (
+        f"Expected 3 MCP tools, got {len(CORE_TOOL_DEFINITIONS)}: "
+        f"{[t['name'] for t in CORE_TOOL_DEFINITIONS]}"
+    )
+    assert {t["name"] for t in CORE_TOOL_DEFINITIONS} == {
+        "verify_url",
+        "verify_flow",
+        "inspect_failure",
+    }
 
 
 def test_zero_bloat_pyproject_dependencies_and_version() -> None:
@@ -521,9 +528,8 @@ def test_zero_bloat_pyproject_dependencies_and_version() -> None:
             f"got {sorted(actual_pkgs)}"
         )
 
-    assert optional_deps["contracts"] == optional_deps["openapi"], (
-        "`contracts` extra must remain an exact alias of `openapi`"
-    )
+    assert "openapi" not in optional_deps
+    assert "contracts" not in optional_deps
 
 
 def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
@@ -553,7 +559,6 @@ def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
         "create_provider",
         "ReinwrightAPIClient",
         "APIResponse",
-        "OpenAPIValidator",
         "LoadRunner",
         "SLAGate",
         "AssertionHarness",
@@ -573,7 +578,6 @@ def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
     legacy_compat_symbols = (
         "MockProvider",
         "ChaosConfig",
-        "FuzzCase",
         "TrendReport",
         "SQLOracle",
         "NetworkExpectation",
@@ -586,7 +590,6 @@ def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
         "merge_evidences",
         "ReinwrightMCPServer",
         "PlaywrightZeroTrustBridge",
-        "save_traffic_schema_snapshot",
     )
     for symbol in legacy_compat_symbols:
         assert symbol not in public_all, f"Legacy symbol {symbol!r} should not bloat __all__"
@@ -597,7 +600,7 @@ def test_slim_public_api_all_and_backward_compat_lazy_exports() -> None:
 
 
 def test_optional_dependencies_never_eagerly_imported_at_top_level() -> None:
-    """Optional extras (`playwright`, `axe_playwright_python`, `jsonschema`, `yaml`, `mcp`) must stay lazy."""
+    """Optional extras (`playwright`, `axe_playwright_python`, `mcp`) must stay lazy."""
     all_py_files = sorted(SRC_ROOT.rglob("*.py"))
     assert all_py_files, "No Python files discovered under src/reinwright"
 
@@ -910,9 +913,7 @@ _LEGACY_LARGE_FILE_CEILINGS: dict[str, int] = {
     "types.py": 1112,
     "reporter/trends.py": 1087,
     "core/grounding.py": 1072,
-    "contracts/openapi_schema.py": 1038,
     "oracle_guard.py": 999,
-    "harness/mcp/tools_diff.py": 987,
     "harness/oracles.py": 942,
     "reporter/summary.py": 934,
     "redaction.py": 904,
@@ -925,19 +926,15 @@ _LEGACY_LARGE_FILE_CEILINGS: dict[str, int] = {
     "harness/mcp/ssrf.py": 788,
     "__init__.py": 787,
     "harness/plugin/lifecycle.py": 775,
-    "contracts/_fuzzer_cases.py": 774,
     "core/async_driver.py": 761,
     "harness/plugin/fixtures.py": 754,
     "core/driver.py": 695,
-    "contracts/openapi.py": 685,
     "reporter/_sanitize.py": 680,
     "harness/plugin/options.py": 676,
     "core/_driver_common.py": 664,
     "core/_driver_observers.py": 662,
-    "contracts/openapi_params.py": 652,
     "core/_driver_actions.py": 647,
     "audits/a11y.py": 633,
-    "contracts/fuzzer.py": 625,
     "harness/mcp/tools_diagnose.py": 615,
     "core/chaos.py": 607,
     "reporter/sarif.py": 603,
@@ -956,14 +953,11 @@ _REQUIRED_HARNESS_PARITY_METHODS: frozenset[str] = frozenset(
         "expect_local_storage",
         "expect_auth_matrix",
         "expect_idempotent",
-        "expect_openapi_conformance",
-        "expect_schema_snapshot",
         "expect_sql_row",
         "expect_visual_match",
         "audit_a11y",
         "audit_security",
         "collect_web_vitals",
-        "fuzz_openapi",
         "mock_network",
         "clear_network_mocks",
         "mock_upstream",

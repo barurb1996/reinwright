@@ -18,7 +18,6 @@ import pytest
 
 from reinwright.api.client import ReinwrightAPIClient
 from reinwright.exceptions import (
-    ContractViolationError,
     SecurityViolationError,
     ZeroTrustViolationError,
 )
@@ -33,7 +32,6 @@ from reinwright.harness.playwright_bridge import (
 from reinwright.harness.subsystems import (
     AuditsSubsystem,
     ChaosSubsystem,
-    ContractsSubsystem,
     NetworkSubsystem,
     OraclesSubsystem,
 )
@@ -41,8 +39,6 @@ from reinwright.types import (
     AuthMatrixCase,
     AuthMatrixFinding,
     AuthMatrixReport,
-    FuzzFinding,
-    FuzzReport,
     IdempotencyReport,
     InvariantConfig,
     LoadProfile,
@@ -52,7 +48,6 @@ from reinwright.types import (
     SecurityFinding,
     SecurityReport,
     SecuritySeverity,
-    WebSocketMessageRecord,
 )
 from tests.conftest import FakeBrowserDriver
 
@@ -84,7 +79,6 @@ class TestLazyHarnessImports:
         "PIL",
         "reinwright.audits.a11y",
         "reinwright.perf.load_runner",
-        "reinwright.contracts.fuzzer",
         "reinwright.core.chaos",
         "reinwright.core.visual",
         "reinwright.core.driver",
@@ -111,7 +105,7 @@ class TestLazyHarnessImports:
             "from reinwright.harness.evaluator import ZeroTrustEvaluator; "
             "from reinwright.harness.playwright_bridge import PlaywrightZeroTrustBridge; "
             "h = AssertionHarness(test_name='subsystem_access'); "
-            "_ = (h.net, h.audits, h.oracles, h.chaos, h.contracts, ZeroTrustEvaluator()); "
+            "_ = (h.net, h.audits, h.oracles, h.chaos, ZeroTrustEvaluator()); "
             f"targets = {targets!r}; "
             "print(json.dumps({m: (m in sys.modules) for m in targets}))"
         )
@@ -192,7 +186,6 @@ class TestLazySubsystemsAndParity:
         assert harness._audits_subsystem is None
         assert harness._oracles_subsystem is None
         assert harness._chaos_subsystem is None
-        assert harness._contracts_subsystem is None
 
         net = harness.net
         assert isinstance(net, NetworkSubsystem)
@@ -212,11 +205,6 @@ class TestLazySubsystemsAndParity:
         chaos = harness.chaos
         assert isinstance(chaos, ChaosSubsystem)
         assert harness.chaos is chaos
-        assert harness._contracts_subsystem is None
-
-        contracts = harness.contracts
-        assert isinstance(contracts, ContractsSubsystem)
-        assert harness.contracts is contracts
 
     def test_network_subsystem_delegate_parity(self) -> None:
         class _MockableFakeDriver(FakeBrowserDriver):
@@ -363,57 +351,6 @@ class TestLazySubsystemsAndParity:
             assert len(harness.idempotency_reports) == 1
             assert harness.chaos.idempotency_reports == harness.idempotency_reports
 
-    def test_contracts_subsystem_delegate_parity(self, tmp_path: Path) -> None:
-        harness = AssertionHarness(test_name="contracts_parity")
-        harness.record_network(
-            NetworkRecord(
-                method="GET",
-                url="https://api.test/users/1",
-                status=200,
-                response_headers={"content-type": "application/json"},
-                response_body='{"id": 1, "name": "Alice"}',
-                source="api",
-            )
-        )
-        harness.record_ws_message(
-            WebSocketMessageRecord(
-                url="wss://api.test/ws",
-                direction="received",
-                payload='{"event": "ping"}',
-            )
-        )
-
-        returned = harness.contracts.expect_ws_message("wss://api.test/ws", min_messages=1)
-        assert returned is harness
-
-        baseline = tmp_path / "schema.json"
-        drift = harness.contracts.expect_schema_snapshot(baseline, update_baseline=True)
-        assert drift == []
-        assert baseline.exists()
-
-        spec = {
-            "openapi": "3.0.3",
-            "paths": {
-                "/health": {
-                    "get": {
-                        "responses": {"200": {"description": "OK"}},
-                    }
-                }
-            },
-        }
-        with ReinwrightAPIClient(
-            base_url="https://api.test",
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"ok": True})),
-            on_record=harness.record_network,
-        ) as client:
-            fuzz = harness.contracts.fuzz_openapi(client, spec, seed=7, max_cases_per_endpoint=2)
-            assert fuzz.passed is True
-            assert len(harness.fuzz_reports) == 1
-            assert harness.contracts.fuzz_reports == harness.fuzz_reports
-
-        assert harness.verify().passed is True
-
-
 # ---------------------------------------------------------------------------
 # 3. ZeroTrustEvaluator unified evaluation (no post-factum model_copy)
 # ---------------------------------------------------------------------------
@@ -435,7 +372,6 @@ class TestZeroTrustEvaluatorUnifiedReports:
         report = ZeroTrustEvaluator().evaluate(**self._base_eval_kwargs())
         assert report.passed is True
         assert report.auth_matrix_reports == []
-        assert report.fuzz_reports == []
         assert report.idempotency_reports == []
 
     def test_evaluator_fails_directly_on_failed_auth_matrix_report(self) -> None:
@@ -486,32 +422,6 @@ class TestZeroTrustEvaluatorUnifiedReports:
         assert report.auth_matrix_reports == [auth_fail]
         assert any("[auth_matrix:user_b:GET /orders/1]" in f for f in report.all_failures)
 
-    def test_evaluator_fails_directly_on_failed_fuzz_report(self) -> None:
-        fuzz_fail = FuzzReport(
-            seed=42,
-            total_cases=2,
-            server_errors=1,
-            passed=False,
-            findings=[
-                FuzzFinding(
-                    case_id="fuzz-1",
-                    method="POST",
-                    path="/items",
-                    mutation="null_body",
-                    status=500,
-                    kind="server_5xx",
-                    message="Unhandled 500 on null payload",
-                )
-            ],
-        )
-        report = ZeroTrustEvaluator().evaluate(
-            **self._base_eval_kwargs(),
-            fuzz_reports=[fuzz_fail],
-        )
-        assert report.passed is False
-        assert report.fuzz_reports == [fuzz_fail]
-        assert any("[fuzz:server_5xx:POST /items]" in f for f in report.all_failures)
-
     def test_evaluator_fails_directly_on_failed_idempotency_report(self) -> None:
         idem_fail = IdempotencyReport(
             method="POST",
@@ -535,10 +445,8 @@ class TestZeroTrustEvaluatorUnifiedReports:
     def test_harness_evaluate_returns_evaluator_report_without_model_copy(self) -> None:
         harness = AssertionHarness(test_name="no_split_brain")
         auth_ok = AuthMatrixReport(total_checks=1, passed_checks=1, failed_checks=0, passed=True)
-        fuzz_ok = FuzzReport(seed=1, total_cases=1, passed=True)
         idem_ok = IdempotencyReport(method="POST", path="/pay", concurrency=2, passed=True)
         harness._auth_matrix_reports.append(auth_ok)
-        harness._fuzz_reports.append(fuzz_ok)
         harness._idempotency_reports.append(idem_ok)
 
         captured_return: list[Any] = []
@@ -546,7 +454,6 @@ class TestZeroTrustEvaluatorUnifiedReports:
 
         def _spy_evaluate(*args: Any, **kwargs: Any) -> Any:
             assert kwargs["auth_matrix_reports"] == [auth_ok]
-            assert kwargs["fuzz_reports"] == [fuzz_ok]
             assert kwargs["idempotency_reports"] == [idem_ok]
             res = original_evaluate(*args, **kwargs)
             captured_return.append(res)
@@ -559,7 +466,6 @@ class TestZeroTrustEvaluatorUnifiedReports:
         assert report is captured_return[0]
         assert report.passed is True
         assert report.auth_matrix_reports == [auth_ok]
-        assert report.fuzz_reports == [fuzz_ok]
         assert report.idempotency_reports == [idem_ok]
 
     def test_harness_verify_routes_direct_auth_and_idempotency_failures(self) -> None:
@@ -631,10 +537,9 @@ class _StrictProtocolStubDriver:
         on_network: Callable[[Any], None] | None = None,
         on_console_error: Callable[[str], None] | None = None,
         on_page_error: Callable[[str], None] | None = None,
-        on_ws_message: Callable[[Any], None] | None = None,
     ) -> None:
         object.__getattribute__(self, "_state")["attached_callbacks"].append(
-            (on_network, on_console_error, on_page_error, on_ws_message)
+            (on_network, on_console_error, on_page_error)
         )
 
     def detach_observer(
@@ -642,12 +547,11 @@ class _StrictProtocolStubDriver:
         on_network: Callable[[Any], None] | None = None,
         on_console_error: Callable[[str], None] | None = None,
         on_page_error: Callable[[str], None] | None = None,
-        on_ws_message: Callable[[Any], None] | None = None,
         *,
         remove_listeners: bool = False,
     ) -> None:
         object.__getattribute__(self, "_state")["detached_callbacks"].append(
-            (on_network, on_console_error, on_page_error, on_ws_message, remove_listeners)
+            (on_network, on_console_error, on_page_error, remove_listeners)
         )
 
     def detach_listeners(self) -> None:
@@ -683,7 +587,6 @@ class TestPlaywrightBridgeProtocol:
             harness.record_network,
             harness.record_console_error,
             harness.record_page_error,
-            harness.record_ws_message,
         )
 
         # Detach must ONLY call public protocol methods and clear bridge reference
@@ -698,7 +601,6 @@ class TestPlaywrightBridgeProtocol:
             harness.record_network,
             harness.record_console_error,
             harness.record_page_error,
-            harness.record_ws_message,
             False,
         )
         assert telemetry["detach_listeners_calls"] == 1
@@ -836,41 +738,8 @@ class TestSwarm55HarnessHardening:
         assert rep_ss.passed is False
         assert any(v.rule == "no_secret_leaks" for v in rep_ss.invariant_violations)
 
-    def test_verify_routes_schema_snapshot_to_contract_error_and_preserves_security_findings(
-        self, tmp_path: Path
-    ) -> None:
-        baseline = tmp_path / "snap.json"
-        h_snap = AssertionHarness(test_name="schema_drift_routing")
-        h_snap.record_network(
-            NetworkRecord(
-                method="GET",
-                url="https://api.test/orders",
-                status=200,
-                response_headers={"content-type": "application/json"},
-                response_body={"id": 1, "total": 100},
-                source="api",
-            )
-        )
-        h_snap.expect_schema_snapshot(baseline, update_baseline=True)
-
-        # Breaking change: remove `total` field
-        h_snap2 = AssertionHarness(test_name="schema_drift_fail")
-        h_snap2.record_network(
-            NetworkRecord(
-                method="GET",
-                url="https://api.test/orders",
-                status=200,
-                response_headers={"content-type": "application/json"},
-                response_body={"id": 1},
-                source="api",
-            )
-        )
-        h_snap2.expect_schema_snapshot(baseline, update_baseline=False)
-        with pytest.raises(ContractViolationError) as c_exc:
-            h_snap2.verify()
-        assert len(c_exc.value.violations) >= 1
-
-        # SecurityViolationError preserves findings from BOTH audit_security AND auth_matrix / fuzz
+    def test_verify_preserves_security_findings(self) -> None:
+        # SecurityViolationError preserves findings from BOTH audit_security AND auth_matrix
         h_sec = AssertionHarness(test_name="combined_security_findings")
         h_sec._security_reports.append(
             SecurityReport(
@@ -904,30 +773,12 @@ class TestSwarm55HarnessHardening:
                 ],
             )
         )
-        h_sec._fuzz_reports.append(
-            FuzzReport(
-                seed=1,
-                total_cases=1,
-                server_errors=1,
-                passed=False,
-                security_findings=[
-                    SecurityFinding(
-                        rule_id="openapi-fuzz-5xx",
-                        severity=SecuritySeverity.HIGH,
-                        category="resilience",
-                        message="500 on fuzz",
-                        location="POST /orders",
-                    )
-                ],
-            )
-        )
         with pytest.raises(SecurityViolationError) as s_exc:
             h_sec.verify()
         rule_ids = {f.rule_id for f in s_exc.value.findings}
         assert rule_ids == {
             "missing-header-csp",
             "bola-idor-access-violation",
-            "openapi-fuzz-5xx",
         }
 
     def test_stage4_parameters_wired_through_harness_and_subsystems(self) -> None:
@@ -972,66 +823,7 @@ class TestSwarm55HarnessHardening:
         )
         assert sec_rep.passed is True
 
-        # 3. fuzz_openapi(validate_responses, fail_on_schema_violation, spec_base_dir)
-        spec = {
-            "openapi": "3.0.3",
-            "paths": {
-                "/health": {
-                    "get": {
-                        "responses": {
-                            "200": {
-                                "description": "OK",
-                                "content": {
-                                    "application/json": {
-                                        "schema": {
-                                            "type": "object",
-                                            "required": ["ok"],
-                                            "properties": {"ok": {"type": "boolean"}},
-                                        }
-                                    }
-                                },
-                            }
-                        }
-                    }
-                }
-            },
-        }
-        with ReinwrightAPIClient(
-            base_url="https://api.test",
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"wrong": 1})),
-        ) as client:
-            import importlib.util
-
-            if importlib.util.find_spec("jsonschema") is not None:
-                fuzz_rep = h.fuzz_openapi(
-                    client,
-                    spec,
-                    validate_responses=True,
-                    fail_on_schema_violation=False,
-                    spec_base_dir=None,
-                )
-                assert fuzz_rep.passed is True
-            else:
-                from reinwright.contracts.openapi_loader import MissingOptionalDependencyError
-
-                with pytest.raises(MissingOptionalDependencyError, match="jsonschema"):
-                    h.fuzz_openapi(
-                        client,
-                        spec,
-                        validate_responses=True,
-                        fail_on_schema_violation=False,
-                        spec_base_dir=None,
-                    )
-                fuzz_rep = h.fuzz_openapi(
-                    client,
-                    spec,
-                    validate_responses=False,
-                    fail_on_schema_violation=False,
-                    spec_base_dir=None,
-                )
-                assert fuzz_rep.passed is True
-
-        # 4. run_load_test(transport_factory, expected_statuses, lock_shared_transport)
+        # 3. run_load_test(transport_factory, expected_statuses, lock_shared_transport)
         factory_calls = {"n": 0}
 
         def _make_transport() -> httpx.BaseTransport:

@@ -15,7 +15,6 @@ from reinwright.audits.security import (
     audit_security_headers,
     run_security_audit,
 )
-from reinwright.contracts.openapi import OpenAPIValidator
 from reinwright.core.agent import AIDriver
 from reinwright.core.driver import PlaywrightDriver
 from reinwright.core.providers.mock import MockProvider
@@ -184,52 +183,6 @@ def test_reinwright_api_client_redacts_custom_auth_headers() -> None:
         resp = client.get("/items", headers={"X-Session-Token": "tok-12345"})
         assert resp.record.request_headers["x-custom-tenant-key"] == "[REDACTED]"
         assert resp.record.request_headers["x-session-token"] == "[REDACTED]"
-
-
-def test_openapi_hyphenated_param_and_invalid_pattern_do_not_crash() -> None:
-    spec = {
-        "openapi": "3.1.0",
-        "info": {"title": "Test", "version": "1.0.0"},
-        "paths": {
-            "/items/{item-id}": {
-                "get": {
-                    "parameters": [
-                        {
-                            "name": "item-id",
-                            "in": "path",
-                            "required": True,
-                            "schema": {"type": "integer"},
-                        }
-                    ],
-                    "responses": {
-                        "200": {
-                            "description": "ok",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "type": "object",
-                                        "properties": {
-                                            "code": {"type": "string", "pattern": "[unclosed"}
-                                        },
-                                    }
-                                }
-                            },
-                        }
-                    },
-                }
-            }
-        },
-    }
-    validator = OpenAPIValidator(spec, strict_paths=True)
-    violations = validator.validate_interaction(
-        method="GET",
-        url_or_path="/items/not-int",
-        status=200,
-        response_body={"code": "abc"},
-    )
-    kinds = {v.kind for v in violations}
-    assert "openapi_type_mismatch" in kinds
-    assert "openapi_invalid_pattern" in kinds
 
 
 def test_load_runner_does_not_close_shared_transport_and_bridge_strips_redacted() -> None:

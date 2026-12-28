@@ -62,7 +62,6 @@ _REINWRIGHT_CLI_OPTIONS: tuple[str, ...] = (
     "--reinwright-cache",
     "--reinwright-cache-dir",
     "--reinwright-update-baselines",
-    "--reinwright-update-contracts",
     "--reinwright-screenshots",
     "--reinwright-no-screenshots",
     "--reinwright-trace",
@@ -261,14 +260,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
                 "action": "store_true",
                 "default": False,
                 "help": "Update visual regression baseline screenshots instead of failing on diff/missing.",
-            },
-        ),
-        (
-            "--reinwright-update-contracts",
-            {
-                "action": "store_true",
-                "default": False,
-                "help": "Update API traffic schema snapshot baselines instead of failing on breaking drift.",
             },
         ),
         (

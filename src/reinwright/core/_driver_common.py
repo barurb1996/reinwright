@@ -32,7 +32,6 @@ from reinwright.types import (
     MockRouteConfig,
     NetworkRecord,
     PageSnapshot,
-    WebSocketMessageRecord,
 )
 
 _LOGGER = logging.getLogger("reinwright.core.driver")
@@ -140,108 +139,6 @@ def _compile_route_pattern(url_pattern: str) -> str | re.Pattern[str]:
     if url_pattern.startswith("/"):
         return f"**{url_pattern}*"
     return f"**/*{url_pattern}*"
-
-
-def _decode_ws_frame(raw_frame: Any) -> tuple[str, Any]:
-    data = getattr(raw_frame, "payload", raw_frame)
-    if isinstance(data, dict) and "payload" in data and len(data) == 1:
-        data = data["payload"]
-    if isinstance(data, (bytes, bytearray)):
-        raw_text = bytes(data).decode("utf-8", errors="replace")
-    elif data is None:
-        raw_text = ""
-    else:
-        raw_text = str(data)
-    parsed: Any = raw_text
-    if raw_text.lstrip().startswith(("{", "[")):
-        with contextlib.suppress(Exception):
-            parsed = json.loads(raw_text)
-    return raw_text, parsed
-
-
-@dataclass(frozen=True)
-class SSEFrame:
-    """Single parsed RFC 8895 / WHATWG Server-Sent Events frame."""
-
-    data: str
-    event: str | None = None
-    event_id: str | None = None
-    retry_ms: int | None = None
-
-
-def _parse_sse_payload(data: str) -> Any:
-    if not data.strip():
-        return data
-    try:
-        return json.loads(data)
-    except (json.JSONDecodeError, ValueError):
-        return data
-
-
-def parse_sse_frames(raw_text: str) -> list[SSEFrame]:
-    """Parse an RFC 8895 / WHATWG `text/event-stream` payload into structured SSE frames."""
-    if not raw_text:
-        return []
-    normalized = raw_text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    frames: list[SSEFrame] = []
-    event_name: str | None = None
-    data_lines: list[str] = []
-    event_id: str | None = None
-    retry_ms: int | None = None
-
-    def _flush() -> None:
-        nonlocal event_name, data_lines, retry_ms
-        if data_lines:
-            frames.append(
-                SSEFrame(
-                    data="\n".join(data_lines),
-                    event=event_name or None,
-                    event_id=event_id,
-                    retry_ms=retry_ms,
-                )
-            )
-        event_name = None
-        data_lines = []
-        retry_ms = None
-
-    for line in normalized.split("\n"):
-        if line == "":
-            _flush()
-            continue
-        if line.startswith(":"):
-            continue
-        if ":" in line:
-            field, value = line.split(":", 1)
-            if value.startswith(" "):
-                value = value[1:]
-        else:
-            field, value = line, ""
-        if field == "event":
-            event_name = value
-        elif field == "data":
-            data_lines.append(value)
-        elif field == "id":
-            if "\x00" not in value:
-                event_id = value
-        elif field == "retry" and value.isdigit():
-            retry_ms = int(value)
-    if data_lines:
-        _flush()
-    return frames
-
-
-def _is_open_sse_response(response: Any, resp_headers: Mapping[str, str]) -> bool:
-    content_type = resp_headers.get("content-type", "").lower()
-    if content_type and "text/event-stream" not in content_type:
-        return False
-    if getattr(response, "is_open", False) or getattr(response, "streaming", False):
-        return True
-    if callable(getattr(response, "finished", None)) and not getattr(
-        response, "_reinwright_finished", False
-    ):
-        return True
-    transfer_encoding = resp_headers.get("transfer-encoding", "").lower()
-    return "chunked" in transfer_encoding and "content-length" not in resp_headers
 
 
 def _should_capture_body(status: int, content_type: str, *, scan_secrets: bool = False) -> bool:
@@ -428,19 +325,6 @@ def build_failed_network_record(
         has_request_body=True,
         has_response_body=True,
         has_failure_text=True,
-    )
-
-
-def build_ws_message_record(
-    ws_url: str, direction: str, raw_frame: Any, *, redact: bool = True
-) -> WebSocketMessageRecord:
-    raw_text, parsed = _decode_ws_frame(raw_frame)
-    return WebSocketMessageRecord(
-        url=redact_url(ws_url) if redact else ws_url,
-        direction=direction,
-        payload=redact_body(parsed) if redact else parsed,
-        raw_text=redact_inline_secrets(raw_text) if redact else raw_text,
-        event_type="websocket",
     )
 
 

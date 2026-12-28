@@ -533,14 +533,7 @@ class TestAsyncReinwrightAPIClient:
 
         asyncio.run(_run())
 
-    def test_mock_transport_error_recording_and_duck_typed_openapi_validator(self) -> None:
-        validated_urls: list[str] = []
-
-        class _FakeOpenAPIValidator:
-            def validate_record(self, record: NetworkRecord) -> list[str]:
-                validated_urls.append(record.url)
-                return ["drift"] if record.status == 500 else []
-
+    def test_mock_transport_error_recording(self) -> None:
         def _handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/boom":
                 raise httpx.ConnectError("connection refused", request=request)
@@ -551,12 +544,9 @@ class TestAsyncReinwrightAPIClient:
             async with AsyncReinwrightAPIClient(
                 base_url="https://api.example.com",
                 transport=transport,
-                openapi_validator=_FakeOpenAPIValidator(),
             ) as client:
                 resp = await client.get("/status")
                 assert resp.status_code == 500
-                assert client.openapi_violations == ["drift"]
-                assert validated_urls == ["https://api.example.com/status"]
 
                 with pytest.raises(httpx.ConnectError):
                     await client.get("/boom")
@@ -668,7 +658,6 @@ class TestAsyncPlaywrightBridgeAndHarness:
                 page.emit_request_failed("https://app.example.com/api/timeout")
                 page.emit_console_error("Failed with token=sk-console1234567890123456")
                 page.emit_page_error("Uncaught TypeError: boom")
-                page.emit_websocket_message("wss://app.example.com/ws", '{"type": "ping"}')
 
             # Exiting context manager drains tasks and detaches without closing page
             assert bridge.attached is False
@@ -688,8 +677,6 @@ class TestAsyncPlaywrightBridgeAndHarness:
             assert rec_502.request_headers["authorization"] == "[REDACTED]"
             assert rec_502.response_body["token"] == "[REDACTED]"
             assert "sk-console1234567890123456" not in harness.console_errors[0]
-            assert len(harness.ws_messages) == 1
-            assert harness.ws_messages[0].payload == {"type": "ping"}
 
             with pytest.raises(InvariantViolationError) as exc_info:
                 harness.verify()

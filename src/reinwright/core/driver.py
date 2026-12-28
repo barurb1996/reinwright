@@ -17,18 +17,14 @@ from reinwright.core._driver_actions import (
     _gen_stop_tracing,
 )
 from reinwright.core._driver_common import (
-    SSEFrame,
     _ActionContext,
     _build_mock_route_fulfillment,
     _compile_route_pattern,
-    _decode_ws_frame,
     _exceeds_byte_limit,
     _extract_graphql_operation,
     _extract_request_body,
-    _is_open_sse_response,
     _mark_observed_obj,
     _parse_response_body_text,
-    _parse_sse_payload,
     _pop_weak_entry,
     _read_response_text_safely,
     _record_weak_entry,
@@ -43,7 +39,6 @@ from reinwright.core._driver_common import (
     build_failed_network_record,
     build_response_network_record,
     compute_scroll_delta,
-    parse_sse_frames,
     resolve_action_target,
     resolve_drag_destination,
 )
@@ -469,15 +464,8 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
                     redact=True,
                 )
             else:
-                resp_headers, body_str, resp_body, redacted_resp_headers = (
-                    _build_mock_route_fulfillment(config)
-                )
+                resp_headers, body_str, resp_body, _ = _build_mock_route_fulfillment(config)
                 route.fulfill(status=config.status, headers=resp_headers, body=body_str)
-                if (
-                    body_str
-                    and "text/event-stream" in redacted_resp_headers.get("content-type", "").lower()
-                ):
-                    self._emit_sse_frames(req_url, body_str)
                 record = build_response_network_record(
                     request=req,
                     raw_url=req_url,
@@ -506,25 +494,8 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
     def clear_routes(self) -> None:
         _run_sync(_gen_clear_routes(self), self._dispatch)
 
-    def _handle_request_finished(self, request: Any) -> None:
-        response = self._pop_pending_sse_response(request)
-        if response is None or not self._ws_callbacks:
-            return
-        with contextlib.suppress(Exception):
-            response._reinwright_finished = True
-        try:
-            resp_headers = _safe_headers(response)
-            resp_url = str(getattr(response, "url", "") or getattr(request, "url", "") or "")
-            sse_raw = _read_response_text_safely(
-                response, resp_headers=resp_headers, max_bytes=self._max_response_body_bytes
-            )
-            if sse_raw:
-                self._emit_sse_frames(resp_url, sse_raw)
-        except Exception as exc:
-            _LOGGER.debug("Ignoring error while finalizing deferred SSE response: %s", exc)
-
     def _handle_response(self, response: Any) -> None:
-        if not self._network_callbacks and not self._ws_callbacks:
+        if not self._network_callbacks:
             return
         try:
             request = getattr(response, "request", None)
@@ -533,25 +504,8 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
                 return
             raw_resp_headers = _safe_raw_headers(response)
             content_type = raw_resp_headers.get("content-type", "").lower()
-            is_sse = "text/event-stream" in content_type
             resp_url = str(getattr(response, "url", "") or "")
             status = int(getattr(response, "status", 200))
-
-            sse_raw_text: str | None = None
-            if is_sse and status not in _NO_BODY_HTTP_STATUSES:
-                if _is_open_sse_response(response, raw_resp_headers):
-                    self._track_pending_sse_response(request, response)
-                else:
-                    sse_raw_text = _read_response_text_safely(
-                        response,
-                        resp_headers=raw_resp_headers,
-                        max_bytes=self._max_response_body_bytes,
-                    )
-                    if sse_raw_text and self._ws_callbacks:
-                        self._emit_sse_frames(resp_url, sse_raw_text)
-
-            if not self._network_callbacks:
-                return
 
             now = time.perf_counter()
             start = self._pop_request_start(request)
@@ -563,9 +517,7 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
 
             scan_secrets, _ = _resolve_observer_secret_scan_and_lock(self._network_callbacks)
             response_body: Any = None
-            if is_sse:
-                response_body = sse_raw_text[:4000] if sse_raw_text else None
-            elif status not in _NO_BODY_HTTP_STATUSES and _should_capture_body(
+            if status not in _NO_BODY_HTTP_STATUSES and _should_capture_body(
                 status, content_type, scan_secrets=scan_secrets
             ):
                 raw_text = _read_response_text_safely(
@@ -618,7 +570,6 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         self._closed = True
         self.detach_listeners()
         self._clear_pending_dialog_listener()
-        self._detach_sse_finish_listeners()
         if self._tracing_active:
             self.stop_tracing(None)
         if self._owned_context is not None or self._owned_browser is not None:
@@ -636,7 +587,6 @@ __all__ = [
     "MAX_RESPONSE_BODY_BYTES",
     "MAX_ROUTE_DELAY_MS",
     "PlaywrightDriver",
-    "SSEFrame",
     "_ActionContext",
     "_DISABLED_GUARDED_ACTIONS",
     "_FRAME_INDEX_RE",
@@ -656,18 +606,15 @@ __all__ = [
     "_build_mock_route_fulfillment",
     "_call_locator_with_timeout",
     "_compile_route_pattern",
-    "_decode_ws_frame",
     "_default_upload_roots",
     "_direct_child_frames_of",
     "_exceeds_byte_limit",
     "_extract_graphql_operation",
     "_extract_request_body",
-    "_is_open_sse_response",
     "_is_raw_frame_selector",
     "_is_single_match_bbox_divergent",
     "_mark_observed_obj",
     "_parse_response_body_text",
-    "_parse_sse_payload",
     "_pop_weak_entry",
     "_read_response_text_safely",
     "_record_weak_entry",
@@ -684,7 +631,6 @@ __all__ = [
     "compute_scroll_delta",
     "draw_action_marker",
     "extract_page_snapshot",
-    "parse_sse_frames",
     "resolve_action_target",
     "resolve_device_profile",
     "resolve_drag_destination",

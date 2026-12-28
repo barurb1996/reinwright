@@ -1,4 +1,4 @@
-"""MCP tool schemas and strict argument validation for Reinwright's 4 Verification Gate tools."""
+"""MCP tool schemas and strict argument validation for Reinwright's 3 Verification Gate tools."""
 
 from __future__ import annotations
 
@@ -147,43 +147,6 @@ CORE_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             ),
         },
         required=["target"],
-    ),
-    _tool_def(
-        "diff_api_contract",
-        "Compare API traffic (evidence_path or records) or a current OpenAPI spec against a "
-        "baseline OpenAPI 3.x spec or traffic snapshot, categorizing breaking vs non-breaking "
-        "changes with strict secret redaction.",
-        {
-            "baseline_spec_path": _prop(
-                "string", "Workspace path to baseline OpenAPI 3.x JSON/YAML spec."
-            ),
-            "baseline_spec": _prop("object", "Inline baseline OpenAPI 3.x spec object."),
-            "baseline_snapshot_path": _prop(
-                "string", "Workspace path to baseline traffic schema snapshot JSON."
-            ),
-            "evidence_path": _prop(
-                "string",
-                "Workspace path to evidence.json, evidence directory, or network records JSON.",
-            ),
-            "records": _prop(
-                "array",
-                "Explicit list of captured HTTP NetworkRecord objects.",
-                items={"type": "object"},
-            ),
-            "current_spec_path": _prop(
-                "string",
-                "Workspace path to current OpenAPI 3.x spec for spec-vs-spec diff.",
-            ),
-            "current_spec": _prop(
-                "object",
-                "Inline current OpenAPI 3.x spec object for spec-vs-spec diff.",
-            ),
-            "check_removed_endpoints": _prop(
-                "boolean",
-                "Flag baseline endpoints not observed in captured traffic as removed.",
-                default=False,
-            ),
-        },
     ),
     _tool_def(
         "inspect_failure",

@@ -1,8 +1,8 @@
 """Lightweight Zero-Trust drop-in bridge for existing Playwright `Page` objects.
 
 Attaches Reinwright's deterministic runtime observers (HTTP responses, failed
-requests, `console.error`, uncaught `pageerror`, and WebSocket frames) onto any
-existing Playwright `Page` — with zero LLM calls, `$0.00` token cost, and zero
+requests, `console.error`, and uncaught `pageerror`) onto any existing
+Playwright `Page` — with zero LLM calls, `$0.00` token cost, and zero
 browser ownership (never launches or closes the caller's page/context/browser).
 """
 
@@ -27,7 +27,6 @@ class BridgeDriverProtocol(Protocol):
         on_network: Callable[[Any], None] | None = None,
         on_console_error: Callable[[str], None] | None = None,
         on_page_error: Callable[[str], None] | None = None,
-        on_ws_message: Callable[[Any], None] | None = None,
     ) -> None: ...
 
     def detach_observer(
@@ -35,7 +34,6 @@ class BridgeDriverProtocol(Protocol):
         on_network: Callable[[Any], None] | None = None,
         on_console_error: Callable[[str], None] | None = None,
         on_page_error: Callable[[str], None] | None = None,
-        on_ws_message: Callable[[Any], None] | None = None,
         *,
         remove_listeners: bool = False,
     ) -> None: ...

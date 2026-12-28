@@ -25,9 +25,7 @@ _CATEGORY_PRIORITY_ORDER: tuple[str, ...] = (
     "backend_5xx",
     "auth_matrix_violation",
     "frontend_page_error",
-    "fuzz_finding",
     "idempotency_violation",
-    "contract_violation",
     "security_header",
     "network_failure",
     "network_assertion",
@@ -277,19 +275,7 @@ def _diagnose_single_failure(
             evidence_excerpt=safe_cerr,
         )
 
-    # 3. Contract violations
-    for cv in _dedup_items(ev.contract_violations, ver.contract_violations if ver else ()):
-        _record(
-            f"Contract violation [{cv.kind}]: {cv.message}",
-            priority="high",
-            category="contract_violation",
-            target=f"{cv.method} {_redact_strict_url(cv.endpoint)} ({cv.path})".strip(),
-            problem=f"[{cv.kind}] {cv.message}",
-            suggested_fix=f"Update the API serializer/handler at `{cv.endpoint}` so `{cv.path}` matches the baseline contract.",
-            evidence_excerpt=f"expected={_redact_strict_nested(cv.expected)} actual={_redact_strict_nested(cv.actual)}",
-        )
-
-    # 4. Security & Web A11y
+    # 3. Security & Web A11y
     for finding, rep_url in _iter_unique_finding_pairs(
         _dedup_items(ev.security_reports, ver.security_reports if ver else ()), "findings", "url"
     ):
@@ -316,7 +302,7 @@ def _diagnose_single_failure(
             evidence_excerpt=f"selector={viol.selector} impact={viol.impact.value}",
         )
 
-    # 5. Deduplicated Perf/SLA violations
+    # 4. Deduplicated Perf/SLA violations
     seen_sla: set[tuple[str, str]] = set()
     for lr in _dedup_items(ev.load_results, ver.sla_results if ver else ()):
         if not lr.sla_passed:
@@ -334,7 +320,7 @@ def _diagnose_single_failure(
                     evidence_excerpt=sv,
                 )
 
-    # 6. Visual diffs, Auth Matrix, Fuzz, Idempotency
+    # 5. Visual diffs, Auth Matrix, Idempotency
     for vd in _dedup_items(ev.visual_diffs, ver.visual_diffs if ver else ()):
         if not vd.passed:
             msg = (
@@ -384,45 +370,6 @@ def _diagnose_single_failure(
                 evidence_excerpt=msg,
             )
 
-    seen_fuzz: set[str] = set()
-    for frep in _dedup_items(ev.fuzz_reports, ver.fuzz_reports if ver else ()):
-        if frep.passed:
-            continue
-        for ff in frep.findings:
-            key = ff.model_dump_json()
-            if key in seen_fuzz:
-                continue
-            seen_fuzz.add(key)
-            tgt = f"{ff.method} {_redact_strict_url(ff.path)}" + (
-                f" ({ff.field_path})" if ff.field_path else ""
-            )
-            msg = ff.message or f"kind={ff.kind} status={ff.status} mutation={ff.mutation}"
-            prio = (
-                "critical"
-                if ff.severity.value in {"critical", "high"} or ff.kind == "secret_leak"
-                else "medium"
-            )
-            _record(
-                f"Fuzz finding [{ff.kind}] on {tgt}: {msg}",
-                priority=prio,
-                category="fuzz_finding",
-                target=tgt,
-                problem=f"[{ff.kind}] {msg}",
-                suggested_fix="Add strict input validation and safe 4xx error handling so malformed inputs never cause 5xx/stack traces/secret leaks.",
-                evidence_excerpt=f"mutation={ff.mutation} status={ff.status} {ff.response_excerpt}".strip(),
-            )
-        if not frep.findings:
-            msg = f"Fuzzing failed (seed={frep.seed}): 5xx={frep.server_errors}, stack_traces={frep.stack_trace_leaks}, secret_leaks={frep.secret_leaks}."
-            _record(
-                msg,
-                priority="high",
-                category="fuzz_finding",
-                target=ev.test_name,
-                problem=msg,
-                suggested_fix="Harden API input validation and error responses against malformed payloads.",
-                evidence_excerpt=msg,
-            )
-
     for irep in _dedup_items(ev.idempotency_reports, ver.idempotency_reports if ver else ()):
         if not irep.passed:
             tgt = f"{irep.method} {_redact_strict_url(irep.path)}"
@@ -440,7 +387,7 @@ def _diagnose_single_failure(
                 evidence_excerpt=f"concurrency={irep.concurrency} unique_ids={irep.unique_ids} statuses={irep.statuses}",
             )
 
-    # 7. Invariants, network_results, and explicit assertions
+    # 6. Invariants, network_results, and explicit assertions
     if ver is not None:
         for inv in ver.invariant_violations:
             rule_low = inv.rule.lower()

@@ -63,12 +63,6 @@ from reinwright.reporter.sections.common import (
     _write_external_asset,
     esc,
 )
-from reinwright.reporter.sections.contracts import (
-    _collect_contracts,
-    _collect_visual_diffs,
-    _render_contracts_section,
-    _render_visual_diff_section,
-)
 from reinwright.reporter.sections.invariants import (
     _build_invariant_rows,
     _render_extractions_section,
@@ -79,7 +73,6 @@ from reinwright.reporter.sections.invariants import (
 from reinwright.reporter.sections.security_a11y import (
     _collect_a11y_reports,
     _collect_auth_matrix_reports,
-    _collect_fuzz_reports,
     _collect_idempotency_reports,
     _collect_security_reports,
     _render_a11y_security_section,
@@ -90,6 +83,10 @@ from reinwright.reporter.sections.timeline import (
     _render_step_card,
     _render_svg_overlay,
     _render_timeline_section,
+)
+from reinwright.reporter.sections.visual import (
+    _collect_visual_diffs,
+    _render_visual_diff_section,
 )
 
 __all__ = [
@@ -107,8 +104,6 @@ __all__ = [
     "_build_invariant_rows",
     "_collect_a11y_reports",
     "_collect_auth_matrix_reports",
-    "_collect_contracts",
-    "_collect_fuzz_reports",
     "_collect_idempotency_reports",
     "_collect_load_results",
     "_collect_security_reports",
@@ -143,7 +138,6 @@ __all__ = [
     "_redact_inline_secrets",
     "_redact_url",
     "_render_a11y_security_section",
-    "_render_contracts_section",
     "_render_extractions_section",
     "_render_llm_cost_section",
     "_render_network_section",

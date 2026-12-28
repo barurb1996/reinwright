@@ -7,11 +7,9 @@ import contextlib
 from collections.abc import Sequence
 from typing import Any, Literal
 
-import httpx
 import pytest
 from pydantic import BaseModel, Field, RootModel
 
-from reinwright.api.client import ReinwrightAPIClient
 from reinwright.core.agent import AIDriver
 from reinwright.exceptions import AIOracleForbiddenError, ZeroTrustViolationError
 from reinwright.harness.assertions import AssertionHarness
@@ -261,50 +259,6 @@ _MINIMAL_POST_SPEC: dict[str, Any] = {
 }
 
 
-def test_sync_fuzz_openapi_fails_closed_on_transport_errors() -> None:
-    def fail_transport(req: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("refused", request=req)
-
-    h = AssertionHarness(test_name="fuzz_transport_fail")
-    h.invariants(max_failed_requests=0)
-    c = ReinwrightAPIClient(
-        base_url="http://dead.local",
-        transport=httpx.MockTransport(fail_transport),
-        on_record=h.record_network,
-    )
-    try:
-        rep = h.fuzz_openapi(c, _MINIMAL_POST_SPEC, max_cases_per_endpoint=3)
-    finally:
-        c.close()
-    assert rep.total_cases > 0
-    assert rep.passed is False
-    assert len(rep.findings) >= rep.total_cases
-    with pytest.raises(ZeroTrustViolationError):
-        h.verify()
-
-
-@pytest.mark.asyncio
-async def test_async_fuzz_openapi_fails_closed_on_transport_errors() -> None:
-    from reinwright.api.async_client import AsyncReinwrightAPIClient
-
-    async def fail_transport(req: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("refused", request=req)
-
-    h = AsyncAssertionHarness(test_name="async_fuzz_transport_fail")
-    h.invariants(max_failed_requests=0)
-    async with AsyncReinwrightAPIClient(
-        base_url="http://dead.local",
-        transport=httpx.MockTransport(fail_transport),
-        on_record=h.record_network,
-    ) as c:
-        rep = await h.fuzz_openapi(c, _MINIMAL_POST_SPEC, max_cases_per_endpoint=3)
-    assert rep.total_cases > 0
-    assert rep.passed is False
-    assert len(rep.findings) >= rep.total_cases
-    with pytest.raises(ZeroTrustViolationError):
-        await h.afinalize()
-
-
 # ---------------------------------------------------------------------------
 # P0-5: AsyncAssertionHarness stale evidence + GraphQL/pending body tasks
 # ---------------------------------------------------------------------------
@@ -471,10 +425,10 @@ async def test_async_harness_snapshot_key_invalidates_on_late_rules_and_tokens()
     assert h.has_fresh_async_report() is False
     assert h.evidence.verification is not None and h.evidence.verification.passed is False
 
-    h2 = AsyncAssertionHarness(test_name="late_ws_rule_invalidation")
+    h2 = AsyncAssertionHarness(test_name="late_network_rule_invalidation")
     h2.attach_async_page(_FakePage())
     assert (await h2.aevaluate()).passed is True
-    h2.expect_ws_message("/ws", min_messages=1)
+    h2.expect_network("/api/orders", min_calls=1)
     assert h2.has_fresh_async_report() is False
     assert h2.evidence.verification is not None and h2.evidence.verification.passed is False
 

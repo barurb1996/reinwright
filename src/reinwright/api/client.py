@@ -71,7 +71,6 @@ class ReinwrightAPIClient(_BaseAPIClient):
         timeout_s: float = 30.0,
         follow_redirects: bool = False,
         redactor: Callable[[Any], Any] | Any | None = None,
-        openapi_validator: Any | None = None,
         transport: httpx.BaseTransport | None = None,
         on_record: Callable[[NetworkRecord], None] | None = None,
         on_assertion: Callable[[AssertionResult], Any] | None = None,
@@ -80,7 +79,6 @@ class ReinwrightAPIClient(_BaseAPIClient):
             base_url=base_url,
             auth_headers=auth_headers,
             redactor=redactor,
-            openapi_validator=openapi_validator,
             on_record=on_record,
             on_assertion=on_assertion,
         )
@@ -111,7 +109,6 @@ class ReinwrightAPIClient(_BaseAPIClient):
         timeout_s: float = 30.0,
         follow_redirects: bool = False,
         redactor: Callable[[Any], Any] | Any | None = None,
-        openapi_validator: Any | None = None,
         on_record: Callable[[NetworkRecord], None] | None = None,
         on_assertion: Callable[[AssertionResult], Any] | None = None,
     ) -> ReinwrightAPIClient:
@@ -129,7 +126,6 @@ class ReinwrightAPIClient(_BaseAPIClient):
             timeout_s=timeout_s,
             follow_redirects=follow_redirects,
             redactor=redactor,
-            openapi_validator=openapi_validator,
             transport=transport,
             on_record=on_record,
             on_assertion=on_assertion,
@@ -148,7 +144,6 @@ class ReinwrightAPIClient(_BaseAPIClient):
         timeout_s: float = 30.0,
         follow_redirects: bool = False,
         redactor: Callable[[Any], Any] | Any | None = None,
-        openapi_validator: Any | None = None,
         on_record: Callable[[NetworkRecord], None] | None = None,
         on_assertion: Callable[[AssertionResult], Any] | None = None,
     ) -> ReinwrightAPIClient:
@@ -163,7 +158,6 @@ class ReinwrightAPIClient(_BaseAPIClient):
             timeout_s=timeout_s,
             follow_redirects=follow_redirects,
             redactor=redactor,
-            openapi_validator=openapi_validator,
             transport=transport,
             on_record=on_record,
             on_assertion=on_assertion,
@@ -226,15 +220,7 @@ class ReinwrightAPIClient(_BaseAPIClient):
         record = self._apply_record_redactor(record)
         with self._lock:
             self.records.append(record)
-            validator = self._openapi_validator
             observers = list(self._network_observers)
-        if (
-            validator is not None
-            and callable(validate_fn := getattr(validator, "validate_record", None))
-            and (violations := validate_fn(record))
-        ):
-            with self._lock:
-                self.openapi_violations.extend(violations)
         for cb in observers:
             cb(record)
 

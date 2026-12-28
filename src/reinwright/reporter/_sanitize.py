@@ -37,8 +37,6 @@ from reinwright.types import (
     A11yReport,
     AssertionResult,
     AuthMatrixReport,
-    ContractViolation,
-    FuzzReport,
     IdempotencyReport,
     LoadTestResult,
     SecurityFinding,
@@ -135,19 +133,6 @@ def _sanitize_a11y_reports(reports: Sequence[A11yReport]) -> tuple[list[A11yRepo
     return _sanitize_seq(reports, _one)
 
 
-def _sanitize_contract_violations(
-    violations: Sequence[ContractViolation],
-) -> tuple[list[ContractViolation], bool]:
-    spec = (
-        ("endpoint", _redact_url),
-        ("path", _redact_inline_secrets),
-        ("message", _redact_inline_secrets),
-        ("expected", _redact_body),
-        ("actual", _redact_body),
-    )
-    return _sanitize_seq(violations, lambda cv: _redact_fields(cv, spec))
-
-
 def _sanitize_assertion_results(
     results: Sequence[AssertionResult],
 ) -> tuple[list[AssertionResult], bool]:
@@ -178,31 +163,6 @@ def _sanitize_auth_matrix_reports(
             )
             if ch:
                 updates[attr] = new_items
-        red_sec, sec_ch = _sanitize_security_findings(rep.security_findings)
-        if sec_ch:
-            updates["security_findings"] = red_sec
-        return (rep.model_copy(update=updates), True) if updates else (rep, False)
-
-    return _sanitize_seq(reports, _one)
-
-
-def _sanitize_fuzz_reports(reports: Sequence[FuzzReport]) -> tuple[list[FuzzReport], bool]:
-    f_spec = (
-        ("path", _redact_url),
-        ("mutation", _redact_inline_secrets),
-        ("field_path", _redact_inline_secrets),
-        ("message", _redact_inline_secrets),
-        ("redacted_payload", _redact_body),
-        ("response_excerpt", _redact_inline_secrets),
-    )
-
-    def _one(rep: FuzzReport) -> tuple[FuzzReport, bool]:
-        updates: dict[str, Any] = {}
-        if (red_eps := [_redact_url(ep) for ep in rep.endpoints_tested]) != rep.endpoints_tested:
-            updates["endpoints_tested"] = red_eps
-        new_findings, f_ch = _sanitize_seq(rep.findings, lambda f: _redact_fields(f, f_spec))
-        if f_ch:
-            updates["findings"] = new_findings
         red_sec, sec_ch = _sanitize_security_findings(rep.security_findings)
         if sec_ch:
             updates["security_findings"] = red_sec
@@ -519,12 +479,10 @@ def _sanitize_verification(
             ),
             ("network_results", _sanitize_assertion_results),
             ("assertion_results", _sanitize_assertion_results),
-            ("contract_violations", _sanitize_contract_violations),
             ("sla_results", _sanitize_load_results),
             ("a11y_reports", _sanitize_a11y_reports),
             ("security_reports", _sanitize_security_reports),
             ("auth_matrix_reports", _sanitize_auth_matrix_reports),
-            ("fuzz_reports", _sanitize_fuzz_reports),
             ("idempotency_reports", _sanitize_idempotency_reports),
         ):
             items = getattr(ver, attr)
@@ -578,7 +536,6 @@ def _prepare_evidence_for_storage(
                 red := [_redact_inline_secrets(v) for v in vals]
             ) != vals:
                 changed, ev_updates[attr] = True, red
-        ws_spec = (("url", _redact_url), ("payload", _redact_body), ("raw_text", _redact_body))
         ext_spec = (
             ("url", _redact_url),
             ("prompt", _redact_inline_secrets),
@@ -592,18 +549,15 @@ def _prepare_evidence_for_storage(
             ("url_pattern", lambda p: _redact_url(p) if "://" in p else _redact_inline_secrets(p)),
         )
         for attr, sanitizer in (
-            ("ws_messages", lambda xs: _sanitize_seq(xs, lambda m: _redact_fields(m, ws_spec))),
             ("extractions", lambda xs: _sanitize_seq(xs, lambda e: _redact_fields(e, ext_spec))),
             (
                 "web_vitals",
                 lambda xs: _sanitize_seq(xs, lambda v: _redact_fields(v, (("url", _redact_url),))),
             ),
             ("load_results", _sanitize_load_results),
-            ("contract_violations", _sanitize_contract_violations),
             ("a11y_reports", _sanitize_a11y_reports),
             ("security_reports", _sanitize_security_reports),
             ("auth_matrix_reports", _sanitize_auth_matrix_reports),
-            ("fuzz_reports", _sanitize_fuzz_reports),
             ("idempotency_reports", _sanitize_idempotency_reports),
             (
                 "network_expectations",

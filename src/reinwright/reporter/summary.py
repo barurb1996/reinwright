@@ -556,7 +556,7 @@ def _md_code(text: str) -> str:
 
 
 def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
-    """Collect structured Zero-Trust, A11y, Security, Contract, and error findings for one test."""
+    """Collect structured Zero-Trust, A11y, Security, Visual, SLA, and error findings for one test."""
     findings: list[dict[str, str]] = []
     ver = ev.verification
 
@@ -572,12 +572,6 @@ def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
         for res in ver.assertion_results:
             if not res.passed:
                 _add(res.category or "assertion", res.name, res.message or "Assertion failed")
-
-    for c in _dedup_items(
-        ev.contract_violations, ver.contract_violations if ver is not None else ()
-    ):
-        prefix = " ".join(p for p in (c.method, c.endpoint) if p).strip()
-        _add("contract", c.kind, f"{prefix}: {c.message}" if prefix else c.message)
 
     for v in _dedup_items(ev.visual_diffs, ver.visual_diffs if ver is not None else ()):
         if not v.passed:

@@ -5,14 +5,12 @@ Covers:
   over in-memory `ClientSession` streams.
 - Core-only-install compatibility: clear `ImportError` when `mcp` is unavailable while
   in-process `ReinwrightMCPServer` remains usable without `mcp`.
-- 4 Coding-Agent Verification Gate tools:
+- 3 Coding-Agent Verification Gate tools:
   1. `verify_url` (PASS/FAIL, 4xx/5xx, console/page errors, axe-core A11y,
      security headers, Web Vitals budgets, SSRF protection, strict redaction).
   2. `verify_flow` (mocked & real pytest targets, `.reinwright-cache/*.json` replay
      verification, Playwright Trace `.zip` discovery, argument injection blocking).
-  3. `diff_api_contract` (traffic vs OpenAPI, spec vs spec, snapshot vs traffic,
-     breaking vs non-breaking categorization, strict redaction).
-  4. `inspect_failure` (multi-category root causes, prioritized `actionable_fixes`,
+  3. `inspect_failure` (multi-category root causes, prioritized `actionable_fixes`,
      trace & screenshot artifacts, strict secret + PII/email redaction).
 - Real Chromium end-to-end tests (`@pytest.mark.browser`) against a local HTTP server.
 """
@@ -34,13 +32,11 @@ from typing import Any
 
 import pytest
 
-from reinwright.contracts.snapshot import save_traffic_schema_snapshot
 from reinwright.harness import mcp_server
 from reinwright.harness.mcp_server import (
     ReinwrightMCPServer,
     build_mcp_parser,
     build_mcp_sdk_server,
-    diff_api_contract,
     inspect_failure,
     is_mcp_sdk_available,
     run_mcp_sdk_stdio,
@@ -57,9 +53,6 @@ from reinwright.types import (
     AssertionResult,
     AuthMatrixFinding,
     AuthMatrixReport,
-    ContractViolation,
-    FuzzFinding,
-    FuzzReport,
     IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
@@ -298,16 +291,6 @@ def _build_rich_failure_evidence(tmp_path: Path) -> Path:
         ],
         headers_checked={"content-security-policy": False},
     )
-    cv = ContractViolation(
-        kind="openapi_schema_type_mismatch",
-        endpoint="/api/orders",
-        method="POST",
-        path="responseBody.total_cents",
-        expected="integer",
-        actual="not-a-number",
-        message=f"Expected integer for total_cents; token={_SECRET_API_KEY}",
-    )
-
     failing_ev = TestEvidence(
         test_name="tests/test_checkout.py::test_checkout_broken",
         status=TestStatus.FAILED,
@@ -335,7 +318,6 @@ def _build_rich_failure_evidence(tmp_path: Path) -> Path:
         page_errors=[f"TypeError: null deref with {_SECRET_BEARER}"],
         a11y_reports=[a11y_rep],
         security_reports=[sec_rep],
-        contract_violations=[cv],
         load_results=[
             LoadTestResult(
                 name="checkout_load",
@@ -359,7 +341,6 @@ def _build_rich_failure_evidence(tmp_path: Path) -> Path:
             ],
             a11y_reports=[a11y_rep],
             security_reports=[sec_rep],
-            contract_violations=[cv],
         ),
         error_message=f"Order failed with {_SECRET_API_KEY}",
         metadata={
@@ -404,7 +385,7 @@ class TestOfficialMcpSdkAndFallback:
             def close(self) -> None:
                 pass
 
-        # Prepare fixture files for verify_flow (cache), diff_api_contract, inspect_failure
+        # Prepare fixture files for verify_flow (cache), inspect_failure
         cache_dir = tmp_path / ".reinwright-cache"
         cache_dir.mkdir()
         cache_file = cache_dir / "checkout.json"
@@ -451,28 +432,6 @@ class TestOfficialMcpSdkAndFallback:
                     verify_flow_res = await session.call_tool(
                         "verify_flow", {"target": ".reinwright-cache/checkout.json"}
                     )
-                    diff_res = await session.call_tool(
-                        "diff_api_contract",
-                        {
-                            "baseline_spec": _sample_openapi_spec(),
-                            "records": [
-                                {
-                                    "method": "GET",
-                                    "url": "https://api.example.com/api/orders",
-                                    "status": 200,
-                                    "response_headers": {
-                                        "content-type": "application/json",
-                                        "x-request-id": "req-1",
-                                    },
-                                    "response_body": {
-                                        "id": "ord-1",
-                                        "status": "paid",
-                                        "total_cents": 1200,
-                                    },
-                                }
-                            ],
-                        },
-                    )
                     inspect_res = await session.call_tool(
                         "inspect_failure", {"evidence_path": str(ev_path)}
                     )
@@ -483,7 +442,6 @@ class TestOfficialMcpSdkAndFallback:
                     "tool_names": tool_names,
                     "verify_url": verify_url_res,
                     "verify_flow": verify_flow_res,
-                    "diff_api_contract": diff_res,
                     "inspect_failure": inspect_res,
                     "unknown": unknown_res,
                 }
@@ -493,7 +451,6 @@ class TestOfficialMcpSdkAndFallback:
         assert set(out["tool_names"]) == {
             "verify_url",
             "verify_flow",
-            "diff_api_contract",
             "inspect_failure",
         }
 
@@ -509,11 +466,6 @@ class TestOfficialMcpSdkAndFallback:
         assert flow_payload["browser_replayed"] is False
         assert flow_payload["schema_valid"] is True
         assert flow_payload["passed"] is False
-
-        diff_payload = json.loads(out["diff_api_contract"].content[0].text)
-        assert out["diff_api_contract"].is_error is False
-        assert diff_payload["gate_status"] == "PASS"
-        assert diff_payload["checked_requests"] == 1
 
         inspect_payload = json.loads(out["inspect_failure"].content[0].text)
         assert out["inspect_failure"].is_error is False
@@ -539,7 +491,7 @@ class TestOfficialMcpSdkAndFallback:
         # In-process server works cleanly without `mcp` installed
         rw = ReinwrightMCPServer()
         try:
-            assert len(rw.list_tools()) == 4
+            assert len(rw.list_tools()) == 3
         finally:
             rw.close()
 
@@ -1008,220 +960,7 @@ class TestVerifyFlowTool:
 
 
 # ---------------------------------------------------------------------------
-# 4. `diff_api_contract` Tool Tests
-# ---------------------------------------------------------------------------
-
-
-class TestDiffApiContractTool:
-    def test_traffic_vs_openapi_clean_pass_and_non_breaking_additions(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
-        spec_file = tmp_path / "openapi.json"
-        spec_file.write_text(json.dumps(_sample_openapi_spec()), encoding="utf-8")
-
-        result = diff_api_contract(
-            baseline_spec_path="openapi.json",
-            records=[
-                {
-                    "method": "GET",
-                    "url": "https://api.example.com/api/orders",
-                    "status": 200,
-                    "response_headers": {
-                        "content-type": "application/json",
-                        "x-request-id": "req-42",
-                        "x-rate-limit-remaining": "99",
-                        "set-cookie": _SECRET_COOKIE,
-                    },
-                    "response_body": {
-                        "id": "ord-1",
-                        "status": "paid",
-                        "total_cents": 2500,
-                        "currency": "USD",  # extra optional field (non-breaking)
-                    },
-                },
-                {
-                    "method": "GET",
-                    "url": "https://api.example.com/api/v2/recommendations",
-                    "status": 200,
-                    "response_body": {"items": []},
-                },
-            ],
-        )
-
-        assert result["gate_status"] == "PASS"
-        assert result["passed"] is True
-        assert result["breaking_count"] == 0
-        assert result["checked_requests"] == 2
-        nb_kinds = {item["kind"] for item in result["non_breaking_changes"]}
-        assert "added_optional_field" in nb_kinds
-        assert "extra_response_header" in nb_kinds
-        assert "new_endpoint" in nb_kinds
-        assert _SECRET_COOKIE not in json.dumps(result)
-
-    def test_traffic_vs_openapi_detects_breaking_schema_status_header_and_removed_endpoints(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
-
-        result = diff_api_contract(
-            baseline_spec=_sample_openapi_spec(),
-            check_removed_endpoints=True,
-            records=[
-                {
-                    "method": "GET",
-                    "url": f"https://api.example.com/api/orders?api_key={_SECRET_API_KEY}",
-                    "status": 200,
-                    "request_headers": {"authorization": _SECRET_BEARER},
-                    "response_headers": {"content-type": "application/json"},
-                    # Missing required header X-Request-Id, wrong type for total_cents,
-                    # invalid enum for status, missing required `id`
-                    "response_body": {
-                        "status": "cancelled_invalid",
-                        "total_cents": "not-an-int",
-                    },
-                },
-                {
-                    "method": "GET",
-                    "url": "https://api.example.com/api/orders",
-                    "status": 503,
-                    "response_headers": {"content-type": "application/json"},
-                    "response_body": {"error": f"db down {_SECRET_PASSWORD}"},
-                },
-            ],
-        )
-
-        assert result["gate_status"] == "FAIL"
-        assert result["passed"] is False
-        assert result["breaking_count"] >= 4
-        kinds = {item["kind"] for item in result["breaking_changes"]}
-        assert "schema_violation" in kinds
-        assert "missing_required_header" in kinds
-        assert "undocumented_5xx" in kinds
-        assert "removed_endpoint" in kinds  # /api/health was not observed
-
-        serialized = json.dumps(result)
-        assert _SECRET_API_KEY not in serialized
-        assert _SECRET_BEARER not in serialized
-        assert _SECRET_PASSWORD not in serialized
-
-    def test_spec_vs_spec_diff_detects_breaking_and_non_breaking_changes(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
-        base_spec = _sample_openapi_spec()
-        curr_spec = _sample_openapi_spec()
-        # Breaking: remove /api/health, remove required header X-Request-Id, change total_cents type
-        del curr_spec["paths"]["/api/health"]
-        curr_resp = curr_spec["paths"]["/api/orders"]["get"]["responses"]["200"]
-        curr_resp["headers"] = {}
-        curr_resp["content"]["application/json"]["schema"]["properties"]["total_cents"] = {
-            "type": "string"
-        }
-        # Non-breaking: add optional field & new endpoint
-        curr_resp["content"]["application/json"]["schema"]["properties"]["notes"] = {
-            "type": "string"
-        }
-        curr_spec["paths"]["/api/metrics"] = {
-            "get": {"responses": {"200": {"description": "OK"}}}
-        }
-
-        base_path = tmp_path / "base.json"
-        curr_path = tmp_path / "curr.json"
-        base_path.write_text(json.dumps(base_spec), encoding="utf-8")
-        curr_path.write_text(json.dumps(curr_spec), encoding="utf-8")
-
-        result = diff_api_contract(
-            baseline_spec_path="base.json",
-            current_spec_path="curr.json",
-        )
-        assert result["gate_status"] == "FAIL"
-        assert result["passed"] is False
-        breaking_kinds = {item["kind"] for item in result["breaking_changes"]}
-        non_breaking_kinds = {item["kind"] for item in result["non_breaking_changes"]}
-        assert "removed_endpoint" in breaking_kinds
-        assert "missing_required_header" in breaking_kinds
-        assert "schema_type_changed" in breaking_kinds
-        assert "added_endpoint" in non_breaking_kinds
-        assert "schema_field_added" in non_breaking_kinds
-
-    def test_baseline_traffic_snapshot_vs_evidence_file(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
-        baseline_records = [
-            NetworkRecord(
-                method="GET",
-                url="https://api.example.com/api/items/1",
-                status=200,
-                response_body={"id": 1, "price": 19.99},
-            )
-        ]
-        snap_path = tmp_path / "baseline_snapshot.json"
-        save_traffic_schema_snapshot(baseline_records, snap_path)
-
-        drifted_ev = TestEvidence(
-            test_name="test_items",
-            network=[
-                NetworkRecord(
-                    method="GET",
-                    url="https://api.example.com/api/items/2",
-                    status=200,
-                    response_body={"id": "two"},  # type changed + price removed
-                )
-            ],
-        )
-        ev_path = tmp_path / "evidence.json"
-        save_evidence([drifted_ev], ev_path)
-
-        res = diff_api_contract(
-            baseline_snapshot_path="baseline_snapshot.json",
-            evidence_path="evidence.json",
-        )
-        assert res["gate_status"] == "FAIL"
-        assert res["passed"] is False
-        assert res["breaking_count"] >= 2
-        assert res["checked_requests"] == 1
-
-    def test_diff_api_contract_validates_required_inputs_and_reads_evidence_against_openapi(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
-
-        with pytest.raises(ValueError, match="baseline_spec"):
-            diff_api_contract(records=[])
-        with pytest.raises(ValueError, match="current API input"):
-            diff_api_contract(baseline_spec=_sample_openapi_spec())
-
-        spec_path = tmp_path / "spec.json"
-        spec_path.write_text(json.dumps(_sample_openapi_spec()), encoding="utf-8")
-        ev_path = tmp_path / "evidence.json"
-        save_evidence(
-            [
-                TestEvidence(
-                    test_name="test_orders",
-                    network=[
-                        NetworkRecord(
-                            method="GET",
-                            url="https://api.example.com/api/health",
-                            status=200,
-                            response_headers={"content-type": "application/json"},
-                            response_body={"ok": True},
-                        )
-                    ],
-                )
-            ],
-            ev_path,
-        )
-
-        res = diff_api_contract(baseline_spec_path="spec.json", evidence_path="evidence.json")
-        assert res["gate_status"] == "PASS"
-        assert res["passed"] is True
-        assert res["checked_requests"] == 1
-
-
-# ---------------------------------------------------------------------------
-# 5. `inspect_failure` Tool Tests
+# 4. `inspect_failure` Tool Tests
 # ---------------------------------------------------------------------------
 
 
@@ -1258,7 +997,6 @@ class TestInspectFailureTool:
             "console_error",
             "a11y_violation",
             "security_header",
-            "contract_violation",
             "perf_budget",
             "assertion_failure",
         } <= fix_categories
@@ -1431,7 +1169,6 @@ def test_mcp_allows_zero_trust_and_report_flags_and_stage5_exports() -> None:
         "EjectResult",
         "verify_url",
         "verify_flow",
-        "diff_api_contract",
         "inspect_failure",
     ):
         assert getattr(reinwright, sym) is not None
@@ -1679,233 +1416,7 @@ class TestP0SdkAsyncAndToolFixes:
         assert "tests/test_multi.py::test_two" in reported_tests
         assert any("expected 2 == 3" in f["message"] for f in res2["failures"])
 
-    def test_diff_api_contract_request_body_parameters_removed_schema_additional_props_and_snapshot_vs_spec(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
-
-        # 1. Spec vs Spec: requestBody, parameters, and removed response schema
-        base_spec: dict[str, Any] = {
-            "openapi": "3.0.3",
-            "info": {"title": "API", "version": "1.0.0"},
-            "paths": {
-                "/api/orders": {
-                    "post": {
-                        "parameters": [
-                            {"name": "region", "in": "query", "required": False, "schema": {"type": "string", "enum": ["us", "eu"]}},
-                        ],
-                        "requestBody": {
-                            "required": True,
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "type": "object",
-                                        "required": ["item_id"],
-                                        "properties": {
-                                            "item_id": {"type": "string"},
-                                            "qty": {"type": "integer"},
-                                        },
-                                    }
-                                }
-                            },
-                        },
-                        "responses": {
-                            "201": {
-                                "description": "Created",
-                                "content": {
-                                    "application/json": {
-                                        "schema": {
-                                            "type": "object",
-                                            "properties": {"id": {"type": "string"}},
-                                        }
-                                    }
-                                },
-                            }
-                        },
-                    }
-                }
-            },
-        }
-        curr_spec: dict[str, Any] = {
-            "openapi": "3.0.3",
-            "info": {"title": "API", "version": "2.0.0"},
-            "paths": {
-                "/api/orders": {
-                    "post": {
-                        "parameters": [
-                            {"name": "region", "in": "query", "required": True, "schema": {"type": "string", "enum": ["us"]}},
-                            {"name": "X-Tenant-Id", "in": "header", "required": True, "schema": {"type": "string"}},
-                            {"name": "dry_run", "in": "query", "required": False, "schema": {"type": "boolean"}},
-                        ],
-                        "requestBody": {
-                            "required": True,
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "type": "object",
-                                        "required": ["item_id", "currency"],
-                                        "properties": {
-                                            "item_id": {"type": "integer"},
-                                            "qty": {"type": "integer"},
-                                            "currency": {"type": "string"},
-                                            "note": {"type": "string"},
-                                        },
-                                    }
-                                }
-                            },
-                        },
-                        "responses": {
-                            "201": {"description": "Created (response schema removed!)"}
-                        },
-                    }
-                }
-            },
-        }
-
-        diff_res = diff_api_contract(baseline_spec=base_spec, current_spec=curr_spec)
-        assert diff_res["gate_status"] == "FAIL"
-        b_kinds = {c["kind"] for c in diff_res["breaking_changes"]}
-        nb_kinds = {c["kind"] for c in diff_res["non_breaking_changes"]}
-        assert "parameter_became_required" in b_kinds
-        assert "parameter_enum_narrowed" in b_kinds
-        assert "added_required_parameter" in b_kinds
-        assert "request_schema_required_field_added" in b_kinds
-        assert "request_schema_type_changed" in b_kinds
-        assert "removed_response_schema" in b_kinds
-        assert "added_optional_parameter" in nb_kinds
-        assert "request_schema_field_added" in nb_kinds
-
-        # 2. additionalProperties: false MUST NOT also emit added_optional_field
-        strict_spec: dict[str, Any] = {
-            "openapi": "3.0.3",
-            "info": {"title": "Strict", "version": "1.0"},
-            "paths": {
-                "/api/strict": {
-                    "get": {
-                        "responses": {
-                            "200": {
-                                "description": "OK",
-                                "content": {
-                                    "application/json": {
-                                        "schema": {
-                                            "type": "object",
-                                            "additionalProperties": False,
-                                            "properties": {"ok": {"type": "boolean"}},
-                                        }
-                                    }
-                                },
-                            }
-                        }
-                    }
-                }
-            },
-        }
-        strict_res = diff_api_contract(
-            baseline_spec=strict_spec,
-            records=[
-                {
-                    "method": "GET",
-                    "url": "https://api.example.com/api/strict",
-                    "status": 200,
-                    "response_headers": {"content-type": "application/json"},
-                    "response_body": {"ok": True, "unexpected": "boom"},
-                }
-            ],
-        )
-        assert strict_res["gate_status"] == "FAIL"
-        assert any(c["kind"] == "schema_violation" for c in strict_res["breaking_changes"])
-        assert not any(c["kind"] == "added_optional_field" for c in strict_res["non_breaking_changes"])
-
-        # 3. baseline_snapshot_path + current_spec_path combination
-        snap_path = tmp_path / "snap.json"
-        save_traffic_schema_snapshot(
-            [
-                NetworkRecord(
-                    method="GET",
-                    url="https://api.example.com/api/items/42",
-                    status=200,
-                    response_body={"id": 42, "price": 9.99},
-                )
-            ],
-            snap_path,
-        )
-        matching_spec = tmp_path / "matching_spec.json"
-        matching_spec.write_text(
-            json.dumps(
-                {
-                    "openapi": "3.0.3",
-                    "info": {"title": "Items", "version": "1.0"},
-                    "paths": {
-                        "/api/items/{item_id}": {
-                            "get": {
-                                "responses": {
-                                    "200": {
-                                        "description": "OK",
-                                        "content": {
-                                            "application/json": {
-                                                "schema": {
-                                                    "type": "object",
-                                                    "required": ["id", "price"],
-                                                    "properties": {
-                                                        "id": {"type": "integer"},
-                                                        "price": {"type": "number"},
-                                                    },
-                                                }
-                                            }
-                                        },
-                                    }
-                                }
-                            }
-                        }
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        ok_combo = diff_api_contract(
-            baseline_snapshot_path="snap.json", current_spec_path="matching_spec.json"
-        )
-        assert ok_combo["gate_status"] == "PASS"
-
-        broken_spec = tmp_path / "broken_spec.json"
-        broken_spec.write_text(
-            json.dumps(
-                {
-                    "openapi": "3.0.3",
-                    "info": {"title": "Items", "version": "2.0"},
-                    "paths": {
-                        "/api/items/{item_id}": {
-                            "get": {
-                                "responses": {
-                                    "200": {
-                                        "description": "OK",
-                                        "content": {
-                                            "application/json": {
-                                                "schema": {
-                                                    "type": "object",
-                                                    "required": ["id"],
-                                                    "properties": {"id": {"type": "string"}},
-                                                }
-                                            }
-                                        },
-                                    }
-                                }
-                            }
-                        }
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        fail_combo = diff_api_contract(
-            baseline_snapshot_path="snap.json", current_spec_path="broken_spec.json"
-        )
-        assert fail_combo["gate_status"] == "FAIL"
-        combo_kinds = {c["kind"] for c in fail_combo["breaking_changes"]}
-        assert "type_changed" in combo_kinds
-        assert "field_removed" in combo_kinds
-
-    def test_inspect_failure_dedups_sla_supports_six_pillars_and_ignores_intentional_4xx(
+    def test_inspect_failure_dedups_sla_supports_remaining_pillars_and_ignores_intentional_4xx(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
@@ -1939,24 +1450,6 @@ class TestP0SdkAsyncAndToolFixes:
                     actual_status=200,
                     passed=False,
                     message="BOLA leak: other_user read order 99",
-                )
-            ],
-        )
-        fuzz_rep = FuzzReport(
-            seed=7,
-            total_cases=10,
-            server_errors=1,
-            passed=False,
-            findings=[
-                FuzzFinding(
-                    case_id="f1",
-                    method="POST",
-                    path="/api/orders",
-                    mutation="oversized_int",
-                    field_path="$.qty",
-                    status=500,
-                    kind="server_error",
-                    message="Unhandled 500 on oversized qty",
                 )
             ],
         )
@@ -2003,7 +1496,6 @@ class TestP0SdkAsyncAndToolFixes:
             load_results=[sla],
             visual_diffs=[vis],
             auth_matrix_reports=[auth_rep],
-            fuzz_reports=[fuzz_rep],
             idempotency_reports=[idem_rep],
             verification=VerificationReport(
                 passed=False,
@@ -2011,7 +1503,6 @@ class TestP0SdkAsyncAndToolFixes:
                 sla_results=[sla],
                 visual_diffs=[vis],
                 auth_matrix_reports=[auth_rep],
-                fuzz_reports=[fuzz_rep],
                 idempotency_reports=[idem_rep],
             ),
         )
@@ -2039,7 +1530,6 @@ class TestP0SdkAsyncAndToolFixes:
             "network_assertion",
             "visual_regression",
             "auth_matrix_violation",
-            "fuzz_finding",
             "idempotency_violation",
             "perf_budget",
         } <= t1_cats

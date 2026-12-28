@@ -1,7 +1,7 @@
 """Unified stdlib-only secret redaction and evidence masking for Reinwright.
 
-Lives in the Foundation layer (stdlib-only) so all 6 independent pillars
-(`core`, `api`, `contracts`, `perf`, `audits`, `reporter`) and `harness/` share
+Lives in the Foundation layer (stdlib-only) so all 5 independent pillars
+(`core`, `api`, `perf`, `audits`, `reporter`) and `harness/` share
 a single canonical source of truth for header, URL, payload, and inline-secret
 redaction without circular imports or duplicated regex catalogs.
 """

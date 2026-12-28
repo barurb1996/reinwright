@@ -280,32 +280,6 @@ class TestHarnessAndEvaluatorHardening:
                     )
                 ],
             )
-            spec = {
-                "openapi": "3.0.0",
-                "paths": {
-                    "/items": {
-                        "post": {
-                            "requestBody": {
-                                "content": {
-                                    "application/json": {
-                                        "schema": {
-                                            "type": "object",
-                                            "required": ["name"],
-                                            "properties": {"name": {"type": "string"}},
-                                        }
-                                    }
-                                }
-                            },
-                            "responses": {"200": {"description": "ok"}},
-                        }
-                    }
-                },
-            }
-            harness.fuzz_openapi(client, spec, max_cases_per_endpoint=3)
-
-            assert harness.network_records
-            assert all(r.is_negative_probe for r in harness.network_records)
-
             # Explicit expect_network(..., status=404) should also NOT trip no_4xx
             harness.expect_network("/missing", method="GET", status=404)
             client.get("/missing")
@@ -740,13 +714,12 @@ class TestPluginXdistAndMCPHardening:
         with pytest.raises(ValueError, match="removed in v3.0.0"):
             run_stdio_server(transport="stdlib")  # type: ignore[arg-type]
 
-        # 2. In-process server enforces strict argument validation and 4-tool surface
+        # 2. In-process server enforces strict argument validation and 3-tool surface
         srv = ReinwrightMCPServer()
         try:
             assert [t["name"] for t in srv.list_tools()] == [
                 "verify_url",
                 "verify_flow",
-                "diff_api_contract",
                 "inspect_failure",
             ]
             bad_call = srv.call_tool("verify_url", {"url": "https://example.com", "unknown": 1})

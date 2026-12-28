@@ -1,1 +1,0 @@
-"""Tests for reinwright.contracts."""

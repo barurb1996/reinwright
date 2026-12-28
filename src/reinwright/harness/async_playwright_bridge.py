@@ -10,12 +10,11 @@ from __future__ import annotations
 import contextlib
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from reinwright.core._driver_common import (
     _extract_request_body,
-    _mark_observed_obj,
     _pop_weak_entry,
     _record_weak_entry,
     _remove_event_listener,
@@ -23,7 +22,6 @@ from reinwright.core._driver_common import (
     _should_capture_body,
     build_failed_network_record,
     build_response_network_record,
-    build_ws_message_record,
     extract_console_error_text,
 )
 from reinwright.core._driver_observers import _AsyncBodyTaskQueue
@@ -71,9 +69,6 @@ class AsyncPlaywrightZeroTrustBridge:
             weakref.WeakKeyDictionary()
         )
         self._request_start_times_fallback: dict[int, tuple[Any, float]] = {}
-        self._observed_websockets: weakref.WeakSet[Any] = weakref.WeakSet()
-        self._observed_websockets_fallback: dict[int, Any] = {}
-        self._ws_listeners: list[tuple[Any, bool, str, Callable[[Any], None]]] = []
         self._body_queue = _AsyncBodyTaskQueue(self._max_response_body_bytes)
         self._pending_tasks = self._body_queue.pending_tasks
         if auto_attach:
@@ -122,7 +117,6 @@ class AsyncPlaywrightZeroTrustBridge:
         on_fn("requestfailed", self._handle_request_failed)
         on_fn("console", self._handle_console)
         on_fn("pageerror", self._handle_page_error)
-        on_fn("websocket", self._handle_websocket)
         self._attached = True
         self._set_bridge_slot(self)
         return self
@@ -135,27 +129,17 @@ class AsyncPlaywrightZeroTrustBridge:
                 self._set_bridge_slot(None)
             return
         try:
-            page_pairs: tuple[tuple[str, Callable[[Any], None]], ...] = (
+            page_pairs: tuple[tuple[str, Any], ...] = (
                 ("request", self._handle_request),
                 ("response", self._handle_response),
                 ("requestfailed", self._handle_request_failed),
                 ("console", self._handle_console),
                 ("pageerror", self._handle_page_error),
-                ("websocket", self._handle_websocket),
             )
             for event_name, handler in page_pairs:
                 _remove_event_listener(self._page, event_name, handler)
 
-            ws_listeners = list(self._ws_listeners)
-            self._ws_listeners.clear()
-            for ws_ref, is_weak, event_name, handler in ws_listeners:
-                ws_obj = ws_ref() if is_weak else ws_ref
-                if ws_obj is not None:
-                    _remove_event_listener(ws_obj, event_name, handler)
-
             self._body_queue.cancel_all()
-            self._observed_websockets.clear()
-            self._observed_websockets_fallback.clear()
             self._request_start_times.clear()
             self._request_start_times_fallback.clear()
         finally:
@@ -182,14 +166,6 @@ class AsyncPlaywrightZeroTrustBridge:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Literal[False]:
         await self.aclose()
         return False
-
-    def _track_ws_listener(self, ws: Any, event_name: str, handler: Callable[[Any], None]) -> None:
-        if len(self._ws_listeners) >= 2000:
-            self._ws_listeners = [e for e in self._ws_listeners if not (e[1] and e[0]() is None)]
-        try:
-            self._ws_listeners.append((weakref.ref(ws), True, event_name, handler))
-        except TypeError:
-            self._ws_listeners.append((ws, False, event_name, handler))
 
     def _handle_request(self, request: Any) -> None:
         _record_weak_entry(
@@ -278,30 +254,6 @@ class AsyncPlaywrightZeroTrustBridge:
 
     def _handle_page_error(self, error: Any) -> None:
         self._harness.record_page_error(redact_inline_secrets(str(error)))
-
-    def _handle_websocket(self, ws: Any) -> None:
-        if not _mark_observed_obj(
-            ws, self._observed_websockets, self._observed_websockets_fallback
-        ):
-            return
-        ws_url = str(getattr(ws, "url", "") or "")
-
-        def _emit(direction: str, raw_frame: Any) -> None:
-            record = build_ws_message_record(ws_url, direction, raw_frame, redact=True)
-            if callable(record_ws := getattr(self._harness, "record_ws_message", None)):
-                record_ws(record)
-
-        def _on_framesent(frame: Any) -> None:
-            _emit("sent", frame)
-
-        def _on_framereceived(frame: Any) -> None:
-            _emit("received", frame)
-
-        if callable(ws_on := getattr(ws, "on", None)):
-            ws_on("framesent", _on_framesent)
-            ws_on("framereceived", _on_framereceived)
-            self._track_ws_listener(ws, "framesent", _on_framesent)
-            self._track_ws_listener(ws, "framereceived", _on_framereceived)
 
 
 def attach_async_playwright_page(

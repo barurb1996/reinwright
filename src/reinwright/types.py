@@ -1,9 +1,9 @@
 """Shared Pydantic v2 models, enums, and configuration types for Reinwright.
 
-All subsystems (`core`, `api`, `contracts`, `perf`, `audits`, `harness`,
-`reporter`) exchange data exclusively through the contracts defined in this
-module to preserve strict separation of powers ("AI Drives & Probes, Human
-Judges") and avoid circular dependencies.
+All subsystems (`core`, `api`, `perf`, `audits`, `harness`, `reporter`)
+exchange data exclusively through the contracts defined in this module to
+preserve strict separation of powers ("AI Drives & Probes, Human Judges") and
+avoid circular dependencies.
 """
 
 from __future__ import annotations
@@ -520,19 +520,6 @@ class VisualDiffResult(BaseModel):
     message: str = ""
 
 
-class WebSocketMessageRecord(BaseModel):
-    """Captured WebSocket or Server-Sent Events message frame."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    url: str
-    direction: str = "received"
-    payload: Any = None
-    raw_text: str = ""
-    event_type: str = "websocket"
-    timestamp: datetime = Field(default_factory=utc_now)
-
-
 class APIExploreConfig(BaseModel):
     """Safety guardrails for bounded AI-driven API exploration."""
 
@@ -555,36 +542,6 @@ class APIExploreReport(BaseModel):
     stopped_reason: str = ""
     records: list[NetworkRecord] = Field(default_factory=list)
     token_usage: TokenUsage | None = None
-
-
-class ContractViolation(BaseModel):
-    """Deterministic OpenAPI or realtime message contract violation."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    kind: str
-    endpoint: str = ""
-    method: str = ""
-    message: str
-    path: str = ""
-    expected: Any = None
-    actual: Any = None
-    severity: str = "error"
-
-
-class SchemaDriftItem(BaseModel):
-    """Detected difference between a baseline traffic schema and current traffic."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    endpoint: str
-    method: str
-    change_type: str
-    field_path: str
-    breaking: bool = True
-    previous: Any = None
-    current: Any = None
-    message: str = ""
 
 
 class WebVitalsReport(BaseModel):
@@ -829,42 +786,6 @@ class AuthMatrixReport(BaseModel):
     duration_ms: float = 0.0
 
 
-class FuzzFinding(BaseModel):
-    """Single server error, stack trace, or secret leak discovered by OpenAPI fuzzing."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    case_id: str = ""
-    method: str
-    path: str
-    mutation: str = ""
-    field_path: str = ""
-    status: int | None = None
-    kind: str = "server_error"
-    severity: SecuritySeverity = SecuritySeverity.HIGH
-    message: str = ""
-    redacted_payload: Any = None
-    response_excerpt: str = ""
-
-
-class FuzzReport(BaseModel):
-    """Aggregated deterministic OpenAPI fuzzer execution report ($0.00, 0 LLM)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    seed: int = 42
-    total_cases: int = 0
-    endpoints_tested: list[str] = Field(default_factory=list)
-    server_errors: int = 0
-    stack_trace_leaks: int = 0
-    secret_leaks: int = 0
-    schema_violations: int = 0
-    passed: bool = True
-    findings: list[FuzzFinding] = Field(default_factory=list)
-    security_findings: list[SecurityFinding] = Field(default_factory=list)
-    duration_ms: float = 0.0
-
-
 class IdempotencyReport(BaseModel):
     """Aggregated concurrent idempotency and race-condition probe report."""
 
@@ -951,13 +872,11 @@ class VerificationReport(BaseModel):
     invariant_violations: list[InvariantViolation] = Field(default_factory=list)
     network_results: list[AssertionResult] = Field(default_factory=list)
     assertion_results: list[AssertionResult] = Field(default_factory=list)
-    contract_violations: list[ContractViolation] = Field(default_factory=list)
     visual_diffs: list[VisualDiffResult] = Field(default_factory=list)
     sla_results: list[LoadTestResult] = Field(default_factory=list)
     a11y_reports: list[A11yReport] = Field(default_factory=list)
     security_reports: list[SecurityReport] = Field(default_factory=list)
     auth_matrix_reports: list[AuthMatrixReport] = Field(default_factory=list)
-    fuzz_reports: list[FuzzReport] = Field(default_factory=list)
     idempotency_reports: list[IdempotencyReport] = Field(default_factory=list)
 
     @property
@@ -971,8 +890,6 @@ class VerificationReport(BaseModel):
         for r in self.assertion_results:
             if not r.passed:
                 failures.append(f"[{r.category}:{r.name}] {r.message}")
-        for c in self.contract_violations:
-            failures.append(f"[contract:{c.kind}] {c.message}")
         for vis in self.visual_diffs:
             if not vis.passed:
                 msg = vis.message or f"mismatch {vis.mismatch_ratio:.2%}"
@@ -1005,21 +922,6 @@ class VerificationReport(BaseModel):
                     failures.append(
                         f"[auth_matrix] {auth_rep.failed_checks}/{auth_rep.total_checks} "
                         "authorization check(s) failed"
-                    )
-        for fuzz_rep in self.fuzz_reports:
-            if not fuzz_rep.passed:
-                if fuzz_rep.findings:
-                    for fuzz_finding in fuzz_rep.findings:
-                        target = f"{fuzz_finding.kind}:{fuzz_finding.method} {fuzz_finding.path}"
-                        msg = (
-                            fuzz_finding.message
-                            or f"status={fuzz_finding.status}, mutation={fuzz_finding.mutation}"
-                        )
-                        failures.append(f"[fuzz:{target}] {msg}")
-                else:
-                    failures.append(
-                        f"[fuzz:seed={fuzz_rep.seed}] 5xx={fuzz_rep.server_errors}, "
-                        f"stack_traces={fuzz_rep.stack_trace_leaks}, secret_leaks={fuzz_rep.secret_leaks}"
                     )
         for idem_rep in self.idempotency_reports:
             if not idem_rep.passed:
@@ -1055,15 +957,12 @@ class TestEvidence(BaseModel):
     error_message: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     token_usage: TokenUsage | None = None
-    ws_messages: list[WebSocketMessageRecord] = Field(default_factory=list)
     web_vitals: list[WebVitalsReport] = Field(default_factory=list)
     load_results: list[LoadTestResult] = Field(default_factory=list)
     visual_diffs: list[VisualDiffResult] = Field(default_factory=list)
-    contract_violations: list[ContractViolation] = Field(default_factory=list)
     a11y_reports: list[A11yReport] = Field(default_factory=list)
     security_reports: list[SecurityReport] = Field(default_factory=list)
     auth_matrix_reports: list[AuthMatrixReport] = Field(default_factory=list)
-    fuzz_reports: list[FuzzReport] = Field(default_factory=list)
     idempotency_reports: list[IdempotencyReport] = Field(default_factory=list)
     oracle_violations: list[OracleGuardEvent] = Field(default_factory=list)
 

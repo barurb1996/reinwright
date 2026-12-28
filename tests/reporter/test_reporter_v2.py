@@ -35,7 +35,6 @@ from reinwright.types import (
     ActionOutcome,
     ActionType,
     AgentAction,
-    ContractViolation,
     LoadProfile,
     LoadTestResult,
     NetworkRecord,
@@ -49,7 +48,6 @@ from reinwright.types import (
     TokenUsage,
     VerificationReport,
     VisualDiffResult,
-    WebSocketMessageRecord,
     WebVitalsReport,
 )
 from tests.conftest import make_png_bytes
@@ -107,17 +105,6 @@ def _build_rich_v2_evidences() -> list[TestEvidence]:
                 redacted_evidence="missing:strict-transport-security",
             ),
         ],
-    )
-
-    contract_viol = ContractViolation(
-        kind="openapi_response_schema",
-        endpoint="/api/orders/{id}",
-        method="GET",
-        path="$.total",
-        expected="number",
-        actual="string",
-        message='Schema mismatch <script>alert("contract")</script>',
-        severity="error",
     )
 
     load_res = LoadTestResult(
@@ -235,14 +222,6 @@ def _build_rich_v2_evidences() -> list[TestEvidence]:
                 source="browser",
             ),
         ],
-        ws_messages=[
-            WebSocketMessageRecord(
-                url="wss://app.example.com/ws",
-                direction="received",
-                payload={"event": "order_updated"},
-                raw_text='{"event":"<script>ws</script>"}',
-            )
-        ],
         web_vitals=[
             WebVitalsReport(
                 url="https://app.example.com/checkout?q=<script>wv</script>",
@@ -258,7 +237,6 @@ def _build_rich_v2_evidences() -> list[TestEvidence]:
         ],
         load_results=[load_res],
         visual_diffs=[visual_diff],
-        contract_violations=[contract_viol],
         a11y_reports=[a11y_rep],
         security_reports=[sec_rep],
         token_usage=TokenUsage(
@@ -271,7 +249,6 @@ def _build_rich_v2_evidences() -> list[TestEvidence]:
         ),
         verification=VerificationReport(
             passed=False,
-            contract_violations=[contract_viol],
             visual_diffs=[visual_diff],
             sla_results=[load_res],
             a11y_reports=[a11y_rep],
@@ -353,11 +330,10 @@ class TestHTML5V2Report:
         assert not re.search(r'<script[^>]+src=["\']https?://', html_doc, re.IGNORECASE)
         assert not re.search(r'<link[^>]+href=["\']https?://', html_doc, re.IGNORECASE)
 
-        # All 7 v2 dynamic tabs present
+        # All 6 dynamic tabs present
         for tab_label in (
             "UI Timeline",
             "API &amp; Waterfall",
-            "Contracts",
             "Performance",
             "A11y &amp; Security",
             "Visual Diff",
@@ -384,7 +360,6 @@ class TestHTML5V2Report:
             "<svg onload=alert(1)>",
             '<img src="x" onerror="alert(9)">',
             "<script>xss</script>",
-            '<script>alert("contract")</script>',
             "<script>alert(2)</script>",
             "<img src=x onerror=alert(3)>",
             "<script>wv</script>",
@@ -455,10 +430,9 @@ class TestSARIFReport:
         assert "a11y/img-alt" in rule_ids
         assert "security/secret-openai-key" in rule_ids
         assert "security/missing-header-strict-transport-security" in rule_ids
-        assert "contract/openapi_response_schema" in rule_ids
 
-        # Deduplicated across TestEvidence and VerificationReport: 1 a11y + 2 sec + 1 contract = 4
-        assert len(results) == 4
+        # Deduplicated across TestEvidence and VerificationReport: 1 a11y + 2 sec = 3
+        assert len(results) == 3
 
         serialized = json.dumps(sarif)
         assert _RAW_SECRET not in serialized

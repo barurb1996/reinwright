@@ -27,10 +27,7 @@ from reinwright.types import (
     AssertionResult,
     AuthMatrixFinding,
     AuthMatrixReport,
-    ContractViolation,
     ExtractionRecord,
-    FuzzFinding,
-    FuzzReport,
     IdempotencyReport,
     InvariantViolation,
     NetworkRecord,
@@ -43,7 +40,6 @@ from reinwright.types import (
     TestStatus,
     TokenUsage,
     VerificationReport,
-    WebSocketMessageRecord,
     WebVitalsReport,
 )
 
@@ -135,16 +131,6 @@ def _build_secret_laden_evidence() -> TestEvidence:
             )
         ],
     )
-    contract_viol = ContractViolation(
-        kind="openapi_response_schema",
-        endpoint=secret_url,
-        method="POST",
-        path="$.auth",
-        expected={"access_token": "string"},
-        actual={"password": _BODY_PASSWORD, "access_token": _BODY_ACCESS_TOKEN},
-        message=f"Contract failed with Basic {_BASIC_TOKEN} and {_JWT_SECRET}",
-        severity="error",
-    )
     auth_rep = AuthMatrixReport(
         total_checks=1,
         passed_checks=0,
@@ -161,24 +147,6 @@ def _build_secret_laden_evidence() -> TestEvidence:
                 passed=False,
                 message=f"Allowed with Bearer {_BEARER_TOKEN}",
                 redacted_request_headers={"Authorization": f"Bearer {_BEARER_TOKEN}"},
-            )
-        ],
-    )
-    fuzz_rep = FuzzReport(
-        seed=42,
-        total_cases=1,
-        endpoints_tested=[secret_url],
-        server_errors=1,
-        passed=False,
-        findings=[
-            FuzzFinding(
-                case_id="f1",
-                method="POST",
-                path=secret_url,
-                status=500,
-                message=f"Crash leaking {_OPENAI_KEY}",
-                redacted_payload={"password": _BODY_PASSWORD, "nested": {"secret": _BODY_CLIENT_SECRET}},
-                response_excerpt=f"Traceback: {_BODY_PRIVATE_KEY}",
             )
         ],
     )
@@ -274,26 +242,10 @@ def _build_secret_laden_evidence() -> TestEvidence:
         page_errors=[
             f"Uncaught Error: failed at {secret_url} with Basic {_BASIC_TOKEN}",
         ],
-        ws_messages=[
-            WebSocketMessageRecord(
-                url=f"wss://{_URL_USER}:{_URL_PASS}@ws.example.test/stream?token={_QUERY_TOKEN}",
-                direction="received",
-                event_type="sse",
-                payload={
-                    "event": "auth",
-                    "access_token": _BODY_ACCESS_TOKEN,
-                    "password": _BODY_PASSWORD,
-                    "jwt": _JWT_SECRET,
-                },
-                raw_text=json.dumps({"refresh_token": _BODY_REFRESH_TOKEN, "key": _OPENAI_KEY}),
-            )
-        ],
         web_vitals=[WebVitalsReport(url=secret_url, lcp_ms=1200.0)],
-        contract_violations=[contract_viol],
         a11y_reports=[a11y_rep],
         security_reports=[sec_rep],
         auth_matrix_reports=[auth_rep],
-        fuzz_reports=[fuzz_rep],
         idempotency_reports=[idem_rep],
         metadata={
             "mask_sensitive": True,
@@ -340,11 +292,9 @@ def _build_secret_laden_evidence() -> TestEvidence:
                     actual={"password": _BODY_PASSWORD},
                 )
             ],
-            contract_violations=[contract_viol],
             a11y_reports=[a11y_rep],
             security_reports=[sec_rep],
             auth_matrix_reports=[auth_rep],
-            fuzz_reports=[fuzz_rep],
             idempotency_reports=[idem_rep],
         ),
         error_message=f"Test failed at {secret_url} with Bearer {_BEARER_TOKEN} and {_JWT_SECRET}",

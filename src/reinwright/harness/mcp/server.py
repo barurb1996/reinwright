@@ -28,7 +28,6 @@ from reinwright.harness.mcp.ssrf import (
     _stderr_log,
 )
 from reinwright.harness.mcp.tools_diagnose import inspect_failure
-from reinwright.harness.mcp.tools_diff import diff_api_contract
 from reinwright.harness.mcp.tools_verify import verify_flow, verify_url
 
 _MCP_SDK_INSTALL_ERROR = (
@@ -102,7 +101,7 @@ def _redirect_thread_stdout_to_stderr() -> Iterator[None]:
 
 
 class ReinwrightMCPServer:
-    """Canonical in-process tool registry and dispatcher for Reinwright's 4 MCP tools."""
+    """Canonical in-process tool registry and dispatcher for Reinwright's 3 MCP tools."""
 
     def __init__(
         self,
@@ -118,7 +117,6 @@ class ReinwrightMCPServer:
         self._tool_handlers: dict[str, Callable[..., Any]] = {
             "verify_url": self._handle_verify_url,
             "verify_flow": self._handle_verify_flow,
-            "diff_api_contract": diff_api_contract,
             "inspect_failure": inspect_failure,
         }
         server_ref = weakref.ref(self)
@@ -178,7 +176,7 @@ class ReinwrightMCPServer:
         )
 
     def list_tools(self) -> list[dict[str, Any]]:
-        """Return MCP tool descriptors with JSON Schemas for the 4 core Verification Gate tools."""
+        """Return MCP tool descriptors with JSON Schemas for the 3 core Verification Gate tools."""
         return [dict(tool) for tool in CORE_TOOL_DEFINITIONS]
 
     def call_tool(

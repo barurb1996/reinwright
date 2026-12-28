@@ -6,9 +6,7 @@ import base64
 import json
 import logging
 import sys
-import threading
 from datetime import UTC, datetime, timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
@@ -383,101 +381,6 @@ class TestDotenvStage1Hardening:
 
 
 class TestCLIStage1Hardening:
-    def test_verify_contract_openapi_zero_probed_endpoints_fails_without_allow_empty(
-        self,
-        tmp_path: Path,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        spec = {
-            "openapi": "3.0.3",
-            "info": {"title": "Param Only API", "version": "1.0.0"},
-            "paths": {
-                "/users/{id}": {
-                    "get": {"responses": {"200": {"description": "ok"}}},
-                },
-                "/orders": {
-                    "post": {"responses": {"201": {"description": "created"}}},
-                },
-            },
-        }
-        spec_path = tmp_path / "openapi.json"
-        spec_path.write_text(json.dumps(spec), encoding="utf-8")
-
-        # Without --allow-empty -> non-zero exit code + warning on stderr
-        rc = cli_main(["verify-contract", str(spec_path), "--base-url", "http://127.0.0.1:9"])
-        captured = capsys.readouterr()
-        assert rc == 1
-        assert "Warning: 0 endpoints were tested" in captured.err
-        assert "--allow-empty" in captured.err
-
-        # With --allow-empty -> exit 0 + warning still emitted
-        rc_allow = cli_main(
-            [
-                "verify-contract",
-                str(spec_path),
-                "--base-url",
-                "http://127.0.0.1:9",
-                "--allow-empty",
-            ]
-        )
-        captured_allow = capsys.readouterr()
-        assert rc_allow == 0
-        assert "Warning: 0 endpoints were tested" in captured_allow.err
-
-    def test_verify_contract_openapi_with_parameterless_get_succeeds(
-        self, tmp_path: Path
-    ) -> None:
-        class _Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                body = json.dumps({"status": "ok"}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: Any) -> None:
-                return
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            spec = {
-                "openapi": "3.0.3",
-                "info": {"title": "Health API", "version": "1.0.0"},
-                "paths": {
-                    "/health": {
-                        "get": {
-                            "responses": {
-                                "200": {
-                                    "description": "ok",
-                                    "content": {
-                                        "application/json": {
-                                            "schema": {
-                                                "type": "object",
-                                                "properties": {"status": {"type": "string"}},
-                                                "required": ["status"],
-                                            }
-                                        }
-                                    },
-                                }
-                            }
-                        }
-                    }
-                },
-            }
-            spec_path = tmp_path / "health.json"
-            spec_path.write_text(json.dumps(spec), encoding="utf-8")
-            rc = cli_main(
-                ["verify-contract", str(spec_path), "--base-url", f"http://127.0.0.1:{port}"]
-            )
-            assert rc == 0
-        finally:
-            server.shutdown()
-            server.server_close()
-
     def test_format_markdown_summary_escapes_pipes_backticks_newlines_and_html(self) -> None:
         healed_step = StepRecord(
             step_index=1,

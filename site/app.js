@@ -25,18 +25,14 @@ def test_orders_zero_trust_backend(harness: AssertionHarness, tmp_path):
                 cases=[AuthMatrixCase(method="GET", path="/orders/ord-100",
                                       expected_statuses={"anonymous": {401}, "user_a": {200}, "user_b": {403, 404}})],
             )
-            # 2. Deterministic OpenAPI 3.0/3.1 Fuzzer ($0.00, 0 LLM)
-            harness.fuzz_openapi(api, "openapi.json", seed=42, headers=bearer_auth("tok-alice"))
-            # 3. 5-Way Synchronized Concurrency / Idempotency Race Probe
+            # 2. 5-Way Synchronized Concurrency / Idempotency Race Probe
             harness.expect_idempotent(api, "POST", "/payments", concurrency=5,
                                       json_body={"amount_cents": 4900}, idempotency_key="idem-1")
-            # 4. Eventual Consistency SQLite Polling Oracle
+            # 3. Eventual Consistency SQLite Polling Oracle
             resp = api.post("/orders", json={"item": "pro", "amount_cents": 4900, "currency": "USD"},
                             headers=bearer_auth("tok-alice")).expect_status(201)
             harness.expect_sql_row(tmp_path / "app.db", "SELECT status FROM orders WHERE id = ?",
-                                   (resp.body["id"],), expected={"status": "paid"}, timeout_s=2.0)
-            # 5. Breaking Schema Drift Gate (update via --reinwright-update-contracts)
-            harness.expect_schema_snapshot("contracts/orders_snapshot.json")`,
+                                   (resp.body["id"],), expected={"status": "paid"}, timeout_s=2.0)`,
 
   dropin: `# Zero-config drop-in on any existing pytest-playwright test (sync or async):
 #   pytest --reinwright-zero-trust
@@ -94,17 +90,14 @@ pytest --reinwright-zero-trust
 # 2. Eject recorded replay caches into standalone Playwright tests (sync or --async, --no-harness)
 reinwright eject .reinwright-cache/ -o tests/test_ejected.py --check
 
-# 3. Block breaking API contract drift in CI (exit 1 on removed field / type change / removed status)
-reinwright api-diff contracts/baseline.json .reinwright-report/evidence.json --fail-on-breaking
-
-# 4. Track flakiness & LLM cost regressions across runs (offline HTML5 + SVG dashboard)
+# 3. Track flakiness & LLM cost regressions across runs (offline HTML5 + SVG dashboard)
 reinwright trends --history reports/*/evidence.json --format html -o trends.html --fail-on-flaky
 
-# 5. Emit GitHub PR Markdown summary & SARIF 2.1.0 Code Scanning report
+# 4. Emit GitHub PR Markdown summary & SARIF 2.1.0 Code Scanning report
 pytest --reinwright-sarif=results.sarif --reinwright-junit=junit.xml
 reinwright summary --format markdown --output "$GITHUB_STEP_SUMMARY"
 
-# 6. Start MCP Verification Gate Server (official mcp SDK via reinwright[mcp]; 4 tools)
+# 5. Start MCP Verification Gate Server (official mcp SDK via reinwright[mcp]; 3 tools)
 reinwright mcp`
 };
 

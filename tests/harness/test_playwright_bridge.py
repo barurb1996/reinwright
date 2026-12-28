@@ -307,7 +307,6 @@ class TestPlaywrightZeroTrustBridge:
             secure_cookies=True,
         )
         harness.expect_network("/api/checkout", method="POST", status=201)
-        harness.expect_ws_message("wss://app.example.com/ws", min_messages=1)
 
         page.emit_response(
             "https://app.example.com/api/checkout",
@@ -315,11 +314,6 @@ class TestPlaywrightZeroTrustBridge:
             method="POST",
             headers=_SECURE_HEADERS,
             body='{"order_id": "ord-1"}',
-        )
-        page.emit_websocket_message(
-            "wss://app.example.com/ws",
-            '{"event": "order_confirmed"}',
-            direction="received",
         )
 
         assert harness.expect_url("/checkout").passed is True
@@ -347,7 +341,6 @@ class TestPlaywrightZeroTrustBridge:
         assert len(evidence.web_vitals) == 1
         assert len(evidence.a11y_reports) == 1
         assert len(evidence.security_reports) == 1
-        assert len(evidence.ws_messages) == 1
 
         html_path = HTMLReportSink().write([evidence], tmp_path / "report.html")
         junit_path = JUnitXMLSink().write([evidence], tmp_path / "junit.xml")

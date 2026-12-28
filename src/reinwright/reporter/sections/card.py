@@ -20,12 +20,6 @@ from reinwright.reporter.sections.common import (
     _redact_inline_secrets,
     esc,
 )
-from reinwright.reporter.sections.contracts import (
-    _collect_contracts,
-    _collect_visual_diffs,
-    _render_contracts_section,
-    _render_visual_diff_section,
-)
 from reinwright.reporter.sections.invariants import (
     _render_extractions_section,
     _render_oracle_guard_section,
@@ -35,12 +29,15 @@ from reinwright.reporter.sections.invariants import (
 from reinwright.reporter.sections.security_a11y import (
     _collect_a11y_reports,
     _collect_auth_matrix_reports,
-    _collect_fuzz_reports,
     _collect_idempotency_reports,
     _collect_security_reports,
     _render_a11y_security_section,
 )
 from reinwright.reporter.sections.timeline import _render_timeline_section
+from reinwright.reporter.sections.visual import (
+    _collect_visual_diffs,
+    _render_visual_diff_section,
+)
 from reinwright.types import TestEvidence, TestStatus
 
 
@@ -248,7 +245,6 @@ def _render_test_card(
     )
     extractions_html = _render_extractions_section(ev)
     network_html = _render_network_section(ev)
-    contracts_html = _render_contracts_section(ev)
     perf_html = _render_performance_section(ev)
     a11y_sec_html = _render_a11y_security_section(ev)
     visual_html = _render_visual_diff_section(
@@ -261,13 +257,11 @@ def _render_test_card(
     )
     llm_cost_html = _render_llm_cost_section(ev)
 
-    contracts_count = len(_collect_contracts(ev))
     perf_count = len(ev.web_vitals) + len(_collect_load_results(ev))
     a11y_sec_count = (
         sum(len(r.violations) for r in _collect_a11y_reports(ev))
         + sum(len(r.findings) for r in _collect_security_reports(ev))
         + sum(r.failed_checks or len(r.violations) for r in _collect_auth_matrix_reports(ev))
-        + sum(len(r.findings) for r in _collect_fuzz_reports(ev))
         + sum(0 if r.passed else 1 for r in _collect_idempotency_reports(ev))
     )
     visual_count = len(_collect_visual_diffs(ev))
@@ -288,8 +282,7 @@ def _render_test_card(
             str(len(ev.steps) + len(ev.extractions)),
             timeline_html + extractions_html,
         ),
-        ("network", "API & Waterfall", str(len(ev.network) + len(ev.ws_messages)), network_html),
-        ("contracts", "Contracts", str(contracts_count), contracts_html),
+        ("network", "API & Waterfall", str(len(ev.network)), network_html),
         ("performance", "Performance", str(perf_count), perf_html),
         ("a11y-security", "A11y & Security", str(a11y_sec_count), a11y_sec_html),
         ("visual", "Visual Diff", str(visual_count), visual_html),

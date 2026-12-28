@@ -15,7 +15,6 @@ import pytest
 from pydantic import BaseModel
 
 from reinwright.core.agent import AIDriver
-from reinwright.core.driver import PlaywrightDriver, parse_sse_frames
 from reinwright.core.providers import (
     DEFAULT_MODELS,
     MODEL_PRICING_PER_1M,
@@ -33,20 +32,15 @@ from reinwright.types import (
     AgentConfig,
     ExtractionRecord,
     GoalResult,
-    MockRouteConfig,
-    NetworkRecord,
     OracleGuardEvent,
     PageSnapshot,
     ProviderConfig,
     ProviderName,
     StepRecord,
-    WebSocketMessageRecord,
 )
 from tests.conftest import FakeBrowserDriver
-from tests.fakes import FakePage as _FakePlaywrightPage
 from tests.fakes import FakeRequest as _BaseFakeRequest
 from tests.fakes import FakeResponse as _BaseFakeResponse
-from tests.fakes import FakeRoute as _FakeRoute
 
 # ---------------------------------------------------------------------------
 # 1. Providers fixes (P0 #11)
@@ -609,165 +603,3 @@ class _FakeResponse(_BaseFakeResponse):
             body_text=body_text,
             raise_on_text=raise_on_text,
         )
-
-
-class TestSSEParserAndDriverCapture:
-    def test_parse_sse_frames_rfc8895_features(self) -> None:
-        stream = (
-            "\ufeff"
-            ": keep-alive comment\n"
-            "id: 101\n"
-            "retry: 2500\n"
-            "event: order_update\n"
-            'data: {"id": 101, "status": "paid"}\n'
-            "\n"
-            ": another heartbeat\n\n"
-            "event: log\r\n"
-            "data: first line\r\n"
-            "data: second line\r\n"
-            "\r\n"
-            "event: orphan_no_data\r"
-            "\r"
-            "data:  leading space preserved\r"
-            "\r"
-            "data: plain unnamed event\n\n"
-        )
-        frames = parse_sse_frames(stream)
-        assert len(frames) == 4
-
-        assert frames[0].event == "order_update"
-        assert frames[0].event_id == "101"
-        assert frames[0].retry_ms == 2500
-        assert frames[0].data == '{"id": 101, "status": "paid"}'
-
-        assert frames[1].event == "log"
-        assert frames[1].data == "first line\nsecond line"
-
-        assert frames[2].event is None
-        assert frames[2].data == " leading space preserved"
-
-        assert frames[3].event is None
-        assert frames[3].data == "plain unnamed event"
-
-    def test_driver_captures_sse_response_and_emits_ws_records(self) -> None:
-        page = _FakePlaywrightPage()
-        driver = PlaywrightDriver(page)
-        realtime_records: list[WebSocketMessageRecord] = []
-        network_records: list[NetworkRecord] = []
-        driver.attach_observer(
-            on_network=network_records.append,
-            on_ws_message=realtime_records.append,
-        )
-
-        sse_body = (
-            ": ping\n"
-            "id: 1\n"
-            "event: quote\n"
-            'data: {"symbol": "RW", "price": 42.5}\n\n'
-            "data: {\n"
-            'data:   "step": "complete"\n'
-            "data: }\n\n"
-            "event: notice\n"
-            "data: line A\n"
-            "data: line B\n\n"
-        )
-        resp = _FakeResponse(
-            url="https://api.example.test/events/stream",
-            status=200,
-            headers={"Content-Type": "TEXT/EVENT-STREAM; charset=utf-8"},
-            body_text=sse_body,
-        )
-        page.emit("response", resp)
-
-        assert len(realtime_records) == 3
-
-        assert realtime_records[0].url == "https://api.example.test/events/stream"
-        assert realtime_records[0].direction == "received"
-        assert realtime_records[0].event_type == "quote"
-        assert realtime_records[0].payload == {"symbol": "RW", "price": 42.5}
-        assert realtime_records[0].raw_text == '{"symbol": "RW", "price": 42.5}'
-
-        assert realtime_records[1].event_type == "sse"
-        assert realtime_records[1].payload == {"step": "complete"}
-        assert realtime_records[1].raw_text == '{\n  "step": "complete"\n}'
-
-        assert realtime_records[2].event_type == "notice"
-        assert realtime_records[2].payload == "line A\nline B"
-        assert realtime_records[2].raw_text == "line A\nline B"
-
-        assert len(network_records) == 1
-        assert network_records[0].url == "https://api.example.test/events/stream"
-
-    def test_driver_captures_sse_even_without_network_observer(self) -> None:
-        page = _FakePlaywrightPage()
-        driver = PlaywrightDriver(page)
-        realtime_records: list[WebSocketMessageRecord] = []
-        driver.attach_observer(on_ws_message=realtime_records.append)
-
-        resp = _FakeResponse(
-            url="https://api.example.test/sse",
-            headers={"content-type": "text/event-stream"},
-            body_text='event: heartbeat\ndata: {"ok": true}\n\n',
-        )
-        page.emit("response", resp)
-
-        assert len(realtime_records) == 1
-        assert realtime_records[0].event_type == "heartbeat"
-        assert realtime_records[0].payload == {"ok": True}
-
-    def test_driver_handles_sse_response_body_read_error_gracefully(self) -> None:
-        page = _FakePlaywrightPage()
-        driver = PlaywrightDriver(page)
-        realtime_records: list[WebSocketMessageRecord] = []
-        network_records: list[NetworkRecord] = []
-        driver.attach_observer(
-            on_network=network_records.append,
-            on_ws_message=realtime_records.append,
-        )
-
-        resp = _FakeResponse(
-            url="https://api.example.test/sse-broken",
-            headers={"content-type": "text/event-stream"},
-            raise_on_text=RuntimeError("Protocol error: body evicted"),
-        )
-        page.emit("response", resp)
-
-        assert realtime_records == []
-        assert len(network_records) == 1
-        assert network_records[0].response_body is None
-
-    def test_non_sse_responses_do_not_emit_realtime_records(self) -> None:
-        page = _FakePlaywrightPage()
-        driver = PlaywrightDriver(page)
-        realtime_records: list[WebSocketMessageRecord] = []
-        driver.attach_observer(on_ws_message=realtime_records.append)
-
-        resp = _FakeResponse(
-            url="https://api.example.test/items",
-            headers={"content-type": "application/json"},
-            body_text='{"items": []}',
-        )
-        page.emit("response", resp)
-        assert realtime_records == []
-
-    def test_mock_route_sse_emits_realtime_frames(self) -> None:
-        page = _FakePlaywrightPage()
-        driver = PlaywrightDriver(page)
-        realtime_records: list[WebSocketMessageRecord] = []
-        driver.attach_observer(on_ws_message=realtime_records.append)
-
-        driver.mock_route(
-            MockRouteConfig(
-                url_pattern="/events",
-                headers={"Content-Type": "text/event-stream"},
-                body='event: status\ndata: {"state": "ready"}\n\n',
-            )
-        )
-        _, handler = page.routes[0]
-        fake_req = _FakeRequest("https://api.example.test/events")
-        handler(_FakeRoute(fake_req), fake_req)
-
-        assert len(realtime_records) == 1
-        assert realtime_records[0].url == "https://api.example.test/events"
-        assert realtime_records[0].event_type == "status"
-        assert realtime_records[0].payload == {"state": "ready"}

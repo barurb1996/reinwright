@@ -8,8 +8,7 @@ Covers:
   dynamic `page` resolution and clean teardown on `_detach_sync()` / `__aexit__()`.
 - All newly wired capabilities: `audit_security` (including `fail_on` & `check_storage`),
   `collect_web_vitals`, `expect_auth_matrix` (async & sync clients), `expect_idempotent`
-  (async & sync clients), `fuzz_openapi` (async & sync clients), `expect_openapi_conformance`,
-  `expect_schema_snapshot`, `expect_sql_row` (sync & async DB handles), `capture_webhooks`
+  (async & sync clients), `expect_sql_row` (sync & async DB handles), `capture_webhooks`
   & `expect_webhook`, `mock_upstream` (`async with`), and `simulate_network` (`async with` & `with`).
 """
 
@@ -20,7 +19,6 @@ import json
 import sqlite3
 import warnings
 from collections.abc import Callable
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -30,9 +28,7 @@ from pydantic import BaseModel
 
 from reinwright.api.async_client import AsyncReinwrightAPIClient
 from reinwright.api.client import ReinwrightAPIClient, bearer_auth
-from reinwright.contracts.snapshot import save_traffic_schema_snapshot
 from reinwright.exceptions import (
-    ContractViolationError,
     InvariantViolationError,
     NetworkContractError,
     SecurityViolationError,
@@ -224,14 +220,12 @@ class _FakeLazyAsyncDriver:
         on_network: Callable[[NetworkRecord], None] | None = None,
         on_console_error: Callable[[str], None] | None = None,
         on_page_error: Callable[[str], None] | None = None,
-        on_ws_message: Callable[[Any], None] | None = None,
     ) -> None:
         self.attached_observers.append(
             {
                 "on_network": on_network,
                 "on_console_error": on_console_error,
                 "on_page_error": on_page_error,
-                "on_ws_message": on_ws_message,
             }
         )
 
@@ -241,14 +235,12 @@ class _FakeLazyAsyncDriver:
         on_network: Callable[[NetworkRecord], None] | None = None,
         on_console_error: Callable[[str], None] | None = None,
         on_page_error: Callable[[str], None] | None = None,
-        on_ws_message: Callable[[Any], None] | None = None,
     ) -> None:
         self.detached_observers.append(
             {
                 "on_network": on_network,
                 "on_console_error": on_console_error,
                 "on_page_error": on_page_error,
-                "on_ws_message": on_ws_message,
             }
         )
 
@@ -603,13 +595,11 @@ def test_harness_hook_protocol_and_telemetry_properties() -> None:
     assert harness.a11y_reports == []
     assert harness.security_reports == []
     assert harness.auth_matrix_reports == []
-    assert harness.fuzz_reports == []
     assert harness.idempotency_reports == []
 
 
-def test_attach_and_detach_lazy_async_driver_dynamic_page_and_no_ws_fallback() -> None:
+def test_attach_and_detach_lazy_async_driver_dynamic_page() -> None:
     async def _run() -> None:
-        # 1. Lazy driver supporting on_ws_message: page is None initially, then populated on start()
         lazy_driver = _FakeLazyAsyncDriver(supports_ws=True)
         async with AsyncAssertionHarness(test_name="lazy_driver") as harness:
             ret = harness.attach_async_driver(lazy_driver)
@@ -617,7 +607,6 @@ def test_attach_and_detach_lazy_async_driver_dynamic_page_and_no_ws_fallback() -
             # Idempotent re-attach does not double-register
             harness.attach_async_driver(lazy_driver)
             assert len(lazy_driver.attached_observers) == 1
-            assert lazy_driver.attached_observers[0]["on_ws_message"] == harness.record_ws_message
             assert harness.page is None
 
             # Simulate lazy start populating `.page`
@@ -632,12 +621,10 @@ def test_attach_and_detach_lazy_async_driver_dynamic_page_and_no_ws_fallback() -
         assert len(lazy_driver.detached_observers) == 1
         assert harness.async_driver is None
 
-        # 2. Driver without on_ws_message + _detach_sync()
         no_ws_driver = _FakeLazyAsyncDriver(supports_ws=False)
         h2 = AsyncAssertionHarness(test_name="no_ws_driver")
         h2.attach_async_driver(no_ws_driver)
         assert len(no_ws_driver.attached_observers) == 1
-        assert "on_ws_message" not in no_ws_driver.attached_observers[0]
         h2._detach_sync()
         assert len(no_ws_driver.detached_observers) == 1
         assert h2.async_driver is None
@@ -647,7 +634,7 @@ def test_attach_and_detach_lazy_async_driver_dynamic_page_and_no_ws_fallback() -
 
 # ---------------------------------------------------------------------------
 # 3. Wired Capabilities: Security Audit, Web Vitals, Auth Matrix, Idempotency,
-#    OpenAPI Fuzz/Conformance/Snapshot, SQL, Webhooks, Upstream Mock, Chaos
+#    SQL, Webhooks, Upstream Mock, Chaos
 # ---------------------------------------------------------------------------
 
 
@@ -789,175 +776,6 @@ def test_expect_auth_matrix_and_idempotent_async_and_sync_clients() -> None:
                 allowed_statuses={200, 201},
             )
             assert sync_idem.passed is True
-
-    asyncio.run(_run())
-
-
-def test_fuzz_openapi_conformance_and_schema_snapshot(tmp_path: Path) -> None:
-    spec: dict[str, Any] = {
-        "openapi": "3.0.3",
-        "info": {"title": "Items API", "version": "1.0.0"},
-        "paths": {
-            "/items": {
-                "get": {
-                    "responses": {
-                        "200": {
-                            "description": "OK",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "type": "object",
-                                        "required": ["items"],
-                                        "properties": {
-                                            "items": {
-                                                "type": "array",
-                                                "items": {"type": "object"},
-                                            }
-                                        },
-                                    }
-                                }
-                            },
-                        }
-                    }
-                },
-                "post": {
-                    "requestBody": {
-                        "required": True,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "required": ["name"],
-                                    "properties": {"name": {"type": "string"}},
-                                }
-                            }
-                        },
-                    },
-                    "responses": {
-                        "422": {"description": "Validation Error"},
-                    },
-                },
-            }
-        },
-    }
-
-    class _DuckTypedValidator:
-        def __init__(self, spec_dict: dict[str, Any]) -> None:
-            self.spec = spec_dict
-            self.validated: list[str] = []
-
-        def validate_record(self, record: NetworkRecord) -> list[Any]:
-            self.validated.append(record.url)
-            return []
-
-    async def _run() -> None:
-        app = _make_auth_and_idempotency_asgi()
-        duck_validator = _DuckTypedValidator(spec)
-
-        # 1. OpenAPI conformance (duck-typed validator, core-only safe) + schema snapshot
-        async with (
-            AsyncAssertionHarness(test_name="contracts_parity") as harness,
-            AsyncReinwrightAPIClient.from_asgi(app) as client,
-        ):
-            harness.attach_async_api(client)
-            harness.expect_openapi_conformance(duck_validator)
-            await client.get("/items")
-
-            snap_path = tmp_path / "traffic_snapshot.json"
-            save_traffic_schema_snapshot(harness.network_records, snap_path)
-            drift = harness.expect_schema_snapshot(snap_path)
-            assert drift == []
-
-        assert duck_validator.validated == ["http://testserver/items"]
-
-        # 2. fuzz_openapi works with both async & sync clients and accepts spec or validator
-        async with (
-            AsyncAssertionHarness(test_name="fuzz_async_and_sync") as fuzz_harness,
-            AsyncReinwrightAPIClient.from_asgi(_make_auth_and_idempotency_asgi()) as fuzz_async,
-        ):
-            fuzz_report = await fuzz_harness.fuzz_openapi(
-                fuzz_async,
-                duck_validator,
-                seed=7,
-                max_cases_per_endpoint=4,
-                validate_responses=False,
-            )
-            assert fuzz_report.passed is True
-            assert fuzz_report.total_cases > 0
-            assert len(fuzz_harness.fuzz_reports) == 1
-
-            with ReinwrightAPIClient.from_asgi(_make_auth_and_idempotency_asgi()) as fuzz_sync:
-                sync_fuzz_report = await fuzz_harness.fuzz_openapi(
-                    fuzz_sync,
-                    spec,
-                    seed=7,
-                    max_cases_per_endpoint=4,
-                    validate_responses=False,
-                )
-                assert sync_fuzz_report.passed is True
-                assert len(fuzz_harness.fuzz_reports) == 2
-
-        # 3. Breaking schema snapshot fails verification with ContractViolationError
-        breaking_harness = AsyncAssertionHarness(test_name="breaking_drift")
-        breaking_harness.record_network(
-            NetworkRecord(
-                method="GET",
-                url="http://testserver/items",
-                status=200,
-                response_body={"renamed_field": 123},
-            )
-        )
-        drift_items = breaking_harness.expect_schema_snapshot(tmp_path / "traffic_snapshot.json")
-        assert any(d.breaking for d in drift_items)
-        with pytest.raises(ContractViolationError):
-            await breaking_harness.afinalize()
-
-    asyncio.run(_run())
-
-
-def test_openapi_conformance_with_real_openapi_validator() -> None:
-    pytest.importorskip("jsonschema")
-    from reinwright.contracts.openapi import OpenAPIValidator
-
-    spec: dict[str, Any] = {
-        "openapi": "3.0.3",
-        "info": {"title": "Items API", "version": "1.0.0"},
-        "paths": {
-            "/items": {
-                "get": {
-                    "responses": {
-                        "200": {
-                            "description": "OK",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "type": "object",
-                                        "required": ["items"],
-                                        "properties": {
-                                            "items": {
-                                                "type": "array",
-                                                "items": {"type": "object"},
-                                            }
-                                        },
-                                    }
-                                }
-                            },
-                        }
-                    }
-                }
-            }
-        },
-    }
-
-    async def _run() -> None:
-        validator = OpenAPIValidator(spec)
-        async with (
-            AsyncAssertionHarness(test_name="real_openapi_ok") as harness,
-            AsyncReinwrightAPIClient.from_asgi(_make_auth_and_idempotency_asgi()) as client,
-        ):
-            harness.attach_async_api(client)
-            harness.expect_openapi_conformance(validator)
-            await client.get("/items")
 
     asyncio.run(_run())
 

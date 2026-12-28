@@ -40,9 +40,6 @@ from reinwright.types import (
     AgentAction,
     AuthMatrixFinding,
     AuthMatrixReport,
-    ContractViolation,
-    FuzzFinding,
-    FuzzReport,
     IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
@@ -216,31 +213,6 @@ class TestHTML5V2Hardening:
             ],
             duration_ms=42.0,
         )
-        fuzz_rep = FuzzReport(
-            seed=1337,
-            total_cases=12,
-            endpoints_tested=[f"https://api.example.com/v1/orders?token={raw_jwt}"],
-            server_errors=1,
-            stack_trace_leaks=1,
-            secret_leaks=1,
-            passed=False,
-            findings=[
-                FuzzFinding(
-                    case_id="fuzz-case-7",
-                    method="POST",
-                    path=f"https://api.example.com/v1/orders?api_key={raw_openai}",
-                    mutation="negative_int_<img src=x onerror=alert(2)>",
-                    field_path="$.amount",
-                    status=500,
-                    kind="server_error",
-                    severity=SecuritySeverity.HIGH,
-                    message=f"500 error leaking {raw_openai}",
-                    redacted_payload={"password": raw_pass, "amount": -1},
-                    response_excerpt=f"Traceback: Bearer {raw_bearer}",
-                )
-            ],
-            duration_ms=115.0,
-        )
         idem_rep = IdempotencyReport(
             method="POST",
             path=f"https://api.example.com/v1/payments?token={raw_jwt}",
@@ -261,29 +233,21 @@ class TestHTML5V2Hardening:
             test_name="test_v15_html_sections",
             status=TestStatus.FAILED,
             auth_matrix_reports=[auth_rep],
-            fuzz_reports=[fuzz_rep],
             idempotency_reports=[idem_rep],
             verification=VerificationReport(
                 passed=False,
                 auth_matrix_reports=[auth_rep],
-                fuzz_reports=[fuzz_rep],
                 idempotency_reports=[idem_rep],
             ),
         )
 
         html_doc = render_html_report(ev)
 
-        # All 3 v1.5 sections are rendered (and deduplicated across ev + verification)
+        # v1.5 sections are rendered (and deduplicated across ev + verification)
         assert "Authorization Matrix Audits (BOLA / IDOR)" in html_doc
         assert "AUTH MATRIX FAIL" in html_doc
         assert "attacker" in html_doc
         assert html_doc.count("OWASP API #1 BOLA / IDOR Matrix") == 1
-
-        assert "OpenAPI Fuzzing Audits" in html_doc
-        assert "FUZZ FAIL" in html_doc
-        assert "seed=1337" in html_doc
-        assert "fuzz-case-7" in html_doc
-        assert html_doc.count("OpenAPI Fuzzer") == 1
 
         assert "Concurrency &amp; Idempotency Audits" in html_doc
         assert "idem-race-key-01" in html_doc
@@ -561,15 +525,6 @@ class TestSARIFHardening:
                     ],
                 )
             ],
-            contract_violations=[
-                ContractViolation(
-                    kind="openapi_response_schema",
-                    endpoint="/api/orders/1",
-                    method="GET",
-                    path="$.total",
-                    message="Type mismatch",
-                )
-            ],
             oracle_violations=[
                 OracleGuardEvent(
                     entrypoint="AIDriver.achieve",
@@ -588,7 +543,7 @@ class TestSARIFHardening:
         results1 = sarif1["runs"][0]["results"]
         results2 = sarif2["runs"][0]["results"]
 
-        assert len(results1) == 3
+        assert len(results1) == 2
         fps1 = [r["partialFingerprints"]["primaryLocationLineHash"] for r in results1]
         fps2 = [r["partialFingerprints"]["primaryLocationLineHash"] for r in results2]
 

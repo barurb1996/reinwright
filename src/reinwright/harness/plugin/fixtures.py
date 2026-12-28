@@ -276,13 +276,11 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
     from reinwright.harness.assertions import AssertionHarness
 
     update_baselines = bool(request.config.getoption("--reinwright-update-baselines"))
-    update_contracts = bool(request.config.getoption("--reinwright-update-contracts"))
     trace_mode = _resolve_trace_mode(request.config)
     active_harness = AssertionHarness(
         driver=None,
         test_name=request.node.nodeid,
         update_visual_baselines=update_baselines,
-        update_contract_baselines=update_contracts,
     )
     _stash_set(request.node, _STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper")
     _stash_set(request.node, _STASH_TRACE_REL_PATH, None, legacy_attr="_reinwright_trace_rel_path")
@@ -689,19 +687,11 @@ def async_ai(
     else:
         attach_obs_fn = getattr(async_driver, "attach_observer", None)
         if callable(attach_obs_fn):
-            try:
-                attach_obs_fn(
-                    on_network=async_harness.record_network,
-                    on_console_error=async_harness.record_console_error,
-                    on_page_error=async_harness.record_page_error,
-                    on_ws_message=async_harness.record_ws_message,
-                )
-            except TypeError:
-                attach_obs_fn(
-                    on_network=async_harness.record_network,
-                    on_console_error=async_harness.record_console_error,
-                    on_page_error=async_harness.record_page_error,
-                )
+            attach_obs_fn(
+                on_network=async_harness.record_network,
+                on_console_error=async_harness.record_console_error,
+                on_page_error=async_harness.record_page_error,
+            )
 
     hooks: list[Any] = [async_harness] if hasattr(async_harness, "on_goal_start") else [harness]
     return AsyncAIDriver(

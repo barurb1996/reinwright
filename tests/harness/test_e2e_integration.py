@@ -53,7 +53,6 @@ from reinwright import (
     TestEvidence,
     TestStatus,
     TokenUsage,
-    WebSocketMessageRecord,
     compare_perf_baselines,
     merge_evidences,
 )
@@ -150,37 +149,16 @@ class _CartSummary(BaseModel):
 
 
 class _E2ECapableDriver(FakeBrowserDriver):
-    """Offline driver supporting route mocking, WebSocket callbacks, and JS evaluation."""
+    """Offline driver supporting route mocking and JS evaluation."""
 
     def __init__(self, *, eval_router: Callable[[str], Any], **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._ws_callbacks: list[Callable[[WebSocketMessageRecord], None]] = []
         self.mocked_routes: list[MockRouteConfig] = []
         self._eval_router = eval_router
         self.page = SimpleNamespace(url=self._url, evaluate=self._evaluate)
 
     def _evaluate(self, script: str) -> Any:
         return self._eval_router(script)
-
-    def attach_observer(
-        self,
-        *,
-        on_network: Callable[[NetworkRecord], None] | None = None,
-        on_console_error: Callable[[str], None] | None = None,
-        on_page_error: Callable[[str], None] | None = None,
-        on_ws_message: Callable[[WebSocketMessageRecord], None] | None = None,
-    ) -> None:
-        super().attach_observer(
-            on_network=on_network,
-            on_console_error=on_console_error,
-            on_page_error=on_page_error,
-        )
-        if on_ws_message is not None:
-            self._ws_callbacks.append(on_ws_message)
-
-    def emit_ws_message(self, message: WebSocketMessageRecord) -> None:
-        for cb in self._ws_callbacks:
-            cb(message)
 
     def mock_route(self, config: MockRouteConfig) -> None:
         self.mocked_routes.append(config)
@@ -394,25 +372,7 @@ def test_full_cross_pillar_e2e_offline(tmp_path: Path) -> None:
     assert diff_check.passed is True
 
     # ------------------------------------------------------------------
-    # 3. Contracts: OpenAPI 3.0.3 + WebSocket
-    # ------------------------------------------------------------------
-    harness.expect_openapi_conformance(_OPENAPI_SPEC)
-    harness.expect_ws_message(
-        r"/ws/orders",
-        schema=_OrderCreated,
-        direction="received",
-        min_messages=1,
-    )
-    driver.emit_ws_message(
-        WebSocketMessageRecord(
-            url="wss://shop.example.test/ws/orders",
-            direction="received",
-            payload={"order_id": "ord_101", "status": "confirmed", "total_cents": 4999},
-        )
-    )
-
-    # ------------------------------------------------------------------
-    # 4. Performance: Web Vitals + Journey Bridge + LoadRunner + SLA Gate
+    # 3. Performance: Web Vitals + Journey Bridge + LoadRunner + SLA Gate
     # ------------------------------------------------------------------
     vitals = harness.collect_web_vitals()
     assert vitals.lcp_ms == 1150.0
@@ -502,7 +462,6 @@ def test_full_cross_pillar_e2e_offline(tmp_path: Path) -> None:
     for expected_tab in (
         "UI Timeline",
         "API &amp; Waterfall",
-        "Contracts",
         "Performance",
         "A11y &amp; Security",
         "Visual Diff",

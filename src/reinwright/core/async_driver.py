@@ -23,7 +23,6 @@ from reinwright.core._driver_common import (
     _build_mock_route_fulfillment,
     _compile_route_pattern,
     _extract_request_body,
-    _is_open_sse_response,
     _safe_raw_headers,
     _should_capture_body,
     annotate_action_screenshot_bytes,
@@ -50,7 +49,6 @@ from reinwright.core._driver_observers import (
 )
 from reinwright.core._driver_security import (
     _LOCAL_STORAGE_JS,
-    _NO_BODY_HTTP_STATUSES,
     _PAGE_TEXT_JS,
     MAX_RESPONSE_BODY_BYTES,
     MAX_ROUTE_DELAY_MS,
@@ -64,7 +62,6 @@ from reinwright.types import (
     DeviceProfile,
     ElementMark,
     MockRouteConfig,
-    NetworkRecord,
     PageSnapshot,
 )
 
@@ -548,17 +545,10 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
                     redact=True,
                 )
             else:
-                resp_headers, body_str, resp_body, redacted_resp_headers = (
-                    _build_mock_route_fulfillment(config)
-                )
+                resp_headers, body_str, resp_body, _ = _build_mock_route_fulfillment(config)
                 await _maybe_await(
                     route.fulfill(status=config.status, headers=resp_headers, body=body_str)
                 )
-                if (
-                    body_str
-                    and "text/event-stream" in redacted_resp_headers.get("content-type", "").lower()
-                ):
-                    self._emit_sse_frames(raw_url, body_str)
                 raw_resp_headers = {str(k).lower(): str(v) for k, v in resp_headers.items()}
                 record = build_response_network_record(
                     request=req,
@@ -592,32 +582,11 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
         self._body_queue.cancel_all()
 
     async def adrain(self, *, timeout_s: float = 0.5) -> None:
-        """Await in-flight background response/SSE/dialog tasks with a bounded timeout."""
+        """Await in-flight background response/dialog tasks with a bounded timeout."""
         await self._body_queue.adrain(timeout_s=timeout_s)
 
-    def _handle_request_finished(self, request: Any) -> None:
-        response = self._pop_pending_sse_response(request)
-        if response is None or not self._ws_callbacks:
-            return
-        with contextlib.suppress(Exception):
-            response._reinwright_finished = True
-        try:
-            raw_resp_headers = _safe_raw_headers(response)
-            resp_url = str(getattr(response, "url", "") or getattr(request, "url", "") or "")
-            self._body_queue.schedule_body_capture(
-                response,
-                None,
-                raw_resp_headers.get("content-type", "").lower(),
-                raw_resp_headers,
-                is_sse=True,
-                sse_url=resp_url,
-                on_sse_text=self._emit_sse_frames,
-            )
-        except Exception as exc:
-            _LOGGER.debug("Ignoring error finalizing deferred async SSE response: %s", exc)
-
     def _handle_response(self, response: Any) -> None:
-        if not self._network_callbacks and not self._ws_callbacks:
+        if not self._network_callbacks:
             return
         try:
             request = getattr(response, "request", None)
@@ -626,64 +595,41 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
                 return
             raw_resp_headers = _safe_raw_headers(response)
             content_type = raw_resp_headers.get("content-type", "").lower()
-            is_sse = "text/event-stream" in content_type
             raw_url = str(getattr(response, "url", "") or getattr(request, "url", "") or "")
             status = int(getattr(response, "status", 200))
 
-            should_capture_sse_now = False
-            if is_sse and status not in _NO_BODY_HTTP_STATUSES:
-                if _is_open_sse_response(response, raw_resp_headers):
-                    self._track_pending_sse_response(request, response)
-                else:
-                    should_capture_sse_now = True
-
-            record: NetworkRecord | None = None
-            if self._network_callbacks:
-                now = time.perf_counter()
-                start = self._pop_request_start(request)
-                duration_ms = (now - start) * 1000.0 if start is not None else 0.0
-                started_offset_ms = max(
-                    0.0, ((start if start is not None else now) - self._session_start) * 1000.0
+            now = time.perf_counter()
+            start = self._pop_request_start(request)
+            duration_ms = (now - start) * 1000.0 if start is not None else 0.0
+            started_offset_ms = max(
+                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
+            )
+            raw_req_headers = _safe_raw_headers(request) if request is not None else {}
+            req_body = (
+                _extract_request_body(
+                    request, raw_req_headers, max_bytes=self._max_response_body_bytes
                 )
-                raw_req_headers = _safe_raw_headers(request) if request is not None else {}
-                req_body = (
-                    _extract_request_body(
-                        request, raw_req_headers, max_bytes=self._max_response_body_bytes
-                    )
-                    if request is not None
-                    else None
-                )
-                record = build_response_network_record(
-                    request=request,
-                    raw_url=raw_url,
-                    status=status,
-                    raw_req_headers=raw_req_headers,
-                    raw_resp_headers=raw_resp_headers,
-                    req_body=req_body,
-                    response_body=None,
-                    duration_ms=duration_ms,
-                    started_offset_ms=started_offset_ms,
-                    redact=True,
-                )
+                if request is not None
+                else None
+            )
+            record = build_response_network_record(
+                request=request,
+                raw_url=raw_url,
+                status=status,
+                raw_req_headers=raw_req_headers,
+                raw_resp_headers=raw_resp_headers,
+                req_body=req_body,
+                response_body=None,
+                duration_ms=duration_ms,
+                started_offset_ms=started_offset_ms,
+                redact=True,
+            )
 
             scan_secrets, record_lock = _resolve_observer_secret_scan_and_lock(
                 self._network_callbacks
             )
 
-            if should_capture_sse_now:
-                self._body_queue.schedule_body_capture(
-                    response,
-                    record,
-                    content_type,
-                    raw_resp_headers,
-                    is_sse=True,
-                    sse_url=raw_url,
-                    on_sse_text=self._emit_sse_frames,
-                    lock=record_lock,
-                )
-            elif record is not None and _should_capture_body(
-                status, content_type, scan_secrets=scan_secrets
-            ):
+            if _should_capture_body(status, content_type, scan_secrets=scan_secrets):
                 self._body_queue.schedule_body_capture(
                     response, record, content_type, raw_resp_headers, lock=record_lock
                 )
@@ -691,9 +637,8 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
             _LOGGER.debug("Ignoring error while recording async Playwright response: %s", exc)
             return
 
-        if record is not None:
-            for cb in list(self._network_callbacks):
-                cb(record)
+        for cb in list(self._network_callbacks):
+            cb(record)
 
     async def start_tracing(
         self, *, screenshots: bool = True, snapshots: bool = True, sources: bool = False

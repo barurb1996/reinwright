@@ -21,7 +21,6 @@ from reinwright.harness.mcp.server import (
     serve_stdio,
 )
 from reinwright.harness.mcp.tools_diagnose import inspect_failure
-from reinwright.harness.mcp.tools_diff import diff_api_contract
 from reinwright.harness.mcp.tools_verify import verify_flow, verify_url
 
 __all__ = [
@@ -34,7 +33,6 @@ __all__ = [
     "_validate_tool_arguments",
     "build_mcp_parser",
     "build_mcp_sdk_server",
-    "diff_api_contract",
     "inspect_failure",
     "is_mcp_sdk_available",
     "main",

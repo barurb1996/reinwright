@@ -140,7 +140,6 @@ class _BaseAPIClient:
         base_url: str,
         auth_headers: Mapping[str, str] | None,
         redactor: Any | None,
-        openapi_validator: Any | None,
         on_record: Callable[[NetworkRecord], Any] | None,
         on_assertion: Callable[[AssertionResult], Any] | None,
     ) -> None:
@@ -149,7 +148,6 @@ class _BaseAPIClient:
             k.lower() for k in (auth_headers or {})
         )
         self._redactor = redactor
-        self._openapi_validator = openapi_validator
         self._on_record = on_record
         self._on_assertion = on_assertion
         self._network_observers: list[Callable[[NetworkRecord], Any]] = []
@@ -160,7 +158,6 @@ class _BaseAPIClient:
             self._assertion_observers.append(on_assertion)
         self.records: list[NetworkRecord] = []
         self.history: list[NetworkRecord] = self.records
-        self.openapi_violations: list[Any] = []
         self._session_start = time.perf_counter()
         self._negative_probe_depth: int = 0
 

@@ -196,7 +196,7 @@ def _build_sample_evidences() -> list[TestEvidence]:
 
 
 class TestMCPv3ServerValidationAndDispatch:
-    def test_lists_only_the_4_core_verification_gate_tools(self) -> None:
+    def test_lists_only_the_3_core_verification_gate_tools(self) -> None:
         server = ReinwrightMCPServer()
         try:
             tools = server.list_tools()
@@ -204,7 +204,6 @@ class TestMCPv3ServerValidationAndDispatch:
             assert [t["name"] for t in tools] == [
                 "verify_url",
                 "verify_flow",
-                "diff_api_contract",
                 "inspect_failure",
             ]
             for tool in tools:
@@ -306,7 +305,7 @@ class TestMCPv3ServerValidationAndDispatch:
         # In-process ReinwrightMCPServer still works cleanly without `mcp` installed
         server = ReinwrightMCPServer()
         try:
-            assert len(server.list_tools()) == 4
+            assert len(server.list_tools()) == 3
             res = server.call_tool("inspect_failure", {"evidence_path": str(ev_file)})
             assert res["isError"] is False
             payload = json.loads(res["content"][0]["text"])

@@ -2,16 +2,15 @@
 
 Observes the real browser runtime via :class:`BrowserDriver`, records every AI step,
 typed extraction, and token usage through :class:`HarnessHook`, exposes
-deterministic browser-state assertions, API/WebSocket/OpenAPI contracts, visual
-regression diffs, Core Web Vitals, load SLA tests, accessibility & security audits,
-and enforces Zero-Trust verification via lazily-instantiated subsystems.
+deterministic browser-state assertions, network contracts, visual regression
+diffs, Core Web Vitals, load SLA tests, accessibility & security audits, and
+enforces Zero-Trust verification via lazily-instantiated subsystems.
 """
 
 from __future__ import annotations
 
 import contextlib
 import fnmatch
-import inspect
 import threading
 import weakref
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -21,7 +20,6 @@ from urllib.parse import urlparse
 
 from reinwright.exceptions import (
     AccessibilityViolationError,
-    ContractViolationError,
     InvariantViolationError,
     NetworkContractError,
     ReinwrightError,
@@ -39,9 +37,7 @@ from reinwright.types import (
     AssertionResult,
     AuthMatrixCase,
     AuthMatrixReport,
-    ContractViolation,
     ExtractionRecord,
-    FuzzReport,
     GoalResult,
     IdempotencyReport,
     InvariantConfig,
@@ -53,7 +49,6 @@ from reinwright.types import (
     NetworkExpectation,
     NetworkRecord,
     OracleGuardEvent,
-    SchemaDriftItem,
     SecurityReport,
     SLABudget,
     StepRecord,
@@ -62,21 +57,17 @@ from reinwright.types import (
     TokenUsage,
     VerificationReport,
     VisualDiffResult,
-    WebSocketMessageRecord,
     WebVitalsReport,
     utc_now,
 )
 
 if TYPE_CHECKING:
-    from reinwright.contracts.openapi import OpenAPIValidator
-    from reinwright.contracts.realtime import RealtimeContractRule
     from reinwright.core.chaos import ChaosProfile, NetworkChaosController
     from reinwright.harness.evaluator import RegisteredNetworkRule
     from reinwright.harness.oracles import WebhookCall, WebhookCaptureServer
     from reinwright.harness.playwright_bridge import PlaywrightZeroTrustBridge
     from reinwright.harness.subsystems.audits import AuditsSubsystem
     from reinwright.harness.subsystems.chaos import ChaosSubsystem
-    from reinwright.harness.subsystems.contracts import ContractsSubsystem
     from reinwright.harness.subsystems.network import NetworkSubsystem
     from reinwright.harness.subsystems.oracles import OraclesSubsystem
     from reinwright.harness.upstream_mock import UpstreamChaosProfile, UpstreamMockServer
@@ -157,9 +148,9 @@ class AssertionHarness:
 
     Implements :class:`reinwright.protocols.HarnessHook` so :class:`AIDriver`
     reports every goal, driving step, typed extraction, and token telemetry
-    directly to the harness. Pillar functionality is organized into five
+    directly to the harness. Pillar functionality is organized into four
     lazily-instantiated subsystems (:attr:`net`, :attr:`audits`,
-    :attr:`oracles`, :attr:`chaos`, :attr:`contracts`).
+    :attr:`oracles`, :attr:`chaos`).
     """
 
     def __init__(
@@ -169,7 +160,6 @@ class AssertionHarness:
         test_name: str = "unnamed_test",
         invariants: InvariantConfig | None = None,
         update_visual_baselines: bool = False,
-        update_contract_baselines: bool = False,
     ) -> None:
         self._lock = threading.RLock()
         self._driver: BrowserDriver | None = None
@@ -181,7 +171,6 @@ class AssertionHarness:
         self._invariants = (invariants or InvariantConfig()).model_copy(deep=True)
         self._invariants_customized = invariants is not None
         self._update_visual_baselines = update_visual_baselines
-        self._update_contract_baselines = update_contract_baselines
         self._ignore_http_urls: list[str] = list(self._invariants.ignore_http_urls)
         self._ignore_console_patterns: list[str] = list(self._invariants.ignore_console_patterns)
         self._probe_local = threading.local()
@@ -201,17 +190,12 @@ class AssertionHarness:
         self._assertions: list[AssertionResult] = []
 
         self._token_usages: list[TokenUsage] = []
-        self._ws_messages: list[WebSocketMessageRecord] = []
-        self._realtime_rules: list[RealtimeContractRule] = []
-        self._openapi_validators: list[OpenAPIValidator] = []
-        self._contract_violations: list[ContractViolation] = []
         self._visual_diffs: list[VisualDiffResult] = []
         self._web_vitals: list[WebVitalsReport] = []
         self._load_results: list[LoadTestResult] = []
         self._a11y_reports: list[A11yReport] = []
         self._security_reports: list[SecurityReport] = []
         self._auth_matrix_reports: list[AuthMatrixReport] = []
-        self._fuzz_reports: list[FuzzReport] = []
         self._idempotency_reports: list[IdempotencyReport] = []
         self._oracle_violations: list[OracleGuardEvent] = []
 
@@ -222,7 +206,6 @@ class AssertionHarness:
         self._audits_subsystem: AuditsSubsystem | None = None
         self._oracles_subsystem: OraclesSubsystem | None = None
         self._chaos_subsystem: ChaosSubsystem | None = None
-        self._contracts_subsystem: ContractsSubsystem | None = None
 
         if driver is not None:
             self.attach_driver(driver)
@@ -271,16 +254,6 @@ class AssertionHarness:
                 self._chaos_subsystem = ChaosSubsystem(self)
             return self._chaos_subsystem
 
-    @property
-    def contracts(self) -> ContractsSubsystem:
-        """Return the lazily-instantiated :class:`ContractsSubsystem`."""
-        with self._lock:
-            if self._contracts_subsystem is None:
-                from reinwright.harness.subsystems.contracts import ContractsSubsystem
-
-                self._contracts_subsystem = ContractsSubsystem(self)
-            return self._contracts_subsystem
-
     # ------------------------------------------------------------------
     # Driver & Playwright bridge integration
     # ------------------------------------------------------------------
@@ -325,19 +298,12 @@ class AssertionHarness:
             self._mark_driver_attached_unlocked(driver)
 
         attach_fn = driver.attach_observer
-        sig = inspect.signature(attach_fn)
-        accepts_ws = "on_ws_message" in sig.parameters or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-        )
-        observer_kwargs: dict[str, Any] = {
-            "on_network": self.record_network,
-            "on_console_error": self.record_console_error,
-            "on_page_error": self.record_page_error,
-        }
-        if accepts_ws:
-            observer_kwargs["on_ws_message"] = self.record_ws_message
         try:
-            attach_fn(**observer_kwargs)
+            attach_fn(
+                on_network=self.record_network,
+                on_console_error=self.record_console_error,
+                on_page_error=self.record_page_error,
+            )
         except Exception:
             with self._lock:
                 self._unmark_driver_attached_unlocked(driver)
@@ -348,18 +314,11 @@ class AssertionHarness:
         detach_fn = getattr(driver, "detach_observer", None)
         try:
             if callable(detach_fn):
-                sig = inspect.signature(detach_fn)
-                accepts_ws = "on_ws_message" in sig.parameters or any(
-                    param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+                detach_fn(
+                    on_network=self.record_network,
+                    on_console_error=self.record_console_error,
+                    on_page_error=self.record_page_error,
                 )
-                observer_kwargs: dict[str, Any] = {
-                    "on_network": self.record_network,
-                    "on_console_error": self.record_console_error,
-                    "on_page_error": self.record_page_error,
-                }
-                if accepts_ws:
-                    observer_kwargs["on_ws_message"] = self.record_ws_message
-                detach_fn(**observer_kwargs)
         finally:
             with self._lock:
                 self._unmark_driver_attached_unlocked(driver)
@@ -727,10 +686,6 @@ class AssertionHarness:
         return self._locked_copy("_assertions")
 
     @property
-    def ws_messages(self) -> list[WebSocketMessageRecord]:
-        return self._locked_copy("_ws_messages")
-
-    @property
     def web_vitals(self) -> list[WebVitalsReport]:
         return self._locked_copy("_web_vitals")
 
@@ -757,10 +712,6 @@ class AssertionHarness:
     @property
     def auth_matrix_reports(self) -> list[AuthMatrixReport]:
         return self._locked_copy("_auth_matrix_reports")
-
-    @property
-    def fuzz_reports(self) -> list[FuzzReport]:
-        return self._locked_copy("_fuzz_reports")
 
     @property
     def idempotency_reports(self) -> list[IdempotencyReport]:
@@ -948,53 +899,6 @@ class AssertionHarness:
     ) -> SecurityReport:
         return self.audits.audit_security(**_fwd(locals()))
 
-    def fuzz_openapi(
-        self,
-        client: Any,
-        spec: dict[str, Any] | str | Path,
-        *,
-        seed: int = 42,
-        max_cases_per_endpoint: int = 12,
-        include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
-        fail_on_5xx: bool = True,
-        fail_on_secret_leak: bool = True,
-        validate_responses: bool = True,
-        fail_on_schema_violation: bool = True,
-        spec_base_dir: str | Path | None = None,
-        headers: Mapping[str, str] | None = None,
-        name: str | None = None,
-    ) -> FuzzReport:
-        return self.contracts.fuzz_openapi(**_fwd(locals()))
-
-    def expect_schema_snapshot(
-        self,
-        baseline_path: str | Path,
-        *,
-        records: Sequence[NetworkRecord] | None = None,
-        update_baseline: bool | None = None,
-        fail_on_breaking: bool = True,
-        name: str | None = None,
-    ) -> list[SchemaDriftItem]:
-        return self.contracts.expect_schema_snapshot(**_fwd(locals()))
-
-    def expect_openapi_conformance(
-        self, spec: str | Path | dict[str, Any], *, strict_paths: bool = False
-    ) -> AssertionHarness:
-        return self.contracts.expect_openapi_conformance(spec, strict_paths=strict_paths)
-
-    def expect_ws_message(
-        self,
-        url_pattern: str,
-        *,
-        schema: Any | None = None,
-        direction: str | None = None,
-        event_type: str | None = None,
-        min_messages: int = 1,
-        max_messages: int | None = None,
-        description: str = "",
-    ) -> AssertionHarness:
-        return self.contracts.expect_ws_message(**_fwd(locals()))
-
     # ------------------------------------------------------------------
     # Explicit human assertions
     # ------------------------------------------------------------------
@@ -1145,11 +1049,6 @@ class AssertionHarness:
                 record.is_negative_probe = True
             self._network_records.append(record)
 
-    def record_ws_message(self, message: WebSocketMessageRecord) -> None:
-        """Record a captured WebSocket or SSE message frame."""
-        with self._lock:
-            self._ws_messages.append(message)
-
     def record_console_error(self, message: str) -> None:
         """Record a ``console.error`` message observed from the browser."""
         with self._lock:
@@ -1210,15 +1109,6 @@ class AssertionHarness:
             )
         return _aggregate_usages(fallback)
 
-    def _collect_contract_violations(self) -> list[ContractViolation]:
-        with self._lock:
-            has_contract_work = bool(
-                self._contract_violations or self._openapi_validators or self._realtime_rules
-            )
-        if not has_contract_work:
-            return []
-        return self.contracts.collect_violations()
-
     def _evaluate_with_browser_state(
         self,
         *,
@@ -1229,7 +1119,6 @@ class AssertionHarness:
         extra_probe_violations: Sequence[InvariantViolation] = (),
     ) -> VerificationReport:
         """Run :class:`ZeroTrustEvaluator` using pre-collected browser state and cache the report."""
-        contract_violations = self._collect_contract_violations()
         with self._lock:
             invariants_snap = self._invariants
             network_records_snap = list(self._network_records)
@@ -1246,7 +1135,6 @@ class AssertionHarness:
             visual_diffs_snap = list(self._visual_diffs)
             load_results_snap = list(self._load_results)
             auth_matrix_snap = list(self._auth_matrix_reports)
-            fuzz_reports_snap = list(self._fuzz_reports)
             idempotency_snap = list(self._idempotency_reports)
 
         report = self._evaluator.evaluate(
@@ -1264,9 +1152,7 @@ class AssertionHarness:
             a11y_reports=a11y_reports_snap,
             security_reports=security_reports_snap,
             auth_matrix_reports=auth_matrix_snap,
-            fuzz_reports=fuzz_reports_snap,
             idempotency_reports=idempotency_snap,
-            contract_violations=contract_violations,
             visual_diffs=visual_diffs_snap,
             sla_results=load_results_snap,
             cookies=cookies,
@@ -1387,13 +1273,11 @@ class AssertionHarness:
         has_invariants = len(report.invariant_violations) > 0
         failed_network = [r for r in report.network_results if not r.passed]
         failed_assertions = [r for r in report.assertion_results if not r.passed]
-        contract_violations = list(report.contract_violations)
         failed_visuals = [v for v in report.visual_diffs if not v.passed]
         failed_sla = [s for s in report.sla_results if not s.sla_passed]
         failed_a11y_reports = [r for r in report.a11y_reports if not r.passed]
         failed_sec_reports = [r for r in report.security_reports if not r.passed]
         failed_auth_matrix = [r for r in report.auth_matrix_reports if not r.passed]
-        failed_fuzz = [r for r in report.fuzz_reports if not r.passed]
         failed_idempotency = [r for r in report.idempotency_reports if not r.passed]
 
         active_buckets = [
@@ -1402,13 +1286,12 @@ class AssertionHarness:
                 ("invariants", has_invariants),
                 ("network", bool(failed_network)),
                 ("assertions", bool(failed_assertions)),
-                ("contracts", bool(contract_violations)),
                 ("visual", bool(failed_visuals)),
                 ("sla", bool(failed_sla)),
                 ("a11y", bool(failed_a11y_reports)),
                 (
                     "security",
-                    bool(failed_sec_reports) or bool(failed_auth_matrix) or bool(failed_fuzz),
+                    bool(failed_sec_reports) or bool(failed_auth_matrix),
                 ),
                 ("idempotency", bool(failed_idempotency)),
             )
@@ -1425,19 +1308,6 @@ class AssertionHarness:
             raise NetworkContractError(
                 message,
                 failed_results=failed_network,
-                report=report,
-            )
-        all_assertions_contract = bool(failed_assertions) and all(
-            a.category == "contract" for a in failed_assertions
-        )
-        if (
-            bool(contract_violations)
-            and set(active_buckets) <= {"contracts", "assertions"}
-            and (not failed_assertions or all_assertions_contract)
-        ):
-            raise ContractViolationError(
-                message,
-                violations=contract_violations,
                 report=report,
             )
         if active_buckets == ["visual"]:
@@ -1472,7 +1342,6 @@ class AssertionHarness:
         has_security_failure = (
             bool(failed_sec_reports)
             or bool(failed_auth_matrix)
-            or bool(failed_fuzz)
             or all_assertions_security
         )
         if (
@@ -1489,7 +1358,6 @@ class AssertionHarness:
             for finding in (
                 *(f for r in failed_sec_reports for f in r.findings),
                 *(f for r in failed_auth_matrix for f in r.security_findings),
-                *(f for r in failed_fuzz for f in r.security_findings),
             ):
                 key = (
                     finding.rule_id,
@@ -1567,15 +1435,12 @@ class AssertionHarness:
                 error_message=resolved_error,
                 metadata=resolved_metadata,
                 token_usage=self._aggregated_token_usage(),
-                ws_messages=list(self._ws_messages),
                 web_vitals=list(self._web_vitals),
                 load_results=list(self._load_results),
                 visual_diffs=list(report.visual_diffs),
-                contract_violations=list(report.contract_violations),
                 a11y_reports=list(report.a11y_reports),
                 security_reports=list(report.security_reports),
                 auth_matrix_reports=list(report.auth_matrix_reports),
-                fuzz_reports=list(report.fuzz_reports),
                 idempotency_reports=list(report.idempotency_reports),
                 oracle_violations=list(self._oracle_violations),
             )

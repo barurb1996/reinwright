@@ -172,12 +172,11 @@ class _FakePlaywrightManager:
 
 
 class TestMCPv3ToolPruning:
-    def test_only_4_core_tools_remain_and_legacy_exports_removed(self) -> None:
+    def test_only_3_core_tools_remain_and_legacy_exports_removed(self) -> None:
         core_names = [t["name"] for t in CORE_TOOL_DEFINITIONS]
         assert core_names == [
             "verify_url",
             "verify_flow",
-            "diff_api_contract",
             "inspect_failure",
         ]
         assert TOOL_DEFINITIONS == CORE_TOOL_DEFINITIONS
@@ -209,7 +208,7 @@ class TestMCPv3ToolPruning:
         server = ReinwrightMCPServer()
         try:
             names = [t["name"] for t in server.list_tools()]
-            assert names == ["verify_url", "verify_flow", "diff_api_contract", "inspect_failure"]
+            assert names == ["verify_url", "verify_flow", "inspect_failure"]
 
             for legacy_name, replacement in expected_replacements.items():
                 resp = server.call_tool(legacy_name, {})
@@ -256,7 +255,6 @@ class TestMCPv3ToolPruning:
         assert sdk_out["tool_names"] == [
             "verify_url",
             "verify_flow",
-            "diff_api_contract",
             "inspect_failure",
         ]
         for legacy_name, replacement in expected_replacements.items():

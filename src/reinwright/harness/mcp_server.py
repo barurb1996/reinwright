@@ -1,6 +1,6 @@
 """Public facade for ``reinwright.harness.mcp``.
 
-Re-exports Reinwright's clean v3 4-tool MCP Verification Gate APIs and
+Re-exports Reinwright's clean 3-tool MCP Verification Gate APIs and
 official ``mcp`` SDK stdio runner so ``from reinwright.harness.mcp_server import ...``
 and ``python -m reinwright.harness.mcp_server`` work seamlessly.
 """
@@ -38,7 +38,6 @@ from reinwright.harness.mcp.ssrf import (
     _validate_target,
 )
 from reinwright.harness.mcp.tools_diagnose import inspect_failure
-from reinwright.harness.mcp.tools_diff import diff_api_contract
 from reinwright.harness.mcp.tools_verify import verify_flow, verify_url
 
 if TYPE_CHECKING:
@@ -111,7 +110,6 @@ __all__ = [
     "_validate_tool_arguments",
     "build_mcp_parser",
     "build_mcp_sdk_server",
-    "diff_api_contract",
     "inspect_failure",
     "is_mcp_sdk_available",
     "main",

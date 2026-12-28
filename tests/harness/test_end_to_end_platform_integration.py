@@ -17,10 +17,8 @@ import httpx
 import pytest
 
 from reinwright.api.client import ReinwrightAPIClient, bearer_auth
-from reinwright.contracts.snapshot import save_traffic_schema_snapshot
 from reinwright.exceptions import ZeroTrustViolationError
 from reinwright.harness.assertions import AssertionHarness
-from reinwright.harness.cli import main as cli_main
 from reinwright.reporter.sarif import render_sarif_report
 from reinwright.reporter.summary import save_evidence
 from reinwright.types import AuthMatrixCase, SecuritySeverity
@@ -311,9 +309,8 @@ def _build_asgi_order_app(
 
 
 def test_v150_end_to_end_zero_trust_backend_passing_flow(tmp_path: Path) -> None:
-    """Full offline backend flow: ASGI + BOLA + Fuzz + Idempotency + Chaos + SQL/Webhook polling + Snapshot."""
+    """Full offline backend flow: ASGI + BOLA + Idempotency + Chaos + SQL/Webhook polling."""
     db_path = tmp_path / "orders.db"
-    baseline_path = tmp_path / "api_snapshot.json"
     harness = AssertionHarness(test_name="test_v150_backend_pass")
     harness.invariants(no_5xx=True, no_secret_leaks=True)
 
@@ -356,18 +353,7 @@ def test_v150_end_to_end_zero_trust_backend_passing_flow(tmp_path: Path) -> None
             auth_report = harness.expect_auth_matrix(api, roles=roles, cases=cases)
             assert auth_report.passed is True
 
-            # 2. Deterministic OpenAPI Fuzzing ($0.00)
-            fuzz_report = harness.fuzz_openapi(
-                api,
-                ORDER_OPENAPI_SPEC,
-                seed=42,
-                max_cases_per_endpoint=8,
-                headers=bearer_auth("tok-user-a-secret"),
-            )
-            assert fuzz_report.passed is True
-            assert fuzz_report.total_cases > 0
-
-            # 3. Concurrent Idempotency Probe
+            # 2. Concurrent Idempotency Probe
             idem_report = harness.expect_idempotent(
                 api,
                 "POST",
@@ -416,36 +402,19 @@ def test_v150_end_to_end_zero_trust_backend_passing_flow(tmp_path: Path) -> None
             )
             assert wh_res.passed is True
 
-            # 6. Traffic schema snapshot baseline + verification
-            drift_update = harness.expect_schema_snapshot(baseline_path, update_baseline=True)
-            assert drift_update == []
-            assert baseline_path.exists()
-
-            drift_check = harness.expect_schema_snapshot(baseline_path, update_baseline=False)
-            assert drift_check == []
-
     report = harness.verify()
     assert report.passed is True
     assert len(report.auth_matrix_reports) == 1
-    assert len(report.fuzz_reports) == 1
     assert len(report.idempotency_reports) == 1
 
 
 def test_v150_end_to_end_buggy_backend_triggers_zero_trust_and_sarif(tmp_path: Path) -> None:
-    """Buggy backend triggers BOLA, Fuzz 5xx/traceback, Idempotency race, Drift & SARIF 2.1.0."""
+    """Buggy backend triggers BOLA, Idempotency race & SARIF 2.1.0."""
     db_path = tmp_path / "buggy.db"
-    baseline_path = tmp_path / "baseline.json"
-
-    # Build clean baseline first
-    clean_app, _ = _build_asgi_order_app(db_path=tmp_path / "clean.db")
-    with ReinwrightAPIClient.from_asgi(clean_app) as clean_api:
-        clean_api.get("/orders/ord-1", headers=bearer_auth("tok-user-a-secret")).expect_status(200)
-        save_traffic_schema_snapshot(clean_api.records, baseline_path)
 
     buggy_app, state = _build_asgi_order_app(
         db_path=db_path,
         buggy_bola=True,
-        buggy_fuzz_500=True,
         buggy_race=True,
         drop_currency_field=True,
     )
@@ -475,17 +444,6 @@ def test_v150_end_to_end_buggy_backend_triggers_zero_trust_and_sarif(tmp_path: P
         assert auth_report.security_findings[0].rule_id == "bola-idor-access-violation"
         assert auth_report.security_findings[0].severity == SecuritySeverity.CRITICAL
 
-        fuzz_report = harness.fuzz_openapi(
-            api,
-            ORDER_OPENAPI_SPEC,
-            seed=42,
-            max_cases_per_endpoint=12,
-            headers=bearer_auth("tok-user-a-secret"),
-        )
-        assert fuzz_report.passed is False
-        assert fuzz_report.server_errors >= 1
-        assert fuzz_report.stack_trace_leaks >= 1
-
         idem_report = harness.expect_idempotent(
             api,
             "POST",
@@ -499,9 +457,6 @@ def test_v150_end_to_end_buggy_backend_triggers_zero_trust_and_sarif(tmp_path: P
         assert idem_report.passed is False
         assert idem_report.duplicate_ids_detected is True
 
-        drift = harness.expect_schema_snapshot(baseline_path, update_baseline=False)
-        assert any(item.breaking and item.field_path == "$.currency" for item in drift)
-
     with pytest.raises(ZeroTrustViolationError):
         harness.verify()
 
@@ -509,68 +464,20 @@ def test_v150_end_to_end_buggy_backend_triggers_zero_trust_and_sarif(tmp_path: P
     sarif = render_sarif_report(evidence)
     rule_ids = {res["ruleId"] for res in sarif["runs"][0]["results"]}
     assert "security/bola-idor-access-violation" in rule_ids
-    assert "security/openapi-fuzz-5xx" in rule_ids
-    assert "security/openapi-fuzz-stack-trace" in rule_ids
-    assert "contract/schema_drift" in rule_ids
 
     sarif_text = json.dumps(sarif)
     assert "tok-user-a-secret" not in sarif_text
     assert "tok-user-b-secret" not in sarif_text
 
-    # CLI `reinwright api-diff` against saved evidence.json
     evidence_file = tmp_path / "evidence.json"
     save_evidence([evidence], evidence_file)
-
-    exit_ok = cli_main(["api-diff", str(baseline_path), str(baseline_path), "--fail-on-breaking"])
-    assert exit_ok == 0
-
-    exit_break = cli_main(
-        ["api-diff", str(baseline_path), str(evidence_file), "--fail-on-breaking"]
-    )
-    assert exit_break == 1
+    assert evidence_file.exists()
 
 
-def test_cli_api_diff_json_and_missing_files(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Verify `reinwright api-diff --format json` output and missing-file exit code 2."""
-    base_app, _ = _build_asgi_order_app(db_path=tmp_path / "b1.db")
-    drifted_app, _ = _build_asgi_order_app(db_path=tmp_path / "b2.db", drop_currency_field=True)
-
-    baseline_file = tmp_path / "baseline.json"
-    current_file = tmp_path / "current.json"
-    with ReinwrightAPIClient.from_asgi(base_app) as c1:
-        c1.get("/orders/ord-1", headers=bearer_auth("tok-user-a-secret"))
-        save_traffic_schema_snapshot(c1.records, baseline_file)
-    with ReinwrightAPIClient.from_asgi(drifted_app) as c2:
-        c2.get("/orders/ord-1", headers=bearer_auth("tok-user-a-secret"))
-        save_traffic_schema_snapshot(c2.records, current_file)
-
-    rc = cli_main(
-        [
-            "api-diff",
-            str(baseline_file),
-            str(current_file),
-            "--format",
-            "json",
-            "--fail-on-breaking",
-        ]
-    )
-    assert rc == 1
-    out = capsys.readouterr().out
-    parsed = json.loads(out)
-    assert parsed["breaking_changes"] >= 1
-    assert any(item["field_path"] == "$.currency" for item in parsed["items"])
-
-    rc_missing = cli_main(["api-diff", str(tmp_path / "nope.json"), str(current_file)])
-    assert rc_missing == 2
-
-
-def test_pytest_plugin_asgi_fixture_and_update_contracts_flag(
+def test_pytest_plugin_asgi_fixture(
     tmp_path: Path,
 ) -> None:
-    """Verify `reinwright_asgi_app` fixture + `--reinwright-update-contracts` with 0 Playwright."""
+    """Verify `reinwright_asgi_app` fixture works with 0 Playwright."""
     (tmp_path / "conftest.py").write_text(
         """
 import json
@@ -598,14 +505,9 @@ def reinwright_asgi_app():
     )
     (tmp_path / "test_inprocess_sample.py").write_text(
         """
-from pathlib import Path
-
-def test_inprocess_asgi_and_snapshot(api, harness):
-    snap = Path("api_baseline.json")
+def test_inprocess_asgi_and_json_path(api, harness):
     resp = api.get("/health")
     resp.expect_status(200).expect_json_path("status", "ok")
-    drift = harness.expect_schema_snapshot(snap)
-    assert drift == []
 """.lstrip(),
         encoding="utf-8",
     )
@@ -616,7 +518,6 @@ def test_inprocess_asgi_and_snapshot(api, harness):
             sys.executable,
             "-m",
             "pytest",
-            "--reinwright-update-contracts",
             f"--reinwright-report-dir={report_dir}",
             "-q",
         ],
@@ -626,7 +527,6 @@ def test_inprocess_asgi_and_snapshot(api, harness):
         check=False,
     )
     assert r1.returncode == 0, f"stdout:\n{r1.stdout}\nstderr:\n{r1.stderr}"
-    assert (tmp_path / "api_baseline.json").exists()
 
     r2 = subprocess.run(
         [

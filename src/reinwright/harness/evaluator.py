@@ -2,9 +2,9 @@
 
 Evaluates runtime browser invariants, declarative network contracts (including
 Pydantic v2 request/response schema validation and latency budgets), LLM token/cost
-budgets, Web Vitals, accessibility, security hygiene, contracts, visual diffs,
-load SLAs, auth matrices, fuzzing, idempotency, and explicit human assertions
-without ever trusting AI self-reported completion.
+budgets, Web Vitals, accessibility, security hygiene, visual diffs, load SLAs,
+auth matrices, idempotency, and explicit human assertions without ever trusting
+AI self-reported completion.
 """
 
 from __future__ import annotations
@@ -30,8 +30,6 @@ from reinwright.types import (
     A11yReport,
     AssertionResult,
     AuthMatrixReport,
-    ContractViolation,
-    FuzzReport,
     IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
@@ -146,9 +144,7 @@ class ZeroTrustEvaluator:
         a11y_reports: Sequence[A11yReport] = (),
         security_reports: Sequence[SecurityReport] = (),
         auth_matrix_reports: Sequence[AuthMatrixReport] | None = None,
-        fuzz_reports: Sequence[FuzzReport] | None = None,
         idempotency_reports: Sequence[IdempotencyReport] | None = None,
-        contract_violations: Sequence[ContractViolation] = (),
         visual_diffs: Sequence[VisualDiffResult] = (),
         sla_results: Sequence[LoadTestResult] = (),
         cookies: Sequence[Mapping[str, Any]] = (),
@@ -182,26 +178,22 @@ class ZeroTrustEvaluator:
             self._evaluate_network_rule(rule, network_records) for rule in network_rules
         ]
         assertion_results = list(assertions)
-        contracts_list = list(contract_violations)
         visuals_list = list(visual_diffs)
         sla_list = list(sla_results)
         a11y_list = list(a11y_reports)
         security_list = list(security_reports)
         auth_matrix_list = list(auth_matrix_reports) if auth_matrix_reports is not None else []
-        fuzz_list = list(fuzz_reports) if fuzz_reports is not None else []
         idempotency_list = list(idempotency_reports) if idempotency_reports is not None else []
 
         passed = (
             len(invariant_violations) == 0
             and all(result.passed for result in network_results)
             and all(result.passed for result in assertion_results)
-            and len(contracts_list) == 0
             and all(diff.passed for diff in visuals_list)
             and all(res.sla_passed for res in sla_list)
             and all(rep.passed for rep in a11y_list)
             and all(rep.passed for rep in security_list)
             and all(rep.passed for rep in auth_matrix_list)
-            and all(rep.passed for rep in fuzz_list)
             and all(rep.passed for rep in idempotency_list)
         )
         return VerificationReport(
@@ -209,13 +201,11 @@ class ZeroTrustEvaluator:
             invariant_violations=invariant_violations,
             network_results=network_results,
             assertion_results=assertion_results,
-            contract_violations=contracts_list,
             visual_diffs=visuals_list,
             sla_results=sla_list,
             a11y_reports=a11y_list,
             security_reports=security_list,
             auth_matrix_reports=auth_matrix_list,
-            fuzz_reports=fuzz_list,
             idempotency_reports=idempotency_list,
         )
 

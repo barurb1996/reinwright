@@ -31,8 +31,8 @@ from reinwright.redaction import (
     redact_url,
 )
 from reinwright.reporter.html_report import render_html_report
-from reinwright.reporter.sections.contracts import _render_visual_diff_section
 from reinwright.reporter.sections.timeline import _is_sensitive_input, _render_step_card
+from reinwright.reporter.sections.visual import _render_visual_diff_section
 from reinwright.reporter.summary import _sanitize_evidence_for_disk, save_evidence
 from reinwright.reporter.trends import (
     RunSnapshot,
@@ -50,9 +50,6 @@ from reinwright.types import (
     AgentAction,
     AuthMatrixFinding,
     AuthMatrixReport,
-    ContractViolation,
-    FuzzFinding,
-    FuzzReport,
     IdempotencyReport,
     LoadTestResult,
     NetworkExpectation,
@@ -381,20 +378,6 @@ class TestReporterRedaction:
                     ],
                 )
             ],
-            fuzz_reports=[
-                FuzzReport(
-                    passed=False,
-                    findings=[
-                        FuzzFinding(
-                            method="POST",
-                            path="/api/orders",
-                            mutation=f"inject_{sk_secret}",
-                            field_path=f"$.{aws_key}",
-                            message="500",
-                        )
-                    ],
-                )
-            ],
             idempotency_reports=[
                 IdempotencyReport(
                     method="POST",
@@ -476,7 +459,7 @@ class TestReporterRedaction:
         )
         assert _is_sensitive_input(pin_step, {}) is True
 
-    def test_contracts_baseline_path_relative_or_basename_and_redacted(
+    def test_visual_baseline_path_relative_or_basename_and_redacted(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         workspace = tmp_path / "repo"
@@ -496,17 +479,6 @@ class TestReporterRedaction:
                 VisualDiffResult(name="outside_cwd", passed=False, baseline_path=str(outside_abs)),
                 VisualDiffResult(name=f"secret_{sk_secret}", passed=False, baseline_path=secret_rel),
                 VisualDiffResult(name="win_path", passed=True, baseline_path=win_abs),
-            ],
-            contract_violations=[
-                ContractViolation(
-                    kind=f"schema_{sk_secret}",
-                    endpoint=f"https://api.example.test/v1?api_key={sk_secret}",
-                    method="POST",
-                    path="$.password",
-                    expected={"pin": "1234"},
-                    actual={"pin": "847291", "db": "redis://:RedisPw99@host:6379/0"},
-                    message=f"Bad field {sk_secret}",
-                )
             ],
         )
 

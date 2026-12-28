@@ -487,56 +487,6 @@ def test_action_yml_hardening_case_insensitive_fail_and_stale_evidence_purge() -
     _ = json  # keep module used
 
 
-# ---------------------------------------------------------------------------
-# Round 2 P1 & P2 Regressions (from adversarial P0/code re-audit)
-# ---------------------------------------------------------------------------
-
-
-def test_openapi_fuzzer_fails_closed_on_transport_errors_even_when_fail_on_5xx_false() -> None:
-    """Transport/connect errors must fail closed even when fail_on_5xx=False."""
-    from reinwright.contracts.fuzzer import run_openapi_fuzz
-
-    spec = {
-        "openapi": "3.0.3",
-        "info": {"title": "Test", "version": "1.0.0"},
-        "paths": {"/items": {"post": {"responses": {"200": {"description": "ok"}}}}},
-    }
-
-    def broken_request(method: str, path: str, headers: dict[str, str], body: Any) -> Any:
-        del method, path, headers, body
-        raise httpx.ConnectError("unreachable")
-
-    rep = run_openapi_fuzz(broken_request, spec, max_cases_per_endpoint=2, fail_on_5xx=False)
-    assert rep.passed is False
-    assert any(f.kind == "request_error" for f in rep.findings)
-
-
-@pytest.mark.asyncio
-async def test_arun_openapi_fuzz_offloads_plain_sync_callable_to_worker_thread() -> None:
-    """arun_openapi_fuzz must offload plain synchronous request_fn callables off the event loop."""
-    import threading
-
-    from reinwright.contracts.fuzzer import arun_openapi_fuzz
-    from reinwright.types import NetworkRecord
-
-    spec = {
-        "openapi": "3.0.3",
-        "info": {"title": "Test", "version": "1.0.0"},
-        "paths": {"/ping": {"get": {"responses": {"200": {"description": "ok"}}}}},
-    }
-    loop_thread = threading.get_ident()
-    seen_threads: list[int] = []
-
-    def sync_fn(method: str, path: str, headers: dict[str, str], body: Any) -> NetworkRecord:
-        del headers, body
-        seen_threads.append(threading.get_ident())
-        return NetworkRecord(method=method, url=f"http://test.local{path}", status=200)
-
-    rep = await arun_openapi_fuzz(sync_fn, spec, max_cases_per_endpoint=2)
-    assert rep.passed is True
-    assert seen_threads and all(tid != loop_thread for tid in seen_threads)
-
-
 def test_oracle_guard_validation_alias_split_alias_context_and_2fa_verdict_verbs() -> None:
     """Oracle guard must catch validation_alias, AliasChoices, split-alias context, and 2FA assertion verbs."""
     from pydantic import AliasChoices, BaseModel, Field

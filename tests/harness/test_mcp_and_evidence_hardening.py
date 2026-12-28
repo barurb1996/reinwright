@@ -28,8 +28,6 @@ from reinwright.reporter.summary import load_evidence, save_evidence
 from reinwright.types import (
     AuthMatrixFinding,
     AuthMatrixReport,
-    FuzzFinding,
-    FuzzReport,
     IdempotencyReport,
     TestEvidence,
     TestStatus,
@@ -365,7 +363,7 @@ class TestMCPTraceAndFlags:
 
 
 class TestBuildEvidenceV15Persistence:
-    def test_build_evidence_persists_auth_matrix_fuzz_and_idempotency_reports(
+    def test_build_evidence_persists_auth_matrix_and_idempotency_reports(
         self, tmp_path: Path
     ) -> None:
         harness = AssertionHarness(test_name="test_v15_evidence_persistence")
@@ -400,25 +398,6 @@ class TestBuildEvidenceV15Persistence:
                 )
             ],
         )
-        fuzz_report = FuzzReport(
-            seed=99,
-            total_cases=5,
-            endpoints_tested=["POST /api/orders"],
-            server_errors=1,
-            passed=False,
-            findings=[
-                FuzzFinding(
-                    case_id="fuzz-1",
-                    method="POST",
-                    path="/api/orders",
-                    mutation="negative_number",
-                    field_path="$.amount",
-                    status=500,
-                    kind="server_error",
-                    message="Unhandled 500 on negative amount",
-                )
-            ],
-        )
         idem_report = IdempotencyReport(
             method="POST",
             path="/api/payments",
@@ -433,14 +412,11 @@ class TestBuildEvidenceV15Persistence:
         )
 
         harness._auth_matrix_reports.append(auth_report)
-        harness._fuzz_reports.append(fuzz_report)
         harness._idempotency_reports.append(idem_report)
 
         ev = harness.build_evidence()
         assert len(ev.auth_matrix_reports) == 1
         assert ev.auth_matrix_reports[0].failed_checks == 1
-        assert len(ev.fuzz_reports) == 1
-        assert ev.fuzz_reports[0].seed == 99
         assert len(ev.idempotency_reports) == 1
         assert ev.idempotency_reports[0].duplicate_ids_detected is True
 
@@ -449,12 +425,10 @@ class TestBuildEvidenceV15Persistence:
         save_evidence(ev, out_path)
         raw_json = json.loads(out_path.read_text(encoding="utf-8"))
         assert len(raw_json[0]["auth_matrix_reports"]) == 1
-        assert len(raw_json[0]["fuzz_reports"]) == 1
         assert len(raw_json[0]["idempotency_reports"]) == 1
 
         reloaded = load_evidence(out_path)
         assert len(reloaded) == 1
         assert reloaded[0].auth_matrix_reports[0].violations[0].role == "user_b"
-        assert reloaded[0].fuzz_reports[0].findings[0].case_id == "fuzz-1"
         assert reloaded[0].idempotency_reports[0].unique_ids == ["pay-1", "pay-2"]
 

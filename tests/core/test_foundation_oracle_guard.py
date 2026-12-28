@@ -32,11 +32,8 @@ from reinwright.types import (
     AgentAction,
     AuthMatrixFinding,
     AuthMatrixReport,
-    FuzzFinding,
-    FuzzReport,
     IdempotencyReport,
     OracleGuardEvent,
-    SecuritySeverity,
     VerificationReport,
 )
 from tests.conftest import FakeBrowserDriver
@@ -748,11 +745,11 @@ def test_legitimate_non_verdict_schemas_still_allowed(safe_schema: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. VerificationReport.all_failures for auth_matrix, fuzz, and idempotency
+# 5. VerificationReport.all_failures for auth_matrix and idempotency
 # ---------------------------------------------------------------------------
 
 
-def test_verification_report_all_failures_includes_auth_matrix_fuzz_and_idempotency() -> None:
+def test_verification_report_all_failures_includes_auth_matrix_and_idempotency() -> None:
     auth_fail = AuthMatrixReport(
         total_checks=2,
         passed_checks=1,
@@ -771,25 +768,6 @@ def test_verification_report_all_failures_includes_auth_matrix_fuzz_and_idempote
             )
         ],
     )
-    fuzz_fail = FuzzReport(
-        seed=7,
-        total_cases=10,
-        endpoints_tested=["POST /api/orders"],
-        server_errors=1,
-        passed=False,
-        findings=[
-            FuzzFinding(
-                case_id="case-1",
-                method="POST",
-                path="/api/orders",
-                mutation="null_byte",
-                status=500,
-                kind="server_error",
-                severity=SecuritySeverity.HIGH,
-                message="Unhandled 500 Internal Server Error on null_byte",
-            )
-        ],
-    )
     idem_fail = IdempotencyReport(
         method="POST",
         path="/api/payments",
@@ -805,18 +783,13 @@ def test_verification_report_all_failures_includes_auth_matrix_fuzz_and_idempote
     report = VerificationReport(
         passed=False,
         auth_matrix_reports=[auth_fail],
-        fuzz_reports=[fuzz_fail],
         idempotency_reports=[idem_fail],
     )
 
     failures = report.all_failures
-    assert len(failures) == 3
+    assert len(failures) == 2
     assert (
         "[auth_matrix:viewer:GET /api/orders/99] BOLA violation: viewer received 200 instead of [403]"
-        in failures
-    )
-    assert (
-        "[fuzz:server_error:POST /api/orders] Unhandled 500 Internal Server Error on null_byte"
         in failures
     )
     assert (
@@ -829,7 +802,6 @@ def test_verification_report_all_failures_excludes_passing_reports_and_handles_f
     passing_report = VerificationReport(
         passed=True,
         auth_matrix_reports=[AuthMatrixReport(total_checks=2, passed_checks=2, passed=True)],
-        fuzz_reports=[FuzzReport(seed=1, total_cases=5, passed=True)],
         idempotency_reports=[
             IdempotencyReport(method="POST", path="/api/charge", passed=True, message="OK")
         ],
@@ -858,9 +830,6 @@ def test_verification_report_all_failures_excludes_passing_reports_and_handles_f
             ),
             AuthMatrixReport(total_checks=3, passed_checks=2, failed_checks=1, passed=False),
         ],
-        fuzz_reports=[
-            FuzzReport(seed=99, server_errors=2, stack_trace_leaks=1, secret_leaks=0, passed=False)
-        ],
         idempotency_reports=[
             IdempotencyReport(
                 method="POST",
@@ -873,10 +842,9 @@ def test_verification_report_all_failures_excludes_passing_reports_and_handles_f
     )
 
     failures = fallback_report.all_failures
-    assert len(failures) == 4
+    assert len(failures) == 3
     assert "[auth_matrix:guest:DELETE /api/users/1] expected [401, 403], got 204" in failures
     assert "[auth_matrix] 1/3 authorization check(s) failed" in failures
-    assert "[fuzz:seed=99] 5xx=2, stack_traces=1, secret_leaks=0" in failures
     assert any(
         f.startswith("[idempotency:POST /api/checkout]") and "duplicate_ids=True" in f
         for f in failures

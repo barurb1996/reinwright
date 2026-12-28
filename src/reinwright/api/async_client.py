@@ -130,7 +130,6 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
         timeout_s: float = 30.0,
         follow_redirects: bool = False,
         redactor: Any | None = None,
-        openapi_validator: Any | None = None,
         lifespan: bool = True,
         lifespan_timeout_s: float = 10.0,
         raise_app_exceptions: bool = True,
@@ -145,7 +144,6 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
             base_url=resolved_base_url,
             auth_headers=auth_headers,
             redactor=redactor,
-            openapi_validator=openapi_validator,
             on_record=on_record,
             on_assertion=on_assertion,
         )
@@ -190,7 +188,6 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
         timeout_s: float = 30.0,
         follow_redirects: bool = False,
         redactor: Any | None = None,
-        openapi_validator: Any | None = None,
         on_record: Callable[[NetworkRecord], Any] | None = None,
         on_assertion: Callable[[AssertionResult], Any] | None = None,
     ) -> AsyncReinwrightAPIClient:
@@ -206,7 +203,6 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
             timeout_s=timeout_s,
             follow_redirects=follow_redirects,
             redactor=redactor,
-            openapi_validator=openapi_validator,
             on_record=on_record,
             on_assertion=on_assertion,
         )
@@ -285,12 +281,6 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
     async def _emit_record(self, record: NetworkRecord) -> None:
         record = self._apply_record_redactor(record)
         self.records.append(record)
-        if (
-            self._openapi_validator is not None
-            and callable(validate_fn := getattr(self._openapi_validator, "validate_record", None))
-            and (violations := validate_fn(record))
-        ):
-            self.openapi_violations.extend(violations)
         for cb in list(self._network_observers):
             res = cb(record)
             if inspect.isawaitable(res):

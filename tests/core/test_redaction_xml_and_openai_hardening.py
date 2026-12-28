@@ -492,11 +492,10 @@ def test_p0_agent_heal_recomputes_key_until_url_context_and_batch_drift(tmp_path
     assert isinstance(click_done_drv.snapshot(), PageSnapshot)
 
 
-def test_p1_loop_guard_pricing_boundary_driver_sse_mobile_and_extraction_js(
+def test_p1_loop_guard_pricing_boundary_and_extraction_js(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Regression coverage for loop_guard, provider pricing boundary, driver SSE, mobile grounding/swipe, extraction JS."""
-    from reinwright.core.driver import PlaywrightDriver
+    """Regression coverage for loop_guard, provider pricing boundary, and extraction JS."""
     from reinwright.core.extraction_recipes import _EXTRACTION_RECIPES_JS
     from reinwright.core.loop_guard import apply_loop_guard, step_repeat_signature
     from reinwright.core.providers.base import MODEL_PRICING_PER_1M, _lookup_model_rates
@@ -505,9 +504,7 @@ def test_p1_loop_guard_pricing_boundary_driver_sse_mobile_and_extraction_js(
         ActionType,
         AgentAction,
         StepRecord,
-        WebSocketMessageRecord,
     )
-    from tests.fakes import FakePage
 
     # 1. Loop guard: consecutive SCROLL/SWIPE on a long page do NOT false-trigger LOOP WARNING
     scroll_steps = [
@@ -576,53 +573,7 @@ def test_p1_loop_guard_pricing_boundary_driver_sse_mobile_and_extraction_js(
     assert _lookup_model_rates("o1-2024-12-17", MODEL_PRICING_PER_1M) == MODEL_PRICING_PER_1M["o1"]
     assert _lookup_model_rates("o1:latest", MODEL_PRICING_PER_1M) == MODEL_PRICING_PER_1M["o1"]
 
-    # 3. PlaywrightDriver SSE: binds to response.frame.page (tab 2) & skips tracking when _ws_callbacks empty
-    page1 = FakePage()
-    page2 = FakePage()
-
-    class _FakeFrame:
-        page = page2
-
-    class _FakeReq:
-        url = "https://api.test/sse"
-        method = "GET"
-        resource_type = "eventsource"
-        headers: dict[str, str] = {}
-        post_data = None
-        frame = _FakeFrame()
-
-    class _FakeOpenSSE:
-        def __init__(self, req: Any) -> None:
-            self.request = req
-            self.url = req.url
-            self.status = 200
-            self.headers = {"content-type": "text/event-stream"}
-            self.is_open = True
-            self.frame = _FakeFrame()
-
-        def text(self) -> str:
-            return 'event: ping\ndata: {"ok": true}\n\n'
-
-    drv_no_ws = PlaywrightDriver(page1, include_screenshots=False)
-    drv_no_ws.attach_observer(on_network=lambda _r: None)
-    req0 = _FakeReq()
-    page1.emit("response", _FakeOpenSSE(req0))
-    assert len(drv_no_ws._pending_sse_responses) == 0
-    assert len(drv_no_ws._pending_sse_responses_fallback) == 0
-
-    drv_ws = PlaywrightDriver(page1, include_screenshots=False)
-    ws_events: list[WebSocketMessageRecord] = []
-    drv_ws.attach_observer(on_ws_message=ws_events.append)
-    req1 = _FakeReq()
-    page1.emit("response", _FakeOpenSSE(req1))
-    # Listener must be attached to page2 (response.frame.page), NOT page1
-    assert len(page2.listeners.get("requestfinished", [])) == 1
-    assert len(page1.listeners.get("requestfinished", [])) == 0
-    page2.emit("requestfinished", req1)
-    assert len(ws_events) == 1
-    assert ws_events[0].payload == {"ok": True}
-
-    # 6. extraction_recipes.js checks visibility before text extraction (never falls back to hidden textContent)
+    # 3. extraction_recipes.js checks visibility before text extraction (never falls back to hidden textContent)
     assert "isVisible" in _EXTRACTION_RECIPES_JS
     assert "el.innerText || el.textContent" not in _EXTRACTION_RECIPES_JS
 

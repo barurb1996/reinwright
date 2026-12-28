@@ -11,7 +11,6 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from reinwright.contracts.openapi import OpenAPIValidator
 from reinwright.core.compiler import _extract_test_id_attr, _unescape_css_ident
 from reinwright.exceptions import AIOracleForbiddenError
 from reinwright.harness.async_harness import AsyncAssertionHarness
@@ -27,7 +26,6 @@ from reinwright.harness.xdist_merge import save_worker_shard
 from reinwright.oracle_guard import validate_no_ai_oracle
 from reinwright.redaction import mask_inline_secrets, redact_inline_secrets
 from reinwright.types import (
-    NetworkRecord,
     TestEvidence,
     TestStatus,
 )
@@ -284,68 +282,5 @@ def test_compiler_single_pass_css_unescape_and_raw_test_id() -> None:
         "data-testid",
         r"path\to\node",
     )
-
-
-def test_openapi_nullable_readonly_ref_hoisted_on_request() -> None:
-    spec: dict[str, Any] = {
-        "openapi": "3.0.3",
-        "info": {"title": "t", "version": "1.0"},
-        "components": {
-            "schemas": {
-                "User": {
-                    "type": "object",
-                    "properties": {"id": {"type": "string"}},
-                }
-            }
-        },
-        "paths": {
-            "/items": {
-                "post": {
-                    "requestBody": {
-                        "required": True,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "required": ["name", "createdBy"],
-                                    "properties": {
-                                        "name": {"type": "string"},
-                                        "createdBy": {
-                                            "$ref": "#/components/schemas/User",
-                                            "nullable": True,
-                                            "readOnly": True,
-                                        },
-                                    },
-                                }
-                            }
-                        },
-                    },
-                    "responses": {"200": {"description": "ok"}},
-                }
-            }
-        },
-    }
-    validator = OpenAPIValidator(spec)
-
-    # Omitting readOnly nullable $ref on request must PASS
-    ok_rec = NetworkRecord(
-        method="POST",
-        url="https://api.test/items",
-        status=200,
-        request_headers={"content-type": "application/json"},
-        request_body={"name": "Widget"},
-    )
-    assert validator.validate_record(ok_rec) == []
-
-    # Explicitly sending null for readOnly nullable $ref on request must FAIL
-    bad_rec = NetworkRecord(
-        method="POST",
-        url="https://api.test/items",
-        status=200,
-        request_headers={"content-type": "application/json"},
-        request_body={"name": "Widget", "createdBy": None},
-    )
-    viols = validator.validate_record(bad_rec)
-    assert any(v.kind == "openapi_read_only" for v in viols)
 
 

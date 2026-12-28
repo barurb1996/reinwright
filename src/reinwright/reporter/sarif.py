@@ -28,7 +28,6 @@ from reinwright.reporter.sections import _normalize_evidences
 from reinwright.types import (
     A11yImpact,
     A11yReport,
-    ContractViolation,
     SecurityReport,
     SecuritySeverity,
     TestEvidence,
@@ -228,22 +227,13 @@ def _security_level(severity: SecuritySeverity) -> str:
     return "note"
 
 
-def _contract_level(severity: str) -> str:
-    sev = (severity or "error").strip().lower()
-    if sev in ("error", "critical", "high"):
-        return "error"
-    if sev in ("warning", "warn", "medium"):
-        return "warning"
-    return "note"
-
-
 def render_sarif_report(
     evidences: Sequence[TestEvidence] | TestEvidence,
     *,
     tool_version: str | None = None,
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Render A11y, Security, Security Invariant, and Contract findings as SARIF 2.1.0.
+    """Render A11y, Security, Security Invariant, and Zero-Trust findings as SARIF 2.1.0.
 
     Security findings emit ONLY redacted evidence and never persist raw secrets.
     """
@@ -413,37 +403,6 @@ def render_sarif_report(
                         "test_name": safe_test_name,
                     },
                 )
-
-        contracts: list[ContractViolation] = _dedup_models(
-            ev.contract_violations, ver.contract_violations if ver is not None else ()
-        )
-        for cv in contracts:
-            safe_endpoint = _redact_artifact_uri(cv.endpoint) if cv.endpoint else ""
-            safe_path = _redact_inline_secrets(cv.path)
-            safe_msg = _redact_inline_secrets(cv.message)
-            _append_result(
-                rule_id=f"contract/{cv.kind}",
-                rule_name=cv.kind,
-                short_desc=f"API/Realtime contract rule: {cv.kind}",
-                level=_contract_level(cv.severity),
-                tags=["contracts", cv.kind],
-                message=f"[{safe_test_name}] {safe_msg}",
-                artifact_uri=_normalize_artifact_uri(
-                    cv.endpoint or cv.path or ev.test_name,
-                    fallback_file=test_file_uri,
-                    repo_root=resolved_root,
-                ),
-                test_name=safe_test_name,
-                discriminator=f"{cv.method}|{safe_endpoint}|{safe_path}",
-                properties={
-                    "category": "contract",
-                    "kind": cv.kind,
-                    "method": cv.method,
-                    "endpoint": safe_endpoint,
-                    "path": safe_path,
-                    "test_name": safe_test_name,
-                },
-            )
 
         for event in ev.oracle_violations:
             redacted_excerpt = _redact_inline_secrets(event.prompt_excerpt)

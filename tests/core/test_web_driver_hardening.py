@@ -32,7 +32,6 @@ from reinwright.types import (
     MaskRegion,
     MockRouteConfig,
     NetworkRecord,
-    WebSocketMessageRecord,
 )
 from tests.fakes import FakeDialog as _FakeDialog
 from tests.fakes import FakePage as _FakePage
@@ -43,69 +42,6 @@ from tests.fakes import FakeRoute as _FakeRouteObj
 
 
 class TestDriverAndChaosP0Hardening:
-    def test_open_sse_response_does_not_call_text_and_defers_to_requestfinished(self) -> None:
-        class _FakePromise:
-            def __init__(self, is_done: bool = False) -> None:
-                self._done = is_done
-
-            def done(self) -> bool:
-                return self._done
-
-        class _FakeImpl:
-            def __init__(self) -> None:
-                self._finished_promise = _FakePromise(is_done=False)
-
-        class _FakeReq:
-            url = "https://api.example.test/events"
-            method = "GET"
-            resource_type = "eventsource"
-            headers = {"accept": "text/event-stream"}
-            post_data = None
-
-        class _OpenPlaywrightSSEResponse:
-            def __init__(self, req: Any) -> None:
-                self.request = req
-                self.url = req.url
-                self.status = 200
-                self.headers = {"content-type": "text/event-stream; charset=utf-8"}
-                self._impl_obj = _FakeImpl()
-                self.text_calls = 0
-
-            def finished(self) -> None:
-                raise AssertionError("response.finished() must not be awaited synchronously")
-
-            def text(self) -> str:
-                self.text_calls += 1
-                if not self._impl_obj._finished_promise.done():
-                    raise AssertionError("response.text() MUST NOT be called on open SSE response!")
-                return 'event: tick\ndata: {"seq": 1}\n\n'
-
-        page = _FakePage()
-        driver = PlaywrightDriver(page, include_screenshots=False)
-        net_records: list[NetworkRecord] = []
-        ws_records: list[WebSocketMessageRecord] = []
-        driver.attach_observer(on_network=net_records.append, on_ws_message=ws_records.append)
-
-        req = _FakeReq()
-        resp = _OpenPlaywrightSSEResponse(req)
-        page.emit("response", resp)
-
-        # Open SSE stream must NOT have called response.text(), and NetworkRecord is recorded immediately
-        assert resp.text_calls == 0
-        assert len(net_records) == 1
-        assert net_records[0].status == 200
-        assert net_records[0].response_body is None
-        assert ws_records == []
-
-        # When the stream later closes and Playwright emits requestfinished, frames are parsed & listener cleaned up
-        resp._impl_obj._finished_promise._done = True
-        page.emit("requestfinished", req)
-        assert resp.text_calls == 1
-        assert len(ws_records) == 1
-        assert ws_records[0].event_type == "tick"
-        assert ws_records[0].payload == {"seq": 1}
-        assert page.listeners.get("requestfinished", []) == []
-
     def test_chunked_sse_response_does_not_call_text(self) -> None:
         class _ChunkedSSEResp:
             url = "https://api.example.test/live"

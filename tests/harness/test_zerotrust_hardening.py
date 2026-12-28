@@ -243,52 +243,6 @@ class TestVerifySecurityExceptionRouting:
         assert len(exc_info.value.findings) >= 1
         assert exc_info.value.findings[0].rule_id == "bola-idor-access-violation"
 
-    def test_failed_fuzz_openapi_raises_security_violation_error(self) -> None:
-        spec = {
-            "openapi": "3.0.3",
-            "paths": {
-                "/items": {
-                    "post": {
-                        "requestBody": {
-                            "required": True,
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "type": "object",
-                                        "required": ["name"],
-                                        "properties": {"name": {"type": "string"}},
-                                    }
-                                }
-                            },
-                        },
-                        "responses": {"200": {"description": "OK"}},
-                    }
-                }
-            },
-        }
-
-        def _crash_handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(
-                500,
-                text='Traceback (most recent call last):\n  File "/app.py", line 1\nValueError: boom',
-            )
-
-        harness = AssertionHarness(test_name="fuzz_verify_routing")
-        harness.invariants(no_5xx=True, no_secret_leaks=True)
-        with ReinwrightAPIClient(
-            base_url="https://api.example.test",
-            transport=httpx.MockTransport(_crash_handler),
-            on_record=harness.record_network,
-            on_assertion=harness.record_assertion_result,
-        ) as client:
-            fuzz_rep = harness.fuzz_openapi(client, spec, seed=42, max_cases_per_endpoint=3)
-            assert fuzz_rep.passed is False
-
-        with pytest.raises(SecurityViolationError) as exc_info:
-            harness.verify()
-        assert exc_info.value.report is not None
-        assert len(exc_info.value.findings) >= 1
-
     def test_mixed_security_and_custom_assertion_falls_back_to_zero_trust_error(self) -> None:
         def _bola_handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"id": 1})

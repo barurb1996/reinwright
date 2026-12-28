@@ -1,12 +1,10 @@
-"""Accessibility, security audit, auth matrix, OpenAPI fuzzing, and idempotency renderers."""
+"""Accessibility, security audit, auth matrix, and idempotency renderers."""
 
 from __future__ import annotations
 
 from reinwright.reporter.sections.common import (
     _dedup_models,
     _format_duration,
-    _format_json_pretty,
-    _redact_body,
     _redact_inline_secrets,
     _redact_url,
     esc,
@@ -14,7 +12,6 @@ from reinwright.reporter.sections.common import (
 from reinwright.types import (
     A11yReport,
     AuthMatrixReport,
-    FuzzReport,
     IdempotencyReport,
     SecurityReport,
     TestEvidence,
@@ -34,11 +31,6 @@ def _collect_security_reports(ev: TestEvidence) -> list[SecurityReport]:
 def _collect_auth_matrix_reports(ev: TestEvidence) -> list[AuthMatrixReport]:
     extra = ev.verification.auth_matrix_reports if ev.verification is not None else ()
     return _dedup_models(ev.auth_matrix_reports, extra)
-
-
-def _collect_fuzz_reports(ev: TestEvidence) -> list[FuzzReport]:
-    extra = ev.verification.fuzz_reports if ev.verification is not None else ()
-    return _dedup_models(ev.fuzz_reports, extra)
 
 
 def _collect_idempotency_reports(ev: TestEvidence) -> list[IdempotencyReport]:
@@ -75,11 +67,8 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
     a11y_reports = _collect_a11y_reports(ev)
     sec_reports = _collect_security_reports(ev)
     auth_matrix_reports = _collect_auth_matrix_reports(ev)
-    fuzz_reports = _collect_fuzz_reports(ev)
     idempotency_reports = _collect_idempotency_reports(ev)
-    if not (
-        a11y_reports or sec_reports or auth_matrix_reports or fuzz_reports or idempotency_reports
-    ):
+    if not (a11y_reports or sec_reports or auth_matrix_reports or idempotency_reports):
         return (
             '<section class="evidence-section">'
             '<div class="section-header"><h3>Accessibility &amp; Security Audits</h3></div>'
@@ -207,77 +196,6 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
             "".join(am_cards),
         )
 
-    if fuzz_reports:
-        fuzz_cards = []
-        for fuzz_rep in fuzz_reports:
-            endpoints_html = (
-                '<div class="pill-row">'
-                + "".join(
-                    f'<span class="chip mono">{esc(_redact_url(ep))}</span>'
-                    for ep in fuzz_rep.endpoints_tested
-                )
-                + "</div>"
-                if fuzz_rep.endpoints_tested
-                else ""
-            )
-            if fuzz_rep.findings:
-                rows_list: list[str] = []
-                for f in fuzz_rep.findings:
-                    detail_parts = [esc(_redact_inline_secrets(f.message))] if f.message else []
-                    if f.redacted_payload is not None:
-                        detail_parts.append(
-                            f'<pre class="json-pre" style="margin-top:4px;">{esc(_format_json_pretty(_redact_body(f.redacted_payload)))}</pre>'
-                        )
-                    if f.response_excerpt:
-                        detail_parts.append(
-                            f'<pre class="json-pre" style="margin-top:4px;">{esc(_redact_inline_secrets(f.response_excerpt))}</pre>'
-                        )
-                    rows_list.append(
-                        '<tr class="row-fail">'
-                        f'<td><span class="badge badge-fail">{esc(f.severity.value.upper())}</span></td>'
-                        f'<td><span class="cat-pill mono">{esc(f.kind)}</span></td>'
-                        f'<td class="mono small">{esc(_redact_inline_secrets(f.case_id) if f.case_id else "—")}'
-                        + (
-                            f'<div class="muted">{esc(_redact_inline_secrets(f.mutation))}</div>'
-                            if f.mutation
-                            else ""
-                        )
-                        + f'</td><td class="mono cell-wrap"><span class="method-pill">{esc(f.method.upper())}</span> {esc(_redact_url(f.path))}</td>'
-                        f'<td class="mono">{esc(str(f.status) if f.status is not None else "—")}</td>'
-                        f'<td class="mono small">{esc(_redact_inline_secrets(f.field_path) if f.field_path else "—")}</td>'
-                        f'<td class="cell-wrap">{"".join(detail_parts) or "—"}</td></tr>'
-                    )
-                body = _render_table(
-                    (
-                        "Severity",
-                        "Kind",
-                        "Case / Mutation",
-                        "Endpoint",
-                        "Status",
-                        "Field",
-                        "Details",
-                    ),
-                    "".join(rows_list),
-                )
-            else:
-                body = '<p class="empty-state">0 OpenAPI fuzz findings detected.</p>'
-            fuzz_cards.append(
-                _render_audit_card(
-                    f'<div><strong>OpenAPI Fuzzer</strong> <span class="chip mono">seed={fuzz_rep.seed}</span></div>',
-                    f"{_status_badge(fuzz_rep.passed, 'FUZZ PASS', 'FUZZ FAIL')} "
-                    f'<span class="chip mono">{fuzz_rep.total_cases} case(s)</span> '
-                    f'<span class="chip mono">5xx: {fuzz_rep.server_errors}</span> '
-                    f'<span class="chip mono">traces: {fuzz_rep.stack_trace_leaks}</span> '
-                    f'<span class="chip mono">leaks: {fuzz_rep.secret_leaks}</span> '
-                    f'<span class="chip mono">{_format_duration(fuzz_rep.duration_ms)}</span>',
-                    body,
-                    extra_html=endpoints_html,
-                )
-            )
-        _append_section(
-            parts, "OpenAPI Fuzzing Audits", f"{len(fuzz_reports)} report(s)", "".join(fuzz_cards)
-        )
-
     if idempotency_reports:
         idem_rows = []
         for r in idempotency_reports:
@@ -333,7 +251,6 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
 __all__ = [
     "_collect_a11y_reports",
     "_collect_auth_matrix_reports",
-    "_collect_fuzz_reports",
     "_collect_idempotency_reports",
     "_collect_security_reports",
     "_render_a11y_security_section",

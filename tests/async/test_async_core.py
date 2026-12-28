@@ -43,7 +43,6 @@ from reinwright.types import (
     PageSnapshot,
     StepRecord,
     TokenUsage,
-    WebSocketMessageRecord,
 )
 from tests.conftest import make_png_bytes, skip_or_fail_if_browser_required
 
@@ -689,20 +688,18 @@ class TestAsyncPlaywrightDriverOffline:
 
         asyncio.run(_run())
 
-    def test_async_observers_redaction_sse_ws_mock_route_and_clean_drain(self) -> None:
+    def test_async_observers_redaction_mock_route_and_clean_drain(self) -> None:
         page = _FakeAsyncPage()
         driver = AsyncPlaywrightDriver(page, include_screenshots=False)
 
         net_records: list[NetworkRecord] = []
         console_errors: list[str] = []
         page_errors: list[str] = []
-        ws_messages: list[WebSocketMessageRecord] = []
 
         driver.attach_observer(
             on_network=net_records.append,
             on_console_error=console_errors.append,
             on_page_error=page_errors.append,
-            on_ws_message=ws_messages.append,
         )
 
         async def _run() -> None:
@@ -745,50 +742,7 @@ class TestAsyncPlaywrightDriverOffline:
                 # Unredacted raw snapshot preserved strictly in-memory
                 assert rec.unredacted_record().response_body["api_key"] == "sk-live-secret99999999"
 
-                # 2. Open SSE deferred to requestfinished
-                sse_req = _FakeAsyncRequest("https://api.example.test/stream")
-                sse_resp = _FakeAsyncResponse(
-                    sse_req,
-                    status=200,
-                    headers={"content-type": "text/event-stream"},
-                    body='event: update\ndata: {"step": 1, "token": "secret-tok-123"}\n\n',
-                    is_open=True,
-                )
-                page.emit("response", sse_resp)
-                assert sse_resp.text_calls == 0
-                sse_resp.is_open = False
-                page.emit("requestfinished", sse_req)
-                await driver.adrain()
-                assert sse_resp.text_calls == 1
-                assert any(m.event_type == "update" and m.payload["step"] == 1 for m in ws_messages)
-                assert ws_messages[-1].payload["token"] == "[REDACTED]"
-
-                # 3. WebSocket + Console + PageError + Failed Request
-                ws = _FakeAsyncWebSocket("wss://api.example.test/ws?token=ws-secret-123")
-                page.emit("websocket", ws)
-                ws.emit("framereceived", '{"msg":"hello","secret":"s123"}')
-                assert any(m.event_type == "websocket" for m in ws_messages)
-                ws_rec = [m for m in ws_messages if m.event_type == "websocket"][0]
-                assert "ws-secret-123" not in ws_rec.url
-                assert ws_rec.payload["secret"] == "[REDACTED]"
-
-                page.emit(
-                    "console",
-                    type("Msg", (), {"type": "error", "text": "Boom Bearer tok-secret-9999"})(),
-                )
-                page.emit("pageerror", RuntimeError("Unhandled sk-live-1234567890abcdef"))
-                assert len(console_errors) == 1 and "tok-secret-9999" not in console_errors[0]
-                assert len(page_errors) == 1 and "sk-live-1234567890abcdef" not in page_errors[0]
-
-                fail_req = _FakeAsyncRequest(
-                    "https://api.example.test/fail?token=abc123",
-                    failure="net::ERR_FAILED",
-                )
-                page.emit("requestfailed", fail_req)
-                assert net_records[-1].failed is True
-                assert "abc123" not in net_records[-1].url
-
-                # 4. Async mock_route + clear_routes
+                # 2. Console + PageError + Failed Request
                 await driver.mock_route(
                     MockRouteConfig(
                         url_pattern="/api/mocked",

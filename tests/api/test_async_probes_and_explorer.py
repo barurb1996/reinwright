@@ -1,4 +1,4 @@
-"""Offline tests for API client parity, native async security probes, fuzzer, and AsyncAIAPIExplorer."""
+"""Offline tests for API client parity, native async security probes, and AsyncAIAPIExplorer."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from reinwright.api import (
     arun_idempotency_probe,
     bearer_auth,
 )
-from reinwright.contracts import arun_openapi_fuzz
 from reinwright.exceptions import AIOracleForbiddenError
 from reinwright.types import (
     AuthMatrixCase,
@@ -40,7 +39,7 @@ FORBIDDEN_ORACLE_NAMES = (
 
 
 # ---------------------------------------------------------------------------
-# 1. Sync & Async API Client Parity (follow_redirects, openapi_validator,
+# 1. Sync & Async API Client Parity (follow_redirects,
 #    attach_observer / detach_observer, non-bypassable redactor hook)
 # ---------------------------------------------------------------------------
 
@@ -62,14 +61,6 @@ def test_sync_and_async_client_option_parity_and_non_bypassable_redactor() -> No
                 return {**body, "customer_code": "[CUST]"}
             return body
 
-    class _FakeOpenAPIValidator:
-        def __init__(self) -> None:
-            self.seen: list[str] = []
-
-        def validate_record(self, record: NetworkRecord) -> list[str]:
-            self.seen.append(record.url)
-            return ["missing_field"] if record.status == 200 else []
-
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/redirect":
             return httpx.Response(302, headers={"Location": "/final"})
@@ -82,7 +73,6 @@ def test_sync_and_async_client_option_parity_and_non_bypassable_redactor() -> No
         )
 
     # Sync ReinwrightAPIClient parity
-    sync_validator = _FakeOpenAPIValidator()
     sync_observed_net: list[NetworkRecord] = []
     sync_observed_asserts: list[Any] = []
     with ReinwrightAPIClient(
@@ -90,7 +80,6 @@ def test_sync_and_async_client_option_parity_and_non_bypassable_redactor() -> No
         auth_headers=bearer_auth(secret_token),
         follow_redirects=False,
         redactor=_PassThroughRedactor(),
-        openapi_validator=sync_validator,
         transport=httpx.MockTransport(_handler),
     ) as sync_client:
         sync_client.attach_observer(
@@ -104,7 +93,6 @@ def test_sync_and_async_client_option_parity_and_non_bypassable_redactor() -> No
         assert r_ok.status_code == 200
         assert len(sync_observed_net) == 2
         assert len(sync_observed_asserts) == 1
-        assert sync_client.openapi_violations == ["missing_field"]
         assert sync_client.history is sync_client.records
 
         rec = sync_client.records[-1]
@@ -136,13 +124,11 @@ def test_sync_and_async_client_option_parity_and_non_bypassable_redactor() -> No
 
     # Async AsyncReinwrightAPIClient non-bypassable redactor + callable record redactor
     async def _run_async() -> None:
-        async_validator = _FakeOpenAPIValidator()
         async with AsyncReinwrightAPIClient(
             base_url="https://api.example.test",
             auth_headers=bearer_auth(secret_token),
             follow_redirects=False,
             redactor=_PassThroughRedactor(),
-            openapi_validator=async_validator,
             transport=httpx.MockTransport(_handler),
         ) as async_client:
             assert (await async_client.get("/redirect")).status_code == 302
@@ -154,7 +140,6 @@ def test_sync_and_async_client_option_parity_and_non_bypassable_redactor() -> No
             assert secret_token not in rec.model_dump_json()
             assert "[CUST]" in rec.url
             assert rec.response_body["customer_code"] == "[CUST]"
-            assert async_client.openapi_violations == ["missing_field"]
 
         # Callable redactor hook applied after core redaction on both clients
         def _callable_redactor(record: NetworkRecord) -> NetworkRecord:
@@ -395,93 +380,6 @@ def test_arun_idempotency_probe_barrier_concurrency_pass_and_race_detection() ->
             assert race_report.duplicate_ids_detected is True
             assert len(race_report.unique_ids) > 1
             assert race_report.state_check_passed is False
-
-    asyncio.run(_run())
-
-
-# ---------------------------------------------------------------------------
-# 3. Native Async OpenAPI Fuzzer (arun_openapi_fuzz)
-# ---------------------------------------------------------------------------
-
-
-def test_arun_openapi_fuzz_deterministic_detects_5xx_and_secret_leaks() -> None:
-    spec: dict[str, Any] = {
-        "openapi": "3.0.3",
-        "info": {"title": "Fuzz Target", "version": "1.0.0"},
-        "paths": {
-            "/users": {
-                "post": {
-                    "requestBody": {
-                        "required": True,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "type": "object",
-                                    "required": ["email"],
-                                    "properties": {
-                                        "email": {"type": "string", "format": "email"},
-                                        "age": {"type": "integer"},
-                                    },
-                                }
-                            }
-                        },
-                    },
-                    "responses": {"400": {"description": "Bad Request"}},
-                }
-            }
-        },
-    }
-
-    fake_aws_key = "AKIAIOSFODNN7EXAMPLE"
-
-    def _handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8")) if request.content else None
-        if isinstance(body, dict) and body.get("age") == -1:
-            return httpx.Response(
-                500,
-                json={"error": f"Traceback (most recent call last):\nleak={fake_aws_key}"},
-            )
-        return httpx.Response(400, json={"error": "invalid"})
-
-    async def _run() -> None:
-        async with AsyncReinwrightAPIClient(
-            base_url="https://fuzz.example.test",
-            transport=httpx.MockTransport(_handler),
-        ) as client:
-            report = await arun_openapi_fuzz(
-                client,
-                spec,
-                seed=42,
-                max_cases_per_endpoint=8,
-                validate_responses=False,
-            )
-            assert report.passed is False
-            assert report.server_errors >= 1
-            assert report.stack_trace_leaks >= 1
-            assert report.secret_leaks >= 1
-            assert fake_aws_key not in report.model_dump_json()
-            assert all(rec.is_negative_probe for rec in client.records)
-
-        # Also works with an async callback directly
-        async def _clean_cb(
-            method: str, path: str, headers: dict[str, str], json_body: Any
-        ) -> NetworkRecord:
-            return NetworkRecord(
-                method=method,
-                url=f"https://clean.example.test{path}",
-                status=400,
-                response_body={"error": "rejected"},
-            )
-
-        clean_report = await arun_openapi_fuzz(
-            _clean_cb,
-            spec,
-            seed=42,
-            max_cases_per_endpoint=4,
-            validate_responses=False,
-        )
-        assert clean_report.passed is True
-        assert clean_report.total_cases == 4
 
     asyncio.run(_run())
 

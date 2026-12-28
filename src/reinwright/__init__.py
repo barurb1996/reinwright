@@ -4,8 +4,6 @@ Installation (Core + Optional Extras):
 - Lightweight Core (`pydantic`, `httpx`): `pip install reinwright`
 - Browser, Visual Diff & A11y (`playwright`, `pillow`, `axe-playwright-python`): `pip install "reinwright[web]"`
 - Accessibility Audits (`axe-playwright-python`): `pip install "reinwright[a11y]"`
-- OpenAPI / Contracts (`jsonschema`, `pyyaml`): `pip install "reinwright[openapi]"`
-  (alias: `pip install "reinwright[contracts]"`)
 - MCP Server (`mcp`): `pip install "reinwright[mcp]"`
 - All Optional Runtime Extras: `pip install "reinwright[all]"`
 
@@ -17,8 +15,7 @@ Curated Public API (`__all__`):
   `A11yReport`, `SecurityReport`
 - AI Actuator, Sensor & Eject: `AIDriver`, `AsyncAIDriver`, `PlaywrightDriver`,
   `AsyncPlaywrightDriver`, `create_provider`, `compile_cache_to_playwright`
-- API & Contracts: `ReinwrightAPIClient`, `AsyncReinwrightAPIClient`, `APIResponse`,
-  `OpenAPIValidator`
+- API Client: `ReinwrightAPIClient`, `AsyncReinwrightAPIClient`, `APIResponse`
 - Performance & SLA: `LoadRunner`, `SLAGate`
 - Zero-Trust Assertion Harness: `AssertionHarness`, `AsyncAssertionHarness`,
   `ZeroTrustEvaluator`
@@ -27,7 +24,7 @@ Curated Public API (`__all__`):
 All additional foundation types, protocols, exceptions, and subsystem helpers
 remain importable from their canonical submodules (e.g. `reinwright.types`,
 `reinwright.exceptions`, `reinwright.protocols`, `reinwright.core`,
-`reinwright.api`, `reinwright.contracts`, `reinwright.perf`, `reinwright.harness`,
+`reinwright.api`, `reinwright.perf`, `reinwright.harness`,
 `reinwright.reporter`) and are preserved via lazy top-level re-exports for
 backward compatibility.
 """
@@ -90,35 +87,6 @@ if TYPE_CHECKING:
     )
     from reinwright.api.transports import (
         build_wsgi_transport as build_wsgi_transport,
-    )
-    from reinwright.contracts.drift import detect_schema_drift as detect_schema_drift
-    from reinwright.contracts.fuzzer import (
-        FuzzCase as FuzzCase,
-    )
-    from reinwright.contracts.fuzzer import (
-        arun_openapi_fuzz as arun_openapi_fuzz,
-    )
-    from reinwright.contracts.fuzzer import (
-        generate_fuzz_cases as generate_fuzz_cases,
-    )
-    from reinwright.contracts.fuzzer import (
-        run_openapi_fuzz as run_openapi_fuzz,
-    )
-    from reinwright.contracts.openapi import OpenAPIValidator as OpenAPIValidator
-    from reinwright.contracts.snapshot import (
-        build_traffic_snapshot as build_traffic_snapshot,
-    )
-    from reinwright.contracts.snapshot import (
-        compare_traffic_against_snapshot as compare_traffic_against_snapshot,
-    )
-    from reinwright.contracts.snapshot import (
-        diff_traffic_snapshots as diff_traffic_snapshots,
-    )
-    from reinwright.contracts.snapshot import (
-        load_traffic_schema_snapshot as load_traffic_schema_snapshot,
-    )
-    from reinwright.contracts.snapshot import (
-        save_traffic_schema_snapshot as save_traffic_schema_snapshot,
     )
     from reinwright.core.agent import AIDriver as AIDriver
     from reinwright.core.async_agent import AsyncAIDriver as AsyncAIDriver
@@ -185,12 +153,6 @@ if TYPE_CHECKING:
         ActionExecutionError as ActionExecutionError,
     )
     from reinwright.exceptions import (
-        ContractSchemaError as ContractSchemaError,
-    )
-    from reinwright.exceptions import (
-        ContractViolationError as ContractViolationError,
-    )
-    from reinwright.exceptions import (
         GoalTimeoutError as GoalTimeoutError,
     )
     from reinwright.exceptions import (
@@ -233,9 +195,6 @@ if TYPE_CHECKING:
     from reinwright.harness.evaluator import ZeroTrustEvaluator as ZeroTrustEvaluator
     from reinwright.harness.mcp_server import (
         ReinwrightMCPServer as ReinwrightMCPServer,
-    )
-    from reinwright.harness.mcp_server import (
-        diff_api_contract as diff_api_contract,
     )
     from reinwright.harness.mcp_server import (
         inspect_failure as inspect_failure,
@@ -415,9 +374,6 @@ if TYPE_CHECKING:
         CacheMode as CacheMode,
     )
     from reinwright.types import (
-        ContractViolation as ContractViolation,
-    )
-    from reinwright.types import (
         DeviceProfile as DeviceProfile,
     )
     from reinwright.types import (
@@ -425,12 +381,6 @@ if TYPE_CHECKING:
     )
     from reinwright.types import (
         ExtractionRecord as ExtractionRecord,
-    )
-    from reinwright.types import (
-        FuzzFinding as FuzzFinding,
-    )
-    from reinwright.types import (
-        FuzzReport as FuzzReport,
     )
     from reinwright.types import (
         GoalResult as GoalResult,
@@ -475,9 +425,6 @@ if TYPE_CHECKING:
         PerfRegressionDiff as PerfRegressionDiff,
     )
     from reinwright.types import (
-        SchemaDriftItem as SchemaDriftItem,
-    )
-    from reinwright.types import (
         SecurityFinding as SecurityFinding,
     )
     from reinwright.types import (
@@ -494,9 +441,6 @@ if TYPE_CHECKING:
     )
     from reinwright.types import (
         VisualDiffResult as VisualDiffResult,
-    )
-    from reinwright.types import (
-        WebSocketMessageRecord as WebSocketMessageRecord,
     )
     from reinwright.types import (
         WebVitalsReport as WebVitalsReport,
@@ -518,7 +462,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ReinwrightAPIClient": ("reinwright.api.client", "ReinwrightAPIClient"),
     "AsyncReinwrightAPIClient": ("reinwright.api.async_client", "AsyncReinwrightAPIClient"),
     "APIResponse": ("reinwright.api.assertions", "APIResponse"),
-    "OpenAPIValidator": ("reinwright.contracts.openapi", "OpenAPIValidator"),
     "LoadRunner": ("reinwright.perf.load_runner", "LoadRunner"),
     "SLAGate": ("reinwright.perf.sla", "SLAGate"),
     "AssertionHarness": ("reinwright.harness.assertions", "AssertionHarness"),
@@ -534,13 +477,11 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # Exceptions
     "InvariantViolationError": ("reinwright.exceptions", "InvariantViolationError"),
     "NetworkContractError": ("reinwright.exceptions", "NetworkContractError"),
-    "ContractViolationError": ("reinwright.exceptions", "ContractViolationError"),
     "SLABudgetError": ("reinwright.exceptions", "SLABudgetError"),
     "AccessibilityViolationError": ("reinwright.exceptions", "AccessibilityViolationError"),
     "SecurityViolationError": ("reinwright.exceptions", "SecurityViolationError"),
     "VisualRegressionError": ("reinwright.exceptions", "VisualRegressionError"),
     "ReplayCacheError": ("reinwright.exceptions", "ReplayCacheError"),
-    "ContractSchemaError": ("reinwright.exceptions", "ContractSchemaError"),
     "MaxStepsExceededError": ("reinwright.exceptions", "MaxStepsExceededError"),
     "GoalTimeoutError": ("reinwright.exceptions", "GoalTimeoutError"),
     "ActionExecutionError": ("reinwright.exceptions", "ActionExecutionError"),
@@ -574,12 +515,9 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AuthMatrixReport": ("reinwright.types", "AuthMatrixReport"),
     "BoundingBox": ("reinwright.types", "BoundingBox"),
     "CacheMode": ("reinwright.types", "CacheMode"),
-    "ContractViolation": ("reinwright.types", "ContractViolation"),
     "DeviceProfile": ("reinwright.types", "DeviceProfile"),
     "ElementMark": ("reinwright.types", "ElementMark"),
     "ExtractionRecord": ("reinwright.types", "ExtractionRecord"),
-    "FuzzFinding": ("reinwright.types", "FuzzFinding"),
-    "FuzzReport": ("reinwright.types", "FuzzReport"),
     "GoalResult": ("reinwright.types", "GoalResult"),
     "IdempotencyReport": ("reinwright.types", "IdempotencyReport"),
     "InvariantConfig": ("reinwright.types", "InvariantConfig"),
@@ -594,14 +532,12 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "OracleGuardEvent": ("reinwright.types", "OracleGuardEvent"),
     "PageSnapshot": ("reinwright.types", "PageSnapshot"),
     "PerfRegressionDiff": ("reinwright.types", "PerfRegressionDiff"),
-    "SchemaDriftItem": ("reinwright.types", "SchemaDriftItem"),
     "SecurityFinding": ("reinwright.types", "SecurityFinding"),
     "SecuritySeverity": ("reinwright.types", "SecuritySeverity"),
     "StepRecord": ("reinwright.types", "StepRecord"),
     "TestStatus": ("reinwright.types", "TestStatus"),
     "TokenUsage": ("reinwright.types", "TokenUsage"),
     "VisualDiffResult": ("reinwright.types", "VisualDiffResult"),
-    "WebSocketMessageRecord": ("reinwright.types", "WebSocketMessageRecord"),
     "WebVitalsReport": ("reinwright.types", "WebVitalsReport"),
     # Subsystem helpers & secondary classes
     "OpenAIProvider": ("reinwright.core.providers", "OpenAIProvider"),
@@ -635,25 +571,6 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "arun_auth_matrix": ("reinwright.api.security_probes", "arun_auth_matrix"),
     "run_idempotency_probe": ("reinwright.api.security_probes", "run_idempotency_probe"),
     "arun_idempotency_probe": ("reinwright.api.security_probes", "arun_idempotency_probe"),
-    "detect_schema_drift": ("reinwright.contracts.drift", "detect_schema_drift"),
-    "FuzzCase": ("reinwright.contracts.fuzzer", "FuzzCase"),
-    "generate_fuzz_cases": ("reinwright.contracts.fuzzer", "generate_fuzz_cases"),
-    "run_openapi_fuzz": ("reinwright.contracts.fuzzer", "run_openapi_fuzz"),
-    "arun_openapi_fuzz": ("reinwright.contracts.fuzzer", "arun_openapi_fuzz"),
-    "build_traffic_snapshot": ("reinwright.contracts.snapshot", "build_traffic_snapshot"),
-    "save_traffic_schema_snapshot": (
-        "reinwright.contracts.snapshot",
-        "save_traffic_schema_snapshot",
-    ),
-    "load_traffic_schema_snapshot": (
-        "reinwright.contracts.snapshot",
-        "load_traffic_schema_snapshot",
-    ),
-    "diff_traffic_snapshots": ("reinwright.contracts.snapshot", "diff_traffic_snapshots"),
-    "compare_traffic_against_snapshot": (
-        "reinwright.contracts.snapshot",
-        "compare_traffic_against_snapshot",
-    ),
     "compare_perf_baselines": ("reinwright.perf.sla", "compare_perf_baselines"),
     "records_to_k6_script": ("reinwright.perf.journey_bridge", "records_to_k6_script"),
     "records_to_locust_file": ("reinwright.perf.journey_bridge", "records_to_locust_file"),
@@ -665,7 +582,6 @@ _COMPAT_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "run_stdio_server": ("reinwright.harness.mcp_server", "run_stdio_server"),
     "verify_url": ("reinwright.harness.mcp_server", "verify_url"),
     "verify_flow": ("reinwright.harness.mcp_server", "verify_flow"),
-    "diff_api_contract": ("reinwright.harness.mcp_server", "diff_api_contract"),
     "inspect_failure": ("reinwright.harness.mcp_server", "inspect_failure"),
     "AsyncPlaywrightZeroTrustBridge": (
         "reinwright.harness.async_playwright_bridge",
@@ -735,7 +651,6 @@ __all__ = [
     "ReinwrightAPIClient",
     "AsyncReinwrightAPIClient",
     "APIResponse",
-    "OpenAPIValidator",
     "LoadRunner",
     "SLAGate",
     "AssertionHarness",

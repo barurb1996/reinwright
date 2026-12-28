@@ -17,7 +17,6 @@ from reinwright.core.driver import (
     _SPA_SETTLE_JS,
     MAX_ROUTE_DELAY_MS,
     PlaywrightDriver,
-    _is_open_sse_response,
 )
 from reinwright.types import (
     ActionType,
@@ -628,24 +627,12 @@ class TestShadowDomIframesSSEAndRoutes:
         with pytest.raises(ValueError, match="Invalid empty segment"):
             driver._resolve_locator("#btn", frame_path=[""])
 
-    def test_sse_detection_has_zero_playwright_private_internals(self) -> None:
+    def test_driver_has_zero_playwright_private_internals(self) -> None:
         driver_src = (
             Path(__file__).resolve().parents[2] / "src" / "reinwright" / "core" / "driver.py"
         ).read_text(encoding="utf-8")
         assert "_impl_obj" not in driver_src
         assert "_finished_promise" not in driver_src
-
-        # Public API detection works cleanly
-        class _StreamingResp:
-            def finished(self) -> None:
-                raise AssertionError("must not call finished()")
-
-        assert _is_open_sse_response(_StreamingResp(), {"content-type": "text/event-stream"}) is True
-        assert _is_open_sse_response(_StreamingResp(), {"content-type": "application/json"}) is False
-
-        finished_resp = _StreamingResp()
-        finished_resp._reinwright_finished = True  # type: ignore[attr-defined]
-        assert _is_open_sse_response(finished_resp, {"content-type": "text/event-stream"}) is False
 
     def test_route_delay_uses_page_wait_for_timeout_not_blocking_sleep(
         self,

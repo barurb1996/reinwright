@@ -30,7 +30,6 @@ _DOCTOR_PACKAGES: tuple[tuple[str, str, bool], ...] = (
     ("httpx", "httpx", True),
     ("pillow", "PIL", True),
     ("pytest", "pytest", False),
-    ("pyyaml", "yaml", False),
 )
 
 _CHROMIUM_BINARY_NAMES = frozenset(

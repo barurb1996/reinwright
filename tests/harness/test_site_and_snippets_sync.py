@@ -61,6 +61,13 @@ def test_site_app_js_snippets_match_live_api_and_v3_scope() -> None:
         "no_anr=",
         "harness.audit_mobile_a11y",
         "mask_mobile_bars=",
+        "harness.fuzz_openapi",
+        "harness.expect_schema_snapshot",
+        "harness.expect_openapi_conformance",
+        "harness.expect_ws_message",
+        "diff_api_contract",
+        "reinwright api-diff",
+        "4 tools",
     ):
         assert forbidden not in app_js, f"Broken/stale token in site/app.js: {forbidden!r}"
 

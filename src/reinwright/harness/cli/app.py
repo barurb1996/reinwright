@@ -7,14 +7,10 @@ from collections.abc import Sequence
 from typing import Any
 
 from reinwright import __version__
-from reinwright.harness.cli.cmd_contracts import (
-    _cmd_api_diff,
-    _cmd_perf_compare,
-    _cmd_verify_contract,
-)
 from reinwright.harness.cli.cmd_doctor import _cmd_doctor
 from reinwright.harness.cli.cmd_eject import _cmd_eject
 from reinwright.harness.cli.cmd_init import _cmd_init
+from reinwright.harness.cli.cmd_perf import _cmd_perf_compare
 from reinwright.harness.cli.cmd_report import _cmd_report, _cmd_summary
 from reinwright.harness.cli.cmd_trends import _cmd_trends
 
@@ -231,77 +227,6 @@ def build_parser() -> argparse.ArgumentParser:
                         "action": "store_true",
                         "default": False,
                         "help": "Exit 0 even when tests failed or violated Zero-Trust invariants.",
-                    },
-                ),
-            ),
-        ),
-        (
-            "verify-contract",
-            "Verify an OpenAPI 3.0/3.1 spec against a live HTTP base URL.",
-            _cmd_verify_contract,
-            (
-                (("contract_path",), {"help": "Path to an OpenAPI 3.0/3.1 JSON/YAML file."}),
-                (
-                    ("--base-url",),
-                    {
-                        "required": True,
-                        "help": "Base URL of the provider service to verify against.",
-                    },
-                ),
-                (
-                    ("--header",),
-                    {
-                        "action": "append",
-                        "default": None,
-                        "help": "Optional HTTP header ('Name: Value') sent with verification requests.",
-                    },
-                ),
-                (
-                    ("--strict-paths",),
-                    {
-                        "action": "store_true",
-                        "default": False,
-                        "help": "Fail if undocumented paths are encountered (OpenAPI mode).",
-                    },
-                ),
-                (
-                    ("--allow-empty",),
-                    {
-                        "action": "store_true",
-                        "default": False,
-                        "help": "Exit 0 even if 0 parameterless GET endpoints were tested (OpenAPI mode).",
-                    },
-                ),
-            ),
-        ),
-        (
-            "api-diff",
-            "Compare a baseline API schema snapshot against current snapshot or evidence JSON.",
-            _cmd_api_diff,
-            (
-                (
-                    ("baseline_json",),
-                    {"help": "Path to baseline API traffic schema snapshot (or evidence.json)."},
-                ),
-                (
-                    ("current_path",),
-                    {"help": "Path to current API snapshot JSON or Reinwright evidence.json."},
-                ),
-                (
-                    ("--fail-on-breaking",),
-                    {
-                        "action": "store_true",
-                        "default": False,
-                        "help": "Exit non-zero (1) if any breaking API schema changes are detected.",
-                    },
-                ),
-                (
-                    ("--format",),
-                    {
-                        "dest": "output_format",
-                        "choices": ["text", "json"],
-                        "default": "text",
-                        "help": "Output format: text table or json (default: text).",
                     },
                 ),
             ),

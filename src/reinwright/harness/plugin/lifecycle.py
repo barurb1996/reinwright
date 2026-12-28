@@ -395,12 +395,10 @@ def pytest_runtest_setup(item: pytest.Item) -> Generator[None, Any, None]:
     from reinwright.harness.assertions import AssertionHarness
 
     update_baselines = bool(item.config.getoption("--reinwright-update-baselines"))
-    update_contracts = bool(item.config.getoption("--reinwright-update-contracts"))
     active_harness = AssertionHarness(
         driver=None,
         test_name=item.nodeid,
         update_visual_baselines=update_baselines,
-        update_contract_baselines=update_contracts,
     )
     bridge = _attach_zero_trust_page_bridge(page, active_harness)
     _stash_set(item, _STASH_HARNESS, active_harness, legacy_attr="_reinwright_harness")
@@ -462,7 +460,6 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
                         break
                     inv = active_harness.invariant_config
                     with active_harness._lock:
-                        has_openapi = bool(active_harness._openapi_validators)
                         needs_auto_a11y = (
                             inv.no_a11y_violations and not active_harness._a11y_reports
                         )
@@ -474,7 +471,6 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
                         or inv.allowed_domains is not None
                         or inv.forbidden_url_patterns
                         or needs_auto_a11y
-                        or has_openapi
                     ):
                         needs_async_browser_eval = True
                         break

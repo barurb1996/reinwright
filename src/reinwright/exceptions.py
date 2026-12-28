@@ -148,20 +148,6 @@ class ProviderError(ReinwrightError):
         self.retryable = retryable
 
 
-class ContractViolationError(ZeroTrustViolationError):
-    """Raised when deterministic OpenAPI, CDC, or realtime contract checks fail."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        violations: list[Any] | None = None,
-        report: VerificationReport | None = None,
-    ) -> None:
-        super().__init__(message, report=report)
-        self.violations = violations or []
-
-
 class SLABudgetError(ZeroTrustViolationError):
     """Raised when a load test or Web Vitals budget breaches its deterministic SLA."""
 
@@ -220,7 +206,3 @@ class VisualRegressionError(ZeroTrustViolationError):
 
 class ReplayCacheError(ReinwrightError):
     """Raised when the deterministic replay cache is missing or corrupt in strict mode."""
-
-
-class ContractSchemaError(ReinwrightError):
-    """Raised when an OpenAPI or CDC contract file is missing, invalid, or unparseable."""

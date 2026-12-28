@@ -48,7 +48,6 @@ from reinwright.types import (
     ProviderName,
     StepRecord,
     TokenUsage,
-    WebSocketMessageRecord,
 )
 from tests.conftest import FakeBrowserDriver
 from tests.fakes import FakeContext as _FakeContext
@@ -56,7 +55,6 @@ from tests.fakes import FakeDialog as _FakeDialog
 from tests.fakes import FakeFrame as _FakeFrame
 from tests.fakes import FakePage as _FakePlaywrightPage
 from tests.fakes import FakeRoute as _FakeRoute
-from tests.fakes import FakeWebSocket as _FakeWebSocket
 
 
 class TestGroundingUIPro:
@@ -307,34 +305,6 @@ class TestPlaywrightDriverUIPro:
         driver.clear_routes()
         assert page.unroute_all_calls == 1
         assert page.routes == []
-
-    def test_attach_observer_ws_and_backward_compatibility(self) -> None:
-        page = _FakePlaywrightPage()
-        driver = PlaywrightDriver(page, include_screenshots=False)
-
-        net_records: list[NetworkRecord] = []
-        ws_records: list[WebSocketMessageRecord] = []
-
-        # Backward compatible 3-arg call first
-        driver.attach_observer(
-            on_network=net_records.append,
-            on_console_error=lambda _: None,
-            on_page_error=lambda _: None,
-        )
-        # Optional on_ws_message attached afterwards
-        driver.attach_observer(on_ws_message=ws_records.append)
-
-        ws = _FakeWebSocket("wss://app.example.com/stream")
-        page.emit("websocket", ws)
-        ws.emit("framesent", json.dumps({"op": "subscribe", "channel": "orders"}))
-        ws.emit("framereceived", b'{"event":"tick","price":12.5}')
-
-        assert len(ws_records) == 2
-        assert ws_records[0].direction == "sent"
-        assert ws_records[0].payload == {"op": "subscribe", "channel": "orders"}
-        assert ws_records[1].direction == "received"
-        assert ws_records[1].payload == {"event": "tick", "price": 12.5}
-        assert ws_records[1].event_type == "websocket"
 
     def test_select_in_iframe_resolves_frame_locator(self) -> None:
         page = _FakePlaywrightPage()

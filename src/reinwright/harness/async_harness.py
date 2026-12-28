@@ -38,7 +38,6 @@ from reinwright.types import (
     AuthMatrixCase,
     AuthMatrixReport,
     ExtractionRecord,
-    FuzzReport,
     GoalResult,
     IdempotencyReport,
     InvariantConfig,
@@ -49,7 +48,6 @@ from reinwright.types import (
     NetworkExpectation,
     NetworkRecord,
     OracleGuardEvent,
-    SchemaDriftItem,
     SecurityReport,
     SecuritySeverity,
     StepRecord,
@@ -58,7 +56,6 @@ from reinwright.types import (
     TokenUsage,
     VerificationReport,
     VisualDiffResult,
-    WebSocketMessageRecord,
     WebVitalsReport,
 )
 
@@ -134,16 +131,6 @@ def _is_async_api_client(client: Any) -> bool:
     )
 
 
-def _driver_accepts_ws_observer(fn: Callable[..., Any]) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return "on_ws_message" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
-
-
 def _warn_deprecated(old: str, new: str) -> None:
     warnings.warn(
         f"AsyncAssertionHarness.{old}() is deprecated in v3.0.0; use {new}() instead.",
@@ -160,18 +147,6 @@ def _fwd(ns: dict[str, Any], *drop: str) -> dict[str, Any]:
     return {k: v for k, v in ns.items() if k != "self" and k not in drop}
 
 
-def _make_fuzz_error_record(client: Any, method: str, path: str, exc: Exception) -> NetworkRecord:
-    return NetworkRecord(
-        method=method.upper(),
-        url=redact_inline_secrets(redact_url(f"{getattr(client, 'base_url', '')}{path}")),
-        status=None,
-        failed=True,
-        failure_text=redact_inline_secrets(f"{type(exc).__name__}: {exc}"),
-        source="api",
-        is_negative_probe=True,
-    )
-
-
 class AsyncAssertionHarness:
     """Native async deterministic oracle composing :class:`AssertionHarness`."""
 
@@ -181,7 +156,6 @@ class AsyncAssertionHarness:
         test_name: str = "unnamed_async_test",
         invariants: InvariantConfig | None = None,
         update_visual_baselines: bool = False,
-        update_contract_baselines: bool = False,
         sync_harness: AssertionHarness | None = None,
     ) -> None:
         self._sync = sync_harness or AssertionHarness(
@@ -189,7 +163,6 @@ class AsyncAssertionHarness:
             test_name=test_name,
             invariants=invariants,
             update_visual_baselines=update_visual_baselines,
-            update_contract_baselines=update_contract_baselines,
         )
         self._page: Any | None = None
         self._async_bridge: AsyncPlaywrightZeroTrustBridge | None = None
@@ -211,17 +184,12 @@ class AsyncAssertionHarness:
                         "_assertions",
                         "_network_expectations",
                         "_network_rules",
-                        "_realtime_rules",
-                        "_openapi_validators",
-                        "_contract_violations",
                         "_token_usages",
                         "_a11y_reports",
                         "_security_reports",
                         "_auth_matrix_reports",
-                        "_fuzz_reports",
                         "_idempotency_reports",
                         "_oracle_violations",
-                        "_ws_messages",
                         "_web_vitals",
                         "_load_results",
                         "_visual_diffs",
@@ -260,7 +228,6 @@ class AsyncAssertionHarness:
         inv = self._sync.invariant_config
         with self._sync._lock:
             needs_auto_a11y = inv.no_a11y_violations and not self._sync._a11y_reports
-            has_openapi = bool(self._sync._openapi_validators)
         return bool(
             inv.https_only
             or inv.secure_cookies
@@ -269,7 +236,6 @@ class AsyncAssertionHarness:
             or inv.allowed_domains is not None
             or inv.forbidden_url_patterns
             or needs_auto_a11y
-            or has_openapi
         )
 
     @property
@@ -318,10 +284,6 @@ class AsyncAssertionHarness:
         return self._sync.page_errors
 
     @property
-    def ws_messages(self) -> list[WebSocketMessageRecord]:
-        return self._sync.ws_messages
-
-    @property
     def assertions(self) -> list[AssertionResult]:
         return self._sync.assertions
 
@@ -360,10 +322,6 @@ class AsyncAssertionHarness:
     @property
     def auth_matrix_reports(self) -> list[AuthMatrixReport]:
         return self._sync.auth_matrix_reports
-
-    @property
-    def fuzz_reports(self) -> list[FuzzReport]:
-        return self._sync.fuzz_reports
 
     @property
     def idempotency_reports(self) -> list[IdempotencyReport]:
@@ -724,93 +682,6 @@ class AsyncAssertionHarness:
             )
         return report
 
-    async def fuzz_openapi(
-        self,
-        client: Any,
-        spec: dict[str, Any] | str | Path | Any,
-        *,
-        seed: int = 42,
-        max_cases_per_endpoint: int = 12,
-        include_methods: Sequence[str] = ("GET", "POST", "PUT", "PATCH", "DELETE"),
-        fail_on_5xx: bool = True,
-        fail_on_secret_leak: bool = True,
-        validate_responses: bool = True,
-        fail_on_schema_violation: bool = True,
-        spec_base_dir: str | Path | None = None,
-        headers: Mapping[str, str] | None = None,
-        name: str | None = None,
-    ) -> FuzzReport:
-        kw = _fwd(locals(), "client", "spec", "headers", "name")
-        from reinwright.contracts.fuzzer import arun_openapi_fuzz, run_openapi_fuzz
-
-        if hasattr(spec, "spec") and callable(getattr(spec, "validate_record", None)):
-            resolved_spec = spec.spec
-            kw["spec_base_dir"] = spec_base_dir or getattr(spec, "_spec_base_dir", None)
-        else:
-            resolved_spec = spec
-        extra_headers = dict(headers) if headers else {}
-        with self._sync._negative_probe_scope(cross_thread=True):
-            if _is_async_api_client(client):
-
-                async def _areq(m: str, p: str, h: dict[str, str], b: Any) -> NetworkRecord:
-                    try:
-                        resp = await client.request(
-                            m, p, headers={**extra_headers, **h} or None, json=b
-                        )
-                        resp.record.is_negative_probe = True
-                        return resp.record
-                    except Exception as exc:
-                        return _make_fuzz_error_record(client, m, p, exc)
-
-                report = await arun_openapi_fuzz(_areq, resolved_spec, **kw)
-            else:
-
-                def _sreq(m: str, p: str, h: dict[str, str], b: Any) -> NetworkRecord:
-                    try:
-                        resp = client.request(m, p, headers={**extra_headers, **h} or None, json=b)
-                        resp.record.is_negative_probe = True
-                        return resp.record
-                    except Exception as exc:
-                        return _make_fuzz_error_record(client, m, p, exc)
-
-                report = await asyncio.to_thread(run_openapi_fuzz, _sreq, resolved_spec, **kw)
-        return self._sync.contracts._record_fuzz_report(report, client=client, seed=seed, name=name)
-
-    def expect_openapi_conformance(
-        self, spec: Any, *, strict_paths: bool = False
-    ) -> AsyncAssertionHarness:
-        if callable(getattr(spec, "validate_record", None)):
-            with self._sync._lock:
-                self._sync._openapi_validators.append(spec)
-            return self
-        self._sync.expect_openapi_conformance(spec, strict_paths=strict_paths)
-        return self
-
-    def expect_ws_message(
-        self,
-        url_pattern: str,
-        *,
-        schema: Any | None = None,
-        direction: str | None = None,
-        event_type: str | None = None,
-        min_messages: int = 1,
-        max_messages: int | None = None,
-        description: str = "",
-    ) -> AsyncAssertionHarness:
-        self._sync.expect_ws_message(**_fwd(locals()))
-        return self
-
-    def expect_schema_snapshot(
-        self,
-        baseline_path: str | Path,
-        *,
-        records: Sequence[NetworkRecord] | None = None,
-        update_baseline: bool | None = None,
-        fail_on_breaking: bool = True,
-        name: str | None = None,
-    ) -> list[SchemaDriftItem]:
-        return self._sync.expect_schema_snapshot(**_fwd(locals()))
-
     async def expect_sql_row(
         self,
         connection_or_path: Any,
@@ -1113,15 +984,12 @@ class AsyncAssertionHarness:
         self._async_bridge = bridge
         return bridge
 
-    def _driver_obs_kwargs(self, fn: Callable[..., Any]) -> dict[str, Any]:
-        obs: dict[str, Any] = {
+    def _driver_obs_kwargs(self) -> dict[str, Any]:
+        return {
             "on_network": self.record_network,
             "on_console_error": self.record_console_error,
             "on_page_error": self.record_page_error,
         }
-        if _driver_accepts_ws_observer(fn):
-            obs["on_ws_message"] = self.record_ws_message
-        return obs
 
     def attach_async_driver(self, driver: Any) -> AsyncAssertionHarness:
         if driver is None:
@@ -1135,7 +1003,7 @@ class AsyncAssertionHarness:
             raise TypeError(
                 "attach_async_driver() requires a driver exposing `.attach_observer(...)`."
             )
-        attach_fn(**self._driver_obs_kwargs(attach_fn))
+        attach_fn(**self._driver_obs_kwargs())
         self._async_driver = driver
         return self
 
@@ -1143,7 +1011,7 @@ class AsyncAssertionHarness:
         driver, self._async_driver = self._async_driver, None
         if driver is not None and callable(detach_fn := getattr(driver, "detach_observer", None)):
             with contextlib.suppress(Exception):
-                detach_fn(**self._driver_obs_kwargs(detach_fn))
+                detach_fn(**self._driver_obs_kwargs())
 
     def attach_async_api(self, client: AsyncReinwrightAPIClient | Any) -> AsyncAssertionHarness:
         attach_fn = getattr(client, "attach_observer", None)
@@ -1228,9 +1096,6 @@ class AsyncAssertionHarness:
 
     def record_page_error(self, message: str) -> None:
         self._sync.record_page_error(message)
-
-    def record_ws_message(self, message: WebSocketMessageRecord) -> None:
-        self._sync.record_ws_message(message)
 
     def on_goal_start(self, goal: str) -> None:
         self._sync.on_goal_start(goal)

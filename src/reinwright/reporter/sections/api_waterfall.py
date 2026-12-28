@@ -1,4 +1,4 @@
-"""Network traffic, waterfall, WebSocket/SSE, Web Vitals, and load SLA renderers."""
+"""Network traffic, waterfall, Web Vitals, and load SLA renderers."""
 
 from __future__ import annotations
 
@@ -176,27 +176,6 @@ def _render_network_section(ev: TestEvidence) -> str:
             "</table></div>"
         )
 
-    ws_html = ""
-    if ev.ws_messages:
-        ws_rows = "".join(
-            "<tr>"
-            f'<td><span class="cat-pill">{esc(msg.event_type)}</span></td>'
-            f'<td><span class="method-pill">{esc(msg.direction)}</span></td>'
-            f'<td class="mono cell-wrap">{esc(_redact_url(msg.url))}</td>'
-            f'<td><pre class="json-pre">{esc(_format_json_pretty(_redact_body(msg.payload if msg.payload is not None else msg.raw_text)))}</pre></td>'
-            "</tr>"
-            for msg in ev.ws_messages
-        )
-        ws_html = (
-            '<div class="section-header" style="margin-top:16px;">'
-            "<h3>WebSocket / SSE Messages</h3>"
-            f'<span class="section-meta">{len(ev.ws_messages)} frame(s)</span>'
-            "</div>"
-            '<div class="table-wrap"><table class="data-table">'
-            "<thead><tr><th>Type</th><th>Direction</th><th>URL</th><th>Payload</th></tr></thead>"
-            f"<tbody>{ws_rows}</tbody></table></div>"
-        )
-
     err_records = [n for n in ev.network if n.failed or (n.status is not None and n.status >= 400)]
     ignored_err_count = sum(1 for n in err_records if _is_ignored_network_error(n, ev.invariants))
     active_err_count = len(err_records) - ignored_err_count
@@ -216,7 +195,6 @@ def _render_network_section(ev: TestEvidence) -> str:
         f'<span class="section-meta">{len(ev.network)} request(s){meta_suffix}</span>'
         "</div>"
         f"{body}"
-        f"{ws_html}"
         "</section>"
     )
 

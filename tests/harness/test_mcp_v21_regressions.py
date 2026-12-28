@@ -164,7 +164,7 @@ class TestMCPAxeOnlyA11y:
         assert clean["a11y"] is None
 
     def test_mcp_tool_definitions_have_no_minimal_engine_references(self) -> None:
-        assert len(TOOL_DEFINITIONS) == 4
+        assert len(TOOL_DEFINITIONS) == 3
         assert TOOL_DEFINITIONS == CORE_TOOL_DEFINITIONS
         serialized = json.dumps(TOOL_DEFINITIONS).lower()
         assert "minimal" not in serialized
