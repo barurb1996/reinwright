@@ -131,24 +131,42 @@ class MCPBrowserPool:
 
     @staticmethod
     def _close_resources(browser: Any, pw: Any) -> None:
-        if browser is not None:
-            with contextlib.suppress(Exception):
-                browser.close()
-        if pw is not None:
-            with contextlib.suppress(Exception):
-                pw.stop()
+        for obj, method in ((browser, "close"), (pw, "stop")):
+            if obj is not None:
+                with contextlib.suppress(Exception):
+                    getattr(obj, method)()
 
-    def _teardown_browser_on_thread(self) -> None:
-        """Close the current browser and stop Playwright (must run on the pool thread)."""
+    @staticmethod
+    def _close_page_and_context(page: Any, context: Any) -> None:
+        for obj in (page, context):
+            if obj is not None:
+                with contextlib.suppress(Exception):
+                    obj.close()
+
+    def _is_stale_locked(self, generation: int | None) -> bool:
+        return self._closed or (generation is not None and self._generation != generation)
+
+    def _teardown_browser_on_thread(self, generation: int | None = None) -> None:
+        """Close the current browser and stop Playwright (must run on the pool thread).
+
+        When *generation* is given (worker-thread recovery paths), bail out if the pool
+        has been closed or reset so a stale thread never clobbers a newer generation's browser.
+        """
         with self._lock:
-            browser = self._browser
-            pw = self._playwright
-            self._browser = None
-            self._playwright = None
+            if generation is not None and self._is_stale_locked(generation):
+                return
+            browser, pw = self._browser, self._playwright
+            self._browser = self._playwright = None
         self._close_resources(browser, pw)
 
     def _reset_hung_executor(self, executor: ThreadPoolExecutor) -> None:
-        """Detach a timed-out executor and best-effort tear down its stale browser."""
+        """Detach a timed-out executor and run best-effort cleanup of its stale browser.
+
+        Playwright's synchronous API is thread-affine, so off-thread ``browser.close()`` /
+        ``pw.stop()`` is strictly best-effort: a genuinely deadlocked Chromium process may
+        linger until process exit, while detaching the hung executor guarantees subsequent
+        MCP calls run cleanly on a fresh worker thread without blocking.
+        """
         with self._lock:
             if self._executor is not executor:
                 return
@@ -173,15 +191,14 @@ class MCPBrowserPool:
     def _ensure_browser_on_thread(self, generation: int | None = None) -> Any:
         """Return a live connected Chromium browser, launching lazily or recovering if dead."""
         with self._lock:
-            if self._closed or (generation is not None and self._generation != generation):
+            if self._is_stale_locked(generation):
                 raise RuntimeError("MCPBrowserPool executor was reset.")
-            current_browser = self._browser
-            current_pw = self._playwright
+            current_browser, current_pw = self._browser, self._playwright
         if current_browser is not None and _is_browser_connected(current_browser):
             return current_browser
 
         if current_browser is not None or current_pw is not None:
-            self._teardown_browser_on_thread()
+            self._teardown_browser_on_thread(generation=generation)
 
         factory = (
             self._playwright_factory
@@ -200,13 +217,10 @@ class MCPBrowserPool:
             raise
 
         with self._lock:
-            if self._closed or (generation is not None and self._generation != generation):
-                stale = True
-            else:
-                self._playwright = pw
-                self._browser = browser
+            stale = self._is_stale_locked(generation)
+            if not stale:
+                self._playwright, self._browser = pw, browser
                 self._launch_count += 1
-                stale = False
         if stale:
             self._close_resources(browser, pw)
             raise RuntimeError("MCPBrowserPool executor was reset.")
@@ -227,27 +241,26 @@ class MCPBrowserPool:
                 set_timeout = getattr(page, "set_default_timeout", None)
                 if callable(set_timeout):
                     set_timeout(timeout_ms)
-                self._context_count += 1
+                with self._lock:
+                    stale = self._is_stale_locked(generation)
+                    if not stale:
+                        self._context_count += 1
+                if stale:
+                    self._close_page_and_context(page, context)
+                    raise RuntimeError("MCPBrowserPool executor was reset.")
                 return context, page
             except Exception as exc:
                 last_exc = exc
-                if page is not None:
-                    with contextlib.suppress(Exception):
-                        page.close()
-                if context is not None:
-                    with contextlib.suppress(Exception):
-                        context.close()
+                self._close_page_and_context(page, context)
                 if attempt == 0 and _is_browser_closed_error(exc):
                     with self._lock:
-                        if self._closed or (
-                            generation is not None and self._generation != generation
-                        ):
+                        if self._is_stale_locked(generation):
                             raise RuntimeError("MCPBrowserPool executor was reset.") from exc
                     _stderr_log(
                         f"browser pool detected closed/crashed browser during new_context; "
                         f"relaunching ({_redact_text(str(exc))})"
                     )
-                    self._teardown_browser_on_thread()
+                    self._teardown_browser_on_thread(generation=generation)
                     continue
                 raise
         if last_exc is not None:  # pragma: no cover
@@ -289,13 +302,13 @@ class MCPBrowserPool:
                         _owned_playwright=None,
                     )
                 except Exception:
-                    with contextlib.suppress(Exception):
-                        page.close()
-                    with contextlib.suppress(Exception):
-                        context.close()
+                    self._close_page_and_context(page, context)
                     raise
 
                 try:
+                    with self._lock:
+                        if self._is_stale_locked(generation):
+                            raise RuntimeError("MCPBrowserPool executor was reset.")
                     return fn(driver)
                 finally:
                     with contextlib.suppress(Exception):

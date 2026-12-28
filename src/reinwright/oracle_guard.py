@@ -274,13 +274,14 @@ def _is_typeddict(tp: Any) -> bool:
 
 
 def _is_verdict_literal_values(values: Sequence[Any]) -> bool:
-    if not values:
+    nn = [v for v in values if v is not None]
+    if not nn:
         return False
-    if all(isinstance(v, bool) for v in values):
+    if all(isinstance(v, bool) for v in nn):
         return True
     return (
-        all(isinstance(v, str) for v in values)
-        and {v.strip().lower() for v in values} in _VERDICT_LITERAL_PAIRS
+        all(isinstance(v, str) for v in nn)
+        and {v.strip().lower() for v in nn} in _VERDICT_LITERAL_PAIRS
     )
 
 
@@ -370,7 +371,7 @@ def _type_matches(tp: Any, mode: str, visited: frozenset[int] = frozenset()) -> 
             return bool(tp.strip()) and _ast_matches(ast.parse(tp, mode="eval").body, mode)
         except SyntaxError:
             return False
-    if (mode in ("verdict", "top") and _type_matches(tp, "bool", visited)) or (
+    if (mode == "verdict" and _type_matches(tp, "bool", visited)) or (
         mode == "top" and _type_matches(tp, "verdict", visited)
     ):
         return True

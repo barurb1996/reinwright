@@ -447,6 +447,12 @@ class TestMCPBrowserPoolUnit:
     def test_run_with_driver_enforces_timeout_tears_down_hung_browser_and_recovers(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """Note: off-thread close()/stop() in _reset_hung_executor is best-effort cleanup.
+
+        Playwright's sync API is thread-affine, so a genuinely deadlocked Chromium process may
+        linger until process exit while the pool detaches a fresh worker thread and refuses
+        to block subsequent MCP calls.
+        """
         import concurrent.futures
 
         import reinwright.harness.mcp.browser_pool as pool_mod
@@ -523,6 +529,82 @@ class TestMCPBrowserPoolUnit:
         assert "leak" in captured.err
         assert "caller-stdout" in captured.out
         assert "caller-after" in captured.out
+
+    def test_stale_generation_does_not_clobber_browser_or_execute_fn_after_reset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import reinwright.harness.mcp.browser_pool as pool_mod
+
+        thread_log: list[int] = []
+        browsers: list[_FakeBrowser] = []
+        entered_new_ctx = threading.Event()
+        release_new_ctx = threading.Event()
+        stale_fn_called = threading.Event()
+
+        class _BlockingFirstBrowser(_FakeBrowser):
+            def __init__(self, *, block_once: bool, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+                self._block_once = block_once
+
+            def new_context(self, **kwargs: Any) -> _FakeContext:
+                if self._block_once:
+                    self._block_once = False
+                    entered_new_ctx.set()
+                    release_new_ctx.wait(timeout=5.0)
+                return super().new_context(**kwargs)
+
+        created_count = 0
+
+        class _Mgr(_FakePlaywrightManager):
+            def launch(self, *, headless: bool = True, **_kwargs: Any) -> _FakeBrowser:
+                nonlocal created_count
+                assert headless is True
+                self._thread_log.append(threading.get_ident())
+                created_count += 1
+                browser = _BlockingFirstBrowser(
+                    block_once=(created_count == 1),
+                    thread_log=self._thread_log,
+                )
+                self._browsers_created.append(browser)
+                return browser
+
+        pool = MCPBrowserPool(
+            playwright_factory=lambda: _Mgr(thread_log=thread_log, browsers_created=browsers)
+        )
+        try:
+            monkeypatch.setattr(pool_mod, "_MIN_CALL_TIMEOUT_S", 0.05)
+            monkeypatch.setattr(pool_mod, "_CALL_TIMEOUT_BUFFER_S", 0.0)
+
+            with pytest.raises(TimeoutError):
+                pool.run_with_driver(
+                    timeout_ms=50,
+                    fn=lambda _d: stale_fn_called.set(),
+                )
+            assert entered_new_ctx.is_set()
+
+            # Fresh generation launches browser #2
+            monkeypatch.setattr(pool_mod, "_MIN_CALL_TIMEOUT_S", 10.0)
+            assert pool.run_with_driver(timeout_ms=1000, fn=lambda _d: "fresh") == "fresh"
+            assert len(browsers) == 2
+            assert browsers[1].closed is False
+
+            # Stale generation teardown MUST NOT clobber generation 1's live browser
+            pool._teardown_browser_on_thread(generation=0)
+            assert pool._browser is browsers[1]
+            assert browsers[1].closed is False
+
+            # Releasing stale context creation must NOT increment context_count or invoke fn
+            ctx_before = pool.context_count
+            release_new_ctx.set()
+            assert not stale_fn_called.wait(timeout=0.15)
+            assert pool.context_count == ctx_before
+            assert pool._browser is browsers[1]
+            assert browsers[1].closed is False
+        finally:
+            pool.close()
+
+        # pool.close() (generation=None with _closed=True) still tears down live browser #2
+        assert browsers[1].closed is True
 
 
 # ---------------------------------------------------------------------------

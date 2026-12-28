@@ -734,6 +734,12 @@ class VerdictDictModel(BaseModel):
         ("Literal['pass', 'fail']", "schema_bare_bool"),
         ("Optional[Literal['PASS', 'FAIL']]", "schema_bare_bool"),
         ("dict[str, bool]", "schema_bare_bool"),
+        ({"enum": ["pass", "fail", None]}, "schema_bare_bool"),
+        ({"enum": [True, False, None]}, "schema_bare_bool"),
+        (Literal["pass", "fail", None], "schema_bare_bool"),
+        (Literal[True, False, None], "schema_bare_bool"),
+        ("Literal['pass', 'fail', None]", "schema_bare_bool"),
+        ("Literal[True, False, None]", "schema_bare_bool"),
     ],
 )
 def test_strict_mode_blocks_enum_mapping_ref_and_stringified_literal_bypasses(
