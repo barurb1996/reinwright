@@ -364,3 +364,52 @@ class TestProtocolsAlignmentV170:
             APIClientProtocol,
         ):
             assert getattr(proto, "_is_runtime_protocol", False) is True
+
+
+class TestTokenUsageSum:
+    """Verify `TokenUsage.sum()` normalizes `total_tokens` consistently for 0, 1, and N items."""
+
+    def test_empty_returns_none(self) -> None:
+        assert TokenUsage.sum([]) is None
+
+    def test_single_item_normalizes_missing_total_tokens(self) -> None:
+        result = TokenUsage.sum([TokenUsage(prompt_tokens=100, completion_tokens=50)])
+        assert result is not None
+        assert result.prompt_tokens == 100
+        assert result.completion_tokens == 50
+        assert result.total_tokens == 150
+
+    def test_multiple_items_normalize_and_aggregate(self) -> None:
+        result = TokenUsage.sum(
+            [
+                TokenUsage(
+                    prompt_tokens=100,
+                    completion_tokens=50,
+                    cost_usd=0.001,
+                    model="m1",
+                    provider="p1",
+                    cached=True,
+                    cache_read_tokens=40,
+                ),
+                TokenUsage(
+                    prompt_tokens=20,
+                    completion_tokens=10,
+                    total_tokens=35,
+                    cost_usd=0.002,
+                    model="m2",
+                    provider="",
+                    cached=False,
+                    cache_creation_tokens=15,
+                ),
+            ]
+        )
+        assert result is not None
+        assert result.prompt_tokens == 120
+        assert result.completion_tokens == 60
+        assert result.total_tokens == 185
+        assert result.cost_usd == pytest.approx(0.003)
+        assert result.model == "m2"
+        assert result.provider == "p1"
+        assert result.cached is False
+        assert result.cache_read_tokens == 40
+        assert result.cache_creation_tokens == 15

@@ -113,8 +113,6 @@ class TokenUsage(BaseModel):
         """Aggregate a sequence of ``TokenUsage`` records into a single summary."""
         if not usages:
             return None
-        if len(usages) == 1:
-            return usages[0]
         return cls(
             prompt_tokens=sum(u.prompt_tokens for u in usages),
             completion_tokens=sum(u.completion_tokens for u in usages),

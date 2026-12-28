@@ -1,4 +1,4 @@
-"""100% offline Stage 4 hardening tests for Security, API Probes, and Perf/k6."""
+"""100% offline hardening tests for Security and API Probes."""
 
 from __future__ import annotations
 
