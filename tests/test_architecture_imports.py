@@ -973,7 +973,7 @@ _LEGACY_LARGE_FILE_CEILINGS: dict[str, int] = {
     "harness/mcp/tools_verify.py": 1121,
     "core/grounding.py": 1072,
     "reporter/trends.py": 1053,
-    "oracle_guard.py": 999,
+    "oracle_guard.py": 750,
     "harness/oracles.py": 942,
     "redaction.py": 904,
     "core/extraction_recipes.py": 893,

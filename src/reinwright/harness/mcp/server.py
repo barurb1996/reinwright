@@ -8,14 +8,13 @@ import atexit
 import contextlib
 import inspect
 import json
-import sys
-import threading
 import weakref
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
 from reinwright import __version__
 from reinwright.harness.evaluator import _format_exc_chain
+from reinwright.harness.mcp._stdio import _redirect_thread_stdout_to_stderr
 from reinwright.harness.mcp.browser_pool import MCPBrowserPool
 from reinwright.harness.mcp.framing import (
     CORE_TOOL_DEFINITIONS,
@@ -41,65 +40,6 @@ _STDLIB_TRANSPORT_REMOVED_ERROR = (
     "Reinwright now uses the official 'mcp' SDK exclusively (transport='sdk'). "
     'Install it with: pip install "reinwright[mcp]"'
 )
-
-# ---------------------------------------------------------------------------
-# Thread-safe per-thread stdout -> stderr redirection (no global sys.stdout race)
-# ---------------------------------------------------------------------------
-
-_stdout_proxy_lock = threading.Lock()
-_stdout_proxy_depth = 0
-_stdout_original: Any = None
-_thread_stdout_state = threading.local()
-
-
-class _ThreadLocalStdoutProxy:
-    """Routes ``sys.stdout`` writes to a thread-local target when set, else default stdout."""
-
-    def __init__(self, default_stream: Any) -> None:
-        self._default_stream = default_stream
-
-    def _active(self) -> Any:
-        target = getattr(_thread_stdout_state, "target", None)
-        return target if target is not None else self._default_stream
-
-    def write(self, data: str) -> int:
-        return int(self._active().write(data))
-
-    def writelines(self, lines: Any) -> None:
-        self._active().writelines(lines)
-
-    def flush(self) -> None:
-        self._active().flush()
-
-    def isatty(self) -> bool:
-        return bool(self._active().isatty())
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._active(), name)
-
-
-@contextlib.contextmanager
-def _redirect_thread_stdout_to_stderr() -> Iterator[None]:
-    """Redirect ``sys.stdout`` to ``sys.stderr`` ONLY for the current thread."""
-    global _stdout_proxy_depth, _stdout_original
-
-    prev_target = getattr(_thread_stdout_state, "target", None)
-    stderr_stream = sys.stderr
-    with _stdout_proxy_lock:
-        if _stdout_proxy_depth == 0:
-            _stdout_original = sys.stdout
-            sys.stdout = _ThreadLocalStdoutProxy(_stdout_original)
-        _stdout_proxy_depth += 1
-        _thread_stdout_state.target = stderr_stream
-    try:
-        yield
-    finally:
-        with _stdout_proxy_lock:
-            _thread_stdout_state.target = prev_target
-            _stdout_proxy_depth -= 1
-            if _stdout_proxy_depth == 0 and _stdout_original is not None:
-                sys.stdout = _stdout_original
-                _stdout_original = None
 
 
 class ReinwrightMCPServer:

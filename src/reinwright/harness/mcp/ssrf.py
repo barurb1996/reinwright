@@ -47,61 +47,38 @@ _ENUM_PYTEST_FLAGS: dict[str, tuple[frozenset[str], bool]] = {
     "--reinwright-provider": (frozenset({"openai", "anthropic", "gemini", "ollama", "mock"}), True),
 }
 _VALUE_PYTEST_FLAGS = frozenset(
-    {
-        "-k",
-        "-m",
-        "-n",
-        "--maxfail",
-        "--reinwright-max-steps",
-        "--reinwright-timeout",
-        "--reinwright-device",
-        "--reinwright-api-base-url",
-        "--reinwright-model",
-        *_PATH_PYTEST_FLAGS,
-        *_ENUM_PYTEST_FLAGS.keys(),
-    }
+    {"-k", "-m", "-n", "--maxfail", "--reinwright-max-steps", "--reinwright-timeout"}
+    | {"--reinwright-device", "--reinwright-api-base-url", "--reinwright-model"}
+    | _PATH_PYTEST_FLAGS
+    | _ENUM_PYTEST_FLAGS.keys()
 )
-
-
 _BLOCKED_METADATA_HOSTS = frozenset(
-    {
-        "metadata",
-        "metadata.google.internal",
-        "metadata.goog",
-        "metadata.azure.com",
-        "metadata.azure.internal",
-        "metadata.aws.internal",
-        "metadata.internal",
-        "instance-data",
-        "instance-data.ec2.internal",
-    }
+    {"metadata", "metadata.google.internal", "metadata.goog", "metadata.azure.com"}
+    | {"metadata.azure.internal", "metadata.aws.internal", "metadata.internal"}
+    | {"instance-data", "instance-data.ec2.internal"}
 )
 # Unconditionally blocked even with allow_private_network=True
-_BLOCKED_IPV4_NETWORKS = (
-    ipaddress.IPv4Network("169.254.0.0/16"),  # link-local / cloud metadata
-    ipaddress.IPv4Network("100.100.100.200/32"),  # Alibaba Cloud metadata
-    ipaddress.IPv4Network("224.0.0.0/4"),  # multicast
-    ipaddress.IPv4Network("240.0.0.0/4"),  # reserved / future use & broadcast
+_BLOCKED_IPV4_NETWORKS = tuple(
+    ipaddress.IPv4Network(n)
+    for n in ("169.254.0.0/16", "100.100.100.200/32", "224.0.0.0/4", "240.0.0.0/4")
 )
 # Blocked by default; permitted only with explicit allow_private_network=True
-_BLOCKED_PRIVATE_IPV4_NETWORKS = (
-    ipaddress.IPv4Network("127.0.0.0/8"),  # loopback
-    ipaddress.IPv4Network("10.0.0.0/8"),  # RFC 1918
-    ipaddress.IPv4Network("172.16.0.0/12"),  # RFC 1918
-    ipaddress.IPv4Network("192.168.0.0/16"),  # RFC 1918
-    ipaddress.IPv4Network("0.0.0.0/8"),  # "this" network
-    ipaddress.IPv4Network("100.64.0.0/10"),  # RFC 6598 CGNAT / EKS / Tailscale
+_BLOCKED_PRIVATE_IPV4_NETWORKS = tuple(
+    ipaddress.IPv4Network(n)
+    for n in (
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "0.0.0.0/8",
+        "100.64.0.0/10",
+    )
 )
-_BLOCKED_IPV6_NETWORKS = (
-    ipaddress.IPv6Network("fe80::/10"),  # link-local
-    ipaddress.IPv6Network("fd00:ec2::254/128"),  # AWS IMDSv2 IPv6
-    ipaddress.IPv6Network("ff00::/8"),  # multicast
+_BLOCKED_IPV6_NETWORKS = tuple(
+    ipaddress.IPv6Network(n) for n in ("fe80::/10", "fd00:ec2::254/128", "ff00::/8")
 )
-_BLOCKED_PRIVATE_IPV6_NETWORKS = (
-    ipaddress.IPv6Network("::1/128"),  # loopback
-    ipaddress.IPv6Network("::/128"),  # unspecified
-    ipaddress.IPv6Network("fc00::/7"),  # ULA private
-    ipaddress.IPv6Network("64:ff9b:1::/48"),  # RFC 8215 private NAT64
+_BLOCKED_PRIVATE_IPV6_NETWORKS = tuple(
+    ipaddress.IPv6Network(n) for n in ("::1/128", "::/128", "fc00::/7", "64:ff9b:1::/48")
 )
 _IPV6_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV6_V4TRANSLATED_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
@@ -111,6 +88,9 @@ _IPV6_UNSPECIFIED = ipaddress.IPv6Address("::")
 _IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECT_HOPS = 10
+_HTTP_SCHEMES = frozenset({"http", "https"})
+_WS_SCHEMES = frozenset({"ws", "wss"})
+_DEFAULT_SCHEME_PORTS: dict[str, int] = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 
 _WILDCARD_DNS_BLOCKED_IP_RE = re.compile(
     r"(?:^|[.-])(?:169[.-]254[.-]\d{1,3}[.-]\d{1,3}|100[.-]100[.-]100[.-]200)(?:[.-]|$)"
@@ -392,14 +372,15 @@ def _is_blocked_ssrf_ip(
             embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
             if _is_blocked_ssrf_ip(embedded_v4, allow_private_network=allow_private_network):
                 return True
-        if any(ip in net for net in _BLOCKED_IPV6_NETWORKS):
-            return True
-        return not allow_private_network and any(
-            ip in net for net in _BLOCKED_PRIVATE_IPV6_NETWORKS
+        blocked: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = _BLOCKED_IPV6_NETWORKS
+        priv: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+            _BLOCKED_PRIVATE_IPV6_NETWORKS
         )
-    if any(ip in net for net in _BLOCKED_IPV4_NETWORKS):
-        return True
-    return not allow_private_network and any(ip in net for net in _BLOCKED_PRIVATE_IPV4_NETWORKS)
+    else:
+        blocked, priv = _BLOCKED_IPV4_NETWORKS, _BLOCKED_PRIVATE_IPV4_NETWORKS
+    return any(ip in n for n in blocked) or (
+        not allow_private_network and any(ip in n for n in priv)
+    )
 
 
 def _validate_resolved_dns(
@@ -409,51 +390,44 @@ def _validate_resolved_dns(
     normalized = hostname.strip().lower().rstrip(".")
     if not normalized:
         raise ValueError("URL must include a non-empty hostname (SSRF protection).")
+    if _is_blocked_metadata_hostname(normalized):
+        raise ValueError(f"Blocked cloud metadata hostname {hostname!r} (SSRF protection).")
+    if _WILDCARD_DNS_BLOCKED_IP_RE.search(normalized) is not None:
+        raise ValueError(f"Blocked wildcard link-local/metadata IP {hostname!r} (SSRF protection).")
+    if not allow_private_network and _WILDCARD_DNS_PRIVATE_IP_RE.search(normalized) is not None:
+        raise ValueError(f"Blocked private wildcard IP {hostname!r} (SSRF protection).")
     if _is_localhost_hostname(normalized):
         if not allow_private_network:
-            raise ValueError(
-                f"Blocked localhost/loopback hostname {hostname!r} "
-                "(SSRF protection; pass --allow-private-network to opt in)."
-            )
+            raise ValueError(f"Blocked localhost hostname {hostname!r} (SSRF protection).")
         return
-    if _WILDCARD_DNS_BLOCKED_IP_RE.search(normalized) is not None:
-        raise ValueError(
-            f"Blocked hostname encoding restricted link-local/metadata IP {hostname!r} (SSRF protection)."
-        )
-    if not allow_private_network and _WILDCARD_DNS_PRIVATE_IP_RE.search(normalized) is not None:
-        raise ValueError(
-            f"Blocked hostname encoding restricted private network IP {hostname!r} "
-            "(SSRF protection; pass --allow-private-network to opt in)."
-        )
     try:
         addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ValueError(
-            f"Blocked hostname {hostname!r}: DNS resolution failed ({exc}) (SSRF protection)."
+            f"Blocked {hostname!r}: DNS resolution failed ({exc}) (SSRF protection)."
         ) from exc
     if not addr_infos:
-        raise ValueError(
-            f"Blocked hostname {hostname!r}: DNS resolution returned no addresses (SSRF protection)."
-        )
-
+        raise ValueError(f"Blocked {hostname!r}: DNS returned no addresses (SSRF protection).")
     for info in addr_infos:
-        sockaddr = info[4]
-        if not sockaddr:
+        if not info[4]:
             continue
-        raw_ip = str(sockaddr[0])
+        raw_ip = str(info[4][0])
         resolved_ip = _parse_ip_address(raw_ip)
         if resolved_ip is None:
-            raise ValueError(
-                f"Blocked DNS resolution for {hostname!r}: unparseable address {raw_ip!r} (SSRF protection)."
-            )
+            raise ValueError(f"Blocked DNS for {hostname!r}: unparseable {raw_ip!r} (SSRF).")
         if _is_blocked_ssrf_ip(resolved_ip, allow_private_network=allow_private_network):
             raise ValueError(
                 f"Blocked DNS resolution for {hostname!r} -> {resolved_ip} (SSRF protection)."
             )
 
 
-def _validate_http_url(url: str, *, allow_private_network: bool = False) -> str:
-    """Validate that *url* uses http/https, has a host, and does not target blocked SSRF ranges."""
+def _validate_network_url(
+    url: str,
+    *,
+    allowed_schemes: frozenset[str],
+    allow_private_network: bool = False,
+) -> str:
+    """Validate scheme, host, IP literal, metadata, and DNS resolution for HTTP(S)/WS(S) URLs."""
     if not isinstance(url, str) or not url.strip():
         raise ValueError("URL must be a non-empty string.")
     if any(ch in url for ch in ("\x00", "\r", "\n")):
@@ -461,9 +435,10 @@ def _validate_http_url(url: str, *, allow_private_network: bool = False) -> str:
     cleaned = url.strip()
     parsed = urlparse(cleaned)
     scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"}:
+    if scheme not in allowed_schemes:
+        names = " and ".join(f"'{s}'" for s in sorted(allowed_schemes))
         raise ValueError(
-            f"Unsupported URL scheme {parsed.scheme!r}: only 'http' and 'https' URLs are permitted."
+            f"Unsupported URL scheme {parsed.scheme!r}: only {names} URLs are permitted."
         )
     hostname = parsed.hostname
     if not parsed.netloc or not hostname:
@@ -478,11 +453,23 @@ def _validate_http_url(url: str, *, allow_private_network: bool = False) -> str:
             )
     else:
         try:
-            port = parsed.port or (443 if scheme == "https" else 80)
+            port = parsed.port or _DEFAULT_SCHEME_PORTS[scheme]
         except ValueError as exc:
             raise ValueError(f"Invalid port in URL {cleaned!r}: {exc}") from exc
         _validate_resolved_dns(hostname, port, allow_private_network=allow_private_network)
     return cleaned
+
+
+def _validate_http_url(url: str, *, allow_private_network: bool = False) -> str:
+    return _validate_network_url(
+        url, allowed_schemes=_HTTP_SCHEMES, allow_private_network=allow_private_network
+    )
+
+
+def _validate_ws_url(url: str, *, allow_private_network: bool = False) -> str:
+    return _validate_network_url(
+        url, allowed_schemes=_WS_SCHEMES, allow_private_network=allow_private_network
+    )
 
 
 def _abort_route(route: Any, reason: str = "blockedbyclient") -> None:
@@ -492,6 +479,17 @@ def _abort_route(route: Any, reason: str = "blockedbyclient") -> None:
             abort_fn(reason)
         except TypeError:
             abort_fn()
+
+
+def _close_ws_route(ws_route: Any) -> None:
+    close_fn = getattr(ws_route, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn(code=1008, reason="SSRF blocked")
+        except TypeError:
+            close_fn()
+        return
+    _abort_route(ws_route)
 
 
 def _extract_location_header(response: Any) -> str | None:
@@ -512,7 +510,7 @@ def _extract_location_header(response: Any) -> str | None:
 
 
 def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = False) -> list[str]:
-    """Attach a Playwright context-level route guard blocking SSRF subrequests and redirects."""
+    """Attach Playwright context-level HTTP and WebSocket route guards blocking SSRF targets."""
     blocked_urls: list[str] = []
     page = getattr(driver, "page", None) or getattr(driver, "_page", None)
     context = (
@@ -524,44 +522,91 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
     route_fn = getattr(context, "route", None) if context is not None else None
     if not callable(route_fn):
         route_fn = getattr(page, "route", None) if page is not None else None
-    if not callable(route_fn):
+    ws_fn = getattr(context, "route_web_socket", None) if context is not None else None
+    if not callable(ws_fn):
+        ws_fn = getattr(page, "route_web_socket", None) if page is not None else None
+    if not callable(route_fn) and not callable(ws_fn):
         return blocked_urls
+
+    def _block(url: str, msg: str, route: Any, *, ws: bool = False) -> None:
+        blocked_urls.append(_redact_text(url))
+        _stderr_log(msg)
+        _close_ws_route(route) if ws else _abort_route(route)
+
+    def _check_peer(resp: Any, url: str, route: Any) -> bool:
+        fn = getattr(resp, "server_addr", None)
+        if not callable(fn):
+            return True
+        safe_url = _redact_text(url)
+        try:
+            addr = fn()
+        except Exception as exc:
+            _block(url, f"SSRF peer check failed for {safe_url}: {_redact_text(str(exc))}", route)
+            return False
+        raw_ip = (
+            addr.get("ipAddress") if isinstance(addr, Mapping) else getattr(addr, "ipAddress", None)
+        )
+        if not isinstance(raw_ip, str) or not raw_ip.strip():
+            _block(url, f"SSRF post-connect blocked missing peer IP for {safe_url}", route)
+            return False
+        peer_ip = _parse_ip_address(raw_ip)
+        if peer_ip is None or _is_blocked_ssrf_ip(
+            peer_ip, allow_private_network=allow_private_network
+        ):
+            _block(
+                url,
+                f"SSRF post-connect blocked peer IP {_redact_text(raw_ip)} for {safe_url}",
+                route,
+            )
+            return False
+        return True
+
+    def _guard_ws(ws_route: Any) -> None:
+        ws_url = str(getattr(ws_route, "url", "") or "")
+        try:
+            _validate_ws_url(ws_url, allow_private_network=allow_private_network)
+        except ValueError as exc:
+            _block(
+                ws_url,
+                f"SSRF WS blocked {_redact_text(ws_url)}: {_redact_text(str(exc))}",
+                ws_route,
+                ws=True,
+            )
+            return
+        if callable(connect_fn := getattr(ws_route, "connect_to_server", None)):
+            connect_fn()
 
     def _guard_route(route: Any, request: Any = None) -> None:
         req = request if request is not None else getattr(route, "request", None)
         req_url = str(getattr(req, "url", "") or "")
         scheme = urlparse(req_url).scheme.lower()
-        if scheme in {"http", "https"}:
+        if scheme in _HTTP_SCHEMES:
             try:
                 _validate_http_url(req_url, allow_private_network=allow_private_network)
             except ValueError as exc:
-                blocked_urls.append(_redact_text(req_url))
-                _stderr_log(
-                    f"SSRF route guard blocked {_redact_text(req_url)}: {_redact_text(str(exc))}"
+                _block(
+                    req_url,
+                    f"SSRF blocked {_redact_text(req_url)}: {_redact_text(str(exc))}",
+                    route,
                 )
-                _abort_route(route)
                 return
         elif scheme and scheme not in {"data", "blob", "about"}:
-            blocked_urls.append(_redact_text(req_url))
-            _stderr_log(f"SSRF route guard blocked non-HTTP scheme {_redact_text(req_url)}")
-            _abort_route(route)
+            _block(req_url, f"SSRF blocked non-HTTP scheme {_redact_text(req_url)}", route)
             return
         else:
             if callable(getattr(route, "continue_", None)):
                 route.continue_()
             return
-
-        fetch_fn = getattr(route, "fetch", None)
-        fulfill_fn = getattr(route, "fulfill", None)
+        fetch_fn, fulfill_fn = getattr(route, "fetch", None), getattr(route, "fulfill", None)
         if callable(fetch_fn) and callable(fulfill_fn):
-            current_url = req_url
-            initial_origin = (urlsplit(req_url).scheme.lower(), urlsplit(req_url).netloc.lower())
-            current_method = str(getattr(req, "method", "GET") or "GET").upper()
-            drop_body_on_hop = False
-            req_headers_raw = getattr(req, "headers", None)
-            base_headers: dict[str, str] = (
-                {str(k): str(v) for k, v in req_headers_raw.items()}
-                if isinstance(req_headers_raw, Mapping)
+            url = req_url
+            origin0 = (urlsplit(req_url).scheme.lower(), urlsplit(req_url).netloc.lower())
+            method = str(getattr(req, "method", "GET") or "GET").upper()
+            drop_body = False
+            hdrs_raw = getattr(req, "headers", None)
+            hdrs = (
+                {str(k): str(v) for k, v in hdrs_raw.items()}
+                if isinstance(hdrs_raw, Mapping)
                 else {}
             )
             for hop in range(_MAX_REDIRECT_HOPS + 1):
@@ -569,96 +614,70 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
                     if hop == 0:
                         resp = fetch_fn(max_redirects=0)
                     else:
-                        hop_origin = (
-                            urlsplit(current_url).scheme.lower(),
-                            urlsplit(current_url).netloc.lower(),
-                        )
-                        hop_kwargs: dict[str, Any] = {
-                            "url": current_url,
-                            "method": current_method,
-                            "max_redirects": 0,
-                        }
-                        if hop_origin != initial_origin:
-                            hop_kwargs["headers"] = {
+                        kw: dict[str, Any] = {"url": url, "method": method, "max_redirects": 0}
+                        if (urlsplit(url).scheme.lower(), urlsplit(url).netloc.lower()) != origin0:
+                            kw["headers"] = {
                                 k: v
-                                for k, v in base_headers.items()
+                                for k, v in hdrs.items()
                                 if k.lower() != "host" and not is_sensitive_header_name(k)
                             }
-                        if drop_body_on_hop:
-                            hop_kwargs["post_data"] = ""
-                        resp = fetch_fn(**hop_kwargs)
+                        if drop_body:
+                            kw["post_data"] = ""
+                        resp = fetch_fn(**kw)
                 except Exception as exc:
                     _stderr_log(
-                        f"SSRF route guard fetch failed for {_redact_text(current_url)}: "
-                        f"{_redact_text(str(exc))}"
+                        f"SSRF fetch failed for {_redact_text(url)}: {_redact_text(str(exc))}"
                     )
                     _abort_route(route, "failed")
                     return
-                server_addr_fn = getattr(resp, "server_addr", None)
-                if callable(server_addr_fn):
-                    try:
-                        addr_info = server_addr_fn()
-                    except Exception as exc:
-                        blocked_urls.append(_redact_text(current_url))
-                        _stderr_log(
-                            f"SSRF post-connect peer inspection failed for {_redact_text(current_url)}: "
-                            f"{_redact_text(str(exc))}"
-                        )
-                        _abort_route(route)
-                        return
-                    raw_ip = (
-                        addr_info.get("ipAddress")
-                        if isinstance(addr_info, Mapping)
-                        else getattr(addr_info, "ipAddress", None)
-                    )
-                    if isinstance(raw_ip, str) and raw_ip.strip():
-                        peer_ip = _parse_ip_address(raw_ip)
-                        if peer_ip is None or _is_blocked_ssrf_ip(
-                            peer_ip, allow_private_network=allow_private_network
-                        ):
-                            blocked_urls.append(_redact_text(current_url))
-                            _stderr_log(
-                                f"SSRF post-connect blocked peer IP {_redact_text(raw_ip)} "
-                                f"for {_redact_text(current_url)}"
-                            )
-                            _abort_route(route)
-                            return
-                status = int(getattr(resp, "status", 0) or 0)
-                if status not in _REDIRECT_STATUSES:
-                    fulfill_fn(response=resp)
+                if not _check_peer(resp, url, route):
                     return
-                location = _extract_location_header(resp)
+                status = int(getattr(resp, "status", 0) or 0)
+                location = _extract_location_header(resp) if status in _REDIRECT_STATUSES else None
                 if not location:
                     fulfill_fn(response=resp)
                     return
-                next_url = urljoin(current_url, location)
+                next_url = urljoin(url, location)
                 try:
                     _validate_http_url(next_url, allow_private_network=allow_private_network)
                 except ValueError as exc:
-                    blocked_urls.append(_redact_text(next_url))
-                    _stderr_log(
-                        f"SSRF route guard blocked redirect target {_redact_text(next_url)}: "
-                        f"{_redact_text(str(exc))}"
+                    _block(
+                        next_url,
+                        f"SSRF blocked redirect {_redact_text(next_url)}: {_redact_text(str(exc))}",
+                        route,
                     )
-                    _abort_route(route)
                     return
                 if hop >= _MAX_REDIRECT_HOPS:
-                    blocked_urls.append(_redact_text(next_url))
-                    _stderr_log(
-                        f"SSRF route guard blocked excessive redirects at {_redact_text(next_url)}"
+                    _block(
+                        next_url,
+                        f"SSRF blocked too many redirects: {_redact_text(next_url)}",
+                        route,
                     )
-                    _abort_route(route)
                     return
-                if status == 303 or (status in {301, 302} and current_method == "POST"):
-                    current_method = "GET"
-                    drop_body_on_hop = True
-                current_url = next_url
-
+                if status == 303 or (status in {301, 302} and method == "POST"):
+                    method, drop_body = "GET", True
+                url = next_url
         if callable(getattr(route, "continue_", None)):
             route.continue_()
 
-    route_fn("**/*", _guard_route)
+    if callable(route_fn):
+        route_fn("**/*", _guard_route)
+    if callable(ws_fn):
+        ws_fn("**/*", _guard_ws)
     return blocked_urls
+
+
+_FLAG_REGEX_RULES: dict[str, tuple[re.Pattern[str], str]] = {
+    "-k": (_SAFE_EXPR_RE, "Unsafe expression for {flag!r}: {val!r}"),
+    "-m": (_SAFE_EXPR_RE, "Unsafe expression for {flag!r}: {val!r}"),
+    "--maxfail": (_POSITIVE_INT_RE, "Flag {flag!r} requires a positive integer, got {val!r}"),
+    "--reinwright-max-steps": (
+        _POSITIVE_INT_RE,
+        "Flag {flag!r} requires a positive integer, got {val!r}",
+    ),
+    "--reinwright-device": (_SAFE_DEVICE_RE, "Unsafe value for '--reinwright-device': {val!r}"),
+    "--reinwright-model": (_SAFE_MODEL_RE, "Unsafe value for '--reinwright-model': {val!r}"),
+}
 
 
 def _validate_flag_value(flag: str, value: str, *, allow_private_network: bool = False) -> str:
@@ -694,30 +713,10 @@ def _validate_flag_value(flag: str, value: str, *, allow_private_network: bool =
         if not _POSITIVE_FLOAT_RE.match(cleaned) or float(cleaned) <= 0:
             raise ValueError(f"Flag {flag!r} requires a positive number, got {cleaned!r}")
         return cleaned
-    regex_rules: dict[str, tuple[re.Pattern[str], str]] = {
-        "-k": (_SAFE_EXPR_RE, f"Unsafe expression for {flag!r}: {cleaned!r}"),
-        "-m": (_SAFE_EXPR_RE, f"Unsafe expression for {flag!r}: {cleaned!r}"),
-        "--maxfail": (
-            _POSITIVE_INT_RE,
-            f"Flag {flag!r} requires a positive integer, got {cleaned!r}",
-        ),
-        "--reinwright-max-steps": (
-            _POSITIVE_INT_RE,
-            f"Flag {flag!r} requires a positive integer, got {cleaned!r}",
-        ),
-        "--reinwright-device": (
-            _SAFE_DEVICE_RE,
-            f"Unsafe value for '--reinwright-device': {cleaned!r}",
-        ),
-        "--reinwright-model": (
-            _SAFE_MODEL_RE,
-            f"Unsafe value for '--reinwright-model': {cleaned!r}",
-        ),
-    }
-    if flag in regex_rules:
-        pat, err_msg = regex_rules[flag]
+    if flag in _FLAG_REGEX_RULES:
+        pat, msg_tmpl = _FLAG_REGEX_RULES[flag]
         if not pat.match(cleaned):
-            raise ValueError(err_msg)
+            raise ValueError(msg_tmpl.format(flag=flag, val=cleaned))
         return cleaned
     raise ValueError(f"Unsupported pytest flag: {flag!r}")
 

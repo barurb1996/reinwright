@@ -255,3 +255,134 @@ def test_p0_ssrf_allow_private_hosts_false_overrides_allow_private_network_fail_
         assert "SSRF" in resp["content"][0]["text"] or "Blocked" in resp["content"][0]["text"]
     finally:
         srv.close()
+
+
+class _FakeWebSocketRoute:
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.closed = False
+        self.close_code: int | None = None
+        self.close_reason: str | None = None
+        self.connected = False
+
+    def close(self, code: int | None = None, reason: str | None = None) -> None:
+        self.closed = True
+        self.close_code = code
+        self.close_reason = reason
+
+    def connect_to_server(self) -> None:
+        self.connected = True
+
+
+class _FakeWSContext:
+    def __init__(self) -> None:
+        self.routes: list[tuple[str, Any]] = []
+        self.ws_routes: list[tuple[str, Any]] = []
+
+    def route(self, pattern: str, handler: Any) -> None:
+        self.routes.append((pattern, handler))
+
+    def route_web_socket(self, pattern: str, handler: Any) -> None:
+        self.ws_routes.append((pattern, handler))
+
+
+@pytest.mark.parametrize(
+    "blocked_url",
+    [
+        "http://169.254.169.254.localhost/latest/meta-data/",
+        "http://100.100.100.200.localhost/",
+        "http://metadata.google.internal.localhost/",
+    ],
+)
+def test_ssrf_blocks_metadata_and_link_local_subdomains_of_localhost(blocked_url: str) -> None:
+    with pytest.raises(ValueError, match="SSRF|Blocked"):
+        _validate_http_url(blocked_url, allow_private_network=False)
+    with pytest.raises(ValueError, match="SSRF|Blocked"):
+        _validate_http_url(blocked_url, allow_private_network=True)
+
+
+def test_ssrf_route_guard_hooks_websocket_and_blocks_ssrf_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_getaddrinfo(
+        host: str, port: Any, *args: Any, **kwargs: Any
+    ) -> list[tuple[Any, ...]]:
+        if host == "ws-rebind.attacker.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", int(port)))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    ctx = _FakeWSContext()
+    driver = type("_Driver", (), {"context": ctx})()
+    blocked = _install_ssrf_route_guard(driver, allow_private_network=False)
+
+    assert len(ctx.routes) == 1 and ctx.routes[0][0] == "**/*"
+    assert len(ctx.ws_routes) == 1 and ctx.ws_routes[0][0] == "**/*"
+    ws_guard = ctx.ws_routes[0][1]
+
+    for bad_ws in (
+        "ws://127.0.0.1:6379/",
+        "ws://169.254.169.254/latest/meta-data/",
+        "ws://ws-rebind.attacker.test/socket",
+        "wss://169.254.169.254.localhost/ws",
+        "ftp://safe.public.test/file",
+    ):
+        ws_route = _FakeWebSocketRoute(bad_ws)
+        ws_guard(ws_route)
+        assert ws_route.closed is True, bad_ws
+        assert ws_route.connected is False, bad_ws
+
+    good_ws = _FakeWebSocketRoute("wss://safe.public.test/ws")
+    ws_guard(good_ws)
+    assert good_ws.closed is False
+    assert good_ws.connected is True
+    assert len(blocked) == 5
+
+    # With allow_private_network=True, loopback WS is permitted but metadata WS stays blocked
+    ctx_priv = _FakeWSContext()
+    driver_priv = type("_DriverPriv", (), {"context": ctx_priv})()
+    _install_ssrf_route_guard(driver_priv, allow_private_network=True)
+    ws_guard_priv = ctx_priv.ws_routes[0][1]
+
+    local_ws = _FakeWebSocketRoute("ws://127.0.0.1:6379/")
+    ws_guard_priv(local_ws)
+    assert local_ws.connected is True
+    assert local_ws.closed is False
+
+    meta_ws = _FakeWebSocketRoute("ws://169.254.169.254/")
+    ws_guard_priv(meta_ws)
+    assert meta_ws.closed is True
+    assert meta_ws.connected is False
+
+
+@pytest.mark.parametrize("bad_server_addr", [None, {}, {"port": 443}, {"ipAddress": "   "}])
+def test_ssrf_route_guard_fails_closed_when_server_addr_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_server_addr: Any,
+) -> None:
+    def fake_getaddrinfo(
+        host: str, port: Any, *args: Any, **kwargs: Any
+    ) -> list[tuple[Any, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    class _MissingAddrResponse(FakeResponse):
+        def server_addr(self) -> Any:
+            return bad_server_addr
+
+    page = FakePage()
+    driver = FakeDriverWrapper(page)
+    blocked = _install_ssrf_route_guard(driver, allow_private_network=False)
+    guard = page.routes[0][1]
+
+    route = _FetchableFakeRoute(
+        "https://public.example.test/data",
+        {"https://public.example.test/data": _MissingAddrResponse(status=200)},
+    )
+    guard(route)
+    assert route.aborted is True
+    assert route.abort_reason == "blockedbyclient"
+    assert route.fulfilled is None
+    assert len(blocked) == 1

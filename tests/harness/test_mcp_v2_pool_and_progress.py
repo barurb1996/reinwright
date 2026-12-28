@@ -444,6 +444,86 @@ class TestMCPBrowserPoolUnit:
         assert closed_flags == [True]
         assert srv._atexit_close in unregistered
 
+    def test_run_with_driver_enforces_timeout_tears_down_hung_browser_and_recovers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import concurrent.futures
+
+        import reinwright.harness.mcp.browser_pool as pool_mod
+
+        seen_timeouts: list[float | None] = []
+        orig_result = concurrent.futures.Future.result
+
+        def _spy_result(self_fut: Any, timeout: float | None = None) -> Any:
+            seen_timeouts.append(timeout)
+            return orig_result(self_fut, timeout=timeout)
+
+        monkeypatch.setattr(concurrent.futures.Future, "result", _spy_result)
+
+        thread_log: list[int] = []
+        browsers: list[_FakeBrowser] = []
+        managers: list[_FakePlaywrightManager] = []
+
+        def _factory() -> _FakePlaywrightManager:
+            mgr = _FakePlaywrightManager(thread_log=thread_log, browsers_created=browsers)
+            managers.append(mgr)
+            return mgr
+
+        pool = MCPBrowserPool(playwright_factory=_factory)
+        try:
+            # 1. Verify default bounded timeout formula: max(10.0, timeout_ms / 1000.0 + 15.0)
+            assert pool.run_with_driver(timeout_ms=5000, fn=lambda _d: "ok") == "ok"
+            assert seen_timeouts[-1] == 20.0
+
+            # 2. Verify hung fn raises TimeoutError, tears down hung browser, and resets executor
+            release = threading.Event()
+            monkeypatch.setattr(pool_mod, "_MIN_CALL_TIMEOUT_S", 0.05)
+            monkeypatch.setattr(pool_mod, "_CALL_TIMEOUT_BUFFER_S", 0.0)
+
+            def _hang(_driver: Any) -> str:
+                release.wait(timeout=5.0)
+                return "late"
+
+            with pytest.raises(TimeoutError):
+                pool.run_with_driver(timeout_ms=50, fn=_hang)
+
+            assert browsers[0].closed is True
+            assert managers[0].stop_count == 1
+            assert pool.is_running is False
+            release.set()
+
+            # Subsequent call succeeds on a fresh executor/browser
+            monkeypatch.setattr(pool_mod, "_MIN_CALL_TIMEOUT_S", 10.0)
+            assert pool.run_with_driver(timeout_ms=1000, fn=lambda _d: "recovered") == "recovered"
+            assert len(browsers) == 2
+            assert browsers[1].closed is False
+        finally:
+            pool.close()
+
+    def test_run_with_driver_redirects_worker_stdout_to_stderr(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        thread_log: list[int] = []
+        browsers: list[_FakeBrowser] = []
+
+        pool = MCPBrowserPool(
+            playwright_factory=lambda: _FakePlaywrightManager(
+                thread_log=thread_log, browsers_created=browsers
+            )
+        )
+        try:
+            print("caller-stdout")
+            pool.run_with_driver(timeout_ms=5000, fn=lambda _d: print("leak"))
+            print("caller-after")
+        finally:
+            pool.close()
+
+        captured = capsys.readouterr()
+        assert "leak" not in captured.out
+        assert "leak" in captured.err
+        assert "caller-stdout" in captured.out
+        assert "caller-after" in captured.out
+
 
 # ---------------------------------------------------------------------------
 # 3. verify_flow Progress Notifications (Popen + Stdlib + Official SDK)

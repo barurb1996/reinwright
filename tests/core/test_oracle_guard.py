@@ -516,7 +516,6 @@ def test_read_zero_false_positives_for_factual_schemas() -> None:
                 "is_active": True,
             },
         ),
-        ("Read feature flags", dict[str, bool], {"dark_mode": True, "beta": False}),
         ("Read feature flags config", FeatureFlagsModel, {"feature_flags": {"dark_mode": True}}),
         ("Read dynamic cell value", str | int | bool, {"value": 42}),
         ("Read union scalar value", Union[str, int, bool], {"value": "active"}),  # noqa: UP007
@@ -689,3 +688,65 @@ def test_off_mode_neither_warns_nor_raises_on_all_entrypoints() -> None:
 
     assert caught == []
     assert events == []
+
+
+# ---------------------------------------------------------------------------
+# v4.0 bypass regressions: Enum/StrEnum, bool Mapping, top-level $ref,
+# and stringified Literal[...]
+# ---------------------------------------------------------------------------
+
+
+class VerdictEnum(enum.StrEnum):
+    PASS = "pass"
+    FAIL = "fail"
+
+
+class WrappedVerdict(BaseModel):
+    verdict: VerdictEnum
+
+
+class VerdictDictModel(BaseModel):
+    checks_passed: dict[str, bool]
+
+
+@pytest.mark.parametrize(
+    ("blocked_schema", "expected_rule"),
+    [
+        (VerdictEnum, "schema_bare_bool"),
+        (VerdictEnum | None, "schema_bare_bool"),
+        (RootModel[VerdictEnum], "schema_bare_bool"),
+        (WrappedVerdict, "schema_verdict_field:verdict"),
+        (VerdictDictModel, "schema_verdict_field:checks_passed"),
+        (dict[str, bool], "schema_bare_bool"),
+        (dict[str, VerdictEnum], "schema_bare_bool"),
+        ({"$ref": "#/$defs/V", "$defs": {"V": {"type": "boolean"}}}, "schema_bare_bool"),
+        (
+            {"$ref": "#/$defs/V", "$defs": {"V": {"enum": ["pass", "fail"]}}},
+            "schema_bare_bool",
+        ),
+        (
+            {
+                "$ref": "#/$defs/A",
+                "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"type": "boolean"}},
+            },
+            "schema_bare_bool",
+        ),
+        ("Literal['pass', 'fail']", "schema_bare_bool"),
+        ("Optional[Literal['PASS', 'FAIL']]", "schema_bare_bool"),
+        ("dict[str, bool]", "schema_bare_bool"),
+    ],
+)
+def test_strict_mode_blocks_enum_mapping_ref_and_stringified_literal_bypasses(
+    blocked_schema: Any,
+    expected_rule: str,
+) -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    with pytest.raises(AIOracleForbiddenError) as exc_info:
+        validate_no_ai_oracle(
+            "Read checkout outcome",
+            entrypoint="ai.read",
+            schema=blocked_schema,
+            mode="strict",
+        )
+    assert exc_info.value.matched_rule == expected_rule

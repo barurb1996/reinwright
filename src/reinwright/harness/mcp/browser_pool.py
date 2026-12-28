@@ -16,12 +16,16 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
+from reinwright.harness.mcp._stdio import _redirect_thread_stdout_to_stderr
 from reinwright.harness.mcp.ssrf import _redact_text, _stderr_log
 
 T = TypeVar("T")
 
 _DEFAULT_CONTEXT_OPTIONS: dict[str, Any] = {"viewport": {"width": 1280, "height": 720}}
 _SHUTDOWN_TIMEOUT_S = 15.0
+_MIN_CALL_TIMEOUT_S = 10.0
+_CALL_TIMEOUT_BUFFER_S = 15.0
+_HUNG_TEARDOWN_JOIN_S = 1.0
 _BROWSER_CLOSED_TOKENS: tuple[str, ...] = (
     "target closed",
     "browser has been closed",
@@ -101,6 +105,7 @@ class MCPBrowserPool:
         self._playwright: Any = None
         self._browser: Any = None
         self._thread_id: int | None = None
+        self._generation = 0
         self._launch_count = 0
         self._context_count = 0
 
@@ -124,12 +129,8 @@ class MCPBrowserPool:
         """Return True if a browser process is currently held open by the pool."""
         return self._browser is not None and not self._closed
 
-    def _teardown_browser_on_thread(self) -> None:
-        """Close the current browser and stop Playwright (must run on the pool thread)."""
-        browser = self._browser
-        pw = self._playwright
-        self._browser = None
-        self._playwright = None
+    @staticmethod
+    def _close_resources(browser: Any, pw: Any) -> None:
         if browser is not None:
             with contextlib.suppress(Exception):
                 browser.close()
@@ -137,12 +138,49 @@ class MCPBrowserPool:
             with contextlib.suppress(Exception):
                 pw.stop()
 
-    def _ensure_browser_on_thread(self) -> Any:
-        """Return a live connected Chromium browser, launching lazily or recovering if dead."""
-        if self._browser is not None and _is_browser_connected(self._browser):
-            return self._browser
+    def _teardown_browser_on_thread(self) -> None:
+        """Close the current browser and stop Playwright (must run on the pool thread)."""
+        with self._lock:
+            browser = self._browser
+            pw = self._playwright
+            self._browser = None
+            self._playwright = None
+        self._close_resources(browser, pw)
 
-        if self._browser is not None or self._playwright is not None:
+    def _reset_hung_executor(self, executor: ThreadPoolExecutor) -> None:
+        """Detach a timed-out executor and best-effort tear down its stale browser."""
+        with self._lock:
+            if self._executor is not executor:
+                return
+            self._executor = None
+            self._thread_id = None
+            self._generation += 1
+            stale_browser = self._browser
+            stale_pw = self._playwright
+            self._browser = None
+            self._playwright = None
+        executor.shutdown(wait=False, cancel_futures=True)
+        if stale_browser is not None or stale_pw is not None:
+            teardown_thread = threading.Thread(
+                target=self._close_resources,
+                args=(stale_browser, stale_pw),
+                daemon=True,
+                name="reinwright-mcp-browser-teardown",
+            )
+            teardown_thread.start()
+            teardown_thread.join(timeout=_HUNG_TEARDOWN_JOIN_S)
+
+    def _ensure_browser_on_thread(self, generation: int | None = None) -> Any:
+        """Return a live connected Chromium browser, launching lazily or recovering if dead."""
+        with self._lock:
+            if self._closed or (generation is not None and self._generation != generation):
+                raise RuntimeError("MCPBrowserPool executor was reset.")
+            current_browser = self._browser
+            current_pw = self._playwright
+        if current_browser is not None and _is_browser_connected(current_browser):
+            return current_browser
+
+        if current_browser is not None or current_pw is not None:
             self._teardown_browser_on_thread()
 
         factory = (
@@ -161,16 +199,26 @@ class MCPBrowserPool:
                 pw.stop()
             raise
 
-        self._playwright = pw
-        self._browser = browser
-        self._launch_count += 1
+        with self._lock:
+            if self._closed or (generation is not None and self._generation != generation):
+                stale = True
+            else:
+                self._playwright = pw
+                self._browser = browser
+                self._launch_count += 1
+                stale = False
+        if stale:
+            self._close_resources(browser, pw)
+            raise RuntimeError("MCPBrowserPool executor was reset.")
         return browser
 
-    def _create_context_with_recovery_on_thread(self, timeout_ms: int) -> tuple[Any, Any]:
+    def _create_context_with_recovery_on_thread(
+        self, timeout_ms: int, generation: int | None = None
+    ) -> tuple[Any, Any]:
         """Create a fresh ``(context, page)``, recovering once if the browser died."""
         last_exc: Exception | None = None
         for attempt in range(2):
-            browser = self._ensure_browser_on_thread()
+            browser = self._ensure_browser_on_thread(generation=generation)
             context: Any = None
             page: Any = None
             try:
@@ -190,6 +238,11 @@ class MCPBrowserPool:
                     with contextlib.suppress(Exception):
                         context.close()
                 if attempt == 0 and _is_browser_closed_error(exc):
+                    with self._lock:
+                        if self._closed or (
+                            generation is not None and self._generation != generation
+                        ):
+                            raise RuntimeError("MCPBrowserPool executor was reset.") from exc
                     _stderr_log(
                         f"browser pool detected closed/crashed browser during new_context; "
                         f"relaunching ({_redact_text(str(exc))})"
@@ -201,7 +254,7 @@ class MCPBrowserPool:
             raise last_exc
         raise RuntimeError("Failed to create browser context after retry.")  # pragma: no cover
 
-    def _get_executor(self) -> ThreadPoolExecutor:
+    def _get_executor(self) -> tuple[ThreadPoolExecutor, int]:
         with self._lock:
             if self._closed:
                 raise RuntimeError("MCPBrowserPool is closed.")
@@ -209,41 +262,55 @@ class MCPBrowserPool:
                 self._executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="reinwright-mcp-browser"
                 )
-            return self._executor
+            return self._executor, self._generation
 
     def run_with_driver(self, *, timeout_ms: int, fn: Callable[[Any], T]) -> T:
         """Execute ``fn(driver)`` on the dedicated pool thread using a fresh isolated context."""
-        executor = self._get_executor()
+        executor, generation = self._get_executor()
+        timeout_s = max(_MIN_CALL_TIMEOUT_S, timeout_ms / 1000.0 + _CALL_TIMEOUT_BUFFER_S)
 
         def _task() -> T:
-            from reinwright.core.driver import PlaywrightDriver
+            with _redirect_thread_stdout_to_stderr():
+                from reinwright.core.driver import PlaywrightDriver
 
-            self._thread_id = threading.get_ident()
-            context, page = self._create_context_with_recovery_on_thread(timeout_ms)
-            try:
-                driver = PlaywrightDriver(
-                    page,
-                    include_screenshots=False,
-                    action_timeout_ms=timeout_ms,
-                    _owned_context=context,
-                    _owned_browser=None,
-                    _owned_playwright=None,
+                with self._lock:
+                    if self._generation == generation and not self._closed:
+                        self._thread_id = threading.get_ident()
+                context, page = self._create_context_with_recovery_on_thread(
+                    timeout_ms, generation=generation
                 )
-            except Exception:
-                with contextlib.suppress(Exception):
-                    page.close()
-                with contextlib.suppress(Exception):
-                    context.close()
-                raise
+                try:
+                    driver = PlaywrightDriver(
+                        page,
+                        include_screenshots=False,
+                        action_timeout_ms=timeout_ms,
+                        _owned_context=context,
+                        _owned_browser=None,
+                        _owned_playwright=None,
+                    )
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        page.close()
+                    with contextlib.suppress(Exception):
+                        context.close()
+                    raise
 
-            try:
-                return fn(driver)
-            finally:
-                with contextlib.suppress(Exception):
-                    driver.close()
+                try:
+                    return fn(driver)
+                finally:
+                    with contextlib.suppress(Exception):
+                        driver.close()
 
         future = executor.submit(_task)
-        return future.result()
+        try:
+            return future.result(timeout=timeout_s)
+        except TimeoutError as exc:
+            future.cancel()
+            _stderr_log(f"browser pool task timed out after {timeout_s:.1f}s; resetting executor")
+            self._reset_hung_executor(executor)
+            raise TimeoutError(
+                f"MCPBrowserPool task timed out after {timeout_s:.1f}s (timeout_ms={timeout_ms})."
+            ) from exc
 
     def close(self) -> None:
         """Tear down the warm browser/Playwright session and shut down the worker thread."""
