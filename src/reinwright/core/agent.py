@@ -97,7 +97,16 @@ class AIDriver(_BaseAIDriver):
             with provider_timeout_budget(timeout_s):
                 return list(self.provider.decide_actions(**kwargs))
         if kind == "provider_extract":
-            return self.provider.extract(**op[1])
+            _, kwargs, timeout_s = op
+            with provider_timeout_budget(timeout_s):
+                return self.provider.extract(**kwargs)
+        if kind == "page_eval":
+            _, js, arg = op
+            page = getattr(self.driver, "page", None)
+            eval_fn = getattr(page, "evaluate", None)
+            if not callable(eval_fn):
+                return None
+            return eval_fn(js) if arg is None else eval_fn(js, arg)
         if kind == "cache_call":
             _, fn, args, kwargs = op
             return fn(*args, **kwargs)
@@ -145,11 +154,17 @@ class AIDriver(_BaseAIDriver):
         *,
         include_screenshot: bool = True,
         cache_key: str | None = None,
+        timeout_s: float | None = None,
     ) -> T:
         """Extract typed data from the current page and validate strictly via Pydantic v2."""
         return run_sync(
             _gen_read(
-                self, prompt, schema, include_screenshot=include_screenshot, cache_key=cache_key
+                self,
+                prompt,
+                schema,
+                include_screenshot=include_screenshot,
+                cache_key=cache_key,
+                timeout_s=timeout_s,
             ),
             self._dispatch,
         )

@@ -5,10 +5,11 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from reinwright.core._agent_helpers import _RAF_SETTLE_JS
 from reinwright.core._driver_common import (
     _ActionContext,
     compute_scroll_delta,
@@ -158,7 +159,18 @@ def _gen_action_press(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, s
 
 def _gen_action_scroll(driver: Any, ctx: _ActionContext) -> Generator[Any, Any, str | None]:
     dx, dy = compute_scroll_delta(ctx.action)
+    tx, ty = ctx.target_x, ctx.target_y
+    if tx is None or ty is None:
+        vp = getattr(driver._page, "viewport_size", None)
+        if isinstance(vp, Mapping) and vp.get("width") and vp.get("height"):
+            tx, ty = float(vp["width"]) / 2.0, float(vp["height"]) / 2.0
+        else:
+            tx, ty = 640.0, 360.0
+    yield ("call", driver._page.mouse.move, (tx, ty), {})
     yield ("call", driver._page.mouse.wheel, (dx, dy), {})
+    if callable(eval_fn := getattr(driver._page, "evaluate", None)):
+        with contextlib.suppress(Exception):
+            yield ("call", eval_fn, (_RAF_SETTLE_JS,), {})
     return None
 
 

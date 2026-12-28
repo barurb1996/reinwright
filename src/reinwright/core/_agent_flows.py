@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 import time
 from collections import deque
@@ -20,8 +19,8 @@ from reinwright.core._agent_helpers import (
     _StepPlan,
 )
 from reinwright.core.extraction_recipes import (
-    _execute_extraction_recipe,
-    synthesize_extraction_recipe_with_diagnostics,
+    _gen_execute_extraction_recipe,
+    _gen_synthesize_extraction_recipe_with_diagnostics,
 )
 from reinwright.core.loop_guard import apply_loop_guard
 from reinwright.core.replay_cache import find_matching_mark, resolve_cached_action_secrets
@@ -621,6 +620,7 @@ def _gen_read(
     *,
     include_screenshot: bool = True,
     cache_key: str | None = None,
+    timeout_s: float | None = None,
 ) -> Generator[Any, Any, T]:
     agent._enforce_oracle_guard(prompt, entrypoint="ai.read", schema=schema)
     start = time.perf_counter()
@@ -657,41 +657,19 @@ def _gen_read(
     ext_key = (
         (
             cache_key
-            if cache_key
-            else cache_store.compute_extraction_key(
+            or cache_store.compute_extraction_key(
                 prompt=prompt, url=snapshot.url, schema_json=wire_schema
             )
         )
         if (cache_enabled and cache_store is not None)
         else None
     )
-    raw_page = getattr(agent.driver, "page", None)
-    recipe_page = (
-        raw_page
-        if (
-            raw_page is not None
-            and not inspect.iscoroutinefunction(getattr(raw_page, "evaluate", None))
-        )
-        else None
-    )
+    has_page = callable(getattr(getattr(agent.driver, "page", None), "evaluate", None))
 
     def _validate(val: Any) -> T:
         if schema in (int, float) and isinstance(val, bool):
             raise TypeError(f"Expected {schema_name}, got boolean {val!r}")
         return adapter.validate_python(val)
-
-    def _gen_replay_recipe() -> Generator[Any, Any, tuple[bool, Any, T | None, str | None]]:
-        if cache_store is None or ext_key is None:
-            return False, None, None, "Replay extraction cache store is not configured"
-        recipe = yield ("cache_call", cache_store.get_extraction, (agent._test_name, ext_key), {})
-        if recipe is None:
-            return False, None, None, None
-        cand: Any = None
-        try:
-            cand = _execute_extraction_recipe(recipe, page=recipe_page, snapshot=snapshot)
-            return True, cand, _validate(cand), None
-        except Exception as exc:
-            return True, cand, None, str(exc)
 
     def _gen_emit_extraction(
         raw: Any, validated_out: Any, ok: bool, err: str | None, usage: TokenUsage | None
@@ -710,12 +688,33 @@ def _gen_read(
         yield ("hook", "on_extraction", record)
 
     if cache_enabled and cache_mode in (CacheMode.REPLAY, CacheMode.HEAL):
-        found, raw_cached, val_cached, replay_err = yield from _gen_replay_recipe()
-        if cache_mode == CacheMode.REPLAY:
-            if not found:
-                raise ReplayCacheError(
-                    f"Replay extraction cache miss for test={agent._test_name!r}, url={snapshot.url!r}"
-                )
+        found, raw_cached, val_cached, replay_err = False, None, None, None
+        if cache_store is None or ext_key is None:
+            replay_err = "Replay extraction cache store is not configured"
+        else:
+            recipe = yield (
+                "cache_call",
+                cache_store.get_extraction,
+                (agent._test_name, ext_key),
+                {},
+            )
+            if recipe is not None:
+                found = True
+                try:
+                    raw_cached = yield from _gen_execute_extraction_recipe(
+                        recipe, has_page=has_page, snapshot=snapshot
+                    )
+                    val_cached = _validate(raw_cached)
+                except Exception as exc:
+                    replay_err = str(exc)
+
+        if cache_mode == CacheMode.REPLAY and not found:
+            raise ReplayCacheError(
+                f"Replay extraction cache miss for test={agent._test_name!r}, url={snapshot.url!r}"
+            )
+        if found and (
+            cache_mode == CacheMode.REPLAY or (replay_err is None and val_cached is not None)
+        ):
             cached_usage = TokenUsage(
                 cached=True, provider="cache", model="replay-dom-recipe", cost_usd=0.0
             )
@@ -735,19 +734,6 @@ def _gen_read(
                 cached_usage,
             )
             return val_cached
-        if found and replay_err is None and val_cached is not None:
-            cached_usage = TokenUsage(
-                cached=True, provider="cache", model="replay-dom-recipe", cost_usd=0.0
-            )
-            yield ("hook", "on_token_usage", cached_usage)
-            yield from _gen_emit_extraction(
-                {"value": raw_cached} if wrapped else raw_cached,
-                adapter.dump_python(val_cached, mode="json"),
-                True,
-                None,
-                cached_usage,
-            )
-            return val_cached
 
     if (
         turbo_read
@@ -757,11 +743,14 @@ def _gen_read(
     ):
         snapshot = yield from agent._gen_take_snapshot(include_screenshot=True)
 
+    eff_timeout = timeout_s if timeout_s is not None else agent.config.timeout_s
+    remaining_s = max(0.0, eff_timeout - (time.perf_counter() - start))
     raw_output, extract_usage = yield from agent._gen_extract(
         prompt=prompt,
         json_schema=wire_schema,
         snapshot=snapshot,
         include_screenshot=include_screenshot,
+        timeout_s=remaining_s,
     )
     candidate = (
         raw_output["value"]
@@ -785,10 +774,10 @@ def _gen_read(
         and cache_mode in (CacheMode.RECORD, CacheMode.HEAL)
     ):
         try:
-            synthesis = synthesize_extraction_recipe_with_diagnostics(
+            synthesis = yield from _gen_synthesize_extraction_recipe_with_diagnostics(
                 validated_serializable=validated_serializable,
                 wrapped=wrapped,
-                page=recipe_page,
+                has_page=has_page,
                 snapshot=snapshot,
                 json_schema=wire_schema,
             )
@@ -800,8 +789,8 @@ def _gen_read(
                         synthesis.rejected_reason,
                     )
             else:
-                re_cand = _execute_extraction_recipe(
-                    synthesis.recipe, page=recipe_page, snapshot=snapshot
+                re_cand = yield from _gen_execute_extraction_recipe(
+                    synthesis.recipe, has_page=has_page, snapshot=snapshot
                 )
                 if adapter.dump_python(_validate(re_cand), mode="json") == validated_serializable:
                     yield (

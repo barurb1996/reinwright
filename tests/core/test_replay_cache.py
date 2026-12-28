@@ -288,3 +288,108 @@ class TestAIDriverRecordsUrlAfterForEject:
         assert len(found) >= 3, f"expected url_after on every recorded step, got {found!r}"
         current = driver.current_url()
         assert all(current.split("?", 1)[0] in value or value in current for value in found)
+
+
+class TestReplayCacheRealismClassE:
+    def test_normalize_url_path_normalizes_numeric_ids_uuids_and_hex_hashes(self) -> None:
+        from reinwright.core.replay_cache import _normalize_url_path
+
+        norm = _normalize_url_path(
+            "https://shop.example.com/orders/98231/items/550e8400-e29b-41d4-a716-446655440000"
+        )
+        assert "98231" not in norm
+        assert "550e8400-e29b-41d4-a716-446655440000" not in norm
+        assert norm == _normalize_url_path(
+            "https://shop.example.com/orders/111/items/6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+        )
+        norm_hex = _normalize_url_path("/commits/deadbeef12345678/view")
+        assert "deadbeef12345678" not in norm_hex
+        assert norm_hex == _normalize_url_path("/commits/0123456789abcdef/view")
+
+    def test_compute_context_hash_stable_across_volatile_data_values(self) -> None:
+        from reinwright.core.replay_cache import _compute_context_hash
+
+        h1 = _compute_context_hash(
+            context="Create user",
+            data={"email": "run-123@example.com", "nonce": "aaa", "meta": {"id": 1}},
+        )
+        h2 = _compute_context_hash(
+            context="Create user",
+            data={"email": "run-999@example.com", "nonce": "zzz", "meta": {"id": 999}},
+        )
+        h_diff_keys = _compute_context_hash(
+            context="Create user",
+            data={"email": "run-999@example.com", "role": "admin"},
+        )
+        assert h1 is not None and h1 == h2
+        assert h_diff_keys != h1
+
+    def test_fuzzy_lookup_tolerates_step_index_shift_from_cookie_banner(
+        self, tmp_path: Path
+    ) -> None:
+        store = ReplayCacheStore(tmp_path)
+        btn = ElementMark(
+            mark_id=2,
+            tag="button",
+            text="Checkout",
+            selector='[data-testid="checkout-btn"]',
+            bbox=BoundingBox(x=10, y=50, width=120, height=36),
+        )
+        rec_action = AgentAction(action=ActionType.CLICK, mark_id=2, reason="Click checkout")
+        key = store.compute_key(
+            goal="Checkout",
+            url="https://shop.example.com/cart",
+            step_index=2,
+            marks=[btn],
+        )
+        store.put_action(
+            "test_cookie_banner_shift",
+            key,
+            rec_action,
+            marks=[btn],
+            goal="Checkout",
+            url="https://shop.example.com/cart",
+            step_index=2,
+        )
+
+        # Cookie banner shifted checkout from mark_id=2/step=2 to mark_id=5/step=4 (+2)
+        shifted_btn = btn.model_copy(update={"mark_id": 5})
+        cookie_btn = ElementMark(
+            mark_id=1,
+            tag="button",
+            text="Accept Cookies",
+            selector="#accept-cookies",
+            bbox=BoundingBox(x=0, y=0, width=100, height=30),
+        )
+        found_plus2 = store.find_fuzzy_action(
+            "test_cookie_banner_shift",
+            goal="Checkout",
+            url="https://shop.example.com/cart",
+            step_index=4,
+            marks=[cookie_btn, shifted_btn],
+        )
+        assert found_plus2 is not None
+        assert found_plus2.mark_id == 5
+
+        # Negative shift (-1) within ±2 tolerance also resolves
+        found_minus1 = store.find_fuzzy_action(
+            "test_cookie_banner_shift",
+            goal="Checkout",
+            url="https://shop.example.com/cart",
+            step_index=1,
+            marks=[shifted_btn],
+        )
+        assert found_minus1 is not None
+        assert found_minus1.mark_id == 5
+
+        # Shift of +3 is outside ±2 tolerance -> None
+        assert (
+            store.find_fuzzy_action(
+                "test_cookie_banner_shift",
+                goal="Checkout",
+                url="https://shop.example.com/cart",
+                step_index=5,
+                marks=[cookie_btn, shifted_btn],
+            )
+            is None
+        )

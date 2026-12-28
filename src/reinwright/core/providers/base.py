@@ -562,18 +562,6 @@ def _find_balanced_json_end(text: str, start: int) -> int | None:
     return None
 
 
-def _iter_balanced_json_candidates(text: str) -> Iterator[str]:
-    """Yield balanced `{...}` or `[...]` substrings while respecting JSON strings."""
-    n = len(text)
-    idx = 0
-    while idx < n:
-        if text[idx] in "{[":
-            matched_end = _find_balanced_json_end(text, idx)
-            if matched_end is not None:
-                yield text[idx : matched_end + 1]
-        idx += 1
-
-
 def _extract_top_level_json_candidates(text: str) -> list[Any]:
     """Extract non-overlapping valid top-level JSON objects/arrays from mixed prose."""
     results: list[Any] = []
@@ -869,6 +857,23 @@ def build_extract_user_prompt(
     return "\n\n".join(sections)
 
 
+def _maybe_compress_screenshot(
+    selected: str | None,
+    *,
+    compress_jpeg: bool | Literal["auto"],
+    max_width: int,
+    quality: int,
+) -> str | None:
+    if not selected or compress_jpeg is False:
+        return selected
+    return compress_vision_screenshot_b64(
+        selected,
+        max_width=max_width,
+        quality=quality,
+        min_bytes=16_384 if compress_jpeg == "auto" else None,
+    )
+
+
 def select_action_screenshot_b64(
     snapshot: PageSnapshot,
     *,
@@ -877,23 +882,12 @@ def select_action_screenshot_b64(
     quality: int = 75,
 ) -> str | None:
     """Prefer Set-of-Mark annotated screenshot for action decisions, falling back to raw."""
-    selected = snapshot.annotated_screenshot_b64 or snapshot.screenshot_b64
-    if not selected:
-        return selected
-    if compress_jpeg == "auto":
-        return compress_vision_screenshot_b64(
-            selected,
-            max_width=max_width,
-            quality=quality,
-            min_bytes=16_384,
-        )
-    if compress_jpeg is True:
-        return compress_vision_screenshot_b64(
-            selected,
-            max_width=max_width,
-            quality=quality,
-        )
-    return selected
+    return _maybe_compress_screenshot(
+        snapshot.annotated_screenshot_b64 or snapshot.screenshot_b64,
+        compress_jpeg=compress_jpeg,
+        max_width=max_width,
+        quality=quality,
+    )
 
 
 def select_extract_screenshot_b64(
@@ -907,23 +901,12 @@ def select_extract_screenshot_b64(
     """Prefer clean raw screenshot for data extraction when screenshots are enabled."""
     if not include_screenshot:
         return None
-    selected = snapshot.screenshot_b64 or snapshot.annotated_screenshot_b64
-    if not selected:
-        return selected
-    if compress_jpeg == "auto":
-        return compress_vision_screenshot_b64(
-            selected,
-            max_width=max_width,
-            quality=quality,
-            min_bytes=16_384,
-        )
-    if compress_jpeg is True:
-        return compress_vision_screenshot_b64(
-            selected,
-            max_width=max_width,
-            quality=quality,
-        )
-    return selected
+    return _maybe_compress_screenshot(
+        snapshot.screenshot_b64 or snapshot.annotated_screenshot_b64,
+        compress_jpeg=compress_jpeg,
+        max_width=max_width,
+        quality=quality,
+    )
 
 
 class _ProviderCore:
@@ -954,7 +937,11 @@ class _ProviderCore:
         self._backoff_base_s = max(0.0, float(backoff_base_s))
         self._backoff_max_s = max(0.0, float(backoff_max_s))
         self._usage_lock = threading.Lock()
-        self._last_token_usage: TokenUsage | None = None
+        self._last_usage_unset: Any = object()
+        self._last_token_usage_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
+            f"reinwright_last_token_usage_{id(self)}", default=self._last_usage_unset
+        )
+        self._last_token_usage_fallback: TokenUsage | None = None
         self._total_token_usage = TokenUsage(model=model, provider=self.provider_name)
 
     @property
@@ -967,8 +954,11 @@ class _ProviderCore:
 
     @property
     def last_token_usage(self) -> TokenUsage | None:
+        val = self._last_token_usage_var.get()
+        if val is not self._last_usage_unset:
+            return val
         with self._usage_lock:
-            return self._last_token_usage
+            return self._last_token_usage_fallback
 
     @property
     def total_token_usage(self) -> TokenUsage:
@@ -976,8 +966,7 @@ class _ProviderCore:
             return self._total_token_usage
 
     def _clear_last_usage(self) -> None:
-        with self._usage_lock:
-            self._last_token_usage = None
+        self._last_token_usage_var.set(None)
 
     def _redact_error_text(self, text: str) -> str:
         """Redact both the configured API key and any inline secrets from error text."""
@@ -1040,8 +1029,9 @@ class _ProviderCore:
             cache_creation_tokens=cw,
             cache_read_tokens=cr,
         )
+        self._last_token_usage_var.set(usage)
         with self._usage_lock:
-            self._last_token_usage = usage
+            self._last_token_usage_fallback = usage
             prev = self._total_token_usage
             self._total_token_usage = TokenUsage(
                 prompt_tokens=prev.prompt_tokens + pt,

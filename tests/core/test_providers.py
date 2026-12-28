@@ -403,3 +403,169 @@ class TestMockProviderAndFactory:
         monkeypatch.delenv(env_var, raising=False)
         with pytest.raises(ProviderError):
             create_provider(ProviderConfig(provider=provider_name, api_key=None))
+
+
+class TestProviderEdgeCasesAndTaskIsolation:
+    def test_openai_refusal_and_truncation_raise_provider_error(
+        self, sample_snapshot: PageSnapshot
+    ) -> None:
+        secret = "sk-openai-secret-redaction-1111"
+
+        def refusal_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "refusal": f"Cannot comply for key {secret}",
+                            },
+                        }
+                    ]
+                },
+            )
+
+        p_ref = OpenAIProvider(
+            ProviderConfig(provider=ProviderName.OPENAI, api_key=secret),
+            transport=httpx.MockTransport(refusal_handler),
+        )
+        with pytest.raises(ProviderError, match="refus") as exc_ref:
+            p_ref.decide_action(goal="Submit", snapshot=sample_snapshot, history=[])
+        assert secret not in str(exc_ref.value)
+
+        def length_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {"role": "assistant", "content": '{"action":"cli'},
+                        }
+                    ]
+                },
+            )
+
+        p_len = OpenAIProvider(
+            ProviderConfig(provider=ProviderName.OPENAI, api_key=secret),
+            transport=httpx.MockTransport(length_handler),
+        )
+        with pytest.raises(ProviderError, match="length"):
+            p_len.decide_action(goal="Submit", snapshot=sample_snapshot, history=[])
+
+    def test_anthropic_max_tokens_raises_provider_error(
+        self, sample_snapshot: PageSnapshot
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "stop_reason": "max_tokens",
+                    "content": [{"type": "text", "text": '{"action":"cli'}],
+                },
+            )
+
+        provider = AnthropicProvider(
+            ProviderConfig(provider=ProviderName.ANTHROPIC, api_key="sk-ant-test-key"),
+            transport=httpx.MockTransport(handler),
+        )
+        with pytest.raises(ProviderError, match="max_tokens"):
+            provider.decide_action(goal="Submit", snapshot=sample_snapshot, history=[])
+
+    def test_gemini_safety_and_prompt_block_raise_provider_error(
+        self, sample_snapshot: PageSnapshot
+    ) -> None:
+        def safety_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "SAFETY",
+                            "content": {"parts": [{"text": "{}"}]},
+                        }
+                    ]
+                },
+            )
+
+        p_safety = GeminiProvider(
+            ProviderConfig(provider=ProviderName.GEMINI, api_key="AIza-test-key"),
+            transport=httpx.MockTransport(safety_handler),
+        )
+        with pytest.raises(ProviderError, match="SAFETY"):
+            p_safety.decide_action(goal="Submit", snapshot=sample_snapshot, history=[])
+
+        def block_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}},
+            )
+
+        p_block = GeminiProvider(
+            ProviderConfig(provider=ProviderName.GEMINI, api_key="AIza-test-key"),
+            transport=httpx.MockTransport(block_handler),
+        )
+        with pytest.raises(ProviderError, match="PROHIBITED_CONTENT"):
+            p_block.decide_action(goal="Submit", snapshot=sample_snapshot, history=[])
+
+    @pytest.mark.asyncio
+    async def test_concurrent_async_tasks_isolate_last_token_usage(
+        self, sample_snapshot: PageSnapshot
+    ) -> None:
+        import asyncio
+
+        gate = asyncio.Event()
+        entered = 0
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal entered
+            body = json.loads(request.content.decode("utf-8"))
+            is_alpha = "GOAL_ALPHA" in json.dumps(body)
+            entered += 1
+            if entered == 2:
+                gate.set()
+            await gate.wait()
+            if is_alpha:
+                await asyncio.sleep(0.01)
+                prompt_t, comp_t = 111, 11
+            else:
+                prompt_t, comp_t = 222, 22
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps({"action": "done", "reason": "ok"}),
+                            },
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": prompt_t,
+                        "completion_tokens": comp_t,
+                        "total_tokens": prompt_t + comp_t,
+                    },
+                },
+            )
+
+        provider = OpenAIProvider(
+            ProviderConfig(provider=ProviderName.OPENAI, api_key="sk-task-iso"),
+            async_transport=httpx.MockTransport(handler),
+        )
+
+        async def _run(tag: str) -> tuple[int, int]:
+            await provider.adecide_action(goal=tag, snapshot=sample_snapshot, history=[])
+            await asyncio.sleep(0.02)
+            usage = provider.last_token_usage
+            assert usage is not None
+            return usage.prompt_tokens, usage.completion_tokens
+
+        res_a, res_b = await asyncio.gather(_run("GOAL_ALPHA"), _run("GOAL_BETA"))
+        await provider.aclose()
+        assert res_a == (111, 11)
+        assert res_b == (222, 22)

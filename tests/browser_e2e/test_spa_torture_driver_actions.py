@@ -84,9 +84,9 @@ def test_driver_click_fill_and_type_locator_first(
         snap.marks,
     )
     assert type_res.success is True
-    # Confirm filled/typed value is present (FILL replaced, TYPE entered text).
+    # Confirm TYPE appended cleanly onto the filled value.
     current_val = browser_page.locator('input[name="customer_name"]').input_value()
-    assert "Lovelace" in current_val
+    assert current_val == "Ada Lovelace"
 
     # Refill cleanly and click Save Order.
     refill = driver.execute_action(
@@ -536,3 +536,28 @@ def test_driver_multi_tab_popup_and_switch_tab(
 
     # Cleanly close SSE EventSource on tab 0 before teardown.
     browser_page.evaluate("() => window.__sseSource && window.__sseSource.close()")
+
+
+@pytest.mark.browser
+def test_driver_scroll_inner_overflow_auto_container_under_hidden_body(
+    browser_page: Page,
+    spa_torture_server: str,
+) -> None:
+    """ActionType.SCROLL must scroll an inner overflow:auto container when body has overflow:hidden."""
+    driver = PlaywrightDriver(browser_page, include_screenshots=False, annotate_som=False)
+    driver.goto(f"{spa_torture_server}/scroll-inner")
+
+    before_scroll = browser_page.evaluate(
+        "() => document.getElementById('inner-scroll').scrollTop"
+    )
+    assert before_scroll == 0
+
+    outcome = driver.execute_action(
+        AgentAction(action=ActionType.SCROLL, direction="down", amount=450, x=200.0, y=130.0),
+        [],
+    )
+    assert outcome.success is True
+    after_scroll = browser_page.evaluate(
+        "() => document.getElementById('inner-scroll').scrollTop"
+    )
+    assert after_scroll > 0, f"Expected inner overflow:auto container to scroll, got {after_scroll}"

@@ -238,3 +238,86 @@ async def test_real_chromium_pytest_asyncio_fixtures_zero_leaks(
     assert "ResourceWarning" not in proc.stdout.str()
     leaked_pids = _playwright_child_pids() - before_pids
     assert not leaked_pids, f"Leaked Chromium/Playwright child process PIDs: {sorted(leaked_pids)}"
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_sync_record_dom_recipe_replayed_in_async_aidriver_zero_llm_calls(
+    tmp_path: Path,
+    spa_torture_server: str,
+) -> None:
+    """Review Focus #4: sync AIDriver.read() RECORD -> dom_spec (no text_anchor) -> AsyncAIDriver.read() REPLAY at 0 LLM calls."""
+    import asyncio
+
+    from playwright.async_api import async_playwright
+    from playwright.sync_api import sync_playwright
+
+    from reinwright.core.agent import AIDriver
+    from reinwright.core.driver import PlaywrightDriver
+    from reinwright.core.replay_cache import ReplayCacheStore
+    from reinwright.types import CacheMode
+
+    class _OrderTotal(BaseModel):
+        total: float
+
+    cache_dir = tmp_path / "cross_mode_recipe_cache"
+    store = ReplayCacheStore(cache_dir)
+    test_name = "test_rf4_cross_mode_recipe"
+
+    def _sync_record() -> float:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                driver = PlaywrightDriver(page, include_screenshots=False, annotate_som=False)
+                driver.goto(f"{spa_torture_server}/structured-data?total=49.99")
+                rec_provider = MockProvider(extractions=[{"total": 49.99}])
+                ai = AIDriver(
+                    driver,
+                    rec_provider,
+                    config=AgentConfig(
+                        include_screenshots=False,
+                        cache_mode=CacheMode.RECORD,
+                        cache_dir=str(cache_dir),
+                    ),
+                    cache_store=store,
+                    test_name=test_name,
+                )
+                res = ai.read("Extract total amount", _OrderTotal, cache_key="rf4-total")
+                assert len(rec_provider.extract_calls) == 1
+                return res.total
+            finally:
+                browser.close()
+
+    recorded_total = await asyncio.to_thread(_sync_record)
+    assert recorded_total == pytest.approx(49.99)
+
+    saved_recipe = store.get_extraction(test_name, "rf4-total")
+    assert saved_recipe is not None, "Expected sync AIDriver.read() RECORD to persist recipe"
+    field_spec = saved_recipe["fields"]["total"]
+    assert "dom" in field_spec, f"Expected dom_spec in saved recipe: {saved_recipe}"
+    assert "text" not in field_spec, f"Expected no text_anchor fallback when dom_spec saved: {saved_recipe}"
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            async_driver = AsyncPlaywrightDriver(page, include_screenshots=False, annotate_som=False)
+            await async_driver.goto(f"{spa_torture_server}/structured-data?total=88.50")
+            replay_provider = MockProvider()
+            async_ai = AsyncAIDriver(
+                async_driver,
+                replay_provider,
+                config=AgentConfig(
+                    include_screenshots=False,
+                    cache_mode=CacheMode.REPLAY,
+                    cache_dir=str(cache_dir),
+                ),
+                cache_store=store,
+                test_name=test_name,
+            )
+            replayed = await async_ai.read("Extract total amount", _OrderTotal, cache_key="rf4-total")
+            assert replayed.total == pytest.approx(88.50)
+            assert len(replay_provider.extract_calls) == 0
+        finally:
+            await browser.close()

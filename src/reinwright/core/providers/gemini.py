@@ -407,13 +407,33 @@ class GeminiProvider(_StructuredHTTPProvider):
         else:
             self._clear_last_usage()
 
+        prompt_feedback = data.get("promptFeedback")
+        if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
+            reason = self._redact_error_text(str(prompt_feedback["blockReason"]))[:200]
+            raise ProviderError(
+                f"Gemini API blocked prompt (promptFeedback.blockReason={reason!r}).",
+                provider=self.provider_name,
+            )
+
         candidates = data.get("candidates")
         if not isinstance(candidates, list) or not candidates:
             raise ProviderError(
                 "Gemini API response contained no candidates.",
                 provider=self.provider_name,
             )
-        content = candidates[0].get("content") if isinstance(candidates[0], dict) else None
+        candidate = candidates[0] if isinstance(candidates[0], dict) else {}
+        finish_reason = candidate.get("finishReason")
+        if finish_reason in ("SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"):
+            raise ProviderError(
+                f"Gemini API response blocked (finishReason={finish_reason!r}).",
+                provider=self.provider_name,
+            )
+        if finish_reason == "MAX_TOKENS":
+            raise ProviderError(
+                "Gemini API response was truncated (finishReason='MAX_TOKENS'); increase max_tokens.",
+                provider=self.provider_name,
+            )
+        content = candidate.get("content")
         resp_parts = content.get("parts") if isinstance(content, dict) else None
         if not isinstance(resp_parts, list) or not resp_parts:
             raise ProviderError(
@@ -456,19 +476,19 @@ class GeminiProvider(_StructuredHTTPProvider):
             return fallback_payload
         return None
 
-    def _generate_json(
+    def _structured_request(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
         screenshot_b64: str | None,
-        response_schema: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> str:
         url, headers, payload, generation_config = self._build_generate_request(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             screenshot_b64=screenshot_b64,
-            response_schema=response_schema,
+            **kwargs,
         )
         return str(
             self._post_with_fallback(
@@ -480,19 +500,19 @@ class GeminiProvider(_StructuredHTTPProvider):
             )
         )
 
-    async def _agenerate_json(
+    async def _astructured_request(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
         screenshot_b64: str | None,
-        response_schema: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> str:
         url, headers, payload, generation_config = self._build_generate_request(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             screenshot_b64=screenshot_b64,
-            response_schema=response_schema,
+            **kwargs,
         )
         return str(
             await self._apost_with_fallback(
@@ -502,36 +522,6 @@ class GeminiProvider(_StructuredHTTPProvider):
                 fallback_fn=lambda exc: self._schema_fallback(payload, generation_config, exc),
                 parse_fn=self._parse_generate_response,
             )
-        )
-
-    def _structured_request(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        screenshot_b64: str | None,
-        **kwargs: Any,
-    ) -> str:
-        return self._generate_json(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            screenshot_b64=screenshot_b64,
-            **kwargs,
-        )
-
-    async def _astructured_request(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        screenshot_b64: str | None,
-        **kwargs: Any,
-    ) -> str:
-        return await self._agenerate_json(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            screenshot_b64=screenshot_b64,
-            **kwargs,
         )
 
     def _action_request_kwargs(self) -> dict[str, Any]:

@@ -12,10 +12,11 @@ import importlib.resources
 import json
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from reinwright._sans_io import run_sync
 from reinwright.core.grounding import _load_dom_helpers_js
 from reinwright.types import PageSnapshot
 
@@ -182,6 +183,19 @@ def coerce_float_string(raw_text: str, *, decimal_sep: str | None = None) -> flo
     return float(f"{sign}{cleaned}")
 
 
+def _probe_sep_vals(matched_text: str, expected_val: float) -> tuple[bool, bool]:
+    """Check whether EU (`,`) and/or US (`.`) parsing matches *expected_val*."""
+    out: list[bool] = []
+    for sep in (",", "."):
+        try:
+            out.append(
+                abs(coerce_float_string(matched_text, decimal_sep=sep) - expected_val) <= 1e-9
+            )
+        except ValueError:
+            out.append(False)
+    return out[0], out[1]
+
+
 def _infer_float_decimal_sep(matched_text: str, expected_val: float) -> str | None:
     """Infer the decimal separator (``"."`` or ``","``) from a recorded float token."""
     cleaned = (
@@ -194,47 +208,21 @@ def _infer_float_decimal_sep(matched_text: str, expected_val: float) -> str | No
     )
     if not cleaned:
         return None
-    has_comma = "," in cleaned
-    has_dot = "." in cleaned
+    has_comma, has_dot = "," in cleaned, "." in cleaned
     if has_comma and has_dot:
         return "." if cleaned.rfind(".") > cleaned.rfind(",") else ","
     if has_comma:
         if cleaned.count(",") > 1:
             return "."
-        try:
-            eu_val = coerce_float_string(matched_text, decimal_sep=",")
-        except ValueError:
-            eu_val = None
-        try:
-            us_val = coerce_float_string(matched_text, decimal_sep=".")
-        except ValueError:
-            us_val = None
-        eu_ok = eu_val is not None and abs(eu_val - expected_val) <= 1e-9
-        us_ok = us_val is not None and abs(us_val - expected_val) <= 1e-9
-        if eu_ok and not us_ok:
-            return ","
-        if us_ok and not eu_ok:
-            return "."
-        _, frac = cleaned.split(",", 1)
-        return "," if len(frac) != 3 else None
+        eu_ok, us_ok = _probe_sep_vals(matched_text, expected_val)
+        if eu_ok != us_ok:
+            return "," if eu_ok else "."
+        return "," if len(cleaned.split(",", 1)[1]) != 3 else None
     if has_dot:
         if cleaned.count(".") > 1:
             return ","
-        try:
-            eu_val = coerce_float_string(matched_text, decimal_sep=",")
-        except ValueError:
-            eu_val = None
-        try:
-            us_val = coerce_float_string(matched_text, decimal_sep=".")
-        except ValueError:
-            us_val = None
-        if (
-            eu_val is not None
-            and abs(eu_val - expected_val) <= 1e-9
-            and not (us_val is not None and abs(us_val - expected_val) <= 1e-9)
-        ):
-            return ","
-        return "."
+        eu_ok, us_ok = _probe_sep_vals(matched_text, expected_val)
+        return "," if (eu_ok and not us_ok) else "."
     return None
 
 
@@ -260,85 +248,62 @@ def coerce_extracted_scalar(
     return cleaned
 
 
-def anchor_in_text(
-    text: str,
-    needles: list[str],
-    kind: str,
-) -> dict[str, str] | None:
+def anchor_in_text(text: str, needles: list[str], kind: str) -> dict[str, str] | None:
     """Build prefix/suffix line anchors and regex for `needles` inside `text`."""
     norm = normalize_lines(text)
     if not norm:
         return None
     for needle in needles:
         start = 0
-        while True:
-            idx = norm.find(needle, start)
-            if idx < 0:
-                break
+        while (idx := norm.find(needle, start)) >= 0:
             end = idx + len(needle)
             if kind in ("int", "float"):
-                prev_is_digit = idx > 0 and norm[idx - 1].isdigit()
-                next_is_digit = end < len(norm) and norm[end].isdigit()
-                prev_is_sep_digit = idx >= 2 and norm[idx - 1] in ".," and norm[idx - 2].isdigit()
-                next_is_sep_digit = (
-                    end + 1 < len(norm) and norm[end] in ".," and norm[end + 1].isdigit()
+                bad_adj = (
+                    (idx > 0 and norm[idx - 1].isdigit())
+                    or (end < len(norm) and norm[end].isdigit())
+                    or (idx >= 2 and norm[idx - 1] in ".," and norm[idx - 2].isdigit())
+                    or (end + 1 < len(norm) and norm[end] in ".," and norm[end + 1].isdigit())
                 )
-                if prev_is_digit or next_is_digit or prev_is_sep_digit or next_is_sep_digit:
+                if bad_adj:
                     start = idx + 1
                     continue
-            elif kind == "bool":
-                prev_is_alnum = idx > 0 and norm[idx - 1].isalnum()
-                next_is_alnum = end < len(norm) and norm[end].isalnum()
-                if prev_is_alnum or next_is_alnum:
-                    start = idx + 1
-                    continue
+            elif kind == "bool" and (
+                (idx > 0 and norm[idx - 1].isalnum()) or (end < len(norm) and norm[end].isalnum())
+            ):
+                start = idx + 1
+                continue
             line_start = norm.rfind("\n", 0, idx) + 1
             line_end = norm.find("\n", end)
-            if line_end < 0:
-                line_end = len(norm)
+            line_end = len(norm) if line_end < 0 else line_end
             prefix = norm[max(line_start, idx - 24) : idx]
-            suffix = norm[end : min(line_end, end + 16)]
-            # Keep suffix compact when prefix already has an alphabetic label.
-            has_label_prefix = any(ch.isalpha() for ch in prefix)
-            if has_label_prefix and kind in ("int", "float", "bool"):
-                suffix = ""
-            pattern = value_regex_for_kind(kind, needle, bool(suffix))
+            raw_suffix = norm[end : min(line_end, end + 16)]
+            has_label = any(ch.isalpha() for ch in prefix)
+            suffix = "" if (has_label and kind in ("int", "float", "bool")) else raw_suffix
             spec = {
                 "prefix": prefix,
                 "suffix": suffix,
-                "pattern": pattern,
+                "pattern": value_regex_for_kind(kind, needle, bool(suffix)),
             }
-            if has_label_prefix and match_anchored_text(norm, {**spec, "kind": kind}) == needle:
+            if has_label and match_anchored_text(norm, {**spec, "kind": kind}) == needle:
                 return spec
-
-            # On stacked mobile web layouts, labels typically sit on the line immediately
-            # preceding the value (e.g. "DHL Standard Delivery\n$5.99").
-            # Expand prefix up to 2 preceding lines when the single-line anchor lacks label context
-            # or matches an earlier occurrence ambiguously.
-            prev_anchor_start = line_start
+            # Expand prefix up to 2 preceding lines for stacked mobile web layouts.
+            prev_start = line_start
             for _ in range(2):
-                if prev_anchor_start <= 0:
+                if prev_start <= 0:
                     break
-                prev_nl = norm.rfind("\n", 0, prev_anchor_start - 1)
-                prev_anchor_start = prev_nl + 1 if prev_nl >= 0 else 0
-                cand_prefix = norm[max(prev_anchor_start, idx - 64) : idx]
-                cand_has_label = any(ch.isalpha() for ch in cand_prefix)
-                cand_suffix = "" if cand_has_label and kind in ("int", "float", "bool") else suffix
-                cand_pattern = value_regex_for_kind(kind, needle, bool(cand_suffix))
-                cand_spec = {
-                    "prefix": cand_prefix,
-                    "suffix": cand_suffix,
-                    "pattern": cand_pattern,
+                prev_nl = norm.rfind("\n", 0, prev_start - 1)
+                prev_start = prev_nl + 1 if prev_nl >= 0 else 0
+                c_prefix = norm[max(prev_start, idx - 64) : idx]
+                c_has_lbl = any(ch.isalpha() for ch in c_prefix)
+                c_suffix = "" if (c_has_lbl and kind in ("int", "float", "bool")) else raw_suffix
+                c_spec = {
+                    "prefix": c_prefix,
+                    "suffix": c_suffix,
+                    "pattern": value_regex_for_kind(kind, needle, bool(c_suffix)),
                 }
-                if (
-                    cand_has_label
-                    and match_anchored_text(norm, {**cand_spec, "kind": kind}) == needle
-                ):
-                    return cand_spec
-
+                if c_has_lbl and match_anchored_text(norm, {**c_spec, "kind": kind}) == needle:
+                    return c_spec
             if match_anchored_text(norm, {**spec, "kind": kind}) == needle:
-                # Reject unanchored/label-less specs when the pattern matches multiple
-                # occurrences in the text (fail-closed against ambiguous short scalars).
                 if not any(ch.isalpha() for ch in spec["prefix"] + spec["suffix"]):
                     flags = re.IGNORECASE if kind == "bool" else 0
                     if len(re.findall(spec["pattern"], norm, flags)) > 1:
@@ -486,8 +451,21 @@ def _diagnose_non_scalar_value(value: Any) -> str:
     return f"unsupported_type:{type(value).__name__}"
 
 
-def _probe_dom_locator_via_page(
-    page: Any,
+def _make_sync_page_eval_dispatch(page: Any) -> Any:
+    eval_fn = getattr(page, "evaluate", None)
+
+    def _dispatch(op: tuple[Any, ...]) -> Any:
+        if op[0] == "page_eval":
+            _, js, arg = op
+            if not callable(eval_fn):
+                return None
+            return eval_fn(js) if arg is None else eval_fn(js, arg)
+        raise AssertionError(f"Unexpected recipe effect: {op[0]!r}")
+
+    return _dispatch
+
+
+def _gen_probe_dom_locator(
     needles: list[str],
     *,
     kind: str | None = None,
@@ -496,13 +474,10 @@ def _probe_dom_locator_via_page(
     field_name: str | None = None,
     pierce_shadow_dom: bool = True,
     require_structural_anchor: bool = True,
-) -> tuple[bool, dict[str, Any] | None, str | None]:
-    """Probe the live page DOM for a structurally anchored locator.
-
-    Returns ``(dom_supported, hit_dict, rejected_reason)``.
-    """
-    eval_fn = getattr(page, "evaluate", None)
-    if not callable(eval_fn):
+    has_page: bool = True,
+) -> Generator[Any, Any, tuple[bool, dict[str, Any] | None, str | None]]:
+    """Yield `("page_eval", js, None)` to probe the live DOM for a structurally anchored locator."""
+    if not has_page:
         return False, None, None
     params: dict[str, Any] = {
         "action": "find",
@@ -510,18 +485,17 @@ def _probe_dom_locator_via_page(
         "pierceShadowDom": pierce_shadow_dom,
         "requireStructuralAnchor": require_structural_anchor,
     }
-    if kind is not None:
-        params["kind"] = kind
-    if anchor is not None:
-        params["anchor"] = anchor
-    if container is not None:
-        params["container"] = container
-    if field_name is not None:
-        params["fieldName"] = field_name
-    params_json = json.dumps(params)
-    script = f"({_EXTRACTION_RECIPES_JS})({params_json})"
+    for k, v in (
+        ("kind", kind),
+        ("anchor", anchor),
+        ("container", container),
+        ("fieldName", field_name),
+    ):
+        if v is not None:
+            params[k] = v
+    script = f"({_EXTRACTION_RECIPES_JS})({json.dumps(params)})"
     try:
-        res = eval_fn(script)
+        res = yield ("page_eval", script, None)
     except Exception:
         return False, None, None
     if res is None:
@@ -533,6 +507,34 @@ def _probe_dom_locator_via_page(
     if isinstance(res.get("rejectedReason"), str) and res.get("rejectedReason"):
         return True, None, str(res["rejectedReason"])
     return True, None, "no_structural_anchor"
+
+
+def _probe_dom_locator_via_page(
+    page: Any,
+    needles: list[str],
+    *,
+    kind: str | None = None,
+    anchor: str | None = None,
+    container: str | None = None,
+    field_name: str | None = None,
+    pierce_shadow_dom: bool = True,
+    require_structural_anchor: bool = True,
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    """Probe the live page DOM for a structurally anchored locator."""
+    has_page = callable(getattr(page, "evaluate", None))
+    return run_sync(
+        _gen_probe_dom_locator(
+            needles,
+            kind=kind,
+            anchor=anchor,
+            container=container,
+            field_name=field_name,
+            pierce_shadow_dom=pierce_shadow_dom,
+            require_structural_anchor=require_structural_anchor,
+            has_page=has_page,
+        ),
+        _make_sync_page_eval_dispatch(page),
+    )
 
 
 def find_dom_locator_via_page(
@@ -547,7 +549,7 @@ def find_dom_locator_via_page(
     require_structural_anchor: bool = True,
 ) -> dict[str, Any] | None:
     """Locate a structurally anchored visible DOM element containing a needle via `page.evaluate`."""
-    _supported, hit, _reason = _probe_dom_locator_via_page(
+    return _probe_dom_locator_via_page(
         page,
         needles,
         kind=kind,
@@ -556,8 +558,32 @@ def find_dom_locator_via_page(
         field_name=field_name,
         pierce_shadow_dom=pierce_shadow_dom,
         require_structural_anchor=require_structural_anchor,
-    )
-    return hit
+    )[1]
+
+
+def _gen_query_dom_selector(
+    selector: str,
+    *,
+    anchor: dict[str, Any] | None = None,
+    pierce_shadow_dom: bool = True,
+    has_page: bool = True,
+) -> Generator[Any, Any, tuple[bool, bool, str]]:
+    """Yield `("page_eval", js, None)` to query a CSS or `>>>` piercing selector."""
+    if not has_page:
+        return False, False, ""
+    payload: dict[str, Any] = {"action": "query", "selector": selector}
+    if anchor is not None:
+        payload["anchor"] = anchor
+    if not pierce_shadow_dom:
+        payload["pierceShadowDom"] = False
+    script = f"({_EXTRACTION_RECIPES_JS})({json.dumps(payload)})"
+    try:
+        res = yield ("page_eval", script, None)
+    except Exception:
+        return False, False, ""
+    if not isinstance(res, dict) or "found" not in res:
+        return False, False, ""
+    return True, bool(res["found"]), str(res.get("text") or "")
 
 
 def query_dom_selector_via_page(
@@ -567,74 +593,48 @@ def query_dom_selector_via_page(
     anchor: dict[str, Any] | None = None,
     pierce_shadow_dom: bool = True,
 ) -> tuple[bool, bool, str]:
-    """Query `selector` (and optional structural `anchor`) on `page` via 1-arg `evaluate`.
-
-    Supports both standard CSS selectors and open Shadow DOM piercing selectors (`>>>`).
-    Returns `(dom_supported, found, text)`.
-    """
-    eval_fn = getattr(page, "evaluate", None)
-    if not callable(eval_fn):
-        return False, False, ""
-    payload: dict[str, Any] = {"action": "query", "selector": selector}
-    if anchor is not None:
-        payload["anchor"] = anchor
-    if not pierce_shadow_dom:
-        payload["pierceShadowDom"] = False
-    params_json = json.dumps(payload)
-    script = f"({_EXTRACTION_RECIPES_JS})({params_json})"
-    try:
-        res = eval_fn(script)
-    except Exception:
-        return False, False, ""
-    if not isinstance(res, dict) or "found" not in res:
-        return False, False, ""
-    return True, bool(res["found"]), str(res.get("text") or "")
+    """Query `selector` (and optional structural `anchor`) on `page` via 1-arg `evaluate`."""
+    has_page = callable(getattr(page, "evaluate", None))
+    return run_sync(
+        _gen_query_dom_selector(
+            selector, anchor=anchor, pierce_shadow_dom=pierce_shadow_dom, has_page=has_page
+        ),
+        _make_sync_page_eval_dispatch(page),
+    )
 
 
-def synthesize_extraction_recipe_with_diagnostics(
+def _gen_synthesize_extraction_recipe_with_diagnostics(
     *,
     validated_serializable: Any,
     wrapped: bool,
-    page: Any,
+    has_page: bool,
     snapshot: PageSnapshot,
     json_schema: dict[str, Any] | None = None,
-) -> RecipeSynthesisResult:
-    """Synthesize a deterministic Live-DOM Extraction Recipe with fail-closed diagnostics."""
-    schema_defs: Mapping[str, Any] = {}
-    schema_props: Mapping[str, Any] = {}
-    if isinstance(json_schema, Mapping):
-        raw_defs = json_schema.get("$defs") or json_schema.get("definitions")
-        if isinstance(raw_defs, Mapping):
-            schema_defs = raw_defs
-        raw_props = json_schema.get("properties")
-        if isinstance(raw_props, Mapping):
-            schema_props = raw_props
-
+) -> Generator[Any, Any, RecipeSynthesisResult]:
+    """Sans-I/O generator synthesizing a deterministic Live-DOM Extraction Recipe."""
+    schema_defs = (
+        json_schema.get("$defs") or json_schema.get("definitions") or {}
+        if isinstance(json_schema, Mapping)
+        else {}
+    )
+    schema_props = json_schema.get("properties") or {} if isinstance(json_schema, Mapping) else {}
     if wrapped:
         target_fields: dict[str, Any] = {"value": validated_serializable}
     elif isinstance(validated_serializable, dict):
         target_fields = validated_serializable
     else:
-        reason = _diagnose_non_scalar_value(validated_serializable)
         return RecipeSynthesisResult(
             recipe=None,
-            rejected_reason=f"top-level schema value rejected: {reason}",
+            rejected_reason=f"top-level schema value rejected: {_diagnose_non_scalar_value(validated_serializable)}",
         )
-
     if not target_fields:
-        return RecipeSynthesisResult(
-            recipe=None,
-            rejected_reason="empty target fields",
-        )
+        return RecipeSynthesisResult(recipe=None, rejected_reason="empty target fields")
 
-    # Fail-closed schema-level check across ALL declared fields before touching the DOM.
-    # This guarantees complex types (lists, nested Pydantic models, dicts, unions of complex)
-    # are rejected even if a field happened to serialize to a scalar on the recorded run.
-    rejected_fields: dict[str, str] = {}
-    for prop_name, prop_schema in schema_props.items():
-        complex_reason = check_schema_field_complexity(prop_schema, schema_defs)
-        if complex_reason is not None:
-            rejected_fields[str(prop_name)] = complex_reason
+    rejected_fields = {
+        str(name): reason
+        for name, prop_schema in schema_props.items()
+        if (reason := check_schema_field_complexity(prop_schema, schema_defs)) is not None
+    }
     if rejected_fields:
         first_field, first_reason = next(iter(rejected_fields.items()))
         return RecipeSynthesisResult(
@@ -645,7 +645,6 @@ def synthesize_extraction_recipe_with_diagnostics(
 
     fields_recipe: dict[str, dict[str, Any]] = {}
     uses_structural_dom = False
-
     for field_name, field_val in target_fields.items():
         scalar_info = scalar_kind_and_needles(field_val)
         if scalar_info is None:
@@ -656,16 +655,11 @@ def synthesize_extraction_recipe_with_diagnostics(
                 field_reasons={field_name: val_reason},
             )
         kind, needles = scalar_info
-
         dom_spec: dict[str, Any] | None = None
         dom_hit: dict[str, Any] | None = None
-        dom_supported = False
-        if page is not None:
-            dom_supported, dom_hit, dom_rejected = _probe_dom_locator_via_page(
-                page,
-                needles,
-                kind=kind,
-                field_name=None if wrapped else field_name,
+        if has_page:
+            dom_supported, dom_hit, dom_rejected = yield from _gen_probe_dom_locator(
+                needles, kind=kind, field_name=None if wrapped else field_name, has_page=True
             )
             if dom_supported:
                 if dom_hit is None:
@@ -677,18 +671,12 @@ def synthesize_extraction_recipe_with_diagnostics(
                     )
                 dom_anchor = anchor_in_text(str(dom_hit.get("txt") or ""), needles, kind)
                 if dom_anchor is None:
-                    reason = "dom_value_unparseable"
                     return RecipeSynthesisResult(
                         recipe=None,
-                        rejected_reason=f"field {field_name!r}: {reason}",
-                        field_reasons={field_name: reason},
+                        rejected_reason=f"field {field_name!r}: dom_value_unparseable",
+                        field_reasons={field_name: "dom_value_unparseable"},
                     )
-                dom_spec = {
-                    "selector": dom_hit["selector"],
-                    "prefix": dom_anchor["prefix"],
-                    "suffix": dom_anchor["suffix"],
-                    "pattern": dom_anchor["pattern"],
-                }
+                dom_spec = {"selector": dom_hit["selector"], **dom_anchor}
                 if isinstance(dom_hit.get("anchor"), dict) and dom_hit["anchor"]:
                     dom_spec["anchor"] = dom_hit["anchor"]
                     uses_structural_dom = True
@@ -713,19 +701,15 @@ def synthesize_extraction_recipe_with_diagnostics(
 
         field_entry: dict[str, Any] = {"kind": kind}
         if kind == "float" and isinstance(field_val, float):
-            sample_capture: str | None = None
-            if dom_spec is not None and dom_hit is not None:
-                sample_capture = match_anchored_text(
-                    str(dom_hit.get("txt") or ""), {**dom_spec, "kind": kind}
-                )
-            if sample_capture is None and text_anchor is not None:
-                sample_capture = match_anchored_text(
-                    snapshot.text_excerpt, {**text_anchor, "kind": kind}
-                )
-            if sample_capture is not None:
-                inferred_sep = _infer_float_decimal_sep(sample_capture, field_val)
-                if inferred_sep is not None:
-                    field_entry["decimal_sep"] = inferred_sep
+            sample = (
+                match_anchored_text(str(dom_hit.get("txt") or ""), {**dom_spec, "kind": kind})
+                if (dom_spec is not None and dom_hit is not None)
+                else None
+            )
+            if sample is None and text_anchor is not None:
+                sample = match_anchored_text(snapshot.text_excerpt, {**text_anchor, "kind": kind})
+            if sample is not None and (sep := _infer_float_decimal_sep(sample, field_val)):
+                field_entry["decimal_sep"] = sep
         if dom_spec is not None:
             field_entry["dom"] = dom_spec
         if text_anchor is not None:
@@ -737,8 +721,29 @@ def synthesize_extraction_recipe_with_diagnostics(
             "version": 2 if uses_structural_dom else 1,
             "wrapped": wrapped,
             "fields": fields_recipe,
-        },
-        rejected_reason=None,
+        }
+    )
+
+
+def synthesize_extraction_recipe_with_diagnostics(
+    *,
+    validated_serializable: Any,
+    wrapped: bool,
+    page: Any,
+    snapshot: PageSnapshot,
+    json_schema: dict[str, Any] | None = None,
+) -> RecipeSynthesisResult:
+    """Synthesize a deterministic Live-DOM Extraction Recipe with fail-closed diagnostics."""
+    has_page = page is not None and callable(getattr(page, "evaluate", None))
+    return run_sync(
+        _gen_synthesize_extraction_recipe_with_diagnostics(
+            validated_serializable=validated_serializable,
+            wrapped=wrapped,
+            has_page=has_page,
+            snapshot=snapshot,
+            json_schema=json_schema,
+        ),
+        _make_sync_page_eval_dispatch(page),
     )
 
 
@@ -750,12 +755,7 @@ def synthesize_extraction_recipe(
     snapshot: PageSnapshot,
     json_schema: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Synthesize a deterministic Live-DOM Extraction Recipe for `ai.read()`.
-
-    Returns ``None`` (fail-closed) when any field is complex or lacks an unambiguous
-    structural anchor. Use `synthesize_extraction_recipe_with_diagnostics()` to inspect
-    the diagnostic rejection reason directly.
-    """
+    """Synthesize a deterministic Live-DOM Extraction Recipe for `ai.read()`."""
     result = synthesize_extraction_recipe_with_diagnostics(
         validated_serializable=validated_serializable,
         wrapped=wrapped,
@@ -768,17 +768,16 @@ def synthesize_extraction_recipe(
     return result.recipe
 
 
-def execute_extraction_recipe(
+def _gen_execute_extraction_recipe(
     recipe: dict[str, Any],
     *,
-    page: Any,
+    has_page: bool,
     snapshot: PageSnapshot,
-) -> Any:
-    """Execute a Live-DOM Extraction Recipe strictly against the live page/snapshot."""
+) -> Generator[Any, Any, Any]:
+    """Sans-I/O generator executing a Live-DOM Extraction Recipe against the live page/snapshot."""
     fields = recipe.get("fields")
     if not isinstance(fields, dict) or not fields:
         raise ValueError("Extraction recipe contains no fields")
-
     extracted: dict[str, Any] = {}
     for field_name, field_spec in fields.items():
         if not isinstance(field_spec, dict):
@@ -786,42 +785,30 @@ def execute_extraction_recipe(
         kind = str(field_spec.get("kind") or "str")
         raw_sep = field_spec.get("decimal_sep")
         decimal_sep = raw_sep if raw_sep in (".", ",") else None
-        dom_spec = field_spec.get("dom")
-        text_spec = field_spec.get("text")
-
+        dom_spec, text_spec = field_spec.get("dom"), field_spec.get("text")
         coerced: Any = None
         has_value = False
         dom_error: str | None = None
-        if isinstance(dom_spec, dict) and dom_spec.get("selector") and page is not None:
+        if isinstance(dom_spec, dict) and dom_spec.get("selector") and has_page:
             raw_anchor = dom_spec.get("anchor")
-            anchor_arg = raw_anchor if isinstance(raw_anchor, dict) else None
-            dom_supported, found, dom_text = query_dom_selector_via_page(
-                page,
+            dom_supported, found, dom_text = yield from _gen_query_dom_selector(
                 str(dom_spec["selector"]),
-                anchor=anchor_arg,
+                anchor=raw_anchor if isinstance(raw_anchor, dict) else None,
+                has_page=True,
             )
             if dom_supported:
                 if not found:
-                    dom_error = (
-                        f"Cached DOM selector {dom_spec['selector']!r} not found "
-                        f"for field {field_name!r}"
-                    )
+                    dom_error = f"Cached DOM selector {dom_spec['selector']!r} not found for field {field_name!r}"
+                elif (
+                    captured := match_anchored_text(dom_text, {**dom_spec, "kind": kind})
+                ) is None:
+                    dom_error = f"Cached DOM element text did not match expected pattern for field {field_name!r}"
                 else:
-                    dom_captured = match_anchored_text(dom_text, {**dom_spec, "kind": kind})
-                    if dom_captured is None:
-                        dom_error = (
-                            f"Cached DOM element text did not match expected pattern "
-                            f"for field {field_name!r}"
-                        )
-                    else:
-                        try:
-                            coerced = coerce_extracted_scalar(
-                                dom_captured, kind, decimal_sep=decimal_sep
-                            )
-                            has_value = True
-                        except ValueError as exc:
-                            dom_error = str(exc)
-
+                    try:
+                        coerced = coerce_extracted_scalar(captured, kind, decimal_sep=decimal_sep)
+                        has_value = True
+                    except ValueError as exc:
+                        dom_error = str(exc)
         if not has_value:
             if isinstance(text_spec, dict):
                 text_captured = match_anchored_text(
@@ -833,17 +820,26 @@ def execute_extraction_recipe(
                         or f"Live page text did not match anchored pattern for field {field_name!r}"
                     )
                 coerced = coerce_extracted_scalar(text_captured, kind, decimal_sep=decimal_sep)
-                has_value = True
             elif dom_error is not None:
                 raise ValueError(dom_error)
             else:
                 raise ValueError(f"No live text fallback anchor available for field {field_name!r}")
-
         extracted[field_name] = coerced
+    return extracted.get("value") if recipe.get("wrapped") else extracted
 
-    if recipe.get("wrapped"):
-        return extracted.get("value")
-    return extracted
+
+def execute_extraction_recipe(
+    recipe: dict[str, Any],
+    *,
+    page: Any,
+    snapshot: PageSnapshot,
+) -> Any:
+    """Execute a Live-DOM Extraction Recipe strictly against the live page/snapshot."""
+    has_page = page is not None and callable(getattr(page, "evaluate", None))
+    return run_sync(
+        _gen_execute_extraction_recipe(recipe, has_page=has_page, snapshot=snapshot),
+        _make_sync_page_eval_dispatch(page),
+    )
 
 
 # Private backward-compatibility aliases

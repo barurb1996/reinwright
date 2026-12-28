@@ -10,17 +10,33 @@ const queryRoot = (el) => {
   return (root && typeof root.querySelectorAll === 'function') ? root : document;
 };
 
+const EPHEMERAL_ID_RES = [
+  /^(?::r[0-9a-z_-]+:?|«r[0-9a-z_-]+»|_r_[0-9a-z_-]+_)$/i,
+  /:r[0-9a-z]+:/i,
+  /«r[0-9a-z]+»/i,
+  /^mui-(?:p-)?\d+(?:-[a-z0-9_-]+)?$/i,
+  /^radix-(?:[:«]|[a-z0-9_-]*\d+[a-z0-9_-]*)$/i,
+  /^chakra-[a-z0-9_-]*\d+[a-z0-9_-]*$/i,
+  /^headlessui-[a-z0-9_-]+-\d+$/i,
+  /^(?:field|menu-button|menu-list|accordion-button|popover-trigger|popover-content|tabs|tooltip|dialog|modal|drawer)-\d{2,}(?:[-_][a-z0-9_-]+)?$/i,
+  /^react-aria-?\d+(?:-[a-z0-9_-]+)?$/i,
+  /^react-select-\d+-[a-z0-9_-]+$/i,
+  /^downshift-\d+-[a-z0-9_-]+$/i,
+  /^mantine-(?=[a-z0-9]*\d)[a-z0-9]{6,}$/i,
+  /^(?:ember\d+|ng-c\d+|mat-input-\d+|mat-mdc-[a-z0-9-]+-\d+|cdk-overlay-\d+|rc_select_\d+|rc-tabs-\d+-[a-z0-9-]+|el-id-\d+-\d+)$/i,
+  /^\d+$/,
+  /[-_]\d{4,}$/,
+  /^(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,}$/i,
+  /^[0-9a-f]{16,}$/i,
+  /[-_](?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,}$/i,
+  /(?:^|[-_])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:$|[-_])/i,
+];
+
 const isEphemeralId = (id) => {
   if (!id || typeof id !== 'string') return false;
   const trimmed = id.trim();
   if (!trimmed) return true;
-  if (/^:r[0-9a-zA-Z_-]+:/.test(trimmed)) return true;
-  if (/^mui-\d+/i.test(trimmed)) return true;
-  if (/^radix-/i.test(trimmed)) return true;
-  if (/(?:^|[-_])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:$|[-_])/i.test(trimmed)) {
-    return true;
-  }
-  return false;
+  return EPHEMERAL_ID_RES.some((re) => re.test(trimmed));
 };
 
 const buildSelector = (el, options) => {

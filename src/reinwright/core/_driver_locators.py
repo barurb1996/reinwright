@@ -85,7 +85,7 @@ def _is_single_match_bbox_divergent(box: Mapping[str, Any], mark: ElementMark) -
         return False
     dx = abs((float(box.get("x", 0.0)) + bw / 2.0) - mark.bbox.center_x)
     dy = abs((float(box.get("y", 0.0)) + bh / 2.0) - mark.bbox.center_y)
-    return dx > max(150.0, mark.bbox.width * 2.0) and dy > max(150.0, mark.bbox.height * 2.0)
+    return dx > max(150.0, mark.bbox.width * 2.0) or dy > max(150.0, mark.bbox.height * 2.0)
 
 
 def _select_closest_bbox_index(
@@ -269,7 +269,8 @@ def _gen_resolve_raw_locator(
     locator_fn = getattr(scope, "locator", None)
     if not callable(locator_fn):
         raise ValueError(f"Resolved scope {type(scope).__name__} does not expose .locator()")
-    return locator_fn(selector)
+    pw_selector = selector.replace(" >>> ", " >> ") if " >>> " in selector else selector
+    return locator_fn(pw_selector)
 
 
 def _gen_resolve_locator(

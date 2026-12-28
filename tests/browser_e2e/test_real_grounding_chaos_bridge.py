@@ -82,9 +82,9 @@ def test_real_dom_extract_js_and_som_grounding(
     assert "#docs-link" in by_selector
     assert by_selector["#docs-link"]["href"] == "/a11y-clean"
 
-    # Shadow DOM interactive button extracted
-    assert "#shadow-apply-btn" in by_selector
-    assert by_selector["#shadow-apply-btn"]["in_shadow_dom"] is True
+    # Shadow DOM interactive button extracted with piercing selector
+    assert "#form-shadow-host >>> #shadow-apply-btn" in by_selector
+    assert by_selector["#form-shadow-host >>> #shadow-apply-btn"]["in_shadow_dom"] is True
 
     # Hidden / invisible / type=hidden controls excluded
     assert "#hidden-btn" not in by_selector

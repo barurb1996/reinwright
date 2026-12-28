@@ -59,6 +59,31 @@
 
   /* __DOM_HELPERS__ */
 
+  const styleCache = new WeakMap();
+  const ancestorHiddenCache = new WeakMap();
+  const getStyle = (el) => {
+    if (!el || el.nodeType !== 1) return null;
+    if (styleCache.has(el)) return styleCache.get(el);
+    const st = window.getComputedStyle(el);
+    styleCache.set(el, st);
+    return st;
+  };
+  const isStyleHidden = (st) => !st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0;
+  const isAncestorHidden = (el) => {
+    if (!el || el === document.body || el === document.documentElement || el.nodeType !== 1) return false;
+    if (ancestorHiddenCache.has(el)) return ancestorHiddenCache.get(el);
+    const st = getStyle(el);
+    const hidden = Boolean(el.hidden || !st || st.display === 'none' || parseFloat(st.opacity || '1') === 0 || isAncestorHidden(getComposedParent(el)));
+    ancestorHiddenCache.set(el, hidden);
+    return hidden;
+  };
+  const getTestId = (el) => el.getAttribute('data-testid') || el.getAttribute('data-test-id') || el.getAttribute('data-test') || '';
+  const getTriState = (el, attr) => {
+    const v = el.getAttribute(attr);
+    return v === 'true' ? true : (v === 'false' ? false : null);
+  };
+  const normText = (el) => (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+
   const getLabelText = (el) => {
     const rootNode = queryRoot(el);
     const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
@@ -205,17 +230,8 @@
   const PORTAL_CLASS_RE = /(?:^|[-_\s])(modal|dialog|portal|drawer|sheet|popover|lightbox)(?:$|[-_\s])/i;
 
   const isVisibleDialog = (dlg) => {
-    if (!dlg || dlg.nodeType !== 1) return false;
-    if (dlg.hidden || dlg.getAttribute('aria-hidden') === 'true') return false;
-    const st = window.getComputedStyle(dlg);
-    if (
-      !st ||
-      st.display === 'none' ||
-      st.visibility === 'hidden' ||
-      parseFloat(st.opacity || '1') === 0
-    ) {
-      return false;
-    }
+    if (!dlg || dlg.nodeType !== 1 || dlg.hidden || dlg.getAttribute('aria-hidden') === 'true') return false;
+    if (isStyleHidden(getStyle(dlg))) return false;
     const r = dlg.getBoundingClientRect();
     return r.width >= 2 && r.height >= 2 && r.right > 0 && r.left < vw && r.bottom > 0 && r.top < vh;
   };
@@ -255,7 +271,7 @@
           if (isVisibleDialog(cur)) return 0;
         }
         if (!foundPortal && !LANDMARK_TAGS.has(cur.tagName)) {
-          const st = window.getComputedStyle(cur);
+          const st = getStyle(cur);
           if (st && st.position === 'fixed') {
             const zIdx = parseInt(st.zIndex || '0', 10);
             const cls = typeof cur.className === 'string' ? cur.className : '';
@@ -299,79 +315,41 @@
       return null;
     }
 
+    if (isAncestorHidden(getComposedParent(el))) return null;
     let pendingPos = elStyle.position || 'static';
     let anc = getComposedParent(el);
     let guard = 0;
     while (anc && anc !== document.body && anc !== document.documentElement && guard < 64) {
       if (anc.nodeType === 1) {
-        if (anc.hidden) return null;
-        const aStyle = window.getComputedStyle(anc);
-        if (!aStyle) {
-          anc = getComposedParent(anc);
-          guard += 1;
-          continue;
-        }
-        if (
-          aStyle.display === 'none' ||
-          parseFloat(aStyle.opacity || '1') === 0
-        ) {
-          return null;
-        }
-
-        const isFixedCB = (
-          aStyle.transform !== 'none' ||
-          aStyle.filter !== 'none' ||
-          aStyle.perspective !== 'none' ||
-          (aStyle.backdropFilter && aStyle.backdropFilter !== 'none') ||
-          /\b(paint|layout|strict|content)\b/.test(aStyle.contain || '')
-        );
-
+        const aStyle = getStyle(anc);
+        if (!aStyle) { anc = getComposedParent(anc); guard += 1; continue; }
+        const isFixedCB = aStyle.transform !== 'none' || aStyle.filter !== 'none' || aStyle.perspective !== 'none' || (aStyle.backdropFilter && aStyle.backdropFilter !== 'none') || /\b(paint|layout|strict|content)\b/.test(aStyle.contain || '');
         let shouldClip = true;
         if (pendingPos === 'fixed') {
-          if (!isFixedCB) {
-            shouldClip = false;
-          } else {
-            pendingPos = aStyle.position || 'static';
-          }
+          if (!isFixedCB) shouldClip = false;
+          else pendingPos = aStyle.position || 'static';
         } else if (pendingPos === 'absolute') {
-          if (aStyle.position === 'static' && !isFixedCB) {
-            shouldClip = false;
-          } else {
-            pendingPos = aStyle.position || 'static';
-          }
+          if (aStyle.position === 'static' && !isFixedCB) shouldClip = false;
+          else pendingPos = aStyle.position || 'static';
         } else {
           pendingPos = aStyle.position || 'static';
         }
-
         if (shouldClip && aStyle.display !== 'inline' && aStyle.display !== 'contents') {
-          const ox = aStyle.overflowX || aStyle.overflow || 'visible';
-          const oy = aStyle.overflowY || aStyle.overflow || 'visible';
-          const clipX = OVERFLOW_CLIP_VALUES.has(ox);
-          const clipY = OVERFLOW_CLIP_VALUES.has(oy);
+          const clipX = OVERFLOW_CLIP_VALUES.has(aStyle.overflowX || aStyle.overflow || 'visible');
+          const clipY = OVERFLOW_CLIP_VALUES.has(aStyle.overflowY || aStyle.overflow || 'visible');
           if (clipX || clipY) {
             const aRect = anc.getBoundingClientRect();
-            const bLeft = parseFloat(aStyle.borderLeftWidth) || 0;
-            const bTop = parseFloat(aStyle.borderTopWidth) || 0;
-            const bRight = parseFloat(aStyle.borderRightWidth) || 0;
-            const bBottom = parseFloat(aStyle.borderBottomWidth) || 0;
-            const innerLeft = aRect.left + bLeft;
-            const innerTop = aRect.top + bTop;
-            const rawRight = aRect.right - bRight;
-            const rawBottom = aRect.bottom - bBottom;
-
+            const innerLeft = aRect.left + (parseFloat(aStyle.borderLeftWidth) || 0);
+            const innerTop = aRect.top + (parseFloat(aStyle.borderTopWidth) || 0);
             if (clipX) {
-              const innerRight = Math.min(rawRight, innerLeft + anc.clientWidth);
               visLeft = Math.max(visLeft, innerLeft);
-              visRight = Math.min(visRight, innerRight);
+              visRight = Math.min(visRight, Math.min(aRect.right - (parseFloat(aStyle.borderRightWidth) || 0), innerLeft + anc.clientWidth));
             }
             if (clipY) {
-              const innerBottom = Math.min(rawBottom, innerTop + anc.clientHeight);
               visTop = Math.max(visTop, innerTop);
-              visBottom = Math.min(visBottom, innerBottom);
+              visBottom = Math.min(visBottom, Math.min(aRect.bottom - (parseFloat(aStyle.borderBottomWidth) || 0), innerTop + anc.clientHeight));
             }
-            if (visRight - visLeft < 2 || visBottom - visTop < 2) {
-              return null;
-            }
+            if (visRight - visLeft < 2 || visBottom - visTop < 2) return null;
           }
         }
       }
@@ -515,78 +493,51 @@
   const visiblePrimarySet = new Set();
   const ancestorsOfPrimary = new Set();
   for (const el of primarySet) {
-    const st = window.getComputedStyle(el);
-    if (
-      !st ||
-      st.display === 'none' ||
-      st.visibility === 'hidden' ||
-      parseFloat(st.opacity || '1') === 0 ||
-      st.pointerEvents === 'none'
-    ) {
-      continue;
-    }
+    const st = getStyle(el);
+    if (isStyleHidden(st) || st.pointerEvents === 'none') continue;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) continue;
     visiblePrimarySet.add(el);
     let anc = getComposedParent(el);
-    let guard = 0;
-    while (anc && guard < 48) {
+    for (let guard = 0; anc && guard < 48; guard += 1) {
       ancestorsOfPrimary.add(anc);
       anc = getComposedParent(anc);
-      guard += 1;
     }
   }
 
   const hasVisiblePrimaryAncestor = (el) => {
     let anc = getComposedParent(el);
-    let guard = 0;
-    while (anc && guard < 48) {
+    for (let guard = 0; anc && guard < 48; guard += 1) {
       if (visiblePrimarySet.has(anc)) return true;
       anc = getComposedParent(anc);
-      guard += 1;
     }
     return false;
   };
 
   const hasDisqualifiedPointerAncestor = (el) => {
     let anc = getComposedParent(el);
-    let guard = 0;
-    while (anc && anc !== document.body && anc !== document.documentElement && guard < 24) {
+    for (let guard = 0; anc && anc !== document.body && anc !== document.documentElement && guard < 24; guard += 1) {
       if (ancestorsOfPrimary.has(anc)) {
-        const aStyle = window.getComputedStyle(anc);
-        if (aStyle && aStyle.cursor === 'pointer') {
-          return true;
-        }
+        const aStyle = getStyle(anc);
+        if (aStyle && aStyle.cursor === 'pointer') return true;
       }
       anc = getComposedParent(anc);
-      guard += 1;
     }
     return false;
   };
 
-  // Non-ARIA clickable heuristic pass: detect clickable <div>/<span>/<label>/custom elements
-  // with cursor:pointer, explicit click handlers, or tabindex>=0 without spamming wrappers.
+  // Non-ARIA clickable heuristic pass.
   const heuristicCandidates = [];
   const heuristicSet = new Set();
 
   for (const nodeEntry of allVisitedNodes) {
     const el = nodeEntry.el;
-    if (seen.has(el)) continue;
-    if (NON_CLICKABLE_TAGS.has(el.tagName)) continue;
+    if (seen.has(el) || NON_CLICKABLE_TAGS.has(el.tagName)) continue;
     if (typeof el.matches === 'function' && el.matches(DIALOG_SELECTOR)) continue;
-    if (ancestorsOfPrimary.has(el)) continue;
-    if (hasVisiblePrimaryAncestor(el)) continue;
+    if (ancestorsOfPrimary.has(el) || hasVisiblePrimaryAncestor(el)) continue;
 
-    const st = window.getComputedStyle(el);
-    if (
-      !st ||
-      st.display === 'none' ||
-      st.visibility === 'hidden' ||
-      parseFloat(st.opacity || '1') === 0 ||
-      st.pointerEvents === 'none'
-    ) {
-      continue;
-    }
+    const st = getStyle(el);
+    if (isStyleHidden(st) || st.pointerEvents === 'none') continue;
 
     const explicitClick = hasExplicitClickSignal(el);
     const focusableTab = hasFocusableTabIndex(el);
@@ -618,7 +569,7 @@
       if (hasDisqualifiedPointerAncestor(el)) continue;
       if (/^H[1-6]$/.test(el.tagName)) {
         const p = getComposedParent(el);
-        const pStyle = p && p.nodeType === 1 ? window.getComputedStyle(p) : null;
+        const pStyle = p && p.nodeType === 1 ? getStyle(p) : null;
         if (pStyle && pStyle.cursor === 'pointer') continue;
       }
     }
@@ -632,15 +583,10 @@
     }
 
     // Require meaningful label/text/identifier so empty decorative pointer divs are skipped.
-    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    const txt = normText(el);
     const ariaLbl = (el.getAttribute('aria-label') || '').trim();
     const titleAttr = (el.getAttribute('title') || '').trim();
-    const hasStableAttr = Boolean(
-      (el.id && !isEphemeralId(el.id)) ||
-      el.getAttribute('data-testid') ||
-      el.getAttribute('data-test-id') ||
-      el.getAttribute('data-test')
-    );
+    const hasStableAttr = Boolean((el.id && !isEphemeralId(el.id)) || getTestId(el));
     const hasIconAlt = Boolean(el.querySelector && el.querySelector('img[alt], svg[aria-label]'));
     if (!txt && !ariaLbl && !titleAttr && !hasIconAlt && !hasStableAttr) continue;
     if (!explicitClick && !focusableTab && txt.length > 160) continue;
@@ -701,7 +647,7 @@
     if (cur === h) return false;
     // Plain inline children (e.g. `<span>` text inside a compact pointer control) merely
     // inherit cursor:pointer; keep the control in that case.
-    const leafStyle = window.getComputedStyle(cur.el);
+    const leafStyle = getStyle(cur.el);
     if (!leafStyle || leafStyle.display === 'inline' || leafStyle.display === 'contents') {
       return false;
     }
@@ -723,7 +669,7 @@
       (
         h.rect.height > 80 ||
         childList.some((c) => {
-          const cst = window.getComputedStyle(c.el);
+          const cst = getStyle(c.el);
           return cst && (cst.display === 'block' || cst.display === 'flex' || cst.display === 'grid' || cst.display === 'list-item');
         })
       )
@@ -796,16 +742,8 @@
     const el = entry.el;
     const inShadow = entry.inShadow;
 
-    const style = window.getComputedStyle(el);
-    if (
-      !style ||
-      style.display === 'none' ||
-      style.visibility === 'hidden' ||
-      parseFloat(style.opacity || '1') === 0 ||
-      style.pointerEvents === 'none'
-    ) {
-      continue;
-    }
+    const style = getStyle(el);
+    if (isStyleHidden(style) || style.pointerEvents === 'none') continue;
 
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) continue;
@@ -813,95 +751,55 @@
     const isBelow = rect.top >= vh;
     const isAbove = rect.bottom <= 0;
     const isHorizInView = rect.right > 0 && rect.left < vw;
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const inputType = (tag === 'input' || tag === 'button') ? (el.getAttribute('type') || el.type || '') : '';
+    const lt = inputType.toLowerCase();
 
     if (isBelow || isAbove) {
-      if (isHorizInView && needOffscreen) {
-        const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
-        if (!disabled) {
-          const tag = el.tagName.toLowerCase();
-          const role = (el.getAttribute('role') || '').toLowerCase();
-          const inputType = (tag === 'input' || tag === 'button')
-            ? (el.getAttribute('type') || el.type || '').toLowerCase()
-            : '';
-          const isCtaButton = (
-            tag === 'button' ||
-            (tag === 'input' && (inputType === 'submit' || inputType === 'button')) ||
-            role === 'button'
-          );
-          const isSelect = tag === 'select';
-          const isLink = (tag === 'a' && Boolean(el.getAttribute('href'))) || role === 'link';
-
-          if (isCtaButton || isSelect || isLink) {
-            const ariaLabel = (el.getAttribute('aria-label') || '').trim();
-            const rawText = tag === 'select'
-              ? ''
-              : (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-            const labelText = getLabelText(el).replace(/\s+/g, ' ').trim().slice(0, 120);
-            const placeholder = (el.getAttribute('placeholder') || '').trim();
-            const titleAttr = (el.getAttribute('title') || '').trim();
-            const altAttr = (el.getAttribute('alt') || '').trim();
-            const nameAttr = (el.getAttribute('name') || '').trim();
-            let inputVal = '';
-            if (tag === 'input' && (inputType === 'submit' || inputType === 'button')) {
-              inputVal = String(el.value || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-            }
-            let selectVal = '';
-            if (tag === 'select') {
-              const selOpt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
-              selectVal = selOpt
-                ? String(selOpt.text || selOpt.value || '').replace(/\s+/g, ' ').trim().slice(0, 120)
-                : '';
-            }
-            const label = (
-              ariaLabel ||
-              labelText ||
-              rawText ||
-              inputVal ||
-              placeholder ||
-              titleAttr ||
-              altAttr ||
-              nameAttr ||
-              selectVal
-            ).slice(0, 80);
-
-            if (label) {
-              const ctx = getContainerContext(el, rawText || label);
-              offscreenItems.push({
-                direction: isBelow ? 'BELOW VIEWPORT' : 'ABOVE VIEWPORT',
-                tag,
-                badge: isCtaButton ? '[CTA]' : (isLink ? '[LINK]' : ''),
-                label,
-                context: ctx,
-                priority: isCtaButton ? 0 : (isSelect ? 1 : 2),
-                distance: isBelow ? (rect.top - vh) : (0 - rect.bottom),
-                order: offscreenItems.length,
-              });
-            }
+      if (isHorizInView && needOffscreen && !(el.disabled || el.getAttribute('aria-disabled') === 'true')) {
+        const isCtaButton = tag === 'button' || (tag === 'input' && (lt === 'submit' || lt === 'button')) || role === 'button';
+        const isSelect = tag === 'select';
+        const isInputField = (tag === 'input' && lt !== 'hidden' && !isCtaButton) || tag === 'textarea' || role === 'textbox' || role === 'combobox' || role === 'checkbox' || role === 'radio' || role === 'switch';
+        const isLink = (tag === 'a' && Boolean(el.getAttribute('href'))) || role === 'link';
+        if (isCtaButton || isSelect || isInputField || isLink) {
+          const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+          const rawText = isSelect ? '' : normText(el).slice(0, 120);
+          const labelText = getLabelText(el).replace(/\s+/g, ' ').trim().slice(0, 120);
+          const placeholder = (el.getAttribute('placeholder') || '').trim();
+          const titleAttr = (el.getAttribute('title') || '').trim();
+          const altAttr = (el.getAttribute('alt') || '').trim();
+          const nameAttr = (el.getAttribute('name') || '').trim();
+          const inputVal = (tag === 'input' && (lt === 'submit' || lt === 'button')) ? String(el.value || '').replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+          const selOpt = (isSelect && el.options && el.selectedIndex >= 0) ? el.options[el.selectedIndex] : null;
+          const selectVal = selOpt ? String(selOpt.text || selOpt.value || '').replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+          const label = (ariaLabel || labelText || rawText || inputVal || placeholder || titleAttr || altAttr || nameAttr || selectVal).slice(0, 80);
+          if (label) {
+            offscreenItems.push({
+              direction: isBelow ? 'BELOW VIEWPORT' : 'ABOVE VIEWPORT',
+              tag,
+              badge: isCtaButton ? '[CTA]' : (isLink ? '[LINK]' : ''),
+              label,
+              context: getContainerContext(el, rawText || label),
+              priority: isCtaButton ? 0 : ((isSelect || isInputField) ? 1 : 2),
+              distance: isBelow ? (rect.top - vh) : (0 - rect.bottom),
+              order: offscreenItems.length,
+            });
           }
         }
       }
       continue;
     }
 
-    if (!isHorizInView || !needVisible) {
-      continue;
-    }
-
+    if (!isHorizInView || !needVisible) continue;
     const clipped = computeClippedVisibleRect(el, style, rect);
-    if (!clipped) continue;
+    if (!clipped || isOccluded(el, clipped.left, clipped.top, clipped.width, clipped.height)) continue;
 
-    if (isOccluded(el, clipped.left, clipped.top, clipped.width, clipped.height)) continue;
-
-    const tag = el.tagName.toLowerCase();
-    const role = el.getAttribute('role') || '';
+    const href = tag === 'a' ? (el.getAttribute('href') || '') : '';
+    const rawText = tag === 'select' ? '' : normText(el).slice(0, 120);
+    const labelText = getLabelText(el).replace(/\s+/g, ' ').trim().slice(0, 120);
     const ariaLabel = (el.getAttribute('aria-label') || '').trim();
     const placeholder = (el.getAttribute('placeholder') || '').trim();
-    const inputType = tag === 'input' || tag === 'button' ? (el.getAttribute('type') || el.type || '') : '';
-    const href = tag === 'a' ? (el.getAttribute('href') || '') : '';
-    const rawText = tag === 'select'
-      ? ''
-      : (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-    const labelText = getLabelText(el).replace(/\s+/g, ' ').trim().slice(0, 120);
     const titleAttr = (el.getAttribute('title') || '').trim();
     const altAttr = (el.getAttribute('alt') || '').trim();
     const nameAttr = (el.getAttribute('name') || '').trim();
@@ -909,7 +807,8 @@
     let value = '';
     let options = [];
     if (tag === 'input' || tag === 'textarea') {
-      value = inputType.toLowerCase() === 'password' ? '' : String(el.value || '').slice(0, 120);
+      const omitDefault = (lt === 'checkbox' || lt === 'radio') && (!el.hasAttribute('value') || el.value === 'on');
+      value = (lt === 'password' || omitDefault) ? '' : String(el.value || '').slice(0, 120);
     } else if (tag === 'select') {
       const selected = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
       value = selected ? String(selected.text || selected.value || '').slice(0, 120) : '';
@@ -926,32 +825,19 @@
       }
     }
 
-    const inputBtnVal = (
-      tag === 'input' &&
-      (inputType.toLowerCase() === 'submit' || inputType.toLowerCase() === 'button' || inputType.toLowerCase() === 'reset')
-    )
+    const inputBtnVal = (tag === 'input' && (lt === 'submit' || lt === 'button' || lt === 'reset'))
       ? String(el.value || '').replace(/\s+/g, ' ').trim().slice(0, 120)
       : '';
-
-    // True accessible name only (aria-label, <label>/aria-labelledby, visible text,
-    // submit/button input value, title, alt) — intentionally excludes HTML `name="..."`,
-    // `placeholder`, and `<select>` option value so Playwright get_by_role / get_by_label
-    // never emit broken locators from non-accessible attributes.
-    const accessibleName = (
-      ariaLabel ||
-      labelText ||
-      rawText ||
-      inputBtnVal ||
-      titleAttr ||
-      altAttr
-    ).slice(0, 120);
-
+    const accessibleName = (ariaLabel || labelText || rawText || inputBtnVal || titleAttr || altAttr).slice(0, 120);
     const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
     const context = getContainerContext(el, rawText || accessibleName || placeholder);
+    const checked = (tag === 'input' && (lt === 'checkbox' || lt === 'radio')) ? Boolean(el.checked) : getTriState(el, 'aria-checked');
+    const detailsEl = tag === 'details' ? el : (tag === 'summary' && el.parentElement && el.parentElement.tagName === 'DETAILS' ? el.parentElement : null);
+    const expanded = el.hasAttribute('aria-expanded') ? getTriState(el, 'aria-expanded') : (detailsEl ? Boolean(detailsEl.open) : null);
 
     elements.push({
       tag,
-      role,
+      role: el.getAttribute('role') || '',
       name: accessibleName,
       html_name: nameAttr,
       label: labelText,
@@ -963,16 +849,17 @@
       value,
       options,
       context,
-      selector: buildSelector(el),
-      bbox: {
-        x: clipped.left,
-        y: clipped.top,
-        width: clipped.width,
-        height: clipped.height,
-      },
+      selector: inShadow ? (buildPiercingSelector(el) || buildSelector(el)) : buildSelector(el),
+      bbox: { x: clipped.left, y: clipped.top, width: clipped.width, height: clipped.height },
       disabled,
       visible: true,
       in_shadow_dom: inShadow,
+      checked,
+      expanded,
+      selected: getTriState(el, 'aria-selected'),
+      pressed: getTriState(el, 'aria-pressed'),
+      required: Boolean(el.required || el.getAttribute('aria-required') === 'true'),
+      readonly: Boolean(el.readOnly || el.getAttribute('aria-readonly') === 'true'),
     });
   }
 

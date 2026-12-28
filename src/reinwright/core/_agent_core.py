@@ -293,46 +293,37 @@ class _BaseAIDriver:
         step_index: int,
         marks: Sequence[Any],
     ) -> tuple[AgentAction | None, dict[str, Any] | None, bool]:
-        if state.cache_store is None:
+        store = state.cache_store
+        if store is None:
             return None, None, False
-        if callable(get_with_meta := getattr(state.cache_store, "get_action_with_meta", None)):
+        if callable(get_with_meta := getattr(store, "get_action_with_meta", None)):
             if (found := get_with_meta(self._test_name, cache_key)) is not None:
                 return found[0], found[1], False
-        elif (
-            cached_action := state.cache_store.get_action(self._test_name, cache_key)
-        ) is not None:
-            meta_fn = getattr(state.cache_store, "get_entry_meta", None)
+        elif (cached_action := store.get_action(self._test_name, cache_key)) is not None:
+            meta_fn = getattr(store, "get_entry_meta", None)
             return (
                 cached_action,
-                (meta_fn(self._test_name, cache_key) if callable(meta_fn) else None),
+                meta_fn(self._test_name, cache_key) if callable(meta_fn) else None,
                 False,
             )
-        if callable(
-            fuzzy_with_meta := getattr(state.cache_store, "find_fuzzy_action_with_meta", None)
-        ):
-            fuzzy_found = fuzzy_with_meta(
-                self._test_name,
-                goal=state.goal,
-                url=url,
-                step_index=step_index,
-                marks=marks,
-                context=state.context,
-                data=state.data,
-            )
-            if fuzzy_found is not None:
+        fkw: dict[str, Any] = dict(
+            goal=state.goal,
+            url=url,
+            step_index=step_index,
+            marks=marks,
+            context=state.context,
+            data=state.data,
+        )
+        if callable(fuzzy_with_meta := getattr(store, "find_fuzzy_action_with_meta", None)):
+            if isinstance(store, ReplayCacheStore) and state.cache_mode != CacheMode.REPLAY:
+                fkw["allow_step_shift"] = False
+            if (fuzzy_found := fuzzy_with_meta(self._test_name, **fkw)) is not None:
                 return fuzzy_found[0], fuzzy_found[1], True
-        elif callable(fuzzy_fn := getattr(state.cache_store, "find_fuzzy_action", None)):
-            fuzzy_action = fuzzy_fn(
-                self._test_name,
-                goal=state.goal,
-                url=url,
-                step_index=step_index,
-                marks=marks,
-                context=state.context,
-                data=state.data,
-            )
-            if fuzzy_action is not None:
-                return fuzzy_action, None, True
+        elif (
+            callable(fuzzy_fn := getattr(store, "find_fuzzy_action", None))
+            and (fuzzy_action := fuzzy_fn(self._test_name, **fkw)) is not None
+        ):
+            return fuzzy_action, None, True
         return None, None, False
 
     def _remaining_timeout_s(self, state: _AchieveState) -> float:
@@ -472,21 +463,18 @@ class _BaseAIDriver:
         timeout_s: float | None = None,
     ) -> Generator[Any, Any, tuple[AgentAction, TokenUsage | None]]:
         self._ensure_provider_capabilities()
-
-        def _build(attempt_ctx: str | None) -> Any:
-            kw: dict[str, Any] = {
-                "goal": goal,
-                "snapshot": snapshot,
-                "history": history,
-                "context": attempt_ctx,
-            }
-            if timeout_s is not None and self._provider_supports_decide_action_timeout_s:
-                kw["timeout_s"] = timeout_s
-            return ("provider_decide_action", kw, timeout_s)
-
+        extra = (
+            {"timeout_s": timeout_s}
+            if timeout_s is not None and self._provider_supports_decide_action_timeout_s
+            else {}
+        )
         return (
             yield from self._gen_call_provider_with_retry(
-                _build,
+                lambda ctx: (
+                    "provider_decide_action",
+                    dict(goal=goal, snapshot=snapshot, history=history, context=ctx, **extra),
+                    timeout_s,
+                ),
                 initial_text=context,
                 retry_instruction="Return ONLY a single valid JSON object matching the required action schema.",
             )
@@ -503,22 +491,25 @@ class _BaseAIDriver:
         timeout_s: float | None = None,
     ) -> Generator[Any, Any, tuple[list[AgentAction], TokenUsage | None]]:
         self._ensure_provider_capabilities()
-
-        def _build(attempt_ctx: str | None) -> Any:
-            kw: dict[str, Any] = {
-                "goal": goal,
-                "snapshot": snapshot,
-                "history": history,
-                "context": attempt_ctx,
-                "max_actions": max_actions,
-            }
-            if timeout_s is not None and self._provider_supports_decide_actions_timeout_s:
-                kw["timeout_s"] = timeout_s
-            return ("provider_decide_actions", kw, timeout_s)
-
+        extra = (
+            {"timeout_s": timeout_s}
+            if timeout_s is not None and self._provider_supports_decide_actions_timeout_s
+            else {}
+        )
         return (
             yield from self._gen_call_provider_with_retry(
-                _build,
+                lambda ctx: (
+                    "provider_decide_actions",
+                    dict(
+                        goal=goal,
+                        snapshot=snapshot,
+                        history=history,
+                        context=ctx,
+                        max_actions=max_actions,
+                        **extra,
+                    ),
+                    timeout_s,
+                ),
                 initial_text=context,
                 retry_instruction='Return ONLY a valid JSON object {"actions": [...]} matching the schema.',
             )
@@ -531,18 +522,20 @@ class _BaseAIDriver:
         json_schema: dict[str, Any],
         snapshot: PageSnapshot,
         include_screenshot: bool,
+        timeout_s: float | None = None,
     ) -> Generator[Any, Any, tuple[Any, TokenUsage | None]]:
         self._ensure_provider_capabilities()
         return (
             yield from self._gen_call_provider_with_retry(
-                lambda attempt_prompt: (
+                lambda p: (
                     "provider_extract",
-                    {
-                        "prompt": attempt_prompt if attempt_prompt is not None else "",
-                        "json_schema": json_schema,
-                        "snapshot": snapshot,
-                        "include_screenshot": include_screenshot,
-                    },
+                    dict(
+                        prompt=p or "",
+                        json_schema=json_schema,
+                        snapshot=snapshot,
+                        include_screenshot=include_screenshot,
+                    ),
+                    timeout_s,
                 ),
                 initial_text=prompt,
                 retry_instruction="Return ONLY valid JSON strictly matching the target JSON Schema.",

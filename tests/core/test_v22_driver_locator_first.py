@@ -372,9 +372,9 @@ class TestLocatorFirstExecution:
     def test_single_match_bbox_sanity_check_rejects_2d_jump_but_allows_scroll(self) -> None:
         page = _RichPage()
         page.locator_counts["#submit-btn"] = 1
-        # Pure vertical scroll (same X, scrolled Y) MUST keep native locator
+        # Small vertical scroll within threshold (dy=100 <= 150) keeps native locator
         page.locator_boxes["#submit-btn"] = [
-            {"x": 10.0, "y": 420.0, "width": 100.0, "height": 30.0},
+            {"x": 10.0, "y": 120.0, "width": 100.0, "height": 30.0},
         ]
         driver = PlaywrightDriver(page, include_screenshots=False)
         marks = _sample_marks()
@@ -383,8 +383,19 @@ class TestLocatorFirstExecution:
         assert len(page.locator_calls) == 1
         assert page.mouse.events == []
 
+        # Large 1D vertical jump (dy=800 > 150) rejects single match
+        page.locator_calls.clear()
+        page.locator_boxes["#submit-btn"] = [
+            {"x": 10.0, "y": 820.0, "width": 100.0, "height": 30.0},
+        ]
+        out_jumped_1d = driver.execute_action(AgentAction(action=ActionType.CLICK, mark_id=1), marks)
+        assert out_jumped_1d.success is True
+        assert page.locator_calls == []
+        assert ("click", 60.0, 35.0, "left") in page.mouse.events
+
         # Severe 2D jump (both X and Y far away from mark_id=1 at (10, 20, 100x30)) rejects single match
         page.locator_calls.clear()
+        page.mouse.events.clear()
         page.locator_boxes["#submit-btn"] = [
             {"x": 800.0, "y": 500.0, "width": 100.0, "height": 30.0},
         ]
@@ -716,3 +727,25 @@ class TestShadowDomIframesSSEAndRoutes:
         messages = [rec.message for rec in caplog.records]
         assert any("boom response" in m for m in messages)
         assert any("boom failed request" in m for m in messages)
+
+    @pytest.mark.parametrize(
+        ("box", "expected"),
+        [
+            ({"x": 10.0, "y": 820.0, "width": 100.0, "height": 30.0}, True),  # dx=0, dy=800
+            ({"x": 610.0, "y": 20.0, "width": 100.0, "height": 30.0}, True),  # dx=600, dy=0
+            ({"x": 10.0, "y": 120.0, "width": 100.0, "height": 30.0}, False),  # dx=0, dy=100
+        ],
+    )
+    def test_single_match_bbox_divergent_catches_1d_jumps(
+        self, box: dict[str, float], expected: bool
+    ) -> None:
+        from reinwright.core._driver_locators import _is_single_match_bbox_divergent
+
+        mark = ElementMark(
+            mark_id=1,
+            tag="button",
+            text="Submit",
+            selector="#submit-btn",
+            bbox=BoundingBox(x=10.0, y=20.0, width=100.0, height=30.0),
+        )
+        assert _is_single_match_bbox_divergent(box, mark) is expected

@@ -108,10 +108,18 @@ class AsyncAIDriver(_BaseAIDriver):
                     return list(await self.provider.adecide_actions(**kwargs))
                 return list(await asyncio.to_thread(self.provider.decide_actions, **kwargs))
         if kind == "provider_extract":
-            kwargs = op[1]
-            if self._provider_has_async_extract:
-                return await self.provider.aextract(**kwargs)
-            return await asyncio.to_thread(self.provider.extract, **kwargs)
+            _, kwargs, timeout_s = op
+            with provider_timeout_budget(timeout_s):
+                if self._provider_has_async_extract:
+                    return await self.provider.aextract(**kwargs)
+                return await asyncio.to_thread(self.provider.extract, **kwargs)
+        if kind == "page_eval":
+            _, js, arg = op
+            page = getattr(self.driver, "page", None)
+            eval_fn = getattr(page, "evaluate", None)
+            if not callable(eval_fn):
+                return None
+            return await maybe_await(eval_fn(js) if arg is None else eval_fn(js, arg))
         if kind == "cache_call":
             _, fn, args, kwargs = op
             return await asyncio.to_thread(fn, *args, **kwargs)
@@ -159,11 +167,17 @@ class AsyncAIDriver(_BaseAIDriver):
         *,
         include_screenshot: bool = True,
         cache_key: str | None = None,
+        timeout_s: float | None = None,
     ) -> T:
         """Asynchronously extract typed data from the page and validate via Pydantic v2."""
         return await run_async(
             _gen_read(
-                self, prompt, schema, include_screenshot=include_screenshot, cache_key=cache_key
+                self,
+                prompt,
+                schema,
+                include_screenshot=include_screenshot,
+                cache_key=cache_key,
+                timeout_s=timeout_s,
             ),
             self._adispatch,
         )

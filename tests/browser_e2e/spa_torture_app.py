@@ -467,6 +467,128 @@ _IFRAME_DEDUP_HTML = b"""<!doctype html>
 </html>
 """
 
+_SCROLL_INNER_HTML = b"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>SPA Torture - Inner Scroll Container</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; font-family: sans-serif; }
+    #inner-scroll {
+      margin: 20px;
+      width: 420px;
+      height: 220px;
+      overflow: auto;
+      border: 2px solid #2563eb;
+      padding: 12px;
+    }
+    .tall-spacer { height: 700px; }
+  </style>
+</head>
+<body>
+  <div id="inner-scroll">
+    <p id="top-marker">Top Inner Item</p>
+    <div class="tall-spacer"></div>
+    <button id="bottom-inner-btn" type="button">Bottom Inner Button</button>
+  </div>
+</body>
+</html>
+"""
+
+_WIDGET_STATES_HTML = b"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>SPA Torture - Widget States &amp; Offscreen Input</title>
+  <style>
+    body { margin: 20px; font-family: sans-serif; }
+    .row { margin: 10px 0; display: flex; gap: 10px; align-items: center; }
+    .fold-spacer { height: 1100px; }
+  </style>
+</head>
+<body>
+  <h1>Widget States</h1>
+  <div class="row">
+    <label for="tos-unchecked">Accept Terms</label>
+    <input id="tos-unchecked" type="checkbox">
+  </div>
+  <div class="row">
+    <label for="news-checked">Newsletter</label>
+    <input id="news-checked" type="checkbox" checked>
+  </div>
+  <div class="row">
+    <button id="dark-switch" type="button" role="switch" aria-checked="true">Dark Mode</button>
+    <button id="accordion-btn" type="button" aria-expanded="false">More Options</button>
+    <button id="tab-selected" type="button" role="tab" aria-selected="true">Overview Tab</button>
+    <button id="bold-toggle" type="button" aria-pressed="true">Bold Toggle</button>
+  </div>
+  <div class="row">
+    <label for="req-email">Work Email</label>
+    <input id="req-email" type="email" required placeholder="name@example.com">
+    <label for="ro-code">Account Code</label>
+    <input id="ro-code" type="text" readonly value="ACCT-42">
+  </div>
+  <div class="fold-spacer"></div>
+  <div class="row">
+    <label for="offscreen-coupon">Coupon Code</label>
+    <input id="offscreen-coupon" type="text" placeholder="Enter coupon">
+  </div>
+</body>
+</html>
+"""
+
+
+def _build_dense_with_iframe_html() -> bytes:
+    btns = "\n".join(
+        f'    <button id="main-dense-{i:03d}" type="button">Main {i:03d}</button>'
+        for i in range(1, 131)
+    )
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>SPA Torture - Dense Main + Visible Child Iframe</title>
+  <style>
+    body {{ margin: 8px; font-family: sans-serif; }}
+    .grid {{ display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; width: 1240px; }}
+    button {{ font-size: 10px; height: 22px; padding: 2px 4px; }}
+    #visible-child-frame {{ width: 1240px; height: 220px; border: 2px solid #2563eb; margin-top: 6px; }}
+  </style>
+</head>
+<body>
+  <div class="grid">
+{btns}
+  </div>
+  <iframe id="visible-child-frame" name="dense-child" src="/dense-with-iframe/child"></iframe>
+</body>
+</html>
+""".encode()
+
+
+def _build_dense_child_iframe_html() -> bytes:
+    btns = "\n".join(
+        f'    <button id="child-dense-{i:03d}" type="button">Child {i:03d}</button>'
+        for i in range(1, 36)
+    )
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Dense Child Iframe</title>
+  <style>
+    body {{ margin: 6px; font-family: sans-serif; }}
+    .grid {{ display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }}
+    button {{ font-size: 11px; height: 28px; }}
+  </style>
+</head>
+<body>
+  <div class="grid">
+{btns}
+  </div>
+</body>
+</html>
+""".encode()
+
 
 _REPEATABLE_ROWS_HTML = b"""<!doctype html>
 <html lang="en">
@@ -768,20 +890,6 @@ def _build_forms_and_actions_html(reload_seq: int) -> bytes:
       dragging = false;
       window.__dndDropped = true;
       document.getElementById('dnd-state').textContent = 'dnd:dropped';
-    }});
-    document.addEventListener('mouseup', (evt) => {{
-      if (!dragging) return;
-      dragging = false;
-      const rect = dst.getBoundingClientRect();
-      if (
-        evt.clientX >= rect.left &&
-        evt.clientX <= rect.right &&
-        evt.clientY >= rect.top &&
-        evt.clientY <= rect.bottom
-      ) {{
-        window.__dndDropped = true;
-        document.getElementById('dnd-state').textContent = 'dnd:dropped';
-      }}
     }});
   </script>
 </body>
@@ -1259,6 +1367,22 @@ class _SPATortureHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/pricing":
             self._send_json(200, {"plan": "Starter", "price": 19})
+            return
+
+        if path == "/scroll-inner":
+            self._send_bytes(200, "text/html; charset=utf-8", _SCROLL_INNER_HTML)
+            return
+
+        if path == "/widget-states":
+            self._send_bytes(200, "text/html; charset=utf-8", _WIDGET_STATES_HTML)
+            return
+
+        if path == "/dense-with-iframe":
+            self._send_bytes(200, "text/html; charset=utf-8", _build_dense_with_iframe_html())
+            return
+
+        if path == "/dense-with-iframe/child":
+            self._send_bytes(200, "text/html; charset=utf-8", _build_dense_child_iframe_html())
             return
 
         self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")

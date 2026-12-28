@@ -88,13 +88,13 @@ def test_grounding_overflow_hidden_and_auto_container_clipping(
     # Visible items inside each container MUST be marked.
     assert "#visible-in-hidden-box" in selectors
     assert "#scroll-item-1" in selectors
-    assert "#shadow-visible-btn" in selectors
+    assert "#shadow-overflow-host >>> #shadow-visible-btn" in selectors
 
     # Clipped / scrolled-out items MUST NOT receive interactive SoM marks.
     assert "#clipped-hidden-btn" not in selectors
     assert "#scroll-item-15" not in selectors
     assert "#scroll-item-20" not in selectors
-    assert "#shadow-clipped-btn" not in selectors
+    assert "#shadow-overflow-host >>> #shadow-clipped-btn" not in selectors
 
 
 @pytest.mark.browser
@@ -141,11 +141,11 @@ def test_grounding_open_and_nested_shadow_dom_elements(
     shadow_marks = [m for m in snap.marks if m.in_shadow_dom]
     shadow_selectors = {m.selector for m in shadow_marks}
 
-    assert "#shadow-input" in shadow_selectors
-    assert "#shadow-select" in shadow_selectors
-    assert "#shadow-btn" in shadow_selectors
-    assert "#nested-shadow-btn" in shadow_selectors
-    assert "#nested-shadow-select" in shadow_selectors
+    assert "#shadow-controls-host >>> #shadow-input" in shadow_selectors
+    assert "#shadow-controls-host >>> #shadow-select" in shadow_selectors
+    assert "#shadow-controls-host >>> #shadow-btn" in shadow_selectors
+    assert "#outer-shadow-host >>> #inner-shadow-host >>> #nested-shadow-btn" in shadow_selectors
+    assert "#outer-shadow-host >>> #inner-shadow-host >>> #nested-shadow-select" in shadow_selectors
 
     for mark in shadow_marks:
         assert mark.bbox.width > 0
@@ -223,3 +223,62 @@ def test_grounding_same_origin_iframe_text_not_duplicated(
     marker = "UNIQUE_SAME_ORIGIN_IFRAME_MARKER_7742"
     count = snap.text_excerpt.count(marker)
     assert count == 1, f"Expected marker {marker!r} once in text_excerpt, found {count} times"
+
+
+@pytest.mark.browser
+def test_grounding_widget_states_and_offscreen_input_summary(
+    browser_page: Page,
+    spa_torture_server: str,
+) -> None:
+    """Extract checkbox/switch/accordion/tab/pressed/required/readonly states and offscreen inputs."""
+    browser_page.goto(f"{spa_torture_server}/widget-states", wait_until="load")
+    snap = extract_page_snapshot(
+        browser_page,
+        annotate_som=False,
+        include_screenshot=False,
+    )
+    by_sel = {m.selector: m for m in snap.marks}
+
+    unchecked = by_sel["#tos-unchecked"]
+    assert unchecked.checked is False
+    assert unchecked.value == ""
+
+    checked = by_sel["#news-checked"]
+    assert checked.checked is True
+    assert checked.value == ""
+
+    assert by_sel["#dark-switch"].checked is True
+    assert by_sel["#accordion-btn"].expanded is False
+    assert by_sel["#tab-selected"].selected is True
+    assert by_sel["#bold-toggle"].pressed is True
+    assert by_sel["#req-email"].required is True
+    assert by_sel["#ro-code"].readonly is True
+
+    assert any("Coupon Code" in line and "BELOW VIEWPORT" in line for line in snap.offscreen_summary)
+
+
+@pytest.mark.browser
+def test_grounding_reserves_quota_for_visible_child_iframe_on_dense_page(
+    browser_page: Page,
+    spa_torture_server: str,
+) -> None:
+    """On a 130-element main page with a visible child iframe, >=25% quota is reserved for iframe."""
+    browser_page.goto(f"{spa_torture_server}/dense-with-iframe", wait_until="load")
+    browser_page.wait_for_function(
+        """() => {
+            const f = document.getElementById('visible-child-frame');
+            return Boolean(f && f.contentDocument && f.contentDocument.getElementById('child-dense-001'));
+        }"""
+    )
+    snap = extract_page_snapshot(
+        browser_page,
+        annotate_som=False,
+        include_screenshot=False,
+        max_elements=120,
+        pierce_iframes=True,
+    )
+    assert len(snap.marks) == 120
+    iframe_marks = [m for m in snap.marks if m.frame_path]
+    assert len(iframe_marks) >= 30, (
+        f"Expected >= 30 (25% of 120) marks from visible child iframe, got {len(iframe_marks)}"
+    )

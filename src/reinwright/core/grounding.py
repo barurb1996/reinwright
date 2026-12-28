@@ -174,23 +174,12 @@ def _compose_som_overlay_pil(
 
         # Numeric badge placed at top-left corner, clamped inside image bounds.
         tag_text = str(mark.mark_id)
-        text_box = draw.textbbox((0, 0), tag_text, font=font)
-        text_w = text_box[2] - text_box[0]
-        text_h = text_box[3] - text_box[1]
-        pad_x = 4
-        pad_y = 2
-        badge_w = text_w + pad_x * 2
-        badge_h = text_h + pad_y * 2
-
-        bx1 = max(0, min(img_w - badge_w, x1))
-        by1 = max(0, y1 - badge_h) if y1 >= badge_h else min(img_h - badge_h, y1)
-        bx2 = bx1 + badge_w
-        by2 = by1 + badge_h
-
-        draw.rectangle([bx1, by1, bx2, by2], fill=(*color, 240))
-        draw.text(
-            (bx1 + pad_x, by1 + pad_y - text_box[1]), tag_text, fill=(255, 255, 255, 255), font=font
-        )
+        tb = draw.textbbox((0, 0), tag_text, font=font)
+        bw, bh = (tb[2] - tb[0]) + 8, (tb[3] - tb[1]) + 4
+        bx1 = max(0, min(img_w - bw, x1))
+        by1 = max(0, y1 - bh) if y1 >= bh else min(img_h - bh, y1)
+        draw.rectangle([bx1, by1, bx1 + bw, by1 + bh], fill=(*color, 240))
+        draw.text((bx1 + 4, by1 + 2 - tb[1]), tag_text, fill=(255, 255, 255, 255), font=font)
 
     return Image.alpha_composite(base_rgba, overlay)
 
@@ -209,20 +198,14 @@ def draw_som_overlay(
     """Draw numbered Set-of-Mark bounding boxes and badges onto a screenshot copy in a single pass."""
     Image, _, _ = _require_pillow()
     with Image.open(io.BytesIO(screenshot_png)) as source:
-        base = source.convert("RGBA")
-
-    composited = _compose_som_overlay_pil(
-        base,
-        marks,
-        viewport_width=viewport_width,
-        viewport_height=viewport_height,
-    )
+        composited = _compose_som_overlay_pil(
+            source.convert("RGBA"),
+            marks,
+            viewport_width=viewport_width,
+            viewport_height=viewport_height,
+        )
     return _encode_pil_image(
-        composited,
-        fmt=output_format,
-        quality=quality,
-        max_width=max_width,
-        max_height=max_height,
+        composited, fmt=output_format, quality=quality, max_width=max_width, max_height=max_height
     )
 
 
@@ -243,52 +226,29 @@ def draw_action_marker(
     Image, ImageDraw, _ = _require_pillow()
     with Image.open(io.BytesIO(screenshot_png)) as source:
         base = source.convert("RGBA")
-
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     img_w, img_h = base.size
     sx, sy = _scale_factors(base.size, viewport_width, viewport_height)
-
     px = max(0, min(img_w - 1, int(round(x * sx))))
     py = max(0, min(img_h - 1, int(round(y * sy))))
-
-    # Translucent outer halo, vivid crimson target ring, white contrast ring, center dot.
-    outer_r = 22
-    mid_r = 14
-    inner_r = 6
-    draw.ellipse(
-        [px - outer_r, py - outer_r, px + outer_r, py + outer_r],
-        fill=(239, 68, 68, 55),
-        outline=(220, 38, 38, 220),
-        width=2,
-    )
-    draw.ellipse(
-        [px - mid_r, py - mid_r, px + mid_r, py + mid_r],
-        outline=(255, 255, 255, 245),
-        width=3,
-    )
-    draw.ellipse(
-        [px - inner_r, py - inner_r, px + inner_r, py + inner_r],
-        fill=(220, 38, 38, 255),
-        outline=(255, 255, 255, 255),
-        width=1,
-    )
-
+    for radius, fill, outline, width in (
+        (22, (239, 68, 68, 55), (220, 38, 38, 220), 2),
+        (14, None, (255, 255, 255, 245), 3),
+        (6, (220, 38, 38, 255), (255, 255, 255, 255), 1),
+    ):
+        draw.ellipse(
+            [px - radius, py - radius, px + radius, py + radius],
+            fill=fill,
+            outline=outline,
+            width=width,
+        )
     if label:
         font = _load_font(12)
-        text_box = draw.textbbox((0, 0), label, font=font)
-        text_w = text_box[2] - text_box[0]
-        text_h = text_box[3] - text_box[1]
-        pad_x = 6
-        pad_y = 3
-        pill_w = text_w + pad_x * 2
-        pill_h = text_h + pad_y * 2
-
-        lx = float(px + outer_r + 6)
-        if lx + pill_w > img_w:
-            lx = max(0.0, px - outer_r - 6 - pill_w)
+        tb = draw.textbbox((0, 0), label, font=font)
+        pill_w, pill_h = (tb[2] - tb[0]) + 12, (tb[3] - tb[1]) + 6
+        lx = float(px + 28) if px + 28 + pill_w <= img_w else max(0.0, px - 28 - pill_w)
         ly = max(0, min(img_h - pill_h, py - pill_h // 2))
-
         draw.rounded_rectangle(
             [lx, ly, lx + pill_w, ly + pill_h],
             radius=4,
@@ -296,16 +256,9 @@ def draw_action_marker(
             outline=(239, 68, 68, 245),
             width=1,
         )
-        draw.text(
-            (lx + pad_x, ly + pad_y - text_box[1]),
-            label,
-            fill=(255, 255, 255, 255),
-            font=font,
-        )
-
-    composited = Image.alpha_composite(base, overlay)
+        draw.text((lx + 6, ly + 3 - tb[1]), label, fill=(255, 255, 255, 255), font=font)
     return _encode_pil_image(
-        composited,
+        Image.alpha_composite(base, overlay),
         fmt=output_format,
         quality=quality,
         max_width=max_width,
@@ -426,6 +379,13 @@ def format_marks_for_prompt(marks: Sequence[ElementMark]) -> str:
             parts.append(f'placeholder="{mark.placeholder}"')
         if mark.value:
             parts.append(f'value="{mark.value}"')
+        for attr in ("checked", "expanded", "selected", "pressed"):
+            if (val := getattr(mark, attr)) is not None:
+                parts.append(f"{attr}={'true' if val else 'false'}")
+        if mark.required:
+            parts.append("REQUIRED")
+        if mark.readonly:
+            parts.append("READONLY")
         if mark.options:
             opt_items: list[str] = []
             for opt in mark.options[:50]:
@@ -515,6 +475,12 @@ def _append_dom_elements(
                     in_shadow_dom=bool(item.get("in_shadow_dom", False)),
                     options=_normalize_mark_options(item.get("options")),
                     context=str(item.get("context") or "")[:80],
+                    checked=item["checked"] if isinstance(item.get("checked"), bool) else None,
+                    expanded=item["expanded"] if isinstance(item.get("expanded"), bool) else None,
+                    selected=item["selected"] if isinstance(item.get("selected"), bool) else None,
+                    pressed=item["pressed"] if isinstance(item.get("pressed"), bool) else None,
+                    required=bool(item.get("required", False)),
+                    readonly=bool(item.get("readonly", False)),
                 )
             )
         except Exception as exc:
@@ -532,19 +498,23 @@ _EPHEMERAL_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 _SIMPLE_CSS_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_DOM_IFRAME_VISIBLE_JS = (
+    "(el) => { if (!el || !el.getBoundingClientRect) return false;"
+    " const st = window.getComputedStyle(el);"
+    " if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;"
+    " const r = el.getBoundingClientRect(), vw = window.innerWidth || 1280, vh = window.innerHeight || 720;"
+    " if (r.width < 2 || r.height < 2 || r.right <= 0 || r.left >= vw || r.bottom <= 0 || r.top >= vh) return false;"
+    " if (typeof document.elementsFromPoint !== 'function') return true;"
+    " const cx = Math.min(vw - 1, Math.max(0, (Math.max(0, r.left) + Math.min(vw, r.right)) / 2));"
+    " const cy = Math.min(vh - 1, Math.max(0, (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2));"
+    " const hit = document.elementsFromPoint(cx, cy)[0]; return !hit || hit === el || el.contains(hit); }"
+)
 _DOM_IFRAME_INDEX_JS = (
-    "(el) => {"
-    " const found = [];"
-    " const walk = (root) => {"
-    "  if (!root || typeof root.querySelectorAll !== 'function') return;"
-    "  for (const node of root.querySelectorAll('iframe')) found.push(node);"
-    "  for (const node of root.querySelectorAll('*')) {"
-    "   if (node.shadowRoot) walk(node.shadowRoot);"
-    "  }"
-    " };"
-    " walk(document);"
-    " return found.indexOf(el);"
-    "}"
+    "(el) => { const found = []; const walk = (root) => {"
+    " if (!root || typeof root.querySelectorAll !== 'function') return;"
+    " for (const node of root.querySelectorAll('iframe')) found.push(node);"
+    " for (const node of root.querySelectorAll('*')) if (node.shadowRoot) walk(node.shadowRoot);"
+    " }; walk(document); return found.indexOf(el); }"
 )
 
 
@@ -708,8 +678,10 @@ async def _compute_frame_path_async(
     )
 
 
-def _normalize_dedupe_text(text: str) -> str:
-    return " ".join(text.split())
+def _box_overlaps_viewport(fbox: dict[str, Any], vw: int, vh: int) -> tuple[float, float, bool]:
+    ox, oy = float(fbox.get("x", 0.0) or 0.0), float(fbox.get("y", 0.0) or 0.0)
+    fw, fh = float(fbox.get("width", 0.0) or 0.0), float(fbox.get("height", 0.0) or 0.0)
+    return ox, oy, not (fw < 2 or fh < 2 or ox + fw <= 0 or ox >= vw or oy + fh <= 0 or oy >= vh)
 
 
 def _collect_child_frames(
@@ -791,7 +763,7 @@ def _append_iframe_text_if_new(
 ) -> None:
     """Append deduplicated iframe text section to *iframe_text_sections*."""
     frame_text = str(frame_dom.get("textExcerpt") or "").strip()
-    norm_frame_text = _normalize_dedupe_text(frame_text)
+    norm_frame_text = " ".join(frame_text.split())
     if (
         frame_text
         and norm_frame_text
@@ -923,22 +895,37 @@ def _gen_extract_page_snapshot(
     )
 
     iframe_text_sections: list[str] = []
-    norm_main_text = _normalize_dedupe_text(text_excerpt)
+    norm_main_text = " ".join(text_excerpt.split())
     seen_iframe_norm_texts: set[str] = set()
+    iframe_marks: list[ElementMark] = []
+    reserved_iframe_quota = (max_elements + 3) // 4 if max_elements >= 4 else 0
+    iframe_mark_cap = (
+        max(max_elements - len(marks), reserved_iframe_quota) if max_elements > 0 else 0
+    )
+    check_iframe_occlusion = len(marks) >= max_elements and reserved_iframe_quota > 0
     for idx, frame in child_frames:
-        remaining_marks = max(0, max_elements - len(marks))
+        frame_remaining = max(0, iframe_mark_cap - len(iframe_marks))
         offset_x = offset_y = 0.0
-        if remaining_marks > 0:
-            with contextlib.suppress(Exception):
-                frame_el = yield ("call", frame.frame_element, ())
-                if frame_el is not None:
-                    fbox = yield ("call", frame_el.bounding_box, ())
-                    if isinstance(fbox, dict):
-                        offset_x = float(fbox.get("x", 0.0) or 0.0)
-                        offset_y = float(fbox.get("y", 0.0) or 0.0)
+        frame_visible = True
+        with contextlib.suppress(Exception):
+            frame_el = yield ("call", frame.frame_element, ())
+            if frame_el is not None:
+                fbox = yield ("call", frame_el.bounding_box, ())
+                if isinstance(fbox, dict):
+                    offset_x, offset_y, frame_visible = _box_overlaps_viewport(
+                        fbox, viewport_width, viewport_height
+                    )
+                if (
+                    frame_visible
+                    and check_iframe_occlusion
+                    and callable(getattr(page, "evaluate", None))
+                ):
+                    frame_visible = (
+                        yield ("call", page.evaluate, (_DOM_IFRAME_VISIBLE_JS, frame_el))
+                    ) is not False
 
         frame_eval_arg: dict[str, Any] = {
-            "maxElements": remaining_marks,
+            "maxElements": frame_remaining if frame_visible else 0,
             "pierceShadowDom": pierce_shadow_dom,
             "includeIframeText": False,
         }
@@ -956,11 +943,11 @@ def _gen_extract_page_snapshot(
             continue
 
         frame_path = yield from _gen_compute_frame_path(frame, main_frame, idx, all_frames=frames)
-        if remaining_marks > 0:
+        if frame_visible and frame_remaining > 0:
             _append_dom_elements(
-                marks,
+                iframe_marks,
                 frame_dom.get("elements") or [],
-                max_elements=max_elements,
+                max_elements=iframe_mark_cap,
                 offset_x=offset_x,
                 offset_y=offset_y,
                 frame_path=frame_path,
@@ -972,6 +959,13 @@ def _gen_extract_page_snapshot(
             norm_main_text=norm_main_text,
             seen_iframe_norm_texts=seen_iframe_norm_texts,
         )
+
+    if iframe_marks:
+        keep_main = max(0, max_elements - len(iframe_marks))
+        if len(marks) > keep_main:
+            marks = marks[:keep_main]
+        marks.extend(iframe_marks)
+        marks = [m.model_copy(update={"mark_id": i}) for i, m in enumerate(marks, 1)]
 
     text_excerpt = _merge_iframe_text_sections(text_excerpt, iframe_text_sections)
 

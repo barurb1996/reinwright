@@ -189,6 +189,17 @@ class AnthropicProvider(_StructuredHTTPProvider):
         else:
             self._clear_last_usage()
 
+        stop_reason = data.get("stop_reason")
+        if stop_reason == "max_tokens":
+            raise ProviderError(
+                "Anthropic API response was truncated (stop_reason='max_tokens'); increase max_tokens.",
+                provider=self.provider_name,
+            )
+        if stop_reason == "refusal":
+            raise ProviderError(
+                "Anthropic API refused the request (stop_reason='refusal').",
+                provider=self.provider_name,
+            )
         blocks = data.get("content")
         if not isinstance(blocks, list) or not blocks:
             raise ProviderError(

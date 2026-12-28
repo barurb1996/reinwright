@@ -229,6 +229,12 @@ class ElementMark(BaseModel):
     in_shadow_dom: bool = False
     options: list[dict[str, str | bool]] = Field(default_factory=list)
     context: str = ""
+    checked: bool | None = None
+    expanded: bool | None = None
+    selected: bool | None = None
+    pressed: bool | None = None
+    required: bool = False
+    readonly: bool = False
 
 
 class PageSnapshot(BaseModel):
@@ -806,53 +812,47 @@ class VerificationReport(BaseModel):
 
     @property
     def all_failures(self) -> list[str]:
-        failures: list[str] = []
-        for v in self.invariant_violations:
-            failures.append(f"[invariant:{v.rule}] {v.message}")
-        for r in self.network_results:
-            if not r.passed:
-                failures.append(f"[network:{r.name}] {r.message}")
-        for r in self.assertion_results:
-            if not r.passed:
-                failures.append(f"[{r.category}:{r.name}] {r.message}")
-        for vis in self.visual_diffs:
-            if not vis.passed:
-                msg = vis.message or f"mismatch {vis.mismatch_ratio:.2%}"
-                failures.append(f"[visual:{vis.name}] {msg}")
-        for a11y_rep in self.a11y_reports:
-            if not a11y_rep.passed:
-                for a11y_v in a11y_rep.violations:
-                    failures.append(f"[a11y:{a11y_v.rule_id}] {a11y_v.message}")
-        for sec_rep in self.security_reports:
-            if not sec_rep.passed:
-                for sec_f in sec_rep.findings:
-                    failures.append(f"[security:{sec_f.rule_id}] {sec_f.message}")
-        for auth_rep in self.auth_matrix_reports:
-            if not auth_rep.passed:
-                failed_findings = auth_rep.violations or [
-                    res for res in auth_rep.results if not res.passed
+        failures = [f"[invariant:{v.rule}] {v.message}" for v in self.invariant_violations]
+        failures += [
+            f"[network:{r.name}] {r.message}" for r in self.network_results if not r.passed
+        ]
+        failures += [
+            f"[{r.category}:{r.name}] {r.message}" for r in self.assertion_results if not r.passed
+        ]
+        failures += [
+            f"[visual:{v.name}] {v.message or f'mismatch {v.mismatch_ratio:.2%}'}"
+            for v in self.visual_diffs
+            if not v.passed
+        ]
+        failures += [
+            f"[a11y:{v.rule_id}] {v.message}"
+            for rep in self.a11y_reports
+            if not rep.passed
+            for v in rep.violations
+        ]
+        failures += [
+            f"[security:{f.rule_id}] {f.message}"
+            for rep in self.security_reports
+            if not rep.passed
+            for f in rep.findings
+        ]
+        for rep in (r for r in self.auth_matrix_reports if not r.passed):
+            findings = rep.violations or [r for r in rep.results if not r.passed]
+            failures += (
+                [
+                    f"[auth_matrix:{f.role}:{f.method} {f.path}] {f.message or f'expected {f.expected_statuses}, got {f.actual_status}'}"
+                    for f in findings
                 ]
-                if failed_findings:
-                    for auth_finding in failed_findings:
-                        target = f"{auth_finding.role}:{auth_finding.method} {auth_finding.path}"
-                        msg = (
-                            auth_finding.message
-                            or f"expected {auth_finding.expected_statuses}, got {auth_finding.actual_status}"
-                        )
-                        failures.append(f"[auth_matrix:{target}] {msg}")
-                else:
-                    failures.append(
-                        f"[auth_matrix] {auth_rep.failed_checks}/{auth_rep.total_checks} "
-                        "authorization check(s) failed"
-                    )
-        for idem_rep in self.idempotency_reports:
-            if not idem_rep.passed:
-                msg = idem_rep.message or (
-                    f"duplicate_ids={idem_rep.duplicate_ids_detected}, "
-                    f"state_check_passed={idem_rep.state_check_passed}, "
-                    f"statuses={idem_rep.statuses}"
-                )
-                failures.append(f"[idempotency:{idem_rep.method} {idem_rep.path}] {msg}")
+                if findings
+                else [
+                    f"[auth_matrix] {rep.failed_checks}/{rep.total_checks} authorization check(s) failed"
+                ]
+            )
+        failures += [
+            f"[idempotency:{r.method} {r.path}] {r.message or f'duplicate_ids={r.duplicate_ids_detected}, state_check_passed={r.state_check_passed}, statuses={r.statuses}'}"
+            for r in self.idempotency_reports
+            if not r.passed
+        ]
         return failures
 
 

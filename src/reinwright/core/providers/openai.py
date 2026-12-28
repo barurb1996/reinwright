@@ -367,8 +367,20 @@ class OpenAIProvider(_StructuredHTTPProvider):
                 "OpenAI API response contained no choices.",
                 provider=self.provider_name,
             )
-        message = choices[0].get("message") if isinstance(choices[0], dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        if choice.get("finish_reason") == "length":
+            raise ProviderError(
+                "OpenAI API response was truncated (finish_reason='length'); increase max_tokens.",
+                provider=self.provider_name,
+            )
+        message = choice.get("message") if isinstance(choice.get("message"), dict) else None
+        if message is not None and message.get("refusal"):
+            refusal_text = self._redact_error_text(str(message["refusal"]))[:300]
+            raise ProviderError(
+                f"OpenAI API refused the request: {refusal_text}",
+                provider=self.provider_name,
+            )
+        content = message.get("content") if message is not None else None
 
         if isinstance(content, str):
             return content
@@ -399,21 +411,19 @@ class OpenAIProvider(_StructuredHTTPProvider):
             return fallback
         return None
 
-    def _chat_json(
+    def _structured_request(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
         screenshot_b64: str | None,
-        response_schema: dict[str, Any] | None = None,
-        schema_name: str = "reinwright_response",
+        **kwargs: Any,
     ) -> str:
         url, headers, payload = self._build_chat_request(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             screenshot_b64=screenshot_b64,
-            response_schema=response_schema,
-            schema_name=schema_name,
+            **kwargs,
         )
         return str(
             self._post_with_fallback(
@@ -425,21 +435,19 @@ class OpenAIProvider(_StructuredHTTPProvider):
             )
         )
 
-    async def _achat_json(
+    async def _astructured_request(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
         screenshot_b64: str | None,
-        response_schema: dict[str, Any] | None = None,
-        schema_name: str = "reinwright_response",
+        **kwargs: Any,
     ) -> str:
         url, headers, payload = self._build_chat_request(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             screenshot_b64=screenshot_b64,
-            response_schema=response_schema,
-            schema_name=schema_name,
+            **kwargs,
         )
         return str(
             await self._apost_with_fallback(
@@ -449,36 +457,6 @@ class OpenAIProvider(_StructuredHTTPProvider):
                 fallback_fn=lambda exc: self._schema_fallback(payload, exc),
                 parse_fn=self._parse_chat_response,
             )
-        )
-
-    def _structured_request(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        screenshot_b64: str | None,
-        **kwargs: Any,
-    ) -> str:
-        return self._chat_json(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            screenshot_b64=screenshot_b64,
-            **kwargs,
-        )
-
-    async def _astructured_request(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        screenshot_b64: str | None,
-        **kwargs: Any,
-    ) -> str:
-        return await self._achat_json(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            screenshot_b64=screenshot_b64,
-            **kwargs,
         )
 
     def _action_request_kwargs(self) -> dict[str, Any]:
