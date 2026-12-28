@@ -293,6 +293,13 @@ class AssertionHarness:
             existing for existing in self._attached_non_weakref_drivers if existing is not driver
         ]
 
+    def _observer_kwargs(self) -> dict[str, Any]:
+        return {
+            "on_network": self.record_network,
+            "on_console_error": self.record_console_error,
+            "on_page_error": self.record_page_error,
+        }
+
     def attach_driver(self, driver: BrowserDriver) -> None:
         """Attach a :class:`BrowserDriver` and wire runtime observers idempotently."""
         with self._lock:
@@ -312,13 +319,8 @@ class AssertionHarness:
                 return
             self._mark_driver_attached_unlocked(driver)
 
-        attach_fn = driver.attach_observer
         try:
-            attach_fn(
-                on_network=self.record_network,
-                on_console_error=self.record_console_error,
-                on_page_error=self.record_page_error,
-            )
+            driver.attach_observer(**self._observer_kwargs())
         except Exception:
             with self._lock:
                 self._unmark_driver_attached_unlocked(driver)
@@ -329,11 +331,7 @@ class AssertionHarness:
         detach_fn = getattr(driver, "detach_observer", None)
         try:
             if callable(detach_fn):
-                detach_fn(
-                    on_network=self.record_network,
-                    on_console_error=self.record_console_error,
-                    on_page_error=self.record_page_error,
-                )
+                detach_fn(**self._observer_kwargs())
         finally:
             with self._lock:
                 self._unmark_driver_attached_unlocked(driver)
@@ -437,20 +435,23 @@ class AssertionHarness:
         ignore_failure_patterns: Sequence[str] | None = None,
     ) -> AssertionHarness:
         """Configure background runtime invariants enforced during verification."""
-        _skip = {
-            "self",
-            "no_http_errors",
-            "allowed_domains",
-            "forbidden_url_patterns",
-            "ignore_http_urls",
-            "ignore_console_patterns",
-            "merge_ignores",
-            "ignore_failure_patterns",
-        }
         updates: dict[str, Any] = {
             k: v
-            for k, v in locals().items()
-            if k not in _skip and v is not None and v is not _UNSET
+            for k, v in (
+                ("no_console_errors", no_console_errors),
+                ("no_page_errors", no_page_errors),
+                ("no_5xx", no_5xx),
+                ("no_4xx", no_4xx),
+                ("no_graphql_errors", no_graphql_errors),
+                ("no_a11y_violations", no_a11y_violations),
+                ("a11y_min_impact", a11y_min_impact),
+                ("require_security_headers", require_security_headers),
+                ("no_secret_leaks", no_secret_leaks),
+                ("https_only", https_only),
+                ("secure_cookies", secure_cookies),
+                ("ignore_aborted_requests", ignore_aborted_requests),
+            )
+            if v is not None
         }
         for k_opt, v_opt in (
             ("max_failed_requests", max_failed_requests),
@@ -462,8 +463,8 @@ class AssertionHarness:
             ("max_ttfb_ms", max_ttfb_ms),
             ("max_transfer_kb", max_transfer_kb),
         ):
-            if v_opt is _UNSET:
-                updates.pop(k_opt, None)
+            if v_opt is not _UNSET:
+                updates[k_opt] = v_opt
         if no_http_errors is not None:
             updates["no_5xx"] = updates["no_4xx"] = no_http_errors
         if allowed_domains is not _UNSET:
@@ -1110,29 +1111,33 @@ class AssertionHarness:
         """Run :class:`ZeroTrustEvaluator` using pre-collected browser state and cache the report."""
         token_usage = self._aggregated_token_usage()
         with self._lock:
-            report = self._evaluator.evaluate(
-                invariants=self._invariants,
-                network_records=list(self._network_records),
-                network_rules=list(self._network_rules),
-                console_errors=list(self._console_errors),
-                page_errors=list(self._page_errors),
-                steps=list(self._steps),
-                assertions=list(self._assertions),
-                ignore_http_urls=list(self._ignore_http_urls),
-                ignore_console_patterns=list(self._ignore_console_patterns),
-                token_usage=token_usage,
-                web_vitals=list(self._web_vitals),
-                a11y_reports=list(self._a11y_reports),
-                security_reports=list(self._security_reports),
-                auth_matrix_reports=list(self._auth_matrix_reports),
-                idempotency_reports=list(self._idempotency_reports),
-                visual_diffs=list(self._visual_diffs),
-                cookies=cookies,
-                current_url=current_url,
-                local_storage=local_storage,
-                session_storage=session_storage,
-                extra_invariant_violations=extra_probe_violations,
-            )
+            snap: dict[str, Any] = {
+                "invariants": self._invariants,
+                "network_records": list(self._network_records),
+                "network_rules": list(self._network_rules),
+                "console_errors": list(self._console_errors),
+                "page_errors": list(self._page_errors),
+                "steps": list(self._steps),
+                "assertions": list(self._assertions),
+                "ignore_http_urls": list(self._ignore_http_urls),
+                "ignore_console_patterns": list(self._ignore_console_patterns),
+                "web_vitals": list(self._web_vitals),
+                "a11y_reports": list(self._a11y_reports),
+                "security_reports": list(self._security_reports),
+                "auth_matrix_reports": list(self._auth_matrix_reports),
+                "idempotency_reports": list(self._idempotency_reports),
+                "visual_diffs": list(self._visual_diffs),
+            }
+        report = self._evaluator.evaluate(
+            **snap,
+            token_usage=token_usage,
+            cookies=cookies,
+            current_url=current_url,
+            local_storage=local_storage,
+            session_storage=session_storage,
+            extra_invariant_violations=extra_probe_violations,
+        )
+        with self._lock:
             self._last_report = report
         return report
 

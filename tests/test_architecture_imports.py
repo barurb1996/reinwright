@@ -1142,8 +1142,9 @@ def test_sync_async_harness_api_parity() -> None:
             assert ap.kind == sp.kind, (
                 f"{method_name}({pname}): sync kind={sp.kind.name} != async kind={ap.kind.name}"
             )
-            assert ap.default == sp.default, (
-                f"{method_name}({pname}): sync default={sp.default!r} != async default={ap.default!r}"
+            assert type(ap.default) is type(sp.default) and ap.default == sp.default, (
+                f"{method_name}({pname}): sync default={sp.default!r} ({type(sp.default).__name__}) "
+                f"!= async default={ap.default!r} ({type(ap.default).__name__})"
             )
 
     # Every shared expect_* method must default to fail_fast=False and NOT raise until verify()/averify()

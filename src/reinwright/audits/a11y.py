@@ -146,22 +146,23 @@ def _build_axe_options(
         if req not in result_types:
             result_types.append(req)
     resolved["resultTypes"] = result_types
-    if (
-        tags is not None
-        and "runOnly" not in resolved
-        and (cleaned := [str(t).strip() for t in tags if str(t).strip()])
-    ):
-        resolved["runOnly"] = {"type": "tag", "values": cleaned}
-    if rules is not None:
-        if isinstance(rules, Mapping):
-            resolved.setdefault("rules", dict(rules))
-        elif (
-            isinstance(rules, Sequence)
-            and not isinstance(rules, (str, bytes, bytearray))
-            and "runOnly" not in resolved
-            and (cleaned_r := [str(r).strip() for r in rules if str(r).strip()])
-        ):
-            resolved["runOnly"] = {"type": "rule", "values": cleaned_r}
+    cleaned_tags = [str(t).strip() for t in tags if str(t).strip()] if tags is not None else []
+    cleaned_rules: list[str] = []
+    if isinstance(rules, Mapping):
+        existing_rules = resolved.get("rules")
+        if existing_rules is not None and not isinstance(existing_rules, Mapping):
+            raise ValueError("options['rules'] must be a mapping when merging with 'rules'.")
+        resolved["rules"] = {**(existing_rules or {}), **rules}
+    elif isinstance(rules, Sequence) and not isinstance(rules, (str, bytes, bytearray)):
+        cleaned_rules = [str(r).strip() for r in rules if str(r).strip()]
+    if cleaned_tags and cleaned_rules:
+        raise ValueError(
+            "Pass either 'tags' or sequence 'rules', not both; axe-core runOnly accepts one type."
+        )
+    if cleaned_tags and "runOnly" not in resolved:
+        resolved["runOnly"] = {"type": "tag", "values": cleaned_tags}
+    elif cleaned_rules and "runOnly" not in resolved:
+        resolved["runOnly"] = {"type": "rule", "values": cleaned_rules}
     if not include_frames:
         resolved.setdefault("iframes", False)
     return resolved

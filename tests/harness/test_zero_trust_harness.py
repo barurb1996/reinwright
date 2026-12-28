@@ -468,3 +468,94 @@ class TestClassCFailClosedOraclesAndTelemetry:
         assert any(
             v.rule == "missing_telemetry:security_headers" for v in report.invariant_violations
         )
+
+    def test_invariants_clears_max_limits_with_none_and_has_no_skip_attr(self) -> None:
+        harness = AssertionHarness(test_name="test_invariants_clear_max")
+        harness.invariants(
+            max_failed_requests=1,
+            max_step_duration_ms=250.0,
+            max_llm_cost_usd=0.5,
+            max_llm_tokens=1000,
+            max_lcp_ms=2500.0,
+            max_cls=0.1,
+            max_ttfb_ms=800.0,
+            max_transfer_kb=500.0,
+            no_5xx=True,
+        )
+        cfg = harness.invariant_config
+        assert not hasattr(cfg, "_skip")
+        assert "_skip" not in cfg.__dict__
+        assert cfg.max_failed_requests == 1
+        assert cfg.max_transfer_kb == 500.0
+
+        harness.invariants(
+            max_failed_requests=None,
+            max_step_duration_ms=None,
+            max_llm_cost_usd=None,
+            max_llm_tokens=None,
+            max_lcp_ms=None,
+            max_cls=None,
+            max_ttfb_ms=None,
+            max_transfer_kb=None,
+        )
+        cleared = harness.invariant_config
+        assert not hasattr(cleared, "_skip")
+        for field_name in (
+            "max_failed_requests",
+            "max_step_duration_ms",
+            "max_llm_cost_usd",
+            "max_llm_tokens",
+            "max_lcp_ms",
+            "max_cls",
+            "max_ttfb_ms",
+            "max_transfer_kb",
+        ):
+            assert getattr(cleared, field_name) is None, f"{field_name} was not cleared to None"
+        assert cleared.no_5xx is True
+
+    def test_evaluate_releases_lock_before_running_evaluator_callbacks(self) -> None:
+        import threading
+
+        driver = FakeBrowserDriver()
+        harness = AssertionHarness(driver, test_name="test_eval_no_deadlock")
+        driver.emit_network(
+            NetworkRecord(
+                method="POST",
+                url="https://app.example.com/api/orders",
+                status=200,
+                request_body={"sku": "A"},
+            )
+        )
+        worker_done = threading.Event()
+        worker_errors: list[BaseException] = []
+
+        def _cross_thread_validator(_body: object) -> bool:
+            def _emit() -> None:
+                try:
+                    harness.record_console_error("emitted-during-evaluate")
+                    harness.record_network(
+                        NetworkRecord(
+                            method="GET",
+                            url="https://app.example.com/api/side",
+                            status=200,
+                        )
+                    )
+                except BaseException as exc:  # pragma: no cover
+                    worker_errors.append(exc)
+                finally:
+                    worker_done.set()
+
+            t = threading.Thread(target=_emit, daemon=True)
+            t.start()
+            assert worker_done.wait(timeout=2.0), "self._lock was held during evaluate()!"
+            t.join(timeout=1.0)
+            return True
+
+        harness.expect_network(
+            "/api/orders", method="POST", request_validator=_cross_thread_validator
+        )
+        report = harness.evaluate()
+        assert report.passed is True
+        assert not worker_errors
+        assert "emitted-during-evaluate" in harness.console_errors
+        assert any("/api/side" in r.url for r in harness.network_records)

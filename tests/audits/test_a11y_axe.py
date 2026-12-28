@@ -412,6 +412,28 @@ class TestAxeResultMappingAndSarif:
         assert captured["options"]["iframes"] is False
         assert child_calls == []
 
+    def test_build_axe_options_conflicts_and_rule_dict_merge(self) -> None:
+        from reinwright.audits.a11y import _build_axe_options
+
+        with pytest.raises(ValueError, match="tags.*rules"):
+            _build_axe_options(tags=["wcag21aa"], rules=["image-alt"])
+
+        opts_seq = _build_axe_options(tags=[], rules=["image-alt"])
+        assert opts_seq["runOnly"] == {"type": "rule", "values": ["image-alt"]}
+
+        opts_merged = _build_axe_options(
+            options={"rules": {"color-contrast": {"enabled": False}, "region": {"enabled": False}}},
+            rules={"color-contrast": {"enabled": True}, "label": {"enabled": False}},
+        )
+        assert opts_merged["rules"] == {
+            "color-contrast": {"enabled": True},
+            "region": {"enabled": False},
+            "label": {"enabled": False},
+        }
+
+        with pytest.raises(ValueError, match="options\\['rules'\\]"):
+            _build_axe_options(options={"rules": "invalid"}, rules={"label": {"enabled": False}})
+
 
 # ---------------------------------------------------------------------------
 # 4. Real headless Chromium integration tests with real axe-core

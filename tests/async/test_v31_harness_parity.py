@@ -163,3 +163,92 @@ def test_async_harness_typed_signatures_for_invariants_and_expect_network() -> N
     assert "status" in net_params
     assert "response_schema" in net_params
     assert "min_calls" in net_params
+
+
+@pytest.mark.asyncio
+async def test_audit_security_forwards_min_severity_and_require_httponly_all_sync_and_async() -> (
+    None
+):
+    """Both harnesses must forward min_severity and require_httponly_all live to run_security_audit."""
+    from reinwright.exceptions import SecurityViolationError
+    from reinwright.harness.assertions import AssertionHarness
+    from reinwright.types import NetworkRecord, SecuritySeverity
+
+    headers_missing_referrer = {
+        "strict-transport-security": "max-age=31536000; includeSubDomains",
+        "content-security-policy": "default-src 'self'",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+    }
+    non_auth_cookie = {
+        "name": "ui_theme",
+        "value": "dark",
+        "secure": True,
+        "httpOnly": False,
+        "sameSite": "Lax",
+    }
+    doc_record = NetworkRecord(
+        method="GET",
+        url="https://app.example.test/",
+        status=200,
+        resource_type="document",
+        response_headers=headers_missing_referrer,
+    )
+
+    class _SecSyncDriver:
+        def attach_observer(self, **_kw: Any) -> None:
+            pass
+
+        def current_url(self) -> str:
+            return "https://app.example.test/"
+
+        def cookies(self) -> list[dict[str, Any]]:
+            return [dict(non_auth_cookie)]
+
+        def local_storage(self) -> dict[str, str]:
+            return {}
+
+    class _SecAsyncPage:
+        url = "https://app.example.test/"
+
+        def on(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def remove_listener(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        async def cookies(self) -> list[dict[str, Any]]:
+            return [dict(non_auth_cookie)]
+
+    sh = AssertionHarness(_SecSyncDriver(), test_name="sync_sec_fwd")  # type: ignore[arg-type]
+    sh.record_network(doc_record)
+    assert sh.audit_security().passed is True
+    low_sync = sh.audit_security(min_severity=SecuritySeverity.LOW)
+    assert low_sync.passed is False
+    assert any(f.severity == SecuritySeverity.LOW for f in low_sync.findings)
+    with pytest.raises(SecurityViolationError) as sync_low_exc:
+        sh.audit_security(min_severity=SecuritySeverity.LOW, fail_on=SecuritySeverity.LOW)
+    assert any(f.severity == SecuritySeverity.LOW for f in sync_low_exc.value.findings)
+    http_sync = sh.audit_security(require_httponly_all=True)
+    assert http_sync.passed is False
+    assert any("ui_theme" in f.location for f in http_sync.findings)
+    with pytest.raises(SecurityViolationError) as sync_http_exc:
+        sh.audit_security(require_httponly_all=True, fail_on=SecuritySeverity.MEDIUM)
+    assert any("ui_theme" in f.location for f in sync_http_exc.value.findings)
+
+    ah = AsyncAssertionHarness(test_name="async_sec_fwd")
+    ah._page = _SecAsyncPage()
+    ah.record_network(doc_record)
+    assert (await ah.audit_security()).passed is True
+    low_async = await ah.audit_security(min_severity=SecuritySeverity.LOW)
+    assert low_async.passed is False
+    assert any(f.severity == SecuritySeverity.LOW for f in low_async.findings)
+    with pytest.raises(SecurityViolationError) as async_low_exc:
+        await ah.audit_security(min_severity=SecuritySeverity.LOW, fail_on=SecuritySeverity.LOW)
+    assert any(f.severity == SecuritySeverity.LOW for f in async_low_exc.value.findings)
+    http_async = await ah.audit_security(require_httponly_all=True)
+    assert http_async.passed is False
+    assert any("ui_theme" in f.location for f in http_async.findings)
+    with pytest.raises(SecurityViolationError) as async_http_exc:
+        await ah.audit_security(require_httponly_all=True, fail_on=SecuritySeverity.MEDIUM)
+    assert any("ui_theme" in f.location for f in async_http_exc.value.findings)

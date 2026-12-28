@@ -895,13 +895,6 @@ class AsyncAssertionHarness:
         self._async_bridge = bridge
         return bridge
 
-    def _driver_obs_kwargs(self) -> dict[str, Any]:
-        return {
-            "on_network": self.record_network,
-            "on_console_error": self.record_console_error,
-            "on_page_error": self.record_page_error,
-        }
-
     def attach_async_driver(self, driver: Any) -> AsyncAssertionHarness:
         if driver is None:
             raise ValueError("attach_async_driver() requires a non-None driver.")
@@ -914,7 +907,7 @@ class AsyncAssertionHarness:
             raise TypeError(
                 "attach_async_driver() requires a driver exposing `.attach_observer(...)`."
             )
-        attach_fn(**self._driver_obs_kwargs())
+        attach_fn(**self._sync._observer_kwargs())
         self._async_driver = driver
         return self
 
@@ -922,7 +915,7 @@ class AsyncAssertionHarness:
         driver, self._async_driver = self._async_driver, None
         if driver is not None and callable(detach_fn := getattr(driver, "detach_observer", None)):
             with contextlib.suppress(Exception):
-                detach_fn(**self._driver_obs_kwargs())
+                detach_fn(**self._sync._observer_kwargs())
 
     def attach_async_api(self, client: AsyncReinwrightAPIClient | Any) -> AsyncAssertionHarness:
         attach_fn = getattr(client, "attach_observer", None)
