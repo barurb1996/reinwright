@@ -523,7 +523,13 @@ def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
     ver = ev.verification
 
     def _add(category: str, rule: str, message: str) -> None:
-        findings.append({"category": category, "rule": _redact_inline_secrets(rule), "message": _redact_inline_secrets(message)})
+        findings.append(
+            {
+                "category": category,
+                "rule": _redact_inline_secrets(rule),
+                "message": _redact_inline_secrets(message),
+            }
+        )
 
     if ver is not None:
         for inv in ver.invariant_violations:
@@ -635,7 +641,9 @@ def build_summary_payload(
                         "test_name": _redact_inline_secrets(ev.test_name),
                         "step_index": step.step_index,
                         "action": action_label,
-                        "url": _redact_inline_secrets(_redact_url(step.url_after or step.url_before)),
+                        "url": _redact_inline_secrets(
+                            _redact_url(step.url_after or step.url_before)
+                        ),
                         "reason": _redact_inline_secrets(step.action.reason),
                     }
                 )
@@ -840,21 +848,19 @@ def load_summary_evidences(target: Path | str) -> list[TestEvidence]:
             return _dedup_and_sort_evidences(raw_items)
 
         if path.name == "workers":
-            worker_items: list[TestEvidence] = []
-            for pattern in ("*.jsonl", "*.json"):
-                for wf in sorted(path.glob(pattern)):
-                    if wf.is_file() and not wf.name.startswith("."):
-                        worker_items.extend(_load_evidence_file(wf))
+            worker_items = [
+                ev
+                for pat in ("*.jsonl", "*.json")
+                for wf in sorted(path.glob(pat))
+                if wf.is_file() and not wf.name.startswith(".")
+                for ev in _load_evidence_file(wf)
+            ]
             if worker_items:
                 return _dedup_and_sort_evidences(worker_items)
 
-        unified_jsonl = path / "evidence.jsonl"
-        if unified_jsonl.is_file():
-            return load_evidence_jsonl(unified_jsonl)
-        unified = path / "evidence.json"
-        if unified.is_file():
-            return load_evidence(unified)
-        return load_evidence(path)
+        for name in ("evidence.jsonl", "evidence.json"):
+            if (candidate := path / name).is_file():
+                return _load_evidence_file(candidate)
     return load_evidence(path)
 
 

@@ -307,9 +307,7 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         return _direct_child_frames_of(self._page, parent_frame)
 
     def _match_child_frame_in_tree(self, parent_frame: Any, segment: str) -> Any | None:
-        return run_sync(
-            _gen_match_child_frame_in_tree(self, parent_frame, segment), self._dispatch
-        )
+        return run_sync(_gen_match_child_frame_in_tree(self, parent_frame, segment), self._dispatch)
 
     def _resolve_frame_scope(self, frame_path: Sequence[str] | None) -> Any:
         return run_sync(_gen_resolve_frame_scope(self, frame_path), self._dispatch)

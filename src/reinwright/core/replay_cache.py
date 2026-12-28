@@ -748,21 +748,16 @@ def is_sensitive_action_text(
     return redact_inline_secrets(text) != text
 
 
-def _iter_data_string_items(
-    data: Mapping[str, Any],
-    *,
-    prefix: str = "",
-) -> list[tuple[str, str]]:
+def _iter_data_string_items(data: Mapping[str, Any], *, prefix: str = "") -> list[tuple[str, str]]:
     """Flatten string leaves of *data* into ``(dot_key_path, value)`` pairs."""
     items: list[tuple[str, str]] = []
     for raw_k, raw_v in data.items():
-        if not isinstance(raw_k, str) or not raw_k:
-            continue
-        key_path = f"{prefix}.{raw_k}" if prefix else raw_k
-        if isinstance(raw_v, str) and raw_v:
-            items.append((key_path, raw_v))
-        elif isinstance(raw_v, Mapping):
-            items.extend(_iter_data_string_items(raw_v, prefix=key_path))
+        if isinstance(raw_k, str) and raw_k:
+            key_path = f"{prefix}.{raw_k}" if prefix else raw_k
+            if isinstance(raw_v, str) and raw_v:
+                items.append((key_path, raw_v))
+            elif isinstance(raw_v, Mapping):
+                items.extend(_iter_data_string_items(raw_v, prefix=key_path))
     return items
 
 
@@ -770,13 +765,12 @@ def _find_data_secret_key(raw_secret: str, data: Mapping[str, Any] | None) -> st
     """Find a key path in *data* whose string value equals *raw_secret*."""
     if not raw_secret or not isinstance(data, Mapping):
         return None
-    matches = [key_path for key_path, val in _iter_data_string_items(data) if val == raw_secret]
-    if not matches:
-        return None
-    for key_path in matches:
-        if _text_indicates_sensitive_field(key_path):
-            return key_path
-    return matches[0]
+    matches = [k for k, v in _iter_data_string_items(data) if v == raw_secret]
+    return (
+        next((k for k in matches if _text_indicates_sensitive_field(k)), matches[0])
+        if matches
+        else None
+    )
 
 
 def _lookup_data_secret_key(key_path: str, data: Mapping[str, Any] | None) -> str | None:
@@ -818,19 +812,19 @@ def sanitize_action_for_cache(
     raw_secret: str | None = None
 
     if action.action in (ActionType.FILL, ActionType.TYPE) and action.text:
-        if (env_match := ENV_SECRET_REF_RE.match(action.text)) is not None:
-            secret_meta.update(secret_redacted=True, secret_env_var=env_match.group(1))
-        elif (data_match := DATA_SECRET_REF_RE.match(action.text)) is not None:
-            secret_meta.update(secret_redacted=True, secret_data_key=data_match.group(1))
+        if (
+            m := ENV_SECRET_REF_RE.match(action.text) or DATA_SECRET_REF_RE.match(action.text)
+        ) is not None:
+            meta_key = "secret_env_var" if m.re is ENV_SECRET_REF_RE else "secret_data_key"
+            secret_meta.update(secret_redacted=True, **{meta_key: m.group(1)})
         elif action.text == REDACTED:
             secret_meta["secret_redacted"] = True
         elif is_sensitive_action_text(action.text, target_fp=target_fp, target_mark=target_mark):
             raw_secret, secret_meta["secret_redacted"] = action.text, True
-            if secret_env_var and secret_env_var.strip():
-                env_name = secret_env_var.strip()
+            if env_name := (
+                secret_env_var.strip() if secret_env_var else ""
+            ) or _find_prefixed_env_secret_var(action.text):
                 updates["text"], secret_meta["secret_env_var"] = f"${{ENV:{env_name}}}", env_name
-            elif (prefixed_env := _find_prefixed_env_secret_var(action.text)) is not None:
-                updates["text"], secret_meta["secret_env_var"] = f"${{ENV:{prefixed_env}}}", prefixed_env
             elif (data_key := _find_data_secret_key(action.text, data)) is not None:
                 updates["text"], secret_meta["secret_data_key"] = f"${{DATA:{data_key}}}", data_key
             else:
@@ -841,13 +835,17 @@ def sanitize_action_for_cache(
     if action.url and (safe_url := redact_inline_secrets(redact_url(action.url))) != action.url:
         updates["url"] = safe_url
     if action.dialog_prompt_text:
-        is_sens_prompt = is_sensitive_action_text(action.dialog_prompt_text, target_fp=target_fp, target_mark=target_mark) or is_sensitive_field(action.reason)
-        if (safe_prompt := REDACTED if is_sens_prompt else redact_inline_secrets(action.dialog_prompt_text)) != action.dialog_prompt_text:
-            updates["dialog_prompt_text"] = safe_prompt
+        sens = is_sensitive_action_text(
+            action.dialog_prompt_text, target_fp=target_fp, target_mark=target_mark
+        ) or is_sensitive_field(action.reason)
+        if (
+            sp := REDACTED if sens else redact_inline_secrets(action.dialog_prompt_text)
+        ) != action.dialog_prompt_text:
+            updates["dialog_prompt_text"] = sp
     if action.reason:
-        safe_reason = redact_secret(redact_inline_secrets(action.reason), raw_secret) if raw_secret else redact_inline_secrets(action.reason)
-        if safe_reason != action.reason:
-            updates["reason"] = safe_reason
+        sr = redact_inline_secrets(action.reason)
+        if (sr := redact_secret(sr, raw_secret) if raw_secret else sr) != action.reason:
+            updates["reason"] = sr
 
     sanitized = action.model_copy(update=updates) if updates else action
     return sanitized, secret_meta

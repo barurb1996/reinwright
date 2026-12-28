@@ -787,9 +787,7 @@ async def arun_idempotency_probe(
             client._negative_probe_depth = max(0, client._negative_probe_depth - 1)
         _cleanup_isolated_sync_workers(isolated_sync)
 
-    state_check_passed = (
-        bool(await maybe_await(state_check())) if state_check is not None else None
-    )
+    state_check_passed = bool(await maybe_await(state_check())) if state_check is not None else None
     return _build_idempotency_report(
         upper_method=upper_method,
         path=path,

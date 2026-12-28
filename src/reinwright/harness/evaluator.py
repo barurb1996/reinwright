@@ -493,8 +493,7 @@ class ZeroTrustEvaluator:
                     ok = bool(rule.predicate(raw_rec))
                 except Exception as exc:
                     errors.append(
-                        f"{prefix}: predicate raised {type(exc).__name__}: "
-                        f"{_format_exc_chain(exc)}"
+                        f"{prefix}: predicate raised {type(exc).__name__}: {_format_exc_chain(exc)}"
                     )
                 else:
                     if not ok:

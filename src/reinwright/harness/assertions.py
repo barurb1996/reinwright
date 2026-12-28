@@ -76,7 +76,9 @@ def _fwd(ns: dict[str, Any]) -> dict[str, Any]:
 
 def _format_failure_report(test_name: str, report: VerificationReport) -> str:
     safe_name = redact_inline_secrets(test_name)
-    lines = [f"Zero-Trust verification failed for {safe_name!r} ({len(report.all_failures)} failure(s)):"]
+    lines = [
+        f"Zero-Trust verification failed for {safe_name!r} ({len(report.all_failures)} failure(s)):"
+    ]
     lines.extend(f"  - {redact_inline_secrets(item)}" for item in report.all_failures)
     return "\n".join(lines)
 
@@ -1262,9 +1264,7 @@ class AssertionHarness:
             a.category == "security" for a in failed_assertions
         )
         has_security_failure = (
-            bool(failed_sec_reports)
-            or bool(failed_auth_matrix)
-            or all_assertions_security
+            bool(failed_sec_reports) or bool(failed_auth_matrix) or all_assertions_security
         )
         if (
             set(active_buckets) <= {"security", "invariants", "assertions"}

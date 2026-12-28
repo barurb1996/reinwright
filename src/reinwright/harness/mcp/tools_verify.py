@@ -138,6 +138,14 @@ def _run_probe_with_driver(
         title = _redact_strict_text(driver.title() or "")
 
         audit_errors: list[tuple[str, str]] = []
+
+        def _audit_err(kind: str, label: str, exc: BaseException | None, override: str = "") -> str:
+            detail = _format_exc_chain(exc) if exc is not None else "unknown error"
+            msg = override or _redact_strict_text(f"{label}: {detail}")
+            _stderr_log(f"{kind} failed for {final_url}: {detail}")
+            audit_errors.append((kind, msg))
+            return msg
+
         web_vitals_payload: dict[str, Any] | None = None
         vitals_budget_violations: list[dict[str, Any]] = []
         if check_vitals:
@@ -169,11 +177,8 @@ def _run_probe_with_driver(
                 if web_vitals_payload is not None and vitals_budget_violations:
                     web_vitals_payload["budget_violations"] = vitals_budget_violations
             except Exception as exc:
-                err_detail = _format_exc_chain(exc)
-                err_msg = _redact_strict_text(f"Web Vitals collection failed: {err_detail}")
-                _stderr_log(f"web_vitals collection failed for {final_url}: {err_detail}")
+                err_msg = _audit_err("web_vitals", "Web Vitals collection failed", exc)
                 web_vitals_payload = {"passed": False, "error": err_msg}
-                audit_errors.append(("web_vitals", err_msg))
 
         a11y_payload: dict[str, Any] | None = None
         if check_a11y:
@@ -181,20 +186,18 @@ def _run_probe_with_driver(
 
             a11y_report: Any = None
             last_exc: Exception | None = None
-            a11y_missing_extra = False
             try:
                 a11y_report = run_a11y_audit(driver)
-            except ImportError as exc:
-                a11y_missing_extra = True
-                last_exc = exc
             except Exception as exc:
                 last_exc = exc
 
             if a11y_report is None:
-                err_detail = _format_exc_chain(last_exc) if last_exc is not None else "unknown error"
-                err_msg = _A11Y_MISSING_EXTRA_MSG if a11y_missing_extra else _redact_strict_text(f"Accessibility audit failed: {err_detail}")
-                _stderr_log(f"a11y audit failed for {final_url}: {err_detail}")
-                audit_errors.append(("a11y", err_msg))
+                err_msg = _audit_err(
+                    "a11y",
+                    "Accessibility audit failed",
+                    last_exc,
+                    _A11Y_MISSING_EXTRA_MSG if isinstance(last_exc, ImportError) else "",
+                )
                 a11y_payload = {
                     "passed": False,
                     "engine": "axe",
@@ -247,16 +250,13 @@ def _run_probe_with_driver(
                     ],
                 }
             except Exception as exc:
-                err_detail = _format_exc_chain(exc)
-                err_msg = _redact_strict_text(f"Security audit failed: {err_detail}")
-                _stderr_log(f"security audit failed for {final_url}: {err_detail}")
+                err_msg = _audit_err("security", "Security audit failed", exc)
                 security_payload = {
                     "passed": False,
                     "finding_count": 0,
                     "findings": [],
                     "error": err_msg,
                 }
-                audit_errors.append(("security", err_msg))
 
         return _BrowserProbeOutcome(
             normalized_url=normalized_url,
@@ -309,17 +309,20 @@ def _execute_browser_probe(
             allow_private_network=allow_private_network,
         )
 
+    def _pw_err(action: str, exc: BaseException) -> RuntimeError:
+        return RuntimeError(
+            f"Unable to {action} for {tool_label}. "
+            "Ensure Playwright and Chromium are installed (`playwright install chromium`). "
+            f"Cause: {_redact_strict_text(_format_exc_chain(exc))}"
+        )
+
     if browser_pool is not None:
         try:
             return browser_pool.run_with_driver(timeout_ms=timeout_ms, fn=_run)
+        except ValueError:
+            raise
         except Exception as exc:
-            if isinstance(exc, ValueError):
-                raise
-            raise RuntimeError(
-                f"Unable to run Playwright Chromium browser pool for {tool_label}. "
-                "Ensure Playwright and Chromium are installed (`playwright install chromium`). "
-                f"Cause: {_redact_strict_text(_format_exc_chain(exc))}"
-            ) from None
+            raise _pw_err("run Playwright Chromium browser pool", exc) from None
 
     from reinwright.core.driver import PlaywrightDriver
 
@@ -328,11 +331,7 @@ def _execute_browser_probe(
             headless=True, timeout_ms=timeout_ms, include_screenshots=False
         )
     except Exception as exc:
-        raise RuntimeError(
-            f"Unable to launch Playwright Chromium browser for {tool_label}. "
-            "Ensure Playwright and Chromium are installed (`playwright install chromium`). "
-            f"Cause: {_redact_strict_text(_format_exc_chain(exc))}"
-        ) from None
+        raise _pw_err("launch Playwright Chromium browser", exc) from None
 
     return _run(driver)
 
@@ -808,7 +807,13 @@ def _validate_replay_cache_file(
                     entries_count += 1
                     if not isinstance(raw_action, dict):
                         safe_key = _redact_strict_text(str(key))
-                        failures.append({"category": "replay_cache_entry_invalid", "target": safe_key, "message": f"Cache entry {safe_key!r} is not a JSON object."})
+                        failures.append(
+                            {
+                                "category": "replay_cache_entry_invalid",
+                                "target": safe_key,
+                                "message": f"Cache entry {safe_key!r} is not a JSON object.",
+                            }
+                        )
                         continue
                     try:
                         AgentAction.model_validate(raw_action)

@@ -99,9 +99,7 @@ class OraclesSubsystem:
         safe_expected = redact_inline_secrets(expected)
         safe_actual = redact_inline_secrets(actual_title)
         label = (
-            redact_inline_secrets(name)
-            if name is not None
-            else f"title matches {safe_expected!r}"
+            redact_inline_secrets(name) if name is not None else f"title matches {safe_expected!r}"
         )
         message = (
             f"Title {safe_actual!r} matched {safe_expected!r}."

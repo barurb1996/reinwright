@@ -199,9 +199,7 @@ class AsyncAssertionHarness:
 
     def _has_pending_async_body_tasks(self) -> bool:
         for holder in (self._async_bridge, self._async_driver):
-            if holder is None:
-                continue
-            queue = getattr(holder, "_body_queue", None)
+            queue = getattr(holder, "_body_queue", None) if holder is not None else None
             pending = getattr(queue, "pending_tasks", None) if queue is not None else None
             if pending and any(not t.done() for t in list(pending)):
                 return True
@@ -215,14 +213,16 @@ class AsyncAssertionHarness:
         inv = self._sync.invariant_config
         with self._sync._lock:
             needs_auto_a11y = inv.no_a11y_violations and not self._sync._a11y_reports
-        return bool(
-            inv.https_only
-            or inv.secure_cookies
-            or inv.no_secret_leaks
-            or inv.no_graphql_errors
-            or inv.allowed_domains is not None
-            or inv.forbidden_url_patterns
-            or needs_auto_a11y
+        return any(
+            (
+                inv.https_only,
+                inv.secure_cookies,
+                inv.no_secret_leaks,
+                inv.no_graphql_errors,
+                inv.allowed_domains is not None,
+                inv.forbidden_url_patterns,
+                needs_auto_a11y,
+            )
         )
 
     @property
@@ -1356,7 +1356,10 @@ class AsyncAssertionHarness:
         )
         return await self._arecord_and_raise_if_failed(
             name=redact_inline_secrets(name) if name is not None else f"title:{safe_expected}",
-            passed=passed, message=msg, expected=safe_expected, actual=safe_actual,
+            passed=passed,
+            message=msg,
+            expected=safe_expected,
+            actual=safe_actual,
         )
 
     async def expect_text(
@@ -1375,15 +1378,17 @@ class AsyncAssertionHarness:
 
         passed, body = await self._poll(_check, timeout_s=timeout_s)
         safe_text, safe_body = redact_inline_secrets(text), redact_inline_secrets(body[:200])
-        if present:
-            msg = f"Found visible text {safe_text!r} on page." if passed else f"Expected visible text {safe_text!r} was not found on page."
-        else:
-            msg = f"Confirmed text {safe_text!r} is absent from page." if passed else f"Forbidden text {safe_text!r} was unexpectedly found on page."
-        label = redact_inline_secrets(name) if name is not None else (f"text_visible:{safe_text}" if present else f"text_absent:{safe_text}")
+        msgs = {
+            (True, True): f"Found visible text {safe_text!r} on page.",
+            (True, False): f"Expected visible text {safe_text!r} was not found on page.",
+            (False, True): f"Confirmed text {safe_text!r} is absent from page.",
+            (False, False): f"Forbidden text {safe_text!r} was unexpectedly found on page.",
+        }
+        prefix = "text_visible" if present else "text_absent"
         return await self._arecord_and_raise_if_failed(
-            name=label,
+            name=redact_inline_secrets(name) if name is not None else f"{prefix}:{safe_text}",
             passed=passed,
-            message=msg,
+            message=msgs[(present, passed)],
             expected=safe_text if present else {"text": safe_text, "present": False},
             actual=safe_body,
         )
@@ -1549,13 +1554,15 @@ class AsyncAssertionHarness:
                 last_exc = exc
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                detail = f" (last error: {type(last_exc).__name__}: {_format_exc_chain(last_exc)})" if last_exc else ""
+                detail = (
+                    f" (last error: {type(last_exc).__name__}: {_format_exc_chain(last_exc)})"
+                    if last_exc is not None
+                    else ""
+                )
                 raise TimeoutError(
                     f"Timed out after {timeout_s:.2f}s waiting for {description}{detail}."
                 )
             await asyncio.sleep(min(sleep_step, remaining))
 
-__all__ = [
-    "AsyncAssertionHarness",
-    "AsyncNetworkChaosController",
-]
+
+__all__ = ["AsyncAssertionHarness", "AsyncNetworkChaosController"]
