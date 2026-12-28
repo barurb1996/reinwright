@@ -1377,7 +1377,7 @@ class AsyncAssertionHarness:
             return ((text in body) if present else (text not in body)), body
 
         passed, body = await self._poll(_check, timeout_s=timeout_s)
-        safe_text, safe_body = redact_inline_secrets(text), redact_inline_secrets(body[:200])
+        safe_text, safe_body = redact_inline_secrets(text), redact_inline_secrets(body)[:200]
         msgs = {
             (True, True): f"Found visible text {safe_text!r} on page.",
             (True, False): f"Expected visible text {safe_text!r} was not found on page.",

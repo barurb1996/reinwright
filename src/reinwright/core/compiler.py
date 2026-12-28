@@ -1893,7 +1893,7 @@ def _compile_single_test(
             option_val = action.text if action is not None and action.text is not None else ""
             if strategy not in ("coordinate", "none"):
                 body_lines.append(
-                    f"{await_prefix}{locator_expr}.select_option({_py_str(option_val)})"
+                    f"{await_prefix}{locator_expr}.select_option({_py_str(_r_txt(option_val))})"
                 )
             else:
                 body_lines.append(
@@ -1933,8 +1933,9 @@ def _compile_single_test(
             if not files and action and action.text:
                 files = [action.text]
             if strategy not in ("coordinate", "none") and files:
+                safe_files = [_r_url(f) if "://" in f else _r_txt(f) for f in files]
                 body_lines.append(
-                    f"{await_prefix}{locator_expr}.set_input_files({_py_list(files)})"
+                    f"{await_prefix}{locator_expr}.set_input_files({_py_list(safe_files)})"
                 )
             else:
                 body_lines.append("# Skipped upload_file: missing locator or file paths")

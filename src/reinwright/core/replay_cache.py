@@ -32,8 +32,8 @@ from reinwright.redaction import (
     is_sensitive_key,
     is_sensitive_query_param,
     redact_inline_secrets,
-    redact_secret,
     redact_url,
+    scrub_secret_values,
 )
 from reinwright.types import ActionType, AgentAction, ElementMark
 
@@ -809,7 +809,7 @@ def sanitize_action_for_cache(
     """Return a cache-safe copy of *action* with plaintext secrets replaced and metadata recorded."""
     updates: dict[str, Any] = {}
     secret_meta: dict[str, Any] = {}
-    raw_secret: str | None = None
+    raw_secrets: list[str] = []
 
     if action.action in (ActionType.FILL, ActionType.TYPE) and action.text:
         if (
@@ -820,7 +820,8 @@ def sanitize_action_for_cache(
         elif action.text == REDACTED:
             secret_meta["secret_redacted"] = True
         elif is_sensitive_action_text(action.text, target_fp=target_fp, target_mark=target_mark):
-            raw_secret, secret_meta["secret_redacted"] = action.text, True
+            raw_secrets.append(action.text)
+            secret_meta["secret_redacted"] = True
             if env_name := (
                 secret_env_var.strip() if secret_env_var else ""
             ) or _find_prefixed_env_secret_var(action.text):
@@ -838,13 +839,15 @@ def sanitize_action_for_cache(
         sens = is_sensitive_action_text(
             action.dialog_prompt_text, target_fp=target_fp, target_mark=target_mark
         ) or is_sensitive_field(action.reason)
+        if sens:
+            raw_secrets.append(action.dialog_prompt_text)
         if (
             sp := REDACTED if sens else redact_inline_secrets(action.dialog_prompt_text)
         ) != action.dialog_prompt_text:
             updates["dialog_prompt_text"] = sp
     if action.reason:
-        sr = redact_inline_secrets(action.reason)
-        if (sr := redact_secret(sr, raw_secret) if raw_secret else sr) != action.reason:
+        sr = scrub_secret_values(redact_inline_secrets(action.reason), raw_secrets)
+        if sr != action.reason:
             updates["reason"] = sr
 
     sanitized = action.model_copy(update=updates) if updates else action

@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Literal
 
 from reinwright import __version__
+from reinwright.harness.evaluator import _format_exc_chain
 from reinwright.harness.mcp.browser_pool import MCPBrowserPool
 from reinwright.harness.mcp.framing import (
     CORE_TOOL_DEFINITIONS,
@@ -24,6 +25,7 @@ from reinwright.harness.mcp.framing import (
 )
 from reinwright.harness.mcp.ssrf import (
     _ALLOWED_TRANSPORTS,
+    _redact_strict_text,
     _redact_text,
     _stderr_log,
 )
@@ -199,7 +201,9 @@ class ReinwrightMCPServer:
 
             validated_args = _validate_tool_arguments(name, resolved_args)
         except _InvalidParamsError as exc:
-            error_text = json.dumps({"error": _redact_text(str(exc))}, indent=2)
+            error_text = json.dumps(
+                {"error": _redact_strict_text(_format_exc_chain(exc))}, indent=2
+            )
             return {
                 "content": [{"type": "text", "text": error_text}],
                 "isError": True,
@@ -214,8 +218,9 @@ class ReinwrightMCPServer:
                 else:
                     output = handler(**validated_args)
         except Exception as exc:
-            _stderr_log(f"tool {name!r} failed: {_redact_text(str(exc))}")
-            error_text = json.dumps({"error": _redact_text(str(exc))}, indent=2)
+            err_detail = _redact_strict_text(_format_exc_chain(exc))
+            _stderr_log(f"tool {name!r} failed: {err_detail}")
+            error_text = json.dumps({"error": err_detail}, indent=2)
             return {
                 "content": [{"type": "text", "text": error_text}],
                 "isError": True,

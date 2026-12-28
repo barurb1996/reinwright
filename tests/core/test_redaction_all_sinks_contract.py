@@ -21,6 +21,7 @@ from reinwright.harness.async_harness import AsyncAssertionHarness
 from reinwright.harness.evaluator import ZeroTrustEvaluator
 from reinwright.harness.mcp import ssrf as mcp_ssrf
 from reinwright.harness.mcp import tools_verify as mcp_tools_verify
+from reinwright.harness.mcp.server import ReinwrightMCPServer
 from reinwright.harness.upstream_mock import UpstreamMockServer, UpstreamRequest
 from reinwright.redaction import redact_headers, redact_inline_secrets
 from reinwright.reporter.sections.card import _render_trace_bar, _safe_trace_href
@@ -30,6 +31,8 @@ from reinwright.types import (
     ActionType,
     AgentAction,
     AssertionResult,
+    BoundingBox,
+    ElementMark,
     IdempotencyReport,
     InvariantConfig,
     InvariantViolation,
@@ -90,14 +93,19 @@ def _make_chained_secret_exc() -> RuntimeError:
 
 
 class _FakeAsyncPage:
-    def __init__(self, *, url: str = "https://app.example.test/", title: str = "") -> None:
+    def __init__(
+        self, *, url: str = "https://app.example.test/", title: str = "", text: str = ""
+    ) -> None:
         self.url = url
         self._title = title
+        self._text = text
 
     async def title(self) -> str:
         return self._title
 
-    async def evaluate(self, _js: str, *_args: Any) -> Any:
+    async def evaluate(self, js: str, *_args: Any) -> Any:
+        if "innerText" in js:
+            return self._text
         return {}
 
 
@@ -251,11 +259,24 @@ def test_group2_evaluator_and_chained_cause_exceptions_are_redacted() -> None:
 
     h = AssertionHarness(_BoomDriver(url="https://app.example.test/"))
     h.invariants(no_secret_leaks=True)
-    _assert_no_canaries(h.evaluate().model_dump_json(), label="sync probe chained __cause__")
+    with pytest.raises(ZeroTrustViolationError) as sync_exc_info:
+        h.verify()
+    sync_err_text = str(sync_exc_info.value)
+    assert "DB connection failed" in sync_err_text
+    _assert_no_canaries(sync_err_text, label="sync verify chained __cause__")
+    assert sync_exc_info.value.report is not None
+    _assert_no_canaries(
+        sync_exc_info.value.report.model_dump_json(), label="sync probe chained __cause__"
+    )
 
     async def _run_async_title_and_probe() -> None:
         ah = AsyncAssertionHarness(test_name="async_redaction")
-        ah._page = _FakeAsyncPage(title=f"Secret {CANARY_BLOB}")
+        # Secret straddling the 200-char boundary must not leak a truncated prefix.
+        pad = ("x" * 189) + " "
+        ah._page = _FakeAsyncPage(
+            title=f"Secret {CANARY_BLOB}",
+            text=f"{pad}{CANARY_OPENAI} trailing",
+        )
         with pytest.raises(ZeroTrustViolationError) as exc_info:
             await ah.expect_title(f"Expected {CANARY_BLOB}")
         _assert_no_canaries(str(exc_info.value), label="AsyncAssertionHarness.expect_title")
@@ -264,6 +285,32 @@ def test_group2_evaluator_and_chained_cause_exceptions_are_redacted() -> None:
             exc_info.value.report.model_dump_json(),
             label="AsyncAssertionHarness.expect_title report",
         )
+
+        boundary_res = await ah.expect_text("trailing")
+        assert boundary_res.passed is True
+        assert "sk-1234567" not in str(boundary_res.actual)
+        _assert_no_canaries(boundary_res.model_dump_json(), label="expect_text 200-char boundary")
+
+        async def _boom_coro() -> Any:
+            raise _make_chained_secret_exc()
+
+        violations: list[InvariantViolation] = []
+        await ah._probe_async_state(
+            _boom_coro(),
+            default={},
+            source="page.localStorage",
+            label="localStorage",
+            active_rules=("no_secret_leaks",),
+            violations=violations,
+        )
+        assert len(violations) == 1
+        assert "DB connection failed" in violations[0].message
+        _assert_no_canaries(violations[0].model_dump_json(), label="_probe_async_state __cause__")
+
+        with pytest.raises(TimeoutError) as timeout_info:
+            await ah.wait_until(_boom_coro, timeout_s=0.01, interval_s=0.005, description="probe")
+        assert "DB connection failed" in str(timeout_info.value)
+        _assert_no_canaries(str(timeout_info.value), label="wait_until chained __cause__")
 
     asyncio.run(_run_async_title_and_probe())
 
@@ -312,6 +359,19 @@ def test_group3_sanitize_action_for_cache_redacts_all_fields(action: AgentAction
     _assert_no_canaries(sanitized.model_dump_json(), label=f"sanitize_action_for_cache({action.action})")
 
 
+def test_group3_sanitize_dialog_prompt_scrubs_non_pattern_password_from_reason() -> None:
+    non_pattern_pw = "CorrectHorseBatteryStaple!"
+    action = AgentAction(
+        action=ActionType.HANDLE_DIALOG,
+        dialog_action="accept",
+        dialog_prompt_text=non_pattern_pw,
+        reason=f"Enter password {non_pattern_pw} into dialog",
+    )
+    sanitized, _meta = sanitize_action_for_cache(action)
+    assert non_pattern_pw not in sanitized.model_dump_json()
+    assert sanitized.dialog_prompt_text == "[REDACTED]"
+
+
 # ---------------------------------------------------------------------------
 # Group 4: compiler.compile_steps_to_playwright (sync & async)
 # ---------------------------------------------------------------------------
@@ -346,18 +406,66 @@ def test_group4_compile_steps_to_playwright_redacts_all_emitted_surfaces(async_m
         ),
         StepRecord(
             step_index=3,
+            goal=f"Select option {CANARY_BLOB}",
+            url_before="https://app.example.test/next",
+            action=AgentAction(
+                action=ActionType.SELECT,
+                mark_id=1,
+                text=f"opt {CANARY_BLOB}",
+                reason=f"select reason {CANARY_BLOB}",
+            ),
+            outcome=ActionOutcome(success=True),
+        ),
+        StepRecord(
+            step_index=4,
+            goal="Upload secret file",
+            url_before="https://app.example.test/next",
+            action=AgentAction(
+                action=ActionType.UPLOAD_FILE,
+                mark_id=2,
+                file_paths=[f"/tmp/export_{CANARY_OPENAI}.txt", f"https://app.test/f?api_key={CANARY_API_KEY}"],
+                reason="upload artifact",
+            ),
+            outcome=ActionOutcome(success=True),
+        ),
+        StepRecord(
+            step_index=5,
             goal=f"Finish {CANARY_BLOB}",
             url_before=f"https://app.example.test/next?api_key={CANARY_API_KEY}",
             action=AgentAction(action=ActionType.DONE, reason=f"done {CANARY_BLOB}"),
             outcome=ActionOutcome(success=True),
         ),
     ]
+    marks = {
+        1: ElementMark(
+            mark_id=1,
+            tag="select",
+            role="combobox",
+            name="Plan",
+            selector="#plan",
+            bbox=BoundingBox(x=10, y=10, width=120, height=30),
+        ),
+        2: ElementMark(
+            mark_id=2,
+            tag="input",
+            input_type="file",
+            name="Attachment",
+            selector="#upload",
+            bbox=BoundingBox(x=10, y=50, width=120, height=30),
+        ),
+    }
     res = compile_steps_to_playwright(
         steps,
-        test_name=f"test_flow_{CANARY_OPENAI}_{CANARY_API_KEY}_{CANARY_SESSION_ID}_{CANARY_DB_PASS}",
+        test_name=(
+            f"test_flow {CANARY_JWT} {CANARY_OPENAI} {CANARY_DB_URI} "
+            f"https://app.example.test/?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}"
+        ),
+        marks=marks,
         options=EjectOptions(redact_sensitive_fills=True, async_mode=async_mode),
     )
     assert res.ast_valid is True
+    assert ".select_option(" in res.code
+    assert ".set_input_files(" in res.code
     _assert_no_canaries(res.code, label=f"compiler async_mode={async_mode}")
     _assert_no_canaries(" ".join(res.warnings), label=f"compiler warnings async_mode={async_mode}")
 
@@ -511,3 +619,22 @@ def test_group7_mcp_stderr_log_and_tools_verify_redact_chained_cause(
     _assert_no_canaries(stderr_out, label="tools_verify _stderr_log chained __cause__")
     _assert_no_canaries(json.dumps(outcome.web_vitals), label="tools_verify web_vitals error")
     _assert_no_canaries(json.dumps(outcome.audit_errors), label="tools_verify audit_errors")
+
+    buf.truncate(0)
+    buf.seek(0)
+    server = ReinwrightMCPServer(allow_private_network=True)
+    try:
+
+        def _boom_tool(**_kwargs: Any) -> dict[str, Any]:
+            raise _make_chained_secret_exc()
+
+        server._tool_handlers["inspect_failure"] = _boom_tool
+        tool_res = server.call_tool("inspect_failure", {"evidence_path": "evidence.json"})
+    finally:
+        server.close()
+    assert tool_res["isError"] is True
+    payload_text = tool_res["content"][0]["text"]
+    assert "DB connection failed" in payload_text
+    assert "DB connection failed" in buf.getvalue()
+    _assert_no_canaries(payload_text, label="ReinwrightMCPServer.call_tool error payload")
+    _assert_no_canaries(buf.getvalue(), label="ReinwrightMCPServer.call_tool stderr")
