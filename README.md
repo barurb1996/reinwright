@@ -110,7 +110,6 @@ Core `reinwright` declares strictly **2 direct dependencies** (`pydantic`, `http
 | `[openapi]` / `[contracts]` | `jsonschema`, `pyyaml` | OpenAPI 3.0/3.1 Draft 2020-12 validation & sync/async fuzzing |
 | `[mcp]` | `mcp` | Official Python MCP SDK stdio server (`reinwright mcp`) |
 | `[all]` | All 6 optional packages | Full 6-pillar platform |
-| `reinwright-mobile` | Separate plugin pkg | Native Android/iOS via Appium 2 W3C (`reinwright.plugins` entry point) |
 
 ---
 
