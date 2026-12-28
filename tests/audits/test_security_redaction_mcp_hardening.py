@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
 from reinwright.harness import mcp_server
 from reinwright.harness.mcp_server import (
@@ -757,6 +756,77 @@ class TestMCPServerHardening:
 # ---------------------------------------------------------------------------
 
 
+def _extract_workflow_step(raw: str, *, job_name: str, step_id: str) -> dict[str, Any]:
+    """Minimal stdlib parser returning env dict and run script for one GitHub Actions step."""
+    lines = raw.splitlines()
+    jobs_idx = lines.index("jobs:")
+    job_start: int | None = None
+    job_end = len(lines)
+    for i in range(jobs_idx + 1, len(lines)):
+        line = lines[i]
+        if line and not line[0].isspace() and not line.lstrip().startswith("#"):
+            if job_start is not None:
+                job_end = i
+            break
+        if line.startswith("  ") and not line.startswith("   ") and line.strip() == f"{job_name}:":
+            job_start = i + 1
+        elif (
+            job_start is not None
+            and line.startswith("  ")
+            and not line.startswith("   ")
+            and ":" in line
+            and not line.lstrip().startswith("#")
+        ):
+            job_end = i
+            break
+    assert job_start is not None, f"Job {job_name!r} not found in workflow"
+
+    job_lines = lines[job_start:job_end]
+    steps_idx = next(i for i, ln in enumerate(job_lines) if ln == "    steps:")
+    step_blocks: list[list[str]] = []
+    current: list[str] | None = None
+    for ln in job_lines[steps_idx + 1 :]:
+        if ln.startswith("      - "):
+            if current is not None:
+                step_blocks.append(current)
+            current = [ln[8:]]
+        elif current is not None:
+            current.append(ln[8:] if ln.startswith("        ") else ln)
+    if current is not None:
+        step_blocks.append(current)
+
+    matches: list[dict[str, Any]] = []
+    for block in step_blocks:
+        if f"id: {step_id}" not in [ln.strip() for ln in block]:
+            continue
+        env: dict[str, str] = {}
+        run_lines: list[str] = []
+        section: str | None = None
+        for ln in block:
+            if not ln.strip():
+                if section == "run":
+                    run_lines.append("")
+                continue
+            if not ln.startswith(" "):
+                section = None
+                if ln == "env:":
+                    section = "env"
+                elif ln.startswith("run: |"):
+                    section = "run"
+                elif ln.startswith("run:"):
+                    run_lines.append(ln.split(":", 1)[1].strip())
+                continue
+            if section == "env" and ":" in ln:
+                k, v = ln.strip().split(":", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+            elif section == "run":
+                run_lines.append(ln.lstrip())
+        matches.append({"env": env, "run": "\n".join(run_lines)})
+
+    assert len(matches) == 1, f"Expected 1 step with id={step_id!r}, found {len(matches)}"
+    return matches[0]
+
+
 class TestGitHubActionsWorkflowSecurity:
     def test_self_heal_step_uses_env_var_instead_of_direct_input_interpolation(self) -> None:
         workflow_path = (
@@ -766,14 +836,9 @@ class TestGitHubActionsWorkflowSecurity:
             / "github-actions-reinwright.yml"
         )
         raw = workflow_path.read_text(encoding="utf-8")
-        data = yaml.safe_load(raw)
+        step = _extract_workflow_step(raw, job_name="self-heal", step_id="pytest_heal")
 
-        self_heal_job = data["jobs"]["self-heal"]
-        heal_steps = [s for s in self_heal_job["steps"] if s.get("id") == "pytest_heal"]
-        assert len(heal_steps) == 1
-        step = heal_steps[0]
-
-        env = step.get("env", {})
+        env = step["env"]
         assert env.get("TEST_PATH") == "${{ inputs.test_path }}"
 
         run_script = step["run"]

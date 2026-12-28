@@ -13,7 +13,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-import yaml
 
 from reinwright.core import cache as cache_facade
 from reinwright.core import replay_cache
@@ -514,13 +513,25 @@ class TestGitHubActionsWorkflowTemplate:
         workflow_path = REPO_ROOT / "examples" / "ci" / "github-actions-reinwright.yml"
         assert workflow_path.exists()
         raw_text = workflow_path.read_text(encoding="utf-8")
-        parsed = yaml.safe_load(raw_text)
+        lines = raw_text.splitlines()
 
-        assert isinstance(parsed, dict)
-        assert "jobs" in parsed
-        jobs = parsed["jobs"]
-        assert "e2e-replay" in jobs
-        assert "self-heal" in jobs
+        assert not any("\t" in line for line in lines), "Workflow YAML must not use tab indentation"
+        top_level_keys = {
+            line.split(":", 1)[0]
+            for line in lines
+            if line and not line[0].isspace() and not line.lstrip().startswith("#") and ":" in line
+        }
+        assert {"name", "on", "jobs"}.issubset(top_level_keys)
+
+        jobs_idx = lines.index("jobs:")
+        job_keys: set[str] = set()
+        for line in lines[jobs_idx + 1 :]:
+            if line and not line[0].isspace() and not line.lstrip().startswith("#"):
+                break
+            if line.startswith("  ") and not line.startswith("   ") and ":" in line:
+                job_keys.add(line.strip().split(":", 1)[0])
+        assert "e2e-replay" in job_keys
+        assert "self-heal" in job_keys
 
         assert "--reinwright-cache=replay" in raw_text
         assert "--reinwright-cache=heal" in raw_text

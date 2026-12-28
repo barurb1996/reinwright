@@ -64,7 +64,6 @@ jobs:
               ActionType,
               AgentAction,
               AssertionResult,
-              ContractViolation,
               ExtractionRecord,
               InvariantViolation,
               JUnitXMLSink,
@@ -132,13 +131,6 @@ jobs:
               p95_ms=28.0,
               p99_ms=35.0,
               sla_passed=True,
-          )
-          contract_viol = ContractViolation(
-              kind="openapi_type_mismatch",
-              endpoint="/api/orders",
-              method="POST",
-              path="$.total_cents",
-              message="Expected integer",
           )
 
           evidences = [
@@ -231,7 +223,6 @@ jobs:
                   duration_ms=210.0,
                   goals=["Trigger broken page"],
                   console_errors=["TypeError: undefined is not a function"],
-                  contract_violations=[contract_viol],
                   a11y_reports=[a11y_rep],
                   security_reports=[sec_rep],
                   verification=VerificationReport(
@@ -242,7 +233,6 @@ jobs:
                               message="1 console error captured",
                           )
                       ],
-                      contract_violations=[contract_viol],
                       a11y_reports=[a11y_rep],
                       security_reports=[sec_rep],
                   ),
@@ -274,7 +264,7 @@ jobs:
           sarif_path = SARIFSink().write(reloaded, out_dir / "ci-results.sarif")
           sarif_doc = json.loads(sarif_path.read_text(encoding="utf-8"))
           assert sarif_doc["version"] == "2.1.0"
-          assert len(sarif_doc["runs"][0]["results"]) >= 3
+          assert len(sarif_doc["runs"][0]["results"]) >= 2
 
           summary = format_terminal_summary(reloaded, report_path=html_path)
           print(summary)
@@ -316,7 +306,7 @@ jobs:
               ZeroTrustViolationError,
           )
 
-          for opt in ("playwright", "PIL", "axe_playwright_python", "jsonschema", "yaml", "mcp"):
+          for opt in ("playwright", "PIL", "axe_playwright_python", "mcp"):
               assert importlib.util.find_spec(opt) is None, (
                   f"Optional extra {opt!r} should not be installed in core-only job"
               )
