@@ -8,6 +8,7 @@ rate limits without Playwright or external infrastructure.
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import json
 import math
@@ -45,6 +46,7 @@ from reinwright.redaction import redact_body, redact_headers, redact_inline_secr
 from reinwright.types import utc_now
 
 __all__ = [
+    "AsyncUpstreamMockServer",
     "UpstreamChaosProfile",
     "UpstreamMockServer",
     "UpstreamRequest",
@@ -59,17 +61,6 @@ UpstreamChaosProfile = Literal[
     "rate_limit_429",
 ]
 
-_VALID_PROFILES: frozenset[str] = frozenset(
-    {
-        "ok",
-        "flaky_503",
-        "timeout",
-        "jitter",
-        "malformed_json",
-        "rate_limit_429",
-    }
-)
-
 _DEFAULT_FAILURE_RATES: dict[str, float] = {
     "ok": 0.0,
     "flaky_503": 0.5,
@@ -78,6 +69,7 @@ _DEFAULT_FAILURE_RATES: dict[str, float] = {
     "malformed_json": 1.0,
     "rate_limit_429": 1.0,
 }
+_VALID_PROFILES: frozenset[str] = frozenset(_DEFAULT_FAILURE_RATES)
 
 _MALFORMED_JSON_PAYLOAD: bytes = b'{"broken": [1, 2'
 
@@ -160,18 +152,17 @@ class UpstreamMockServer:
         else:
             resolved_failure_rate = _DEFAULT_FAILURE_RATES[profile]
 
-        if isinstance(delay_ms, bool) or delay_ms < 0:
-            raise ValueError("delay_ms must be >= 0.")
-        if isinstance(min_ms, bool) or min_ms < 0:
-            raise ValueError("min_ms must be >= 0.")
-        if isinstance(max_ms, bool) or max_ms < min_ms:
-            raise ValueError("max_ms must be >= min_ms.")
-        if isinstance(retry_after_s, bool) or retry_after_s < 0:
-            raise ValueError("retry_after_s must be >= 0.")
+        for pname, pval, lo in (
+            ("delay_ms", delay_ms, 0),
+            ("min_ms", min_ms, 0),
+            ("max_ms", max_ms, min_ms),
+            ("retry_after_s", retry_after_s, 0),
+            ("max_body_bytes", max_body_bytes, 0),
+        ):
+            if isinstance(pval, bool) or pval < lo:
+                raise ValueError(f"{pname} must be >= {lo}.")
         if isinstance(status_code, bool) or not (100 <= status_code <= 599):
             raise ValueError("status_code must be a valid HTTP status code (100..599).")
-        if isinstance(max_body_bytes, bool) or max_body_bytes < 0:
-            raise ValueError("max_body_bytes must be a non-negative integer.")
         if (
             isinstance(socket_timeout, bool)
             or not math.isfinite(socket_timeout)
@@ -203,55 +194,41 @@ class UpstreamMockServer:
 
     @property
     def host(self) -> str:
-        """Return the bind host of the mock server."""
         return self._host
 
     @property
     def port(self) -> int:
-        """Return the bound port (or requested port before startup)."""
         with self._lock:
-            if self._bound_port is not None:
-                return self._bound_port
-            return self._requested_port
+            return self._bound_port if self._bound_port is not None else self._requested_port
 
     @property
     def url(self) -> str:
-        """Return the base HTTP URL (``http://<host>:<port>``, bracketing IPv6)."""
         return format_http_url(self._host, self.port)
 
     @property
     def requests(self) -> list[UpstreamRequest]:
-        """Return a thread-safe shallow copy of all recorded requests."""
         with self._lock:
             return list(self._requests)
 
     @property
     def total_requests(self) -> int:
-        """Return the total number of requests received."""
         with self._lock:
             return len(self._requests)
 
     @property
     def faults_injected(self) -> int:
-        """Return the number of requests that had a chaos fault injected."""
         with self._lock:
             return sum(1 for req in self._requests if req.fault_injected is not None)
 
     @property
     def succeeded_requests(self) -> int:
-        """Return the number of requests served without fault injection."""
         with self._lock:
             return sum(1 for req in self._requests if req.fault_injected is None)
 
     def url_for(self, path: str) -> str:
-        """Build a full URL under this mock server for *path*."""
-        if not path:
-            return self.url
-        suffix = path if path.startswith("/") else f"/{path}"
-        return f"{self.url}{suffix}"
+        return self.url if not path else f"{self.url}{path if path.startswith('/') else f'/{path}'}"
 
     def clear(self) -> None:
-        """Discard all recorded requests."""
         with self._lock:
             self._requests.clear()
 
@@ -382,52 +359,28 @@ class UpstreamMockServer:
     ) -> tuple[int, bytes, list[tuple[str, str]], float]:
         with self._lock:
             matched_route = self._match_route_unlocked(method, path)
+            status_code, payload, response_headers = self._resolve_normal_response(
+                matched_route, path
+            )
             fault_injected: str | None = None
             injected_delay_ms = 0.0
-
-            if self._profile == "ok":
-                status_code, payload, response_headers = self._resolve_normal_response(
-                    matched_route, path
-                )
-            elif self._profile == "flaky_503":
-                if self._rng.random() < self._effective_failure_rate:
-                    fault_injected = "flaky_503"
+            inject = self._profile != "ok" and self._rng.random() < self._effective_failure_rate
+            if inject:
+                fault_injected = self._profile
+                if self._profile == "flaky_503":
                     status_code = self._status_code
                     payload = json.dumps(
                         {"error": "upstream_unavailable", "fault": "flaky_503"}
                     ).encode("utf-8")
                     response_headers = [("Content-Type", "application/json")]
-                else:
-                    status_code, payload, response_headers = self._resolve_normal_response(
-                        matched_route, path
-                    )
-            elif self._profile == "timeout":
-                status_code, payload, response_headers = self._resolve_normal_response(
-                    matched_route, path
-                )
-                if self._rng.random() < self._effective_failure_rate:
-                    fault_injected = "timeout"
+                elif self._profile == "timeout":
                     injected_delay_ms = float(self._delay_ms)
-            elif self._profile == "jitter":
-                status_code, payload, response_headers = self._resolve_normal_response(
-                    matched_route, path
-                )
-                if self._rng.random() < self._effective_failure_rate:
-                    fault_injected = "jitter"
+                elif self._profile == "jitter":
                     injected_delay_ms = float(self._rng.uniform(self._min_ms, self._max_ms))
-            elif self._profile == "malformed_json":
-                if self._rng.random() < self._effective_failure_rate:
-                    fault_injected = "malformed_json"
-                    status_code = 200
-                    payload = _MALFORMED_JSON_PAYLOAD
+                elif self._profile == "malformed_json":
+                    status_code, payload = 200, _MALFORMED_JSON_PAYLOAD
                     response_headers = [("Content-Type", "application/json")]
-                else:
-                    status_code, payload, response_headers = self._resolve_normal_response(
-                        matched_route, path
-                    )
-            elif self._profile == "rate_limit_429":
-                if self._rng.random() < self._effective_failure_rate:
-                    fault_injected = "rate_limit_429"
+                elif self._profile == "rate_limit_429":
                     status_code = 429
                     payload = json.dumps(
                         {"error": "rate_limited", "retry_after": self._retry_after_s}
@@ -436,14 +389,6 @@ class UpstreamMockServer:
                         ("Content-Type", "application/json"),
                         ("Retry-After", str(self._retry_after_s)),
                     ]
-                else:
-                    status_code, payload, response_headers = self._resolve_normal_response(
-                        matched_route, path
-                    )
-            else:  # pragma: no cover - validated in __init__
-                status_code, payload, response_headers = self._resolve_normal_response(
-                    matched_route, path
-                )
 
             record = UpstreamRequest(
                 method=method,
@@ -538,3 +483,14 @@ class UpstreamMockServer:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.stop()
+
+
+class AsyncUpstreamMockServer(UpstreamMockServer):
+    """Async context-manager variant of :class:`UpstreamMockServer`."""
+
+    async def __aenter__(self) -> AsyncUpstreamMockServer:
+        await asyncio.to_thread(self.start)
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await asyncio.to_thread(self.stop)

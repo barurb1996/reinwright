@@ -2000,7 +2000,7 @@ def _compile_single_test(
         func_lines.append(f"{indent}pass")
     if options.include_harness:
         func_lines.append(
-            "    await async_harness.afinalize()" if options.async_mode else "    harness.verify()"
+            "    await async_harness.averify()" if options.async_mode else "    harness.verify()"
         )
 
     spec = CompiledTestSpec(

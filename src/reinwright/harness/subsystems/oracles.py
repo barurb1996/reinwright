@@ -29,6 +29,95 @@ def _redact_storage_value(key: str, value: Any) -> Any:
     return redact_inline_secrets(str(value)) if isinstance(value, str) else value
 
 
+def _eval_text_verdict(
+    text: str, body: str, *, present: bool, name: str | None
+) -> tuple[bool, str, str, Any]:
+    found = text in body
+    passed = found if present else not found
+    safe_text = redact_inline_secrets(text)
+    label = (
+        redact_inline_secrets(name)
+        if name is not None
+        else (f"page contains {safe_text!r}" if present else f"page omits {safe_text!r}")
+    )
+    msgs = {
+        (True, True): f"Found expected text {safe_text!r} on page.",
+        (True, False): f"Expected text {safe_text!r} was not found in page body.",
+        (False, True): f"Confirmed text {safe_text!r} is absent from page.",
+        (False, False): f"Forbidden text {safe_text!r} was unexpectedly found on page.",
+    }
+    return passed, label, msgs[(present, passed)], {"text": safe_text, "present": present}
+
+
+def _eval_match_verdict(
+    kind: str,
+    pattern: str,
+    actual: str,
+    *,
+    regex: bool = False,
+    exact: bool = False,
+    contains: bool | None = None,
+    name: str | None = None,
+) -> tuple[bool, str, str, str, str]:
+    use_exact = (not contains) if contains is not None else exact
+    passed = (
+        bool(re.search(pattern, actual))
+        if regex
+        else ((actual == pattern) if use_exact else (pattern in actual))
+    )
+    safe_pat = redact_inline_secrets(redact_url(pattern) if kind == "url" else pattern)
+    safe_act = redact_inline_secrets(redact_url(actual) if kind == "url" else actual)
+    label = redact_inline_secrets(name) if name is not None else f"{kind}:{safe_pat}"
+    mode = "matching regex" if regex else ("equal to" if use_exact else "containing")
+    msg = (
+        f"{kind.upper() if kind == 'url' else kind.title()} {safe_act!r} matched {safe_pat!r}."
+        if passed
+        else f"Expected {kind} {mode} {safe_pat!r}, got {safe_act!r}."
+    )
+    return passed, label, msg, safe_pat, safe_act
+
+
+def _eval_kv_verdict(
+    *,
+    kind: str,
+    key: str,
+    present: bool,
+    raw_actual: Any,
+    value: str | None,
+    exists: bool,
+) -> tuple[bool, str, Any, Any]:
+    safe_actual = _redact_storage_value(key, raw_actual)
+    prefix = {
+        "cookie": f"Cookie {key!r}",
+        "local_storage": f"localStorage[{key!r}]",
+        "session_storage": f"sessionStorage[{key!r}]",
+    }[kind]
+    field = "name" if kind == "cookie" else "key"
+    if not exists:
+        passed, expected = not present, {field: key, "exists": False}
+        msg = (
+            f"{prefix} is absent."
+            if passed
+            else f"Expected {prefix} to be absent, found {safe_actual!r}."
+        )
+    elif value is None:
+        passed, expected = present, {field: key, "exists": True}
+        msg = (
+            f"{prefix} is present."
+            if passed
+            else f"Expected {prefix} to exist, but it was missing."
+        )
+    else:
+        safe_expected = _redact_storage_value(key, value)
+        passed, expected = present and raw_actual == value, safe_expected
+        msg = (
+            f"{prefix} equals {safe_expected!r}."
+            if passed
+            else f"Expected {prefix} == {safe_expected!r}, got {safe_actual!r}."
+        )
+    return passed, msg, expected, safe_actual
+
+
 if TYPE_CHECKING:
     from reinwright.api.assertions import APIResponse
     from reinwright.harness.assertions import AssertionHarness
@@ -41,213 +130,158 @@ class OraclesSubsystem:
     def __init__(self, harness: AssertionHarness) -> None:
         self._harness = harness
 
+    def _raise_if_fail_fast(self, result: AssertionResult, fail_fast: bool) -> AssertionResult:
+        if fail_fast and not result.passed:
+            report = self._harness.evaluate()
+            raise ZeroTrustViolationError(
+                self._harness._format_failure_report(report), report=report
+            )
+        return result
+
     def expect_url(
         self,
         pattern: str,
         *,
         regex: bool = False,
+        exact: bool = False,
+        contains: bool | None = None,
         name: str | None = None,
         fail_fast: bool = False,
     ) -> AssertionResult:
-        """Assert that the current browser URL contains or matches *pattern*."""
-        actual_url = self._harness.current_url
-        passed = bool(re.search(pattern, actual_url)) if regex else pattern in actual_url
-        safe_pattern = redact_inline_secrets(redact_url(pattern))
-        safe_actual = redact_inline_secrets(redact_url(actual_url))
-        label = redact_inline_secrets(name) if name is not None else f"url matches {safe_pattern!r}"
-        message = (
-            f"URL {safe_actual!r} matched {safe_pattern!r}."
-            if passed
-            else f"Expected URL to match {safe_pattern!r} (regex={regex}), got {safe_actual!r}."
+        """Assert that the current browser URL matches *pattern* (substring by default)."""
+        passed, label, message, safe_pat, safe_act = _eval_match_verdict(
+            "url",
+            pattern,
+            self._harness.current_url,
+            regex=regex,
+            exact=exact,
+            contains=contains,
+            name=name,
         )
-        result = self._harness.record_assertion(
-            label,
-            passed=passed,
-            message=message,
-            expected=safe_pattern,
-            actual=safe_actual,
-            category="state",
+        return self._raise_if_fail_fast(
+            self._harness.record_assertion(
+                label,
+                passed=passed,
+                message=message,
+                expected=safe_pat,
+                actual=safe_act,
+                category="state",
+            ),
+            fail_fast,
         )
-        if fail_fast and not result.passed:
-            report = self._harness.evaluate()
-            raise ZeroTrustViolationError(
-                self._harness._format_failure_report(report),
-                report=report,
-            )
-        return result
 
     def require_url(
         self,
         pattern: str,
         *,
         regex: bool = False,
+        exact: bool = False,
+        contains: bool | None = None,
         name: str | None = None,
     ) -> AssertionResult:
         """Assert current URL matches *pattern* and raise immediately on failure."""
-        return self.expect_url(pattern, regex=regex, name=name, fail_fast=True)
+        return self.expect_url(
+            pattern, regex=regex, exact=exact, contains=contains, name=name, fail_fast=True
+        )
 
     def expect_title(
         self,
         expected: str,
         *,
         exact: bool = False,
+        contains: bool | None = None,
         name: str | None = None,
+        fail_fast: bool = False,
     ) -> AssertionResult:
-        """Assert that the current page title equals or contains *expected*."""
-        actual_title = self._harness.title
-        passed = actual_title == expected if exact else expected in actual_title
-        safe_expected = redact_inline_secrets(expected)
-        safe_actual = redact_inline_secrets(actual_title)
-        label = (
-            redact_inline_secrets(name) if name is not None else f"title matches {safe_expected!r}"
+        """Assert that the current page title matches *expected* (substring by default)."""
+        passed, label, message, safe_pat, safe_act = _eval_match_verdict(
+            "title", expected, self._harness.title, exact=exact, contains=contains, name=name
         )
-        message = (
-            f"Title {safe_actual!r} matched {safe_expected!r}."
-            if passed
-            else f"Expected title to match {safe_expected!r} (exact={exact}), got {safe_actual!r}."
+        return self._raise_if_fail_fast(
+            self._harness.record_assertion(
+                label,
+                passed=passed,
+                message=message,
+                expected=safe_pat,
+                actual=safe_act,
+                category="state",
+            ),
+            fail_fast,
         )
-        return self._harness.record_assertion(
-            label,
-            passed=passed,
-            message=message,
-            expected=safe_expected,
-            actual=safe_actual,
-            category="state",
+
+    def _expect_kv(
+        self,
+        *,
+        kind: str,
+        key: str,
+        present: bool,
+        raw_actual: Any,
+        value: str | None,
+        exists: bool,
+        fail_fast: bool,
+    ) -> AssertionResult:
+        passed, message, expected_desc, safe_actual = _eval_kv_verdict(
+            kind=kind, key=key, present=present, raw_actual=raw_actual, value=value, exists=exists
+        )
+        return self._raise_if_fail_fast(
+            self._harness.record_assertion(
+                f"{kind}:{key}",
+                passed=passed,
+                message=message,
+                expected=expected_desc,
+                actual=safe_actual,
+                category="state",
+            ),
+            fail_fast,
         )
 
     def expect_cookie(
-        self,
-        name: str,
-        *,
-        value: str | None = None,
-        exists: bool = True,
+        self, name: str, *, value: str | None = None, exists: bool = True, fail_fast: bool = False
     ) -> AssertionResult:
         """Assert presence, absence, or exact value of browser cookie *name*."""
         matched = self._harness.get_cookie(name)
-        raw_actual = None if matched is None else matched.get("value")
-        safe_actual = _redact_storage_value(name, raw_actual)
-        if not exists:
-            passed = matched is None
-            expected_desc: Any = {"name": name, "exists": False}
-            actual_desc: Any = safe_actual
-            message = (
-                f"Cookie {name!r} is absent."
-                if passed
-                else f"Expected cookie {name!r} to be absent, found value {safe_actual!r}."
-            )
-        elif value is None:
-            passed = matched is not None
-            expected_desc = {"name": name, "exists": True}
-            actual_desc = safe_actual
-            message = (
-                f"Cookie {name!r} is present."
-                if passed
-                else f"Expected cookie {name!r} to exist, but it was not found."
-            )
-        else:
-            passed = matched is not None and raw_actual == value
-            safe_expected = _redact_storage_value(name, value)
-            expected_desc = safe_expected
-            actual_desc = safe_actual
-            message = (
-                f"Cookie {name!r} equals {safe_expected!r}."
-                if passed
-                else f"Expected cookie {name!r} == {safe_expected!r}, got {safe_actual!r}."
-            )
-
-        return self._harness.record_assertion(
-            f"cookie:{name}",
-            passed=passed,
-            message=message,
-            expected=expected_desc,
-            actual=actual_desc,
-            category="state",
+        return self._expect_kv(
+            kind="cookie",
+            key=name,
+            present=matched is not None,
+            raw_actual=None if matched is None else matched.get("value"),
+            value=value,
+            exists=exists,
+            fail_fast=fail_fast,
         )
 
     def expect_local_storage(
-        self,
-        key: str,
-        *,
-        value: str | None = None,
-        exists: bool = True,
+        self, key: str, *, value: str | None = None, exists: bool = True, fail_fast: bool = False
     ) -> AssertionResult:
         """Assert presence, absence, or exact value of ``localStorage[key]``."""
         storage = self._harness.local_storage
-        present = key in storage
-        actual_val = storage.get(key)
-        safe_actual = _redact_storage_value(key, actual_val)
-
-        if not exists:
-            passed = not present
-            expected_desc: Any = {"key": key, "exists": False}
-            message = (
-                f"localStorage[{key!r}] is absent."
-                if passed
-                else f"Expected localStorage[{key!r}] to be absent, found {safe_actual!r}."
-            )
-        elif value is None:
-            passed = present
-            expected_desc = {"key": key, "exists": True}
-            message = (
-                f"localStorage[{key!r}] is present."
-                if passed
-                else f"Expected localStorage[{key!r}] to exist, but it was missing."
-            )
-        else:
-            passed = present and actual_val == value
-            safe_expected = _redact_storage_value(key, value)
-            expected_desc = safe_expected
-            message = (
-                f"localStorage[{key!r}] equals {safe_expected!r}."
-                if passed
-                else f"Expected localStorage[{key!r}] == {safe_expected!r}, got {safe_actual!r}."
-            )
-
-        return self._harness.record_assertion(
-            f"local_storage:{key}",
-            passed=passed,
-            message=message,
-            expected=expected_desc,
-            actual=safe_actual,
-            category="state",
+        return self._expect_kv(
+            kind="local_storage",
+            key=key,
+            present=key in storage,
+            raw_actual=storage.get(key),
+            value=value,
+            exists=exists,
+            fail_fast=fail_fast,
         )
 
     def expect_text(
-        self,
-        text: str,
-        *,
-        present: bool = True,
-        name: str | None = None,
+        self, text: str, *, present: bool = True, name: str | None = None, fail_fast: bool = False
     ) -> AssertionResult:
         """Assert that visible page text contains (or excludes) *text*."""
-        body = self._harness.page_text
-        found = text in body
-        passed = found if present else not found
-        safe_text = redact_inline_secrets(text)
-        label = (
-            redact_inline_secrets(name)
-            if name is not None
-            else (f"page contains {safe_text!r}" if present else f"page omits {safe_text!r}")
+        passed, label, message, expected_desc = _eval_text_verdict(
+            text, self._harness.page_text, present=present, name=name
         )
-        if present:
-            message = (
-                f"Found expected text {safe_text!r} on page."
-                if passed
-                else f"Expected text {safe_text!r} was not found in page body."
-            )
-        else:
-            message = (
-                f"Confirmed text {safe_text!r} is absent from page."
-                if passed
-                else f"Forbidden text {safe_text!r} was unexpectedly found on page."
-            )
-        return self._harness.record_assertion(
-            label,
-            passed=passed,
-            message=message,
-            expected={"text": safe_text, "present": present},
-            actual={"found": found},
-            category="state",
+        return self._raise_if_fail_fast(
+            self._harness.record_assertion(
+                label,
+                passed=passed,
+                message=message,
+                expected=expected_desc,
+                actual={"found": passed if present else not passed},
+                category="state",
+            ),
+            fail_fast,
         )
 
     def expect_sql_row(
@@ -264,6 +298,7 @@ class OraclesSubsystem:
         timeout_s: float = 0.0,
         poll_interval_ms: int = 50,
         rollback_on_retry: bool | None = False,
+        fail_fast: bool = False,
     ) -> AssertionResult:
         """Execute a deterministic parameterized SQL backend oracle and record its verdict."""
         from reinwright.harness.oracles import SQLOracle
@@ -281,7 +316,7 @@ class OraclesSubsystem:
             poll_interval_ms=poll_interval_ms,
             rollback_on_retry=rollback_on_retry,
         )
-        return self._harness.record_assertion_result(result)
+        return self._raise_if_fail_fast(self._harness.record_assertion_result(result), fail_fast)
 
     def capture_webhooks(
         self,
@@ -317,6 +352,7 @@ class OraclesSubsystem:
         min_calls: int = 1,
         max_calls: int | None = None,
         name: str | None = None,
+        fail_fast: bool = False,
     ) -> AssertionResult:
         """Validate captured :class:`WebhookCall` records and record the deterministic verdict."""
         from reinwright.harness.oracles import expect_webhook as _expect_webhook
@@ -331,7 +367,7 @@ class OraclesSubsystem:
             max_calls=max_calls,
             name=name,
         )
-        return self._harness.record_assertion_result(result)
+        return self._raise_if_fail_fast(self._harness.record_assertion_result(result), fail_fast)
 
     def _finish_invariant_check(
         self,

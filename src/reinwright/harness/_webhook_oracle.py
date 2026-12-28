@@ -422,6 +422,54 @@ class WebhookCaptureServer:
             self._on_assertion(final_result)
         return final_result
 
+    async def aexpect_webhook(
+        self,
+        path_pattern: str,
+        *,
+        method: str | None = "POST",
+        schema: Any | None = None,
+        predicate: Callable[[WebhookCall], bool] | None = None,
+        min_calls: int = 1,
+        max_calls: int | None = None,
+        name: str | None = None,
+        timeout_s: float = 0.0,
+        poll_interval_ms: int = 50,
+    ) -> AssertionResult:
+        """Non-blocking async webhook expectation using worker-thread validation and async polling."""
+        _validate_polling_options(timeout_s, poll_interval_ms)
+        if predicate is not None:
+            assert_sync_callable(predicate, name="predicate")
+        start = time.monotonic()
+        deadline = start + timeout_s
+        interval_s = poll_interval_ms / 1000.0
+        attempts = 0
+        while True:
+            attempts += 1
+            result = await asyncio.to_thread(
+                expect_webhook,
+                self.calls,
+                path_pattern,
+                method=method,
+                schema=schema,
+                predicate=predicate,
+                min_calls=min_calls,
+                max_calls=max_calls,
+                name=name,
+            )
+            if timeout_s == 0.0:
+                final_result = result
+                break
+            now = time.monotonic()
+            if result.passed or (deadline - now) <= 0.0:
+                final_result = _with_polling_metadata(
+                    result, attempts=attempts, elapsed_s=max(0.0, now - start)
+                )
+                break
+            await asyncio.sleep(min(interval_s, deadline - now))
+        if self._on_assertion is not None:
+            self._on_assertion(final_result)
+        return final_result
+
 
 def expect_webhook(
     calls: Sequence[WebhookCall],

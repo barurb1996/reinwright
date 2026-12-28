@@ -718,7 +718,7 @@ def test_expect_auth_matrix_and_idempotent_async_and_sync_clients() -> None:
         async with AsyncReinwrightAPIClient.from_asgi(vuln_app) as vuln_client:
             h_fail = AsyncAssertionHarness(test_name="auth_idem_fail")
             with pytest.raises(ZeroTrustViolationError):
-                await h_fail.expect_auth_matrix(vuln_client, roles=roles, cases=cases)
+                await h_fail.expect_auth_matrix(vuln_client, roles=roles, cases=cases, fail_fast=True)
             assert len(h_fail.auth_matrix_reports) == 1
             assert h_fail.auth_matrix_reports[0].passed is False
 
@@ -730,6 +730,7 @@ def test_expect_auth_matrix_and_idempotent_async_and_sync_clients() -> None:
                     concurrency=4,
                     idempotency_key="idem-race-1",
                     id_json_path="id",
+                    fail_fast=True,
                 )
             assert len(h_fail.idempotency_reports) == 1
             assert h_fail.idempotency_reports[0].duplicate_ids_detected is True
@@ -784,6 +785,7 @@ def test_expect_sql_row_webhooks_upstream_mock_and_simulate_network() -> None:
                         "SELECT id, status FROM orders WHERE id = ?",
                         (1,),
                         expected={"status": "refunded"},
+                        fail_fast=True,
                     )
 
                 # 2. capture_webhooks() returns WebhookCaptureServer supporting async with

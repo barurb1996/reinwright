@@ -7,7 +7,7 @@ from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from reinwright.exceptions import ReinwrightError
+from reinwright.exceptions import ReinwrightError, SecurityViolationError, VisualRegressionError
 from reinwright.types import (
     A11yImpact,
     A11yReport,
@@ -15,6 +15,7 @@ from reinwright.types import (
     AuthMatrixReport,
     MaskRegion,
     SecurityReport,
+    SecuritySeverity,
     VisualDiffResult,
     WebVitalsReport,
 )
@@ -81,6 +82,7 @@ class AuditsSubsystem:
         threshold: float = 0.01,
         mask_regions: Sequence[MaskRegion] = (),
         update_baseline: bool | None = None,
+        fail_fast: bool = False,
     ) -> VisualDiffResult:
         """Capture current page screenshot and compare against deterministic baseline."""
         from reinwright.core.visual import compare_screenshots
@@ -111,6 +113,11 @@ class AuditsSubsystem:
         )
         with self._harness._lock:
             self._harness._visual_diffs.append(result)
+        if fail_fast and not result.passed:
+            ver_report = self._harness.evaluate()
+            raise VisualRegressionError(
+                self._harness._format_failure_report(ver_report), diffs=[result], report=ver_report
+            )
         return result
 
     def audit_a11y(
@@ -119,6 +126,7 @@ class AuditsSubsystem:
         min_impact: A11yImpact | None = None,
         engine: Literal["axe"] = "axe",
         tags: Sequence[str] | None = None,
+        rules: Sequence[str] | Mapping[str, Any] | None = None,
         context: str | list[Any] | dict[str, Any] | None = None,
         options: Mapping[str, Any] | None = None,
         include_frames: bool = True,
@@ -134,6 +142,7 @@ class AuditsSubsystem:
             min_impact=resolved_impact,
             engine=engine,
             tags=tags,
+            rules=rules,
             context=context,
             options=options,
             include_frames=include_frames,
@@ -142,47 +151,77 @@ class AuditsSubsystem:
             self._harness._a11y_reports.append(report)
         return report
 
+    def _run_and_record_security(
+        self,
+        *,
+        url: str,
+        cookies: Sequence[Mapping[str, Any]],
+        local_storage: Mapping[str, str],
+        session_storage: Mapping[str, str],
+        resolved_fail_on: SecuritySeverity | None,
+        **audit_kw: Any,
+    ) -> tuple[SecurityReport, list[Any]]:
+        from reinwright.audits.security import meets_min_severity, run_security_audit
+
+        with self._harness._lock:
+            net, con, pge = (
+                list(self._harness._network_records),
+                list(self._harness._console_errors),
+                list(self._harness._page_errors),
+            )
+        report = run_security_audit(
+            url=url,
+            network_records=net,
+            cookies=cookies,
+            local_storage=local_storage,
+            session_storage=session_storage,
+            console_errors=con,
+            page_errors=pge,
+            **audit_kw,
+        )
+        with self._harness._lock:
+            self._harness._security_reports.append(report)
+        return report, (
+            [f for f in report.findings if meets_min_severity(f.severity, resolved_fail_on)]
+            if resolved_fail_on is not None
+            else []
+        )
+
     def audit_security(
         self,
         *,
+        fail_on: SecuritySeverity | str | None = None,
         check_headers: bool = True,
         check_cookies: bool = True,
         check_secrets: bool = True,
+        check_storage: bool = False,
         check_https: bool = False,
         trusted_origins: Sequence[str] | None = None,
         httponly_exempt_cookies: Collection[str] | None = None,
         auth_token_response_paths: Collection[str] | None = None,
+        min_severity: SecuritySeverity | str = SecuritySeverity.MEDIUM,
+        require_httponly_all: bool = False,
     ) -> SecurityReport:
         """Run a deterministic security hygiene audit across browser & network artifacts."""
-        from reinwright.audits.security import run_security_audit
+        from reinwright.audits.security import normalize_security_severity
 
-        url = ""
-        cookies: list[dict[str, Any]] = []
-        local_storage: dict[str, str] = {}
-        session_storage: dict[str, str] = {}
+        resolved_fail_on = normalize_security_severity(fail_on) if fail_on is not None else None
+        url, cookies, ls, ss = "", [], {}, {}
         if self._harness._driver is not None:
             url = self._harness._driver.current_url()
-            cookies = self._harness._driver.cookies()
-            local_storage = self._harness._driver.local_storage()
-            session_storage_fn = getattr(self._harness._driver, "session_storage", None)
-            if callable(session_storage_fn):
-                raw_ss = session_storage_fn()
-                if isinstance(raw_ss, Mapping):
-                    session_storage = dict(raw_ss)
-
-        with self._harness._lock:
-            network_snapshot = list(self._harness._network_records)
-            console_snapshot = list(self._harness._console_errors)
-            page_snapshot = list(self._harness._page_errors)
-
-        report = run_security_audit(
+            cookies = self._harness._driver.cookies() if check_cookies else []
+            if check_storage:
+                ls = self._harness._driver.local_storage()
+                if callable(ss_fn := getattr(self._harness._driver, "session_storage", None)):
+                    raw_ss = ss_fn()
+                    if isinstance(raw_ss, Mapping):
+                        ss = dict(raw_ss)
+        report, triggered = self._run_and_record_security(
             url=url,
-            network_records=network_snapshot,
             cookies=cookies,
-            local_storage=local_storage,
-            session_storage=session_storage,
-            console_errors=console_snapshot,
-            page_errors=page_snapshot,
+            local_storage=ls,
+            session_storage=ss,
+            resolved_fail_on=resolved_fail_on,
             check_headers=check_headers,
             check_cookies=check_cookies,
             check_secrets=check_secrets,
@@ -190,9 +229,16 @@ class AuditsSubsystem:
             trusted_origins=trusted_origins,
             httponly_exempt_cookies=httponly_exempt_cookies,
             auth_token_response_paths=auth_token_response_paths,
+            min_severity=min_severity,
+            require_httponly_all=require_httponly_all,
         )
-        with self._harness._lock:
-            self._harness._security_reports.append(report)
+        if triggered:
+            ver_report = self._harness.evaluate()
+            raise SecurityViolationError(
+                self._harness._format_failure_report(ver_report),
+                findings=triggered,
+                report=ver_report,
+            )
         return report
 
     def _record_auth_matrix_report(
@@ -235,19 +281,31 @@ class AuditsSubsystem:
     def expect_auth_matrix(
         self,
         client: Any,
+        cases: Sequence[AuthMatrixCase] | None = None,
         *,
         roles: Mapping[str, Mapping[str, str]],
-        cases: Sequence[AuthMatrixCase],
+        body_predicate: Any = None,
         name: str | None = None,
+        fail_fast: bool = False,
     ) -> AuthMatrixReport:
         """Run an OWASP API #1 BOLA/IDOR authorization matrix probe and record SARIF findings."""
+        if cases is None:
+            raise TypeError("expect_auth_matrix() requires 'cases'.")
         from reinwright.api.security_probes import run_auth_matrix
 
         with self._harness._negative_probe_scope():
-            report = run_auth_matrix(client, roles=roles, cases=cases)
-        return self._record_auth_matrix_report(
-            report, client=client, cases=cases, roles=roles, name=name
-        )
+            report = run_auth_matrix(
+                client, roles=roles, cases=cases, body_predicate=body_predicate
+            )
+        self._record_auth_matrix_report(report, client=client, cases=cases, roles=roles, name=name)
+        if fail_fast and not report.passed:
+            ver_report = self._harness.evaluate()
+            raise SecurityViolationError(
+                self._harness._format_failure_report(ver_report),
+                findings=list(report.security_findings),
+                report=ver_report,
+            )
+        return report
 
 
 __all__ = ["AuditsSubsystem"]

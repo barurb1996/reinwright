@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from reinwright.audits.a11y import (
+    arun_a11y_audit,
     evaluate_axe_results,
     run_a11y_audit,
 )
@@ -41,6 +42,7 @@ __all__ = [
     "REQUIRED_SECURITY_HEADERS",
     "WEB_VITALS_JS",
     "WebVitalsSLAResult",
+    "arun_a11y_audit",
     "audit_cookies",
     "audit_cors_headers",
     "audit_mixed_content",

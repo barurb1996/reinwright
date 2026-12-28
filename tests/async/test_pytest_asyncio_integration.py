@@ -293,3 +293,178 @@ def test_async_driver_close_sync_fallback_has_no_private_impl_obj_and_warns() ->
         warnings.simplefilter("always")
         driver._close_sync_fallback()
     assert any(issubclass(w.category, ResourceWarning) for w in caught)
+
+
+pytest_plugins = ["pytester"]
+
+
+def test_async_harness_auto_verifies_in_call_phase_not_teardown(
+    pytester: pytest.Pytester,
+) -> None:
+    """async_harness must verify automatically in the call phase (FAILED, 0 teardown ERRORs)."""
+    pytester.makeconftest(
+        """
+        import pytest
+
+        class FakeAsyncPage:
+            def __init__(self, url="http://insecure.example.test/"):
+                self.url = url
+                self.context = self
+                self._listeners = {}
+
+            def on(self, event, handler):
+                self._listeners.setdefault(event, []).append(handler)
+
+            def remove_listener(self, event, handler):
+                if event in self._listeners and handler in self._listeners[event]:
+                    self._listeners[event].remove(handler)
+
+            async def title(self):
+                return "App"
+
+            async def cookies(self):
+                return []
+
+            async def evaluate(self, script, *args):
+                if "innerText" in script:
+                    return "Hello"
+                return {}
+
+        @pytest.fixture
+        def fake_page():
+            return FakeAsyncPage()
+        """
+    )
+    pytester.makepyfile(
+        test_call_phase="""
+        import pytest
+
+        @pytest.mark.asyncio
+        async def test_deferred_expect_fails_in_call_phase(async_harness, fake_page):
+            async_harness.attach_async_page(fake_page)
+            res = await async_harness.expect_text("Missing Text")
+            assert res.passed is False
+
+        @pytest.mark.asyncio
+        async def test_https_only_invariant_fails_in_call_phase(async_harness, fake_page):
+            async_harness.attach_async_page(fake_page)
+            async_harness.invariants(https_only=True)
+        """
+    )
+    result = pytester.runpytest(
+        "-o",
+        "asyncio_default_fixture_loop_scope=function",
+        f"--reinwright-report-dir={pytester.path / 'rpt'}",
+    )
+    result.assert_outcomes(failed=2, errors=0)
+    out = result.stdout.str()
+    assert "Missing Text" in out
+    assert "https_only" in out
+    assert "async_teardown_unverified" not in out
+    assert "ERROR at teardown" not in out
+
+
+def test_sync_test_requesting_async_fixtures_fails_fast_mentioning_pytest_asyncio(
+    pytester: pytest.Pytester,
+) -> None:
+    """Review Focus #2: sync def test_* requesting async_* fixtures fails fast mentioning pytest-asyncio."""
+    pytester.makepyfile(
+        test_sync_async_mismatch="""
+        def test_sync_with_async_driver(async_driver):
+            assert async_driver is not None
+
+        def test_sync_with_async_harness(async_harness):
+            assert async_harness is not None
+        """
+    )
+    result = pytester.runpytest(
+        f"--reinwright-report-dir={pytester.path / 'rpt'}",
+    )
+    result.assert_outcomes(errors=2)
+    assert "pytest-asyncio" in result.stdout.str()
+
+
+def test_sync_reinwright_driver_forwards_agent_config_fields(
+    pytester: pytest.Pytester,
+) -> None:
+    """Sync reinwright_driver fixture must forward navigation/shadow/iframe fields from AgentConfig."""
+    pytester.makeconftest(
+        """
+        import pytest
+        from reinwright.types import AgentConfig
+
+        @pytest.fixture
+        def reinwright_agent_config():
+            return AgentConfig(
+                allowed_navigate_origins=["https://allowed.example.test"],
+                allowed_navigate_domains=["allowed.example.test"],
+                pierce_shadow_dom=False,
+                pierce_iframes=False,
+            )
+        """
+    )
+    pytester.makepyfile(
+        test_driver_kwargs="""
+        from reinwright.core.driver import PlaywrightDriver
+
+        class _DummyDriver:
+            def close(self):
+                pass
+
+        def test_forwards_guardrails(monkeypatch, request):
+            captured = {}
+
+            def _fake_launch(cls, **kwargs):
+                captured.update(kwargs)
+                return _DummyDriver()
+
+            monkeypatch.setattr(PlaywrightDriver, "launch", classmethod(_fake_launch))
+            _ = request.getfixturevalue("reinwright_driver")
+            assert captured["allowed_navigate_origins"] == ["https://allowed.example.test"]
+            assert captured["allowed_navigate_domains"] == ["allowed.example.test"]
+            assert captured["pierce_shadow_dom"] is False
+            assert captured["pierce_iframes"] is False
+        """
+    )
+    result = pytester.runpytest(f"--reinwright-report-dir={pytester.path / 'rpt'}")
+    result.assert_outcomes(passed=1)
+
+
+@pytest.mark.asyncio
+async def test_async_mock_upstream_and_aexpect_webhook_non_blocking() -> None:
+    """mock_upstream() returns AsyncUpstreamMockServer and aexpect_webhook() does not block the loop."""
+    from reinwright.harness.upstream_mock import AsyncUpstreamMockServer
+
+    harness = AsyncAssertionHarness(test_name="async_mocks")
+    async with harness.mock_upstream(profile="ok") as upstream:
+        assert isinstance(upstream, AsyncUpstreamMockServer)
+        upstream.route("GET", "/ping", json_body={"pong": True})
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(upstream.url_for("/ping"))
+            assert resp.status_code == 200
+            assert resp.json() == {"pong": True}
+
+    async with harness.capture_webhooks() as wh:
+        ticks = 0
+        stop_heartbeat = asyncio.Event()
+
+        async def _heartbeat() -> None:
+            nonlocal ticks
+            while not stop_heartbeat.is_set():
+                ticks += 1
+                await asyncio.sleep(0.015)
+
+        async def _send_delayed() -> None:
+            await asyncio.sleep(0.08)
+            async with httpx.AsyncClient() as client:
+                await client.post(wh.url_for("/hook"), json={"ok": True})
+
+        hb = asyncio.create_task(_heartbeat())
+        sender = asyncio.create_task(_send_delayed())
+        try:
+            res = await wh.aexpect_webhook("/hook", timeout_s=1.0, poll_interval_ms=15)
+        finally:
+            stop_heartbeat.set()
+            await asyncio.gather(hb, sender)
+        assert res.passed is True
+        assert ticks >= 3

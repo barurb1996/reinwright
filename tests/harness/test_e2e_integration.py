@@ -414,7 +414,7 @@ def test_full_cross_pillar_e2e_offline(tmp_path: Path) -> None:
             response_headers=_SECURITY_HEADERS,
         )
     )
-    leak_sec_report = leak_harness.audit_security(check_https=True)
+    leak_sec_report = leak_harness.audit_security(check_https=True, check_storage=True)
     assert leak_sec_report.passed is False
     assert any(f.rule_id == "secret-openai-key" for f in leak_sec_report.findings)
     for finding in leak_sec_report.findings:

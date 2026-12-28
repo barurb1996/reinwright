@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable, Generator
+import inspect
+from collections.abc import AsyncGenerator, Callable, Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+try:
+    import pytest_asyncio
+except ImportError:  # pragma: no cover - exercised in core-only CI
+    pytest_asyncio = None  # type: ignore[assignment]
+
 from reinwright.harness.plugin.dropin import _finalize_trace_recording, _start_page_tracing
 from reinwright.harness.plugin.lifecycle import (
     _ensure_reinwright_session_initialized,
     _finalize_item_evidence,
+    _item_phase_flags,
 )
 from reinwright.harness.plugin.options import (
     _STASH_CALL_ERROR,
@@ -21,8 +28,6 @@ from reinwright.harness.plugin.options import (
     _STASH_HARNESS,
     _STASH_PAGE_VIEWPORT,
     _STASH_POST_EVIDENCE_CLEANUPS,
-    _STASH_REP_CALL,
-    _STASH_REP_SETUP,
     _STASH_TEARDOWN_REPORT,
     _STASH_TRACE_REL_PATH,
     _STASH_TRACE_STOPPER,
@@ -132,18 +137,14 @@ def _has_fixture(request: pytest.FixtureRequest, name: str) -> bool:
     """Return True if a pytest fixture named *name* is defined for this test node."""
     if name in request.fixturenames:
         return True
-    fm = getattr(request, "_fixturemanager", None)
-    getfixturedefs = getattr(fm, "getfixturedefs", None)
-    if callable(getfixturedefs):
+    getfixturedefs = getattr(getattr(request, "_fixturemanager", None), "getfixturedefs", None)
+    if not callable(getfixturedefs):
+        return False
+    for target in (request.node, request.node.nodeid):
         try:
-            defs = getfixturedefs(name, request.node)
-            if defs:
-                return True
+            return bool(getfixturedefs(name, target))
         except TypeError:
-            with contextlib.suppress(Exception):
-                defs = getfixturedefs(name, request.node.nodeid)
-                if defs:
-                    return True
+            continue
         except Exception:
             return False
     return False
@@ -236,6 +237,38 @@ def reinwright_wsgi_app() -> Any:
     return None
 
 
+def _driver_launch_kwargs(request: pytest.FixtureRequest, cfg: AgentConfig) -> dict[str, Any]:
+    return {
+        "browser_type": _resolve_browser(request.config),
+        "headless": not bool(request.config.getoption("--reinwright-headed")),
+        "device": _resolve_device(request.config),
+        "annotate_som": cfg.annotate_som,
+        "max_elements": cfg.max_dom_elements,
+        "include_screenshots": cfg.include_screenshots,
+        "pierce_shadow_dom": cfg.pierce_shadow_dom,
+        "pierce_iframes": cfg.pierce_iframes,
+        "allowed_navigate_origins": cfg.allowed_navigate_origins,
+        "allowed_navigate_domains": cfg.allowed_navigate_domains,
+    }
+
+
+def _missing_pytest_asyncio_error(fixture_name: str) -> RuntimeError:
+    return RuntimeError(
+        f"Fixture {fixture_name!r} requires pytest-asyncio and an async test function "
+        "(`@pytest.mark.asyncio async def test_...`). "
+        "Install it with `pip install pytest-asyncio` (or `reinwright[dev]`), "
+        "or use the synchronous Reinwright fixture instead."
+    )
+
+
+def _require_async_pytest_test(request: pytest.FixtureRequest, fixture_name: str) -> None:
+    obj = getattr(request.node, "obj", None)
+    target = inspect.unwrap(obj) if obj is not None else None
+    has_plugin = bool(request.config.pluginmanager.hasplugin("asyncio"))
+    if not has_plugin or target is None or not inspect.iscoroutinefunction(target):
+        raise _missing_pytest_asyncio_error(fixture_name)
+
+
 @pytest.fixture
 def reinwright_driver(
     request: pytest.FixtureRequest,
@@ -244,20 +277,9 @@ def reinwright_driver(
     """Lazily launch a Playwright browser driver."""
     from reinwright.core.driver import PlaywrightDriver
 
-    browser_name = _resolve_browser(request.config)
-    headed = bool(request.config.getoption("--reinwright-headed"))
-    device = _resolve_device(request.config)
-
     driver: PlaywrightDriver | None = None
     try:
-        driver = PlaywrightDriver.launch(
-            browser_type=browser_name,
-            headless=not headed,
-            device=device,
-            annotate_som=reinwright_agent_config.annotate_som,
-            max_elements=reinwright_agent_config.max_dom_elements,
-            include_screenshots=reinwright_agent_config.include_screenshots,
-        )
+        driver = PlaywrightDriver.launch(**_driver_launch_kwargs(request, reinwright_agent_config))
         if reinwright_agent_config.allowed_upload_dirs is not None:
             driver._allowed_upload_dirs = tuple(
                 Path(d) for d in reinwright_agent_config.allowed_upload_dirs
@@ -282,50 +304,45 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
         test_name=request.node.nodeid,
         update_visual_baselines=update_baselines,
     )
-    _stash_set(request.node, _STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper")
-    _stash_set(request.node, _STASH_TRACE_REL_PATH, None, legacy_attr="_reinwright_trace_rel_path")
-    _stash_set(request.node, _STASH_TEARDOWN_REPORT, None)
-    _stash_set(request.node, _STASH_PAGE_VIEWPORT, None)
-
-    if "reinwright_driver" in request.fixturenames or "ai" in request.fixturenames:
-        driver: BrowserDriver = request.getfixturevalue("reinwright_driver")
-        active_harness.attach_driver(driver)
-        if trace_mode in ("on-failure", "all"):
-            start_tracing_fn = getattr(driver, "start_tracing", None)
-            stop_tracing_fn = getattr(driver, "stop_tracing", None)
-            if callable(start_tracing_fn) and callable(stop_tracing_fn):
-                started = False
-                with contextlib.suppress(Exception):
-                    started = bool(start_tracing_fn())
-                if started:
-                    _stash_set(
-                        request.node,
-                        _STASH_TRACE_STOPPER,
-                        stop_tracing_fn,
-                        legacy_attr="_reinwright_trace_stopper",
-                    )
-
-    _stash_set(request.node, _STASH_HARNESS, active_harness, legacy_attr="_reinwright_harness")
-    _stash_set(
-        request.node,
-        _STASH_VERIFIED_IN_CALL,
-        False,
-        legacy_attr="_reinwright_verified_in_call",
+    node = request.node
+    init_stash: tuple[tuple[pytest.StashKey[Any], Any, str | None], ...] = (
+        (_STASH_TRACE_STOPPER, None, "_reinwright_trace_stopper"),
+        (_STASH_TRACE_REL_PATH, None, "_reinwright_trace_rel_path"),
+        (_STASH_TEARDOWN_REPORT, None, None),
+        (_STASH_PAGE_VIEWPORT, None, None),
+        (_STASH_HARNESS, active_harness, "_reinwright_harness"),
+        (_STASH_VERIFIED_IN_CALL, False, "_reinwright_verified_in_call"),
+        (_STASH_CALL_ERROR, None, "_reinwright_call_error"),
     )
-    _stash_set(request.node, _STASH_CALL_ERROR, None, legacy_attr="_reinwright_call_error")
+    for key, val, leg in init_stash:
+        _stash_set(node, key, val, legacy_attr=leg)
     post_cleanups: list[Callable[[], None]] = []
     _stash_set(
-        request.node,
+        node,
         _STASH_POST_EVIDENCE_CLEANUPS,
         post_cleanups,
         legacy_attr="_reinwright_post_evidence_cleanups",
     )
-
+    if "reinwright_driver" in request.fixturenames or "ai" in request.fixturenames:
+        driver: BrowserDriver = request.getfixturevalue("reinwright_driver")
+        active_harness.attach_driver(driver)
+        if trace_mode in ("on-failure", "all"):
+            start_fn, stop_fn = (
+                getattr(driver, "start_tracing", None),
+                getattr(driver, "stop_tracing", None),
+            )
+            if callable(start_fn) and callable(stop_fn):
+                started = False
+                with contextlib.suppress(Exception):
+                    started = bool(start_fn())
+                if started:
+                    _stash_set(
+                        node, _STASH_TRACE_STOPPER, stop_fn, legacy_attr="_reinwright_trace_stopper"
+                    )
     yield active_harness
-
     try:
         teardown_error = _finalize_item_evidence(
-            request.node,
+            node,
             active_harness,
             fixturenames=request.fixturenames,
             trace_mode=trace_mode,
@@ -334,21 +351,13 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
         if teardown_error is not None:
             raise teardown_error
     finally:
-        leftover_stopper = _stash_get(
-            request.node,
-            _STASH_TRACE_STOPPER,
-            None,
-            legacy_attr="_reinwright_trace_stopper",
+        stopper = _stash_get(
+            node, _STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
         )
-        if callable(leftover_stopper):
-            _stash_set(
-                request.node,
-                _STASH_TRACE_STOPPER,
-                None,
-                legacy_attr="_reinwright_trace_stopper",
-            )
+        if callable(stopper):
+            _stash_set(node, _STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper")
             with contextlib.suppress(Exception):
-                leftover_stopper(None)
+                stopper(None)
         for cleanup in reversed(post_cleanups):
             with contextlib.suppress(Exception):
                 cleanup()
@@ -441,23 +450,10 @@ def zero_trust_page(
             with contextlib.suppress(Exception):
                 bridge.detach()
         if owned_page is None and page_trace_stopper is not None:
-            rep_setup = _stash_get(
-                request.node,
-                _STASH_REP_SETUP,
-                None,
-                legacy_attr="_reinwright_rep_setup",
+            setup_failed, setup_skipped, call_failed, call_skipped, _, _, _, _ = _item_phase_flags(
+                request.node
             )
-            rep_call = _stash_get(
-                request.node,
-                _STASH_REP_CALL,
-                None,
-                legacy_attr="_reinwright_rep_call",
-            )
-            setup_failed = rep_setup is not None and rep_setup.failed
-            call_failed = rep_call is not None and rep_call.failed
-            skipped = (rep_setup is not None and rep_setup.skipped) or (
-                rep_call is not None and rep_call.skipped
-            )
+            skipped = setup_skipped or call_skipped
             zt_failed = harness._last_report is not None and not harness._last_report.passed
             if (
                 trace_mode == "on-failure"
@@ -529,6 +525,43 @@ def ai(
     )
 
 
+def _build_api_client(
+    client_cls: Any,
+    *,
+    base_url: str,
+    transport: Any,
+    asgi_app: Any,
+    wsgi_app: Any,
+    harness: AssertionHarness,
+) -> Any:
+    if transport is not None:
+        return client_cls(
+            base_url=base_url,
+            transport=transport,
+            on_record=harness.record_network,
+            on_assertion=harness.record_assertion_result,
+        )
+    if asgi_app is not None:
+        return client_cls.from_asgi(
+            asgi_app,
+            base_url=base_url or "http://testserver",
+            on_record=harness.record_network,
+            on_assertion=harness.record_assertion_result,
+        )
+    if wsgi_app is not None:
+        return client_cls.from_wsgi(
+            wsgi_app,
+            base_url=base_url or "http://testserver",
+            on_record=harness.record_network,
+            on_assertion=harness.record_assertion_result,
+        )
+    return client_cls(
+        base_url=base_url,
+        on_record=harness.record_network,
+        on_assertion=harness.record_assertion_result,
+    )
+
+
 @pytest.fixture
 def api(
     request: pytest.FixtureRequest,
@@ -540,35 +573,14 @@ def api(
     """Deterministic HTTP/GraphQL API client wired to `harness` network & assertion trails."""
     from reinwright.api.client import ReinwrightAPIClient
 
-    base_url = _resolve_api_base_url(request.config)
-    if reinwright_api_transport is not None:
-        client = ReinwrightAPIClient(
-            base_url=base_url,
-            transport=reinwright_api_transport,
-            on_record=harness.record_network,
-            on_assertion=harness.record_assertion_result,
-        )
-    elif reinwright_asgi_app is not None:
-        client = ReinwrightAPIClient.from_asgi(
-            reinwright_asgi_app,
-            base_url=base_url or "http://testserver",
-            on_record=harness.record_network,
-            on_assertion=harness.record_assertion_result,
-        )
-    elif reinwright_wsgi_app is not None:
-        client = ReinwrightAPIClient.from_wsgi(
-            reinwright_wsgi_app,
-            base_url=base_url or "http://testserver",
-            on_record=harness.record_network,
-            on_assertion=harness.record_assertion_result,
-        )
-    else:
-        client = ReinwrightAPIClient(
-            base_url=base_url,
-            transport=None,
-            on_record=harness.record_network,
-            on_assertion=harness.record_assertion_result,
-        )
+    client: ReinwrightAPIClient = _build_api_client(
+        ReinwrightAPIClient,
+        base_url=_resolve_api_base_url(request.config),
+        transport=reinwright_api_transport,
+        asgi_app=reinwright_asgi_app,
+        wsgi_app=reinwright_wsgi_app,
+        harness=harness,
+    )
     try:
         yield client
     finally:
@@ -576,131 +588,115 @@ def api(
             client.close()
 
 
-@pytest.fixture
-def async_harness(
-    request: pytest.FixtureRequest,
-    harness: AssertionHarness,
-) -> Generator[AsyncAssertionHarness, None, None]:
-    """Async Zero-Trust assertion harness composing the per-test ``harness``."""
-    from reinwright.harness.async_harness import AsyncAssertionHarness
+if pytest_asyncio is not None:
 
-    wrapped = AsyncAssertionHarness(test_name=request.node.nodeid, sync_harness=harness)
-    if "async_driver" in request.fixturenames:
-        wrapped.attach_async_driver(request.getfixturevalue("async_driver"))
-    try:
-        yield wrapped
-    finally:
-        wrapped._detach_sync()
+    @pytest_asyncio.fixture
+    async def async_harness(
+        request: pytest.FixtureRequest,
+        harness: AssertionHarness,
+    ) -> AsyncGenerator[AsyncAssertionHarness, None]:
+        """Native pytest-asyncio Zero-Trust assertion harness composing ``harness``."""
+        _require_async_pytest_test(request, "async_harness")
+        from reinwright.harness.async_harness import AsyncAssertionHarness
 
+        wrapped = AsyncAssertionHarness(test_name=request.node.nodeid, sync_harness=harness)
+        if "async_driver" in request.fixturenames:
+            wrapped.attach_async_driver(request.getfixturevalue("async_driver"))
+        try:
+            yield wrapped
+        finally:
+            await wrapped._aclose_observers()
 
-@pytest.fixture
-def async_api_client(
-    request: pytest.FixtureRequest,
-    harness: AssertionHarness,
-    reinwright_async_api_transport: httpx.AsyncBaseTransport | None,
-    reinwright_asgi_app: Any,
-) -> Generator[AsyncReinwrightAPIClient, None, None]:
-    """Native async HTTP/GraphQL/SSE API client wired to ``harness`` telemetry."""
-    from reinwright.api.async_client import AsyncReinwrightAPIClient
+    @pytest_asyncio.fixture
+    async def async_api_client(
+        request: pytest.FixtureRequest,
+        harness: AssertionHarness,
+        reinwright_async_api_transport: httpx.AsyncBaseTransport | None,
+        reinwright_asgi_app: Any,
+    ) -> AsyncGenerator[AsyncReinwrightAPIClient, None]:
+        """Native pytest-asyncio HTTP/GraphQL/SSE API client wired to ``harness``."""
+        _require_async_pytest_test(request, "async_api_client")
+        from reinwright.api.async_client import AsyncReinwrightAPIClient
 
-    base_url = _resolve_api_base_url(request.config)
-    if reinwright_async_api_transport is not None:
-        client = AsyncReinwrightAPIClient(
-            base_url=base_url,
+        client: AsyncReinwrightAPIClient = _build_api_client(
+            AsyncReinwrightAPIClient,
+            base_url=_resolve_api_base_url(request.config),
             transport=reinwright_async_api_transport,
-            on_record=harness.record_network,
-            on_assertion=harness.record_assertion_result,
+            asgi_app=reinwright_asgi_app,
+            wsgi_app=None,
+            harness=harness,
         )
-    elif reinwright_asgi_app is not None:
-        client = AsyncReinwrightAPIClient.from_asgi(
-            reinwright_asgi_app,
-            base_url=base_url or "http://testserver",
-            on_record=harness.record_network,
-            on_assertion=harness.record_assertion_result,
+        try:
+            yield client
+        finally:
+            if not client.closed:
+                await client.aclose()
+
+    @pytest_asyncio.fixture
+    async def async_driver(
+        request: pytest.FixtureRequest,
+        reinwright_agent_config: AgentConfig,
+    ) -> AsyncGenerator[AsyncPlaywrightDriver, None]:
+        """Native pytest-asyncio lazy Playwright driver closed inside the active event loop."""
+        _require_async_pytest_test(request, "async_driver")
+        from reinwright.core.async_driver import AsyncPlaywrightDriver
+
+        driver = AsyncPlaywrightDriver.lazy(
+            **_driver_launch_kwargs(request, reinwright_agent_config)
         )
-    else:
-        client = AsyncReinwrightAPIClient(
-            base_url=base_url,
-            on_record=harness.record_network,
-            on_assertion=harness.record_assertion_result,
-        )
-    try:
-        yield client
-    finally:
-        if not client.closed:
-            _schedule_async_close(client, owner_loop_attr="_loop")
+        if reinwright_agent_config.allowed_upload_dirs is not None:
+            driver._allowed_upload_dirs = tuple(
+                Path(d) for d in reinwright_agent_config.allowed_upload_dirs
+            )
+        try:
+            yield driver
+        finally:
+            if not driver.closed:
+                await driver.aclose()
 
+    @pytest_asyncio.fixture
+    async def async_ai(
+        request: pytest.FixtureRequest,
+        async_driver: AsyncBrowserDriver,
+        reinwright_provider: LLMProvider | AsyncLLMProvider,
+        reinwright_agent_config: AgentConfig,
+        async_harness: AsyncAssertionHarness,
+        harness: AssertionHarness,
+    ) -> AsyncAIDriver:
+        """Native pytest-asyncio bounded AI actuator wired to ``async_driver`` and ``async_harness``."""
+        _require_async_pytest_test(request, "async_ai")
+        from reinwright.core.async_agent import AsyncAIDriver
 
-@pytest.fixture
-def async_driver(
-    request: pytest.FixtureRequest,
-    reinwright_agent_config: AgentConfig,
-) -> Generator[AsyncPlaywrightDriver, None, None]:
-    """Lazily configured native async Playwright driver (works with or without pytest-asyncio)."""
-    from reinwright.core.async_driver import AsyncPlaywrightDriver
-
-    browser_name = _resolve_browser(request.config)
-    headed = bool(request.config.getoption("--reinwright-headed"))
-    device = _resolve_device(request.config)
-
-    driver = AsyncPlaywrightDriver.lazy(
-        browser_type=browser_name,
-        headless=not headed,
-        device=device,
-        annotate_som=reinwright_agent_config.annotate_som,
-        max_elements=reinwright_agent_config.max_dom_elements,
-        include_screenshots=reinwright_agent_config.include_screenshots,
-        pierce_shadow_dom=reinwright_agent_config.pierce_shadow_dom,
-        pierce_iframes=reinwright_agent_config.pierce_iframes,
-        allowed_navigate_origins=reinwright_agent_config.allowed_navigate_origins,
-        allowed_navigate_domains=reinwright_agent_config.allowed_navigate_domains,
-    )
-    if reinwright_agent_config.allowed_upload_dirs is not None:
-        driver._allowed_upload_dirs = tuple(
-            Path(d) for d in reinwright_agent_config.allowed_upload_dirs
-        )
-    try:
-        yield driver
-    finally:
-        if not driver.closed:
-            if driver.started:
-                _schedule_async_close(driver, owner_loop_attr="_loop")
-            else:
-                driver._close_sync_fallback()
-
-
-@pytest.fixture
-def async_ai(
-    request: pytest.FixtureRequest,
-    async_driver: AsyncBrowserDriver,
-    reinwright_provider: LLMProvider | AsyncLLMProvider,
-    reinwright_agent_config: AgentConfig,
-    async_harness: AsyncAssertionHarness,
-    harness: AssertionHarness,
-) -> AsyncAIDriver:
-    """Native async bounded AI actuator & typed sensor wired to `async_driver` and `async_harness`."""
-    from reinwright.core.async_agent import AsyncAIDriver
-
-    attach_driver_fn = getattr(async_harness, "attach_async_driver", None)
-    if callable(attach_driver_fn):
-        attach_driver_fn(async_driver)
-    else:
-        attach_obs_fn = getattr(async_driver, "attach_observer", None)
-        if callable(attach_obs_fn):
+        if callable(attach_driver_fn := getattr(async_harness, "attach_async_driver", None)):
+            attach_driver_fn(async_driver)
+        elif callable(attach_obs_fn := getattr(async_driver, "attach_observer", None)):
             attach_obs_fn(
                 on_network=async_harness.record_network,
                 on_console_error=async_harness.record_console_error,
                 on_page_error=async_harness.record_page_error,
             )
+        hooks: list[Any] = [async_harness] if hasattr(async_harness, "on_goal_start") else [harness]
+        return AsyncAIDriver(
+            async_driver,
+            reinwright_provider,
+            config=reinwright_agent_config,
+            hooks=hooks,
+            test_name=request.node.nodeid,
+        )
 
-    hooks: list[Any] = [async_harness] if hasattr(async_harness, "on_goal_start") else [harness]
-    return AsyncAIDriver(
-        async_driver,
-        reinwright_provider,
-        config=reinwright_agent_config,
-        hooks=hooks,
-        test_name=request.node.nodeid,
-    )
+else:
+
+    def _make_missing_async_fixture(name: str) -> Any:
+        @pytest.fixture(name=name)
+        def _missing() -> Any:
+            raise _missing_pytest_asyncio_error(name)
+
+        return _missing
+
+    async_harness = _make_missing_async_fixture("async_harness")
+    async_api_client = _make_missing_async_fixture("async_api_client")
+    async_driver = _make_missing_async_fixture("async_driver")
+    async_ai = _make_missing_async_fixture("async_ai")
 
 
 @pytest.fixture

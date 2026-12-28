@@ -34,11 +34,12 @@ class TestAsyncPytestFixtures:
     ) -> None:
         pytester.makepyfile(
             test_lazy_async_driver="""
-            import asyncio
+            import pytest
             from reinwright.core.async_driver import AsyncPlaywrightDriver
             from reinwright.core.async_agent import AsyncAIDriver
 
-            def test_async_driver_is_lazy_and_configured_from_cli(async_driver):
+            @pytest.mark.asyncio
+            async def test_async_driver_is_lazy_and_configured_from_cli(async_driver):
                 assert isinstance(async_driver, AsyncPlaywrightDriver)
                 assert async_driver.started is False
                 assert async_driver.page is None
@@ -47,7 +48,8 @@ class TestAsyncPytestFixtures:
                 assert async_driver._launch_config["browser_type"] == "firefox"
                 assert async_driver._include_screenshots is False
 
-            def test_async_ai_wires_driver_provider_and_harness(async_ai, async_driver, async_harness):
+            @pytest.mark.asyncio
+            async def test_async_ai_wires_driver_provider_and_harness(async_ai, async_driver, async_harness):
                 assert isinstance(async_ai, AsyncAIDriver)
                 assert async_ai.driver is async_driver
                 assert async_driver._listeners_requested is True
@@ -56,6 +58,8 @@ class TestAsyncPytestFixtures:
         )
 
         result = pytester.runpytest(
+            "-o",
+            "asyncio_default_fixture_loop_scope=function",
             "--reinwright-provider=mock",
             "--reinwright-browser=firefox",
             "--reinwright-device=iPhone 15",
@@ -157,29 +161,29 @@ class TestAsyncPytestFixtures:
 
         pytester.makepyfile(
             test_async_flow="""
-            import asyncio
+            import pytest
 
-            def test_async_ai_clean_flow_passes(async_ai, async_harness):
-                async def _run():
-                    res = await async_ai.achieve("Complete payment")
-                    assert res.completed is True
-                    total = await async_ai.read("Read order total", float)
-                    assert total == 55.0
-                asyncio.run(_run())
+            @pytest.mark.asyncio
+            async def test_async_ai_clean_flow_passes(async_ai, async_harness):
+                res = await async_ai.achieve("Complete payment")
+                assert res.completed is True
+                total = await async_ai.read("Read order total", float)
+                assert total == 55.0
                 assert len(async_harness.sync_harness._steps) == 1
                 assert len(async_harness.sync_harness._extractions) == 1
 
-            def test_async_ai_silent_console_error_fails_zero_trust(async_ai, async_driver):
-                async def _run():
-                    res = await async_ai.achieve("Trigger silent error")
-                    assert res.completed is True
-                asyncio.run(_run())
+            @pytest.mark.asyncio
+            async def test_async_ai_silent_console_error_fails_zero_trust(async_ai, async_driver):
+                res = await async_ai.achieve("Trigger silent error")
+                assert res.completed is True
                 async_driver.emit_console_error("Uncaught async TypeError")
             """
         )
 
         report_dir = pytester.path / "async-report"
         result = pytester.runpytest(
+            "-o",
+            "asyncio_default_fixture_loop_scope=function",
             "--reinwright-provider=mock",
             f"--reinwright-report-dir={report_dir}",
         )
@@ -227,12 +231,17 @@ class TestAsyncPytestFixtures:
         )
         pytester.makepyfile(
             test_contract="""
-            def test_cross_worker_contract(async_ai, async_driver, async_harness):
+            import pytest
+
+            @pytest.mark.asyncio
+            async def test_cross_worker_contract(async_ai, async_driver, async_harness):
                 assert async_harness.attached_drivers == [async_driver]
                 assert async_harness in async_ai._hooks
             """
         )
         result = pytester.runpytest(
+            "-o",
+            "asyncio_default_fixture_loop_scope=function",
             "--reinwright-provider=mock",
             "--reinwright-no-auto-verify",
             f"--reinwright-report-dir={pytester.path / 'contract-report'}",

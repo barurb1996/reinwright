@@ -278,7 +278,7 @@ def test_group2_evaluator_and_chained_cause_exceptions_are_redacted() -> None:
             text=f"{pad}{CANARY_OPENAI} trailing",
         )
         with pytest.raises(ZeroTrustViolationError) as exc_info:
-            await ah.expect_title(f"Expected {CANARY_BLOB}")
+            await ah.expect_title(f"Expected {CANARY_BLOB}", fail_fast=True)
         _assert_no_canaries(str(exc_info.value), label="AsyncAssertionHarness.expect_title")
         assert exc_info.value.report is not None
         _assert_no_canaries(

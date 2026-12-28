@@ -96,13 +96,13 @@ async def test_async_expect_url_and_title_default_substring_and_deprecated_asser
     assert r_title.passed is True
     assert r_title.name == "order_title"
 
-    # Explicit exact=True or contains=False enforces strict equality
+    # Explicit exact=True or contains=False enforces strict equality; fail_fast=True raises immediately
     with pytest.raises(ZeroTrustViolationError):
-        await harness.expect_url("/orders/42", exact=True)
+        await harness.expect_url("/orders/42", exact=True, fail_fast=True)
     with pytest.raises(ZeroTrustViolationError):
-        await harness.expect_title("Order #42", exact=True)
+        await harness.expect_title("Order #42", exact=True, fail_fast=True)
     with pytest.raises(ZeroTrustViolationError):
-        await harness.expect_url("/orders/42", contains=False)
+        await harness.expect_url("/orders/42", contains=False, fail_fast=True)
 
     # expect_text supports explicit `name=`
     r_txt = await harness.expect_text("Hello world", name="greeting")
@@ -141,7 +141,9 @@ async def test_async_harness_mock_network_clear_and_visual_match(tmp_path: Path)
     driver._png = _PNG_RED
     driver.page._png = _PNG_RED
     with pytest.raises(VisualRegressionError):
-        await harness.expect_visual_match("hero", baseline_dir=baseline_dir, threshold=0.0)
+        await harness.expect_visual_match(
+            "hero", baseline_dir=baseline_dir, threshold=0.0, fail_fast=True
+        )
 
     # build_evidence accepts explicit report=
     custom_report = VerificationReport(passed=True)

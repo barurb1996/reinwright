@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
-import re
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -24,14 +23,25 @@ from reinwright.exceptions import (
     VisualRegressionError,
     ZeroTrustViolationError,
 )
-from reinwright.harness.assertions import _UNSET, AssertionHarness, _format_failure_report
+from reinwright.harness.assertions import (
+    _UNSET,
+    AssertionHarness,
+    _active_url_rules,
+    _format_failure_report,
+    _has_active_page_invariants,
+    _record_probe_failure,
+)
 from reinwright.harness.async_playwright_bridge import (
     AsyncPlaywrightZeroTrustBridge,
     attach_async_playwright_page,
 )
 from reinwright.harness.evaluator import _format_exc_chain
-from reinwright.harness.subsystems.oracles import _redact_storage_value
-from reinwright.redaction import redact_inline_secrets, redact_url
+from reinwright.harness.subsystems.oracles import (
+    _eval_kv_verdict,
+    _eval_match_verdict,
+    _eval_text_verdict,
+)
+from reinwright.redaction import redact_inline_secrets
 from reinwright.types import (
     A11yImpact,
     A11yReport,
@@ -64,15 +74,8 @@ if TYPE_CHECKING:
     from reinwright.api.async_client import AsyncReinwrightAPIClient
     from reinwright.core.chaos import ChaosProfile
     from reinwright.harness.oracles import WebhookCall, WebhookCaptureServer
-    from reinwright.harness.upstream_mock import UpstreamChaosProfile, UpstreamMockServer
+    from reinwright.harness.upstream_mock import AsyncUpstreamMockServer, UpstreamChaosProfile
 
-_SEVERITY_RANK: dict[SecuritySeverity, int] = {
-    SecuritySeverity.LOW: 1,
-    SecuritySeverity.MEDIUM: 2,
-    SecuritySeverity.HIGH: 3,
-    SecuritySeverity.CRITICAL: 4,
-}
-_ASYNC_UPSTREAM_MOCK_CLS: type[Any] | None = None
 _LOCAL_STORAGE_JS = (
     "() => { const out = {}; try { for (let i = 0; i < window.localStorage.length; i++) "
     "{ const k = window.localStorage.key(i); if (k !== null) out[k] = window.localStorage.getItem(k) ?? ''; } } "
@@ -85,36 +88,6 @@ _SELECTOR_VISIBLE_JS = (
     "const s = window.getComputedStyle(el); if (!s || s.display === 'none' || s.visibility === 'hidden') return false; "
     "const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }"
 )
-
-
-def _get_async_upstream_mock_cls() -> type[Any]:
-    global _ASYNC_UPSTREAM_MOCK_CLS
-    if _ASYNC_UPSTREAM_MOCK_CLS is None:
-        from reinwright.harness.upstream_mock import UpstreamMockServer
-
-        class _AsyncUpstreamMockServer(UpstreamMockServer):
-            async def __aenter__(self) -> _AsyncUpstreamMockServer:
-                await asyncio.to_thread(self.start)
-                return self
-
-            async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-                await asyncio.to_thread(self.stop)
-
-        _ASYNC_UPSTREAM_MOCK_CLS = _AsyncUpstreamMockServer
-    return _ASYNC_UPSTREAM_MOCK_CLS
-
-
-def _resolve_fail_on_severity(fail_on: SecuritySeverity | str) -> int:
-    if isinstance(fail_on, SecuritySeverity):
-        return _SEVERITY_RANK[fail_on]
-    normalized = str(fail_on).strip().lower()
-    if (
-        rank := next((r for s, r in _SEVERITY_RANK.items() if s.value == normalized), None)
-    ) is not None:
-        return rank
-    raise ValueError(
-        f"Invalid fail_on severity {fail_on!r}; expected one of 'low', 'medium', 'high', 'critical'."
-    )
 
 
 def _is_async_api_client(client: Any) -> bool:
@@ -210,20 +183,9 @@ class AsyncAssertionHarness:
             return True
         if self._resolve_active_page_or_started_driver() is None:
             return False
-        inv = self._sync.invariant_config
         with self._sync._lock:
-            needs_auto_a11y = inv.no_a11y_violations and not self._sync._a11y_reports
-        return any(
-            (
-                inv.https_only,
-                inv.secure_cookies,
-                inv.no_secret_leaks,
-                inv.no_graphql_errors,
-                inv.allowed_domains is not None,
-                inv.forbidden_url_patterns,
-                needs_auto_a11y,
-            )
-        )
+            has_a11y = bool(self._sync._a11y_reports)
+        return _has_active_page_invariants(self._sync.invariant_config, has_a11y_reports=has_a11y)
 
     @property
     def sync_harness(self) -> AssertionHarness:
@@ -381,6 +343,15 @@ class AsyncAssertionHarness:
         self.detach_async_driver()
         self._detach_api_clients()
 
+    async def _aclose_observers(self) -> None:
+        await self._adrain_observers()
+        if self._async_bridge is not None:
+            with contextlib.suppress(Exception):
+                await self._async_bridge.aclose()
+            self._async_bridge = None
+        self.detach_async_driver()
+        self._detach_api_clients()
+
     async def __aenter__(self) -> AsyncAssertionHarness:
         return self
 
@@ -388,14 +359,9 @@ class AsyncAssertionHarness:
         try:
             await self._adrain_observers()
             if exc_type is None:
-                await self.afinalize()
+                await self.averify()
         finally:
-            if self._async_bridge is not None:
-                with contextlib.suppress(Exception):
-                    await self._async_bridge.aclose()
-                self._async_bridge = None
-            self.detach_async_driver()
-            self._detach_api_clients()
+            await self._aclose_observers()
         return False
 
     # ------------------------------------------------------------------
@@ -408,52 +374,27 @@ class AsyncAssertionHarness:
         min_impact: A11yImpact | None = None,
         engine: Literal["axe"] = "axe",
         tags: Sequence[str] | None = None,
+        rules: Sequence[str] | Mapping[str, Any] | None = None,
         context: str | list[Any] | dict[str, Any] | None = None,
         options: Mapping[str, Any] | None = None,
         include_frames: bool = True,
     ) -> A11yReport:
         """Run a deterministic async WCAG accessibility audit via axe-core."""
-        from reinwright.audits.a11y import _build_axe_options, evaluate_axe_results
+        from reinwright.audits.a11y import arun_a11y_audit
 
-        if engine != "axe":
-            raise ValueError(
-                f"Unsupported a11y engine {engine!r}; only 'axe' (axe-core) is supported."
-            )
-        page = self._require_page()
         resolved_impact = (
             min_impact if min_impact is not None else self._sync.invariant_config.a11y_min_impact
         )
-        page_url = await self._read_page_url(page)
-        try:
-            from axe_playwright_python.async_playwright import Axe as AsyncAxe
-        except ImportError as exc:
-            raise ImportError(
-                "axe-core accessibility audits require the optional 'axe-playwright-python' "
-                'package. Install it with: pip install "reinwright[a11y]".'
-            ) from exc
-
-        axe = AsyncAxe()
-        if include_frames:
-            axe_script, frames, main_frame = (
-                getattr(axe, "axe_script", None),
-                getattr(page, "frames", None),
-                getattr(page, "main_frame", None),
-            )
-            if isinstance(axe_script, str) and axe_script and isinstance(frames, Sequence):
-                for frame in frames:
-                    if frame is not main_frame and callable(
-                        frame_eval := getattr(frame, "evaluate", None)
-                    ):
-                        with contextlib.suppress(Exception):
-                            await maybe_await(frame_eval(axe_script))
-        axe_results = await axe.run(
-            page,
+        report = await arun_a11y_audit(
+            self._require_page(),
+            min_impact=resolved_impact,
+            engine=engine,
+            tags=tags,
+            rules=rules,
             context=context,
-            options=_build_axe_options(tags=tags, options=options, include_frames=include_frames),
+            options=options,
+            include_frames=include_frames,
         )
-        report = evaluate_axe_results(axe_results, min_impact=resolved_impact)
-        if not report.url and page_url:
-            report = report.model_copy(update={"url": page_url})
         with self._sync._lock:
             self._sync._a11y_reports.append(report)
         return report
@@ -465,40 +406,34 @@ class AsyncAssertionHarness:
         check_headers: bool = True,
         check_cookies: bool = True,
         check_secrets: bool = True,
-        check_storage: bool = True,
+        check_storage: bool = False,
         check_https: bool = False,
         trusted_origins: Sequence[str] | None = None,
         httponly_exempt_cookies: Collection[str] | None = None,
         auth_token_response_paths: Collection[str] | None = None,
+        min_severity: SecuritySeverity | str = SecuritySeverity.MEDIUM,
+        require_httponly_all: bool = False,
     ) -> SecurityReport:
         """Run a deterministic async security hygiene audit across page & network telemetry."""
-        from reinwright.audits.security import run_security_audit
+        from reinwright.audits.security import normalize_security_severity
 
-        fail_threshold = _resolve_fail_on_severity(fail_on) if fail_on is not None else None
+        resolved_fail_on = normalize_security_severity(fail_on) if fail_on is not None else None
         await self._adrain_observers()
-        url, cookies, local_storage, session_storage = "", [], {}, {}
+        url, cookies, ls, ss = "", [], {}, {}
         if (active_target := self._resolve_active_page_or_started_driver()) is not None:
             url = await self._read_page_url(active_target)
             cookies = await self._read_cookies(active_target) if check_cookies else []
             if check_storage:
-                local_storage, session_storage = (
+                ls, ss = (
                     await self._read_local_storage(active_target),
                     await self._read_session_storage(active_target),
                 )
-        with self._sync._lock:
-            net, con, pge = (
-                list(self._sync._network_records),
-                list(self._sync._console_errors),
-                list(self._sync._page_errors),
-            )
-        report = run_security_audit(
+        report, triggered = self._sync.audits._run_and_record_security(
             url=url,
-            network_records=net,
             cookies=cookies,
-            local_storage=local_storage,
-            session_storage=session_storage,
-            console_errors=con,
-            page_errors=pge,
+            local_storage=ls,
+            session_storage=ss,
+            resolved_fail_on=resolved_fail_on,
             check_headers=check_headers,
             check_cookies=check_cookies,
             check_secrets=check_secrets,
@@ -506,14 +441,10 @@ class AsyncAssertionHarness:
             trusted_origins=trusted_origins,
             httponly_exempt_cookies=httponly_exempt_cookies,
             auth_token_response_paths=auth_token_response_paths,
+            min_severity=min_severity,
+            require_httponly_all=require_httponly_all,
         )
-        with self._sync._lock:
-            self._sync._security_reports.append(report)
-        if fail_threshold is not None and (
-            triggered := [
-                f for f in report.findings if _SEVERITY_RANK.get(f.severity, 0) >= fail_threshold
-            ]
-        ):
+        if triggered:
             ver_report = await self.aevaluate()
             raise SecurityViolationError(
                 _format_failure_report(self.test_name, ver_report),
@@ -552,6 +483,7 @@ class AsyncAssertionHarness:
         threshold: float = 0.01,
         mask_regions: Sequence[MaskRegion] = (),
         update_baseline: bool | None = None,
+        fail_fast: bool = False,
     ) -> VisualDiffResult:
         """Capture current async page screenshot and compare against deterministic baseline."""
         from reinwright.core.visual import compare_screenshots
@@ -587,7 +519,7 @@ class AsyncAssertionHarness:
         )
         with self._sync._lock:
             self._sync._visual_diffs.append(result)
-        if not result.passed:
+        if fail_fast and not result.passed:
             ver_report = await self.aevaluate()
             raise VisualRegressionError(
                 _format_failure_report(self.test_name, ver_report),
@@ -604,6 +536,7 @@ class AsyncAssertionHarness:
         roles: Mapping[str, Mapping[str, str]],
         body_predicate: Any = None,
         name: str | None = None,
+        fail_fast: bool = False,
     ) -> AuthMatrixReport:
         if cases is None:
             raise TypeError("expect_auth_matrix() requires 'cases'.")
@@ -622,7 +555,7 @@ class AsyncAssertionHarness:
         self._sync.audits._record_auth_matrix_report(
             report, client=client, cases=cases, roles=roles, name=name
         )
-        if not report.passed:
+        if fail_fast and not report.passed:
             ver_report = await self.aevaluate()
             raise SecurityViolationError(
                 _format_failure_report(self.test_name, ver_report),
@@ -645,8 +578,9 @@ class AsyncAssertionHarness:
         state_check: Callable[[], Any] | None = None,
         allowed_statuses: set[int] | None = None,
         name: str | None = None,
+        fail_fast: bool = False,
     ) -> IdempotencyReport:
-        kw = _fwd(locals(), "client", "method", "path", "name")
+        kw = _fwd(locals(), "client", "method", "path", "name", "fail_fast")
         from reinwright.api.security_probes import arun_idempotency_probe, run_idempotency_probe
 
         with self._sync._negative_probe_scope(url_pattern=path, cross_thread=True):
@@ -658,7 +592,7 @@ class AsyncAssertionHarness:
         self._sync.chaos._record_idempotency_report(
             report, method=method, path=path, concurrency=concurrency, name=name
         )
-        if not report.passed:
+        if fail_fast and not report.passed:
             ver_report = await self.aevaluate()
             raise ZeroTrustViolationError(
                 _format_failure_report(self.test_name, ver_report), report=ver_report
@@ -679,13 +613,14 @@ class AsyncAssertionHarness:
         timeout_s: float = 0.0,
         poll_interval_ms: int = 50,
         rollback_on_retry: bool | None = False,
+        fail_fast: bool = False,
     ) -> AssertionResult:
-        kw = _fwd(locals())
+        kw = _fwd(locals(), "fail_fast")
         from reinwright.harness.oracles import SQLOracle
 
         result = await SQLOracle.aexpect_row(**kw)
         self._sync.record_assertion_result(result)
-        if not result.passed:
+        if fail_fast and not result.passed:
             report = await self.aevaluate()
             raise ZeroTrustViolationError(
                 _format_failure_report(self.test_name, report), report=report
@@ -715,6 +650,7 @@ class AsyncAssertionHarness:
         min_calls: int = 1,
         max_calls: int | None = None,
         name: str | None = None,
+        fail_fast: bool = False,
     ) -> AssertionResult:
         return self._sync.expect_webhook(**_fwd(locals()))
 
@@ -733,9 +669,11 @@ class AsyncAssertionHarness:
         port: int = 0,
         max_body_bytes: int = 10 * 1024 * 1024,
         socket_timeout: float = 10.0,
-    ) -> UpstreamMockServer:
-        server: UpstreamMockServer = _get_async_upstream_mock_cls()(**_fwd(locals()))
-        return server
+    ) -> AsyncUpstreamMockServer:
+        kw = _fwd(locals())
+        from reinwright.harness.upstream_mock import AsyncUpstreamMockServer
+
+        return AsyncUpstreamMockServer(**kw)
 
     async def mock_network(
         self,
@@ -826,19 +764,13 @@ class AsyncAssertionHarness:
         try:
             return await coro
         except Exception as exc:
-            err_text = _format_exc_chain(exc)
-            for rule in active_rules:
-                violations.append(
-                    InvariantViolation(
-                        rule=rule,
-                        message=f"Failed to inspect async page {label} while {rule} is active: {type(exc).__name__}: {err_text}",
-                        details={
-                            "source": source,
-                            "error_type": type(exc).__name__,
-                            "error": err_text,
-                        },
-                    )
-                )
+            _record_probe_failure(
+                exc,
+                source=source,
+                label=f"async page {label}",
+                active_rules=active_rules,
+                violations=violations,
+            )
             return default
 
     async def aevaluate(self) -> VerificationReport:
@@ -854,7 +786,7 @@ class AsyncAssertionHarness:
             return report
 
         inv = self._sync.invariant_config
-        probe_violations: list[InvariantViolation] = []
+        pv: list[InvariantViolation] = []
         with self._sync._lock:
             should_auto_a11y = inv.no_a11y_violations and not self._sync._a11y_reports
         if should_auto_a11y:
@@ -864,24 +796,16 @@ class AsyncAssertionHarness:
                 source="audit_a11y",
                 label="accessibility",
                 active_rules=("no_a11y_violations",),
-                violations=probe_violations,
+                violations=pv,
             )
-        url_rules = tuple(
-            r
-            for r, on in (
-                ("https_only", inv.https_only),
-                ("allowed_domains", inv.allowed_domains is not None),
-                ("forbidden_url_patterns", bool(inv.forbidden_url_patterns)),
-            )
-            if on
-        )
+        sec_rules = ("no_secret_leaks",) if inv.no_secret_leaks else ()
         current_url = await self._probe_async_state(
             self._read_page_url(active_page),
             default="",
             source="page.url",
             label="URL",
-            active_rules=url_rules,
-            violations=probe_violations,
+            active_rules=_active_url_rules(inv),
+            violations=pv,
         )
         cookies = await self._probe_async_state(
             self._read_cookies(active_page),
@@ -889,31 +813,30 @@ class AsyncAssertionHarness:
             source="page.context.cookies",
             label="cookies",
             active_rules=("secure_cookies",) if inv.secure_cookies else (),
-            violations=probe_violations,
+            violations=pv,
         )
-        local_storage = await self._probe_async_state(
+        ls = await self._probe_async_state(
             self._read_local_storage(active_page),
             default={},
             source="page.localStorage",
             label="localStorage",
-            active_rules=("no_secret_leaks",) if inv.no_secret_leaks else (),
-            violations=probe_violations,
+            active_rules=sec_rules,
+            violations=pv,
         )
-        session_storage = await self._probe_async_state(
+        ss = await self._probe_async_state(
             self._read_session_storage(active_page),
             default={},
             source="page.sessionStorage",
             label="sessionStorage",
-            active_rules=("no_secret_leaks",) if inv.no_secret_leaks else (),
-            violations=probe_violations,
+            active_rules=sec_rules,
+            violations=pv,
         )
-
         report = self._sync._evaluate_with_browser_state(
             current_url=current_url,
             cookies=cookies,
-            local_storage=local_storage,
-            session_storage=session_storage,
-            extra_probe_violations=probe_violations,
+            local_storage=ls,
+            session_storage=ss,
+            extra_probe_violations=pv,
         )
         self._last_async_report, self._last_async_report_state = (
             report,
@@ -921,8 +844,13 @@ class AsyncAssertionHarness:
         )
         return report
 
-    async def afinalize(self) -> VerificationReport:
+    async def averify(self) -> VerificationReport:
+        """Drain async observers, evaluate invariants/oracles, and raise on failure."""
         return self._sync._verify_report(await self.aevaluate())
+
+    async def afinalize(self) -> VerificationReport:
+        """Alias for :meth:`averify`."""
+        return await self.averify()
 
     def finalize(self) -> VerificationReport:
         return self._sync.verify()
@@ -1213,6 +1141,7 @@ class AsyncAssertionHarness:
         expected: Any,
         actual: Any,
         category: str = "state",
+        fail_fast: bool = False,
     ) -> AssertionResult:
         result = self._sync.record_assertion(
             name=name,
@@ -1222,7 +1151,7 @@ class AsyncAssertionHarness:
             actual=actual,
             category=category,
         )
-        if not passed:
+        if fail_fast and not passed:
             report = await self.aevaluate()
             raise ZeroTrustViolationError(
                 _format_failure_report(self.test_name, report), report=report
@@ -1300,34 +1229,46 @@ class AsyncAssertionHarness:
         timeout_s: float = 0.0,
     ) -> AssertionResult:
         """Assert that the attached async page URL matches *pattern* (substring by default)."""
-        _ = fail_fast
-        page, use_exact = self._require_page(), ((not contains) if contains is not None else exact)
+        page = self._require_page()
 
-        async def _check() -> tuple[bool, str]:
+        async def _check() -> tuple[bool, Any]:
             actual = await self._read_page_url(page)
-            return (
-                bool(re.search(pattern, actual))
-                if regex
-                else ((actual == pattern) if use_exact else (pattern in actual))
-            ), actual
+            res = _eval_match_verdict(
+                "url", pattern, actual, regex=regex, exact=exact, contains=contains, name=name
+            )
+            return res[0], res
 
-        passed, actual = await self._poll(_check, timeout_s=timeout_s)
-        safe_expected, safe_actual = (
-            redact_inline_secrets(redact_url(pattern)),
-            redact_inline_secrets(redact_url(actual)),
-        )
-        mode_desc = "matching regex" if regex else ("equal to" if use_exact else "containing")
-        msg = (
-            f"URL {safe_actual!r} matched {safe_expected!r}."
-            if passed
-            else f"Expected URL {mode_desc} {safe_expected!r}, got {safe_actual!r}."
+        _, (passed, label, msg, safe_expected, safe_actual) = await self._poll(
+            _check, timeout_s=timeout_s
         )
         return await self._arecord_and_raise_if_failed(
-            name=redact_inline_secrets(name) if name is not None else f"url:{safe_expected}",
+            name=label,
             passed=passed,
             message=msg,
             expected=safe_expected,
             actual=safe_actual,
+            fail_fast=fail_fast,
+        )
+
+    async def require_url(
+        self,
+        pattern: str,
+        *,
+        regex: bool = False,
+        exact: bool = False,
+        contains: bool | None = None,
+        name: str | None = None,
+        timeout_s: float = 0.0,
+    ) -> AssertionResult:
+        """Assert current async URL matches *pattern* and raise immediately on failure."""
+        return await self.expect_url(
+            pattern,
+            regex=regex,
+            exact=exact,
+            contains=contains,
+            name=name,
+            fail_fast=True,
+            timeout_s=timeout_s,
         )
 
     async def expect_title(
@@ -1337,29 +1278,29 @@ class AsyncAssertionHarness:
         exact: bool = False,
         contains: bool | None = None,
         name: str | None = None,
+        fail_fast: bool = False,
         timeout_s: float = 0.0,
     ) -> AssertionResult:
         """Assert that the attached async page title matches *expected* (substring by default)."""
-        page, use_exact = self._require_page(), ((not contains) if contains is not None else exact)
+        page = self._require_page()
 
-        async def _check() -> tuple[bool, str]:
+        async def _check() -> tuple[bool, Any]:
             actual = await self._read_page_title(page)
-            return ((actual == expected) if use_exact else (expected in actual)), actual
+            res = _eval_match_verdict(
+                "title", expected, actual, exact=exact, contains=contains, name=name
+            )
+            return res[0], res
 
-        passed, actual = await self._poll(_check, timeout_s=timeout_s)
-        safe_expected, safe_actual = redact_inline_secrets(expected), redact_inline_secrets(actual)
-        mode = "equal to" if use_exact else "containing"
-        msg = (
-            f"Title {safe_actual!r} matched {safe_expected!r}."
-            if passed
-            else f"Expected title {mode} {safe_expected!r}, got {safe_actual!r}."
+        _, (passed, label, msg, safe_expected, safe_actual) = await self._poll(
+            _check, timeout_s=timeout_s
         )
         return await self._arecord_and_raise_if_failed(
-            name=redact_inline_secrets(name) if name is not None else f"title:{safe_expected}",
+            name=label,
             passed=passed,
             message=msg,
             expected=safe_expected,
             actual=safe_actual,
+            fail_fast=fail_fast,
         )
 
     async def expect_text(
@@ -1368,33 +1309,30 @@ class AsyncAssertionHarness:
         *,
         present: bool = True,
         name: str | None = None,
+        fail_fast: bool = False,
         timeout_s: float = 0.0,
     ) -> AssertionResult:
         page = self._require_page()
 
-        async def _check() -> tuple[bool, str]:
+        async def _check() -> tuple[bool, Any]:
             body = await self._read_page_text(page)
-            return ((text in body) if present else (text not in body)), body
+            res = _eval_text_verdict(text, body, present=present, name=name)
+            return res[0], (res, body)
 
-        passed, body = await self._poll(_check, timeout_s=timeout_s)
-        safe_text, safe_body = redact_inline_secrets(text), redact_inline_secrets(body)[:200]
-        msgs = {
-            (True, True): f"Found visible text {safe_text!r} on page.",
-            (True, False): f"Expected visible text {safe_text!r} was not found on page.",
-            (False, True): f"Confirmed text {safe_text!r} is absent from page.",
-            (False, False): f"Forbidden text {safe_text!r} was unexpectedly found on page.",
-        }
-        prefix = "text_visible" if present else "text_absent"
+        _, ((passed, label, msg, expected_desc), body) = await self._poll(
+            _check, timeout_s=timeout_s
+        )
         return await self._arecord_and_raise_if_failed(
-            name=redact_inline_secrets(name) if name is not None else f"{prefix}:{safe_text}",
+            name=label,
             passed=passed,
-            message=msgs[(present, passed)],
-            expected=safe_text if present else {"text": safe_text, "present": False},
-            actual=safe_body,
+            message=msg,
+            expected=expected_desc,
+            actual=redact_inline_secrets(body)[:200],
+            fail_fast=fail_fast,
         )
 
     async def expect_selector_visible(
-        self, selector: str, *, timeout_s: float = 0.0
+        self, selector: str, *, fail_fast: bool = False, timeout_s: float = 0.0
     ) -> AssertionResult:
         page = self._require_page()
 
@@ -1414,6 +1352,7 @@ class AsyncAssertionHarness:
             message=msg,
             expected=True,
             actual=visible,
+            fail_fast=fail_fast,
         )
 
     async def _aexpect_kv(
@@ -1424,67 +1363,40 @@ class AsyncAssertionHarness:
         reader: Callable[[], Any],
         value: str | None,
         exists: bool,
+        fail_fast: bool,
         timeout_s: float,
     ) -> AssertionResult:
-        async def _check() -> tuple[bool, str | None]:
+        async def _check() -> tuple[bool, tuple[bool, Any]]:
             found, actual_val = await reader()
-            if not exists:
-                return not found, actual_val
-            return (
-                (False, None)
-                if not found
-                else ((True if value is None else actual_val == value), actual_val)
-            )
+            ok = (not found) if not exists else (found and (value is None or actual_val == value))
+            return ok, (found, actual_val)
 
-        passed, actual_val = await self._poll(_check, timeout_s=timeout_s)
-        safe_actual = _redact_storage_value(
-            key, str(actual_val) if actual_val is not None else None
+        passed, (found, actual_val) = await self._poll(_check, timeout_s=timeout_s)
+        passed, msg, expected_desc, safe_actual = _eval_kv_verdict(
+            kind=kind,
+            key=key,
+            present=found,
+            raw_actual=str(actual_val) if actual_val is not None else None,
+            value=value,
+            exists=exists,
         )
-        label_prefix = {
-            "cookie": f"Cookie {key!r}",
-            "local_storage": f"localStorage[{key!r}]",
-            "session_storage": f"sessionStorage[{key!r}]",
-        }[kind]
-        key_field = "name" if kind == "cookie" else "key"
-        expected_desc: Any
-        if not exists:
-            msg, expected_desc = (
-                (
-                    f"{label_prefix} is absent."
-                    if passed
-                    else f"Expected {label_prefix} to be absent, found {safe_actual!r}."
-                ),
-                {key_field: key, "exists": False},
-            )
-        elif value is None:
-            msg, expected_desc = (
-                (
-                    f"{label_prefix} is present."
-                    if passed
-                    else f"Expected {label_prefix} to exist, but it was missing."
-                ),
-                {key_field: key, "exists": True},
-            )
-        else:
-            safe_expected = _redact_storage_value(key, value)
-            msg, expected_desc = (
-                (
-                    f"{label_prefix} equals {safe_expected!r}."
-                    if passed
-                    else f"Expected {label_prefix} == {safe_expected!r}, got {safe_actual!r}."
-                ),
-                safe_expected,
-            )
         return await self._arecord_and_raise_if_failed(
             name=f"{kind}:{key}",
             passed=passed,
             message=msg,
             expected=expected_desc,
             actual=safe_actual,
+            fail_fast=fail_fast,
         )
 
     async def expect_cookie(
-        self, name: str, *, value: str | None = None, exists: bool = True, timeout_s: float = 0.0
+        self,
+        name: str,
+        *,
+        value: str | None = None,
+        exists: bool = True,
+        fail_fast: bool = False,
+        timeout_s: float = 0.0,
     ) -> AssertionResult:
         page = self._require_page()
 
@@ -1495,7 +1407,13 @@ class AsyncAssertionHarness:
             return (matched is not None), (None if matched is None else matched.get("value"))
 
         return await self._aexpect_kv(
-            kind="cookie", key=name, reader=_read, value=value, exists=exists, timeout_s=timeout_s
+            kind="cookie",
+            key=name,
+            reader=_read,
+            value=value,
+            exists=exists,
+            fail_fast=fail_fast,
+            timeout_s=timeout_s,
         )
 
     async def _aexpect_storage_key(
@@ -1506,6 +1424,7 @@ class AsyncAssertionHarness:
         key: str,
         value: str | None,
         exists: bool,
+        fail_fast: bool,
         timeout_s: float,
     ) -> AssertionResult:
         page = self._require_page()
@@ -1515,21 +1434,53 @@ class AsyncAssertionHarness:
             return (key in storage), storage.get(key)
 
         return await self._aexpect_kv(
-            kind=kind, key=key, reader=_read, value=value, exists=exists, timeout_s=timeout_s
+            kind=kind,
+            key=key,
+            reader=_read,
+            value=value,
+            exists=exists,
+            fail_fast=fail_fast,
+            timeout_s=timeout_s,
         )
 
     async def expect_local_storage(
-        self, key: str, *, value: str | None = None, exists: bool = True, timeout_s: float = 0.0
+        self,
+        key: str,
+        *,
+        value: str | None = None,
+        exists: bool = True,
+        fail_fast: bool = False,
+        timeout_s: float = 0.0,
     ) -> AssertionResult:
         return await self._aexpect_storage_key(
-            "local_storage", _LOCAL_STORAGE_JS, "local_storage", key, value, exists, timeout_s
+            "local_storage",
+            _LOCAL_STORAGE_JS,
+            "local_storage",
+            key,
+            value,
+            exists,
+            fail_fast,
+            timeout_s,
         )
 
     async def expect_session_storage(
-        self, key: str, *, value: str | None = None, exists: bool = True, timeout_s: float = 0.0
+        self,
+        key: str,
+        *,
+        value: str | None = None,
+        exists: bool = True,
+        fail_fast: bool = False,
+        timeout_s: float = 0.0,
     ) -> AssertionResult:
         return await self._aexpect_storage_key(
-            "session_storage", _SESSION_STORAGE_JS, "session_storage", key, value, exists, timeout_s
+            "session_storage",
+            _SESSION_STORAGE_JS,
+            "session_storage",
+            key,
+            value,
+            exists,
+            fail_fast,
+            timeout_s,
         )
 
     async def wait_until(

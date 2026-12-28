@@ -36,6 +36,9 @@ class _FakeAsyncPage:
     def remove_listener(self, *_args: Any, **_kwargs: Any) -> None:
         return None
 
+    async def evaluate(self, script: str, *_args: Any) -> Any:
+        return None
+
 
 def _install_fake_async_axe(
     monkeypatch: pytest.MonkeyPatch,

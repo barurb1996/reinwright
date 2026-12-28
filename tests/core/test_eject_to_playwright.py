@@ -967,7 +967,7 @@ def test_async_mode_with_harness_emits_async_zero_trust_bridge() -> None:
         in res.code
     )
     assert "async with attach_async_playwright_page(" in res.code
-    assert "await async_harness.afinalize()" in res.code
+    assert "await async_harness.averify()" in res.code
     assert "attach_playwright_page(" not in res.code
     assert "import pytest" in res.code
     assert "@pytest.mark.asyncio" in res.code

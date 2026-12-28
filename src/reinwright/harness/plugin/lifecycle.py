@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import inspect
 import os
 from collections.abc import Generator, Mapping
 from pathlib import Path
@@ -90,6 +92,17 @@ def _has_reinwright_config_options(config: pytest.Config) -> bool:
     )
 
 
+def _cleanup_session_reports(config: pytest.Config) -> None:
+    from reinwright.harness.xdist_merge import cleanup_stale_shards
+
+    report_dir = _resolve_report_dir(config)
+    cleanup_stale_shards(report_dir)
+    stale_jsonl = report_dir / "evidence.jsonl"
+    with contextlib.suppress(OSError):
+        if stale_jsonl.is_file():
+            stale_jsonl.unlink()
+
+
 def _ensure_reinwright_session_initialized(config: pytest.Config) -> None:
     """Lazily load `.env` and clean stale xdist shards once Reinwright is actually active."""
     if _stash_get(config, _STASH_SESSION_INITIALIZED, False):
@@ -103,20 +116,11 @@ def _ensure_reinwright_session_initialized(config: pytest.Config) -> None:
     except (ValueError, KeyError, AttributeError):
         no_dotenv = False
     search_dirs: list[Path] = [Path.cwd()]
-    rootpath = getattr(config, "rootpath", None)
-    if rootpath is not None:
+    if (rootpath := getattr(config, "rootpath", None)) is not None:
         search_dirs.append(Path(rootpath))
     auto_load_dotenv(search_dirs=search_dirs, disabled=no_dotenv)
-
     if not os.environ.get("PYTEST_XDIST_WORKER") and not _is_collect_only(config):
-        from reinwright.harness.xdist_merge import cleanup_stale_shards
-
-        report_dir = _resolve_report_dir(config)
-        cleanup_stale_shards(report_dir)
-        stale_jsonl = report_dir / "evidence.jsonl"
-        with contextlib.suppress(OSError):
-            if stale_jsonl.is_file():
-                stale_jsonl.unlink()
+        _cleanup_session_reports(config)
 
 
 def _is_xdist_controller(config: pytest.Config) -> bool:
@@ -128,9 +132,7 @@ def _is_xdist_controller(config: pytest.Config) -> bool:
         numproc = config.getoption("numprocesses")
     except (ValueError, KeyError, AttributeError, TypeError):
         numproc = getattr(getattr(config, "option", None), "numprocesses", None)
-    if numproc is None or numproc is False:
-        return False
-    return str(numproc).strip().lower() not in {"", "0", "false", "none"}
+    return bool(numproc) and str(numproc).strip().lower() not in {"", "0", "false", "none"}
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -139,21 +141,12 @@ def pytest_configure(config: pytest.Config) -> None:
     _stash_set(config, _STASH_REPORT_PATHS, None, legacy_attr=_REPORT_PATHS_KEY)
     _stash_set(config, _STASH_SESSION_INITIALIZED, False)
     config.addinivalue_line(
-        "markers",
-        "reinwright: Zero-Trust AI E2E browser test driven by Reinwright.",
+        "markers", "reinwright: Zero-Trust AI E2E browser test driven by Reinwright."
     )
-
     if _has_reinwright_config_options(config):
         _ensure_reinwright_session_initialized(config)
     elif _is_xdist_controller(config) and not _is_collect_only(config):
-        from reinwright.harness.xdist_merge import cleanup_stale_shards
-
-        report_dir = _resolve_report_dir(config)
-        cleanup_stale_shards(report_dir)
-        stale_jsonl = report_dir / "evidence.jsonl"
-        with contextlib.suppress(OSError):
-            if stale_jsonl.is_file():
-                stale_jsonl.unlink()
+        _cleanup_session_reports(config)
 
 
 def pytest_collection_modifyitems(
@@ -191,6 +184,24 @@ def _build_evidence_with_cached_report(
     )
 
 
+def _item_phase_flags(item: pytest.Item) -> tuple[bool, bool, bool, bool, bool, bool, Any, Any]:
+    rep_setup = _stash_get(item, _STASH_REP_SETUP, None, legacy_attr="_reinwright_rep_setup")
+    rep_call = _stash_get(item, _STASH_REP_CALL, None, legacy_attr="_reinwright_rep_call")
+    verified = bool(
+        _stash_get(item, _STASH_VERIFIED_IN_CALL, False, legacy_attr="_reinwright_verified_in_call")
+    )
+    return (
+        rep_setup is not None and rep_setup.failed,
+        rep_setup is not None and rep_setup.skipped,
+        rep_call is not None and rep_call.failed,
+        rep_call is not None and rep_call.skipped,
+        verified,
+        bool(item.config.getoption("--reinwright-no-auto-verify")),
+        rep_setup,
+        rep_call,
+    )
+
+
 def _finalize_item_evidence(
     item: pytest.Item,
     active_harness: AssertionHarness,
@@ -202,21 +213,16 @@ def _finalize_item_evidence(
     force_dropin_mode: bool = False,
 ) -> ZeroTrustViolationError | None:
     """Unified evidence builder & session recorder for both `harness` and drop-in zero-trust."""
-    rep_setup = _stash_get(item, _STASH_REP_SETUP, None, legacy_attr="_reinwright_rep_setup")
-    rep_call = _stash_get(item, _STASH_REP_CALL, None, legacy_attr="_reinwright_rep_call")
-    setup_failed = rep_setup is not None and rep_setup.failed
-    setup_skipped = rep_setup is not None and rep_setup.skipped
-    call_failed = rep_call is not None and rep_call.failed
-    call_skipped = rep_call is not None and rep_call.skipped
-    verified_in_call = bool(
-        _stash_get(
-            item,
-            _STASH_VERIFIED_IN_CALL,
-            False,
-            legacy_attr="_reinwright_verified_in_call",
-        )
-    )
-    no_auto_verify = bool(item.config.getoption("--reinwright-no-auto-verify"))
+    (
+        setup_failed,
+        setup_skipped,
+        call_failed,
+        call_skipped,
+        verified_in_call,
+        no_auto_verify,
+        rep_setup,
+        rep_call,
+    ) = _item_phase_flags(item)
     call_error = _stash_get(item, _STASH_CALL_ERROR, None, legacy_attr="_reinwright_call_error")
     cached_report = _stash_get(item, _STASH_TEARDOWN_REPORT, None)
     if verified_in_call and cached_report is None and active_harness._last_report is not None:
@@ -360,31 +366,76 @@ def _finalize_item_evidence(
     return teardown_error
 
 
+def _wrap_async_harness_call_verify(item: pytest.Item, active_harness: Any, async_arg: Any) -> None:
+    if (
+        async_arg is None
+        or getattr(async_arg, "sync_harness", None) is not active_harness
+        or not callable(getattr(async_arg, "averify", None))
+    ):
+        return
+    orig = getattr(item, "obj", None)
+    if orig is None or getattr(orig, "_rw_averify_wrapped", False):
+        return
+    if not inspect.iscoroutinefunction(inspect.unwrap(orig)):
+        return
+
+    @functools.wraps(orig)
+    async def _verified_call(*args: Any, **kwargs: Any) -> Any:
+        result = await orig(*args, **kwargs)
+        if not item.config.getoption("--reinwright-no-auto-verify"):
+            _stash_set(
+                item, _STASH_VERIFIED_IN_CALL, True, legacy_attr="_reinwright_verified_in_call"
+            )
+            try:
+                await async_arg.averify()
+            except ZeroTrustViolationError as exc:
+                _stash_set(item, _STASH_CALL_ERROR, exc, legacy_attr="_reinwright_call_error")
+                raise
+        return result
+
+    _verified_call._rw_averify_wrapped = True  # type: ignore[attr-defined]
+    item.obj = _verified_call  # type: ignore[attr-defined]
+
+
+def _has_active_page_invariants(active_harness: AssertionHarness) -> bool:
+    from reinwright.harness.assertions import _has_active_page_invariants as _check
+
+    with active_harness._lock:
+        has_a11y = bool(active_harness._a11y_reports)
+    return _check(active_harness.invariant_config, has_a11y_reports=has_a11y)
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_setup(item: pytest.Item) -> Generator[None, Any, None]:
-    """Attach Zero-Trust observers automatically to any ``page`` fixture when ``--reinwright-zero-trust`` is enabled."""
+    """Wire call-phase async verification and `--reinwright-zero-trust` auto-bridging."""
     outcome = yield
     if outcome.excinfo is not None:
         return
-    if not _resolve_zero_trust_enabled(item.config):
-        return
 
     funcargs = getattr(item, "funcargs", None)
+    existing_harness = _stash_get(item, _STASH_HARNESS, None, legacy_attr="_reinwright_harness")
+    if isinstance(funcargs, Mapping) and existing_harness is not None:
+        _wrap_async_harness_call_verify(item, existing_harness, funcargs.get("async_harness"))
+
+    if not _resolve_zero_trust_enabled(item.config):
+        return
     if not isinstance(funcargs, Mapping) or "page" not in funcargs:
         return
     page = funcargs.get("page")
     if page is None or not callable(getattr(page, "on", None)):
         return
 
-    existing_harness = _stash_get(item, _STASH_HARNESS, None, legacy_attr="_reinwright_harness")
     if existing_harness is not None:
         existing_bridge = existing_harness.get_playwright_bridge()
         if existing_bridge is not None and getattr(existing_bridge, "page", None) is page:
             return
-        target_harness: Any = existing_harness
         async_arg = funcargs.get("async_harness")
-        if async_arg is not None and getattr(async_arg, "sync_harness", None) is existing_harness:
-            target_harness = async_arg
+        target_harness: Any = (
+            async_arg
+            if async_arg is not None
+            and getattr(async_arg, "sync_harness", None) is existing_harness
+            else existing_harness
+        )
         bridge = _attach_zero_trust_page_bridge(page, target_harness)
         _stash_set(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, bridge)
         _stash_set(item, _STASH_ZERO_TRUST_OWNED_HARNESS, False)
@@ -394,11 +445,10 @@ def pytest_runtest_setup(item: pytest.Item) -> Generator[None, Any, None]:
     _ensure_reinwright_session_initialized(item.config)
     from reinwright.harness.assertions import AssertionHarness
 
-    update_baselines = bool(item.config.getoption("--reinwright-update-baselines"))
     active_harness = AssertionHarness(
         driver=None,
         test_name=item.nodeid,
-        update_visual_baselines=update_baselines,
+        update_visual_baselines=bool(item.config.getoption("--reinwright-update-baselines")),
     )
     bridge = _attach_zero_trust_page_bridge(page, active_harness)
     _stash_set(item, _STASH_HARNESS, active_harness, legacy_attr="_reinwright_harness")
@@ -415,11 +465,11 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
     outcome = yield
     if outcome.excinfo is not None:
         return
+    if _stash_get(item, _STASH_VERIFIED_IN_CALL, False, legacy_attr="_reinwright_verified_in_call"):
+        return
 
     active_harness = _stash_get(item, _STASH_HARNESS, None, legacy_attr="_reinwright_harness")
-    if active_harness is None:
-        return
-    if item.config.getoption("--reinwright-no-auto-verify"):
+    if active_harness is None or item.config.getoption("--reinwright-no-auto-verify"):
         return
 
     _stash_set(item, _STASH_VERIFIED_IN_CALL, True, legacy_attr="_reinwright_verified_in_call")
@@ -439,68 +489,45 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
         )
         if async_report is not None:
             active_harness._verify_report(async_report)
-        else:
-            has_invariants_fn = (
-                getattr(async_arg, "has_active_async_page_invariants", None)
-                if is_bound_async
-                else None
-            )
-            needs_async_browser_eval = callable(has_invariants_fn) and bool(has_invariants_fn())
-            if not needs_async_browser_eval:
-                # Also catch --reinwright-zero-trust drop-in on an async `page` without `async_harness`
-                auto_bridge = _stash_get(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, None)
-                active_bridge = active_harness.get_playwright_bridge()
-                for bridge_cand in (auto_bridge, active_bridge):
-                    if bridge_cand is None or not callable(getattr(bridge_cand, "adrain", None)):
-                        continue
-                    queue = getattr(bridge_cand, "_body_queue", None)
-                    pending = getattr(queue, "pending_tasks", None) if queue is not None else None
-                    if pending and any(not t.done() for t in list(pending)):
-                        needs_async_browser_eval = True
-                        break
-                    inv = active_harness.invariant_config
-                    with active_harness._lock:
-                        needs_auto_a11y = (
-                            inv.no_a11y_violations and not active_harness._a11y_reports
-                        )
-                    if bool(
-                        inv.https_only
-                        or inv.secure_cookies
-                        or inv.no_secret_leaks
-                        or inv.no_graphql_errors
-                        or inv.allowed_domains is not None
-                        or inv.forbidden_url_patterns
-                        or needs_auto_a11y
-                    ):
-                        needs_async_browser_eval = True
-                        break
-            if needs_async_browser_eval:
-                # First run sync verification so any already-captured network/console/assertion failures surface cleanly
-                active_harness.verify()
-                # Fail closed: async browser-state invariants cannot be verified synchronously after event loop exit
-                from reinwright.types import InvariantViolation
+            return
+        has_invariants_fn = (
+            getattr(async_arg, "has_active_async_page_invariants", None) if is_bound_async else None
+        )
+        needs_async_browser_eval = callable(has_invariants_fn) and bool(has_invariants_fn())
+        if not needs_async_browser_eval:
+            auto_bridge = _stash_get(item, _STASH_ZERO_TRUST_AUTO_BRIDGE, None)
+            for bridge_cand in (auto_bridge, active_harness.get_playwright_bridge()):
+                if bridge_cand is None or not callable(getattr(bridge_cand, "adrain", None)):
+                    continue
+                queue = getattr(bridge_cand, "_body_queue", None)
+                pending = getattr(queue, "pending_tasks", None) if queue is not None else None
+                if (
+                    pending and any(not t.done() for t in list(pending))
+                ) or _has_active_page_invariants(active_harness):
+                    needs_async_browser_eval = True
+                    break
+        if needs_async_browser_eval:
+            active_harness.verify()
+            from reinwright.types import InvariantViolation
 
-                violation = InvariantViolation(
-                    rule="async_teardown_unverified",
-                    message=(
-                        "Async browser-state invariants (https_only/secure_cookies/"
-                        "no_secret_leaks/allowed_domains/forbidden_url_patterns/"
-                        "no_a11y_violations) are active on async_harness, but "
-                        "`await async_harness.afinalize()` (or `async with async_harness:`) "
-                        "was not executed after the final state change."
-                    ),
-                )
-                report = active_harness.evaluate()
-                updated = report.model_copy(
-                    update={
-                        "passed": False,
-                        "invariant_violations": [*report.invariant_violations, violation],
-                    }
-                )
-                active_harness._last_report = updated
-                active_harness._verify_report(updated)
-            else:
-                active_harness.verify()
+            violation = InvariantViolation(
+                rule="async_teardown_unverified",
+                message=(
+                    "Async browser-state invariants are active, but `await async_harness.averify()` "
+                    "(or `async with async_harness:`) was not executed after the final state change."
+                ),
+            )
+            report = active_harness.evaluate()
+            updated = report.model_copy(
+                update={
+                    "passed": False,
+                    "invariant_violations": [*report.invariant_violations, violation],
+                }
+            )
+            active_harness._last_report = updated
+            active_harness._verify_report(updated)
+        else:
+            active_harness.verify()
     except ZeroTrustViolationError as exc:
         _stash_set(item, _STASH_CALL_ERROR, exc, legacy_attr="_reinwright_call_error")
         outcome.force_exception(exc)
@@ -542,43 +569,25 @@ def pytest_runtest_teardown(
                     active_bridge.detach()
     elif active_harness is not None and active_bridge is not None:
         _stash_set(item, _STASH_DROPIN_MODE, True, legacy_attr="_reinwright_dropin_mode")
-        rep_setup = _stash_get(item, _STASH_REP_SETUP, None, legacy_attr="_reinwright_rep_setup")
-        rep_call = _stash_get(item, _STASH_REP_CALL, None, legacy_attr="_reinwright_rep_call")
-        setup_failed = rep_setup is not None and rep_setup.failed
-        setup_skipped = rep_setup is not None and rep_setup.skipped
-        call_failed = rep_call is not None and rep_call.failed
-        call_skipped = rep_call is not None and rep_call.skipped
-        verified_in_call = bool(
-            _stash_get(
-                item,
-                _STASH_VERIFIED_IN_CALL,
-                False,
-                legacy_attr="_reinwright_verified_in_call",
-            )
+        s_fail, s_skip, c_fail, c_skip, verified_in_call, no_auto_verify, _, _ = _item_phase_flags(
+            item
         )
-        no_auto_verify = bool(item.config.getoption("--reinwright-no-auto-verify"))
-        existing_cached = _stash_get(item, _STASH_TEARDOWN_REPORT, None)
-
-        if existing_cached is None and active_harness._last_report is None:
-            if (
-                not setup_failed
-                and not setup_skipped
-                and not call_failed
-                and not call_skipped
-                and not verified_in_call
-                and not no_auto_verify
-            ):
+        if (
+            _stash_get(item, _STASH_TEARDOWN_REPORT, None) is None
+            and active_harness._last_report is None
+        ):
+            if not (s_fail or s_skip or c_fail or c_skip or verified_in_call or no_auto_verify):
                 try:
                     active_harness.verify()
                 except ZeroTrustViolationError as exc:
                     _stash_set(item, _STASH_TEARDOWN_ERROR, exc)
-                if active_harness._last_report is not None:
-                    _stash_set(item, _STASH_TEARDOWN_REPORT, active_harness._last_report)
             else:
                 with contextlib.suppress(Exception):
-                    evaluated = active_harness.evaluate()
-                    _stash_set(item, _STASH_TEARDOWN_REPORT, evaluated)
-        elif existing_cached is None and active_harness._last_report is not None:
+                    active_harness.evaluate()
+        if (
+            _stash_get(item, _STASH_TEARDOWN_REPORT, None) is None
+            and active_harness._last_report is not None
+        ):
             _stash_set(item, _STASH_TEARDOWN_REPORT, active_harness._last_report)
         with contextlib.suppress(Exception):
             active_bridge.detach()
@@ -655,46 +664,39 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         _log = logging.getLogger(__name__)
         try:
             with local_jsonl.open("r", encoding="utf-8") as fh:
-                for line_no, raw_line in enumerate(fh, start=1):
-                    stripped = raw_line.strip()
-                    if not stripped:
+                for line_no, raw_line in enumerate(fh, 1):
+                    if not (stripped := raw_line.strip()):
                         continue
                     try:
                         streamed_local.append(TestEvidence.model_validate(json.loads(stripped)))
                     except Exception as line_exc:
                         _log.warning(
-                            "Skipping corrupted line %d in %s: %s",
-                            line_no,
-                            local_jsonl,
-                            line_exc,
+                            "Skipping corrupted line %d in %s: %s", line_no, local_jsonl, line_exc
                         )
         except OSError as exc:
             _log.warning("Failed reading streamed evidence %s: %s", local_jsonl, exc)
 
-    if streamed_local:
-        streamed_keys = {(ev.test_name, ev.started_at) for ev in streamed_local}
-        extra_local = [ev for ev in evidences if (ev.test_name, ev.started_at) not in streamed_keys]
-        effective_local = [*streamed_local, *extra_local]
-    else:
-        effective_local = list(evidences)
-
-    has_worker_files = bool(discover_worker_shards(report_dir))
-    if not effective_local and not has_worker_files:
+    seen_keys = {(ev.test_name, ev.started_at) for ev in streamed_local}
+    effective_local = (
+        [
+            *streamed_local,
+            *(ev for ev in evidences if (ev.test_name, ev.started_at) not in seen_keys),
+        ]
+        if streamed_local
+        else list(evidences)
+    )
+    if not effective_local and not discover_worker_shards(report_dir):
         return
-
     screenshot_mode = _resolve_screenshot_mode(session.config)
-    junit_target = _resolve_junit_path(session.config)
-    sarif_target = _resolve_sarif_path(session.config)
     merged_evidences, report_paths = generate_merged_reports(
         report_dir,
         local_evidences=effective_local,
-        junit_path=junit_target,
-        sarif_path=sarif_target,
+        junit_path=_resolve_junit_path(session.config),
+        sarif_path=_resolve_sarif_path(session.config),
         screenshot_mode=screenshot_mode,
     )
     if not merged_evidences:
         return
-
     custom_html_path = _resolve_report_html_path(session.config)
     if (
         custom_html_path is not None
@@ -710,7 +712,6 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
             screenshot_mode=screenshot_mode,
         )
         report_paths = (report_paths[0], written_custom, report_paths[2], report_paths[3])
-
     _stash_set(session.config, _STASH_EVIDENCES, merged_evidences, legacy_attr=_EVIDENCES_KEY)
     _stash_set(session.config, _STASH_REPORT_PATHS, report_paths, legacy_attr=_REPORT_PATHS_KEY)
 
@@ -739,7 +740,6 @@ def pytest_terminal_summary(
 
     if not evidences:
         return
-
     terminalreporter.section("Reinwright Zero-Trust Evidence", sep="-")
     try:
         from reinwright.reporter.summary import format_terminal_summary
@@ -749,20 +749,18 @@ def pytest_terminal_summary(
         passed = sum(1 for item in evidences if item.status == TestStatus.PASSED)
         skipped = sum(1 for item in evidences if item.status == TestStatus.SKIPPED)
         failed = len(evidences) - passed - skipped
-        summary_text = (
-            f"Tests recorded: {len(evidences)} "
-            f"({passed} passed, {failed} failed, {skipped} skipped)"
-        )
-
+        summary_text = f"Tests recorded: {len(evidences)} ({passed} passed, {failed} failed, {skipped} skipped)"
     for line in summary_text.splitlines():
         terminalreporter.write_line(line)
-
-    report_paths = _stash_get(config, _STASH_REPORT_PATHS, None, legacy_attr=_REPORT_PATHS_KEY)
-    if report_paths is not None:
-        evidence_path, html_path, junit_path, sarif_path = report_paths
-        terminalreporter.write_line(f"Evidence JSON : {evidence_path}")
-        terminalreporter.write_line(f"HTML Report   : {html_path}")
-        if junit_path is not None:
-            terminalreporter.write_line(f"JUnit XML     : {junit_path}")
-        if sarif_path is not None:
-            terminalreporter.write_line(f"SARIF Report  : {sarif_path}")
+    if (
+        report_paths := _stash_get(config, _STASH_REPORT_PATHS, None, legacy_attr=_REPORT_PATHS_KEY)
+    ) is not None:
+        ev_p, html_p, junit_p, sarif_p = report_paths
+        for lbl, p in (
+            ("Evidence JSON", ev_p),
+            ("HTML Report  ", html_p),
+            ("JUnit XML    ", junit_p),
+            ("SARIF Report ", sarif_p),
+        ):
+            if p is not None:
+                terminalreporter.write_line(f"{lbl} : {p}")

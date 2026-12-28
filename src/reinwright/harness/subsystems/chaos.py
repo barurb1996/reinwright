@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from reinwright.exceptions import ZeroTrustViolationError
 from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import IdempotencyReport
 
@@ -201,6 +202,7 @@ class ChaosSubsystem:
         state_check: Callable[[], bool] | None = None,
         allowed_statuses: set[int] | None = None,
         name: str | None = None,
+        fail_fast: bool = False,
     ) -> IdempotencyReport:
         """Probe concurrent idempotency/race behavior and record the deterministic verdict."""
         from reinwright.api.security_probes import run_idempotency_probe
@@ -218,9 +220,15 @@ class ChaosSubsystem:
                 state_check=state_check,
                 allowed_statuses=allowed_statuses,
             )
-        return self._record_idempotency_report(
+        safe_report = self._record_idempotency_report(
             report, method=method, path=path, concurrency=concurrency, name=name
         )
+        if fail_fast and not safe_report.passed:
+            ver_report = self._harness.evaluate()
+            raise ZeroTrustViolationError(
+                self._harness._format_failure_report(ver_report), report=ver_report
+            )
+        return safe_report
 
 
 __all__ = ["ChaosSubsystem"]

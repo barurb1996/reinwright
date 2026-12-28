@@ -630,7 +630,7 @@ def test_e2e_record_eject_async_cli_and_execute_pytest_asyncio_on_real_chromium(
     assert "@pytest.mark.asyncio" in code
     assert "async def test_" in code
     assert "async with attach_async_playwright_page(" in code
-    assert "await async_harness.afinalize()" in code
+    assert "await async_harness.averify()" in code
     assert "await expect(page).to_have_url(" in code
 
     proc = _run_ejected_pytest(

@@ -1074,11 +1074,40 @@ def test_no_new_compat_lazy_exports() -> None:
 
 
 def test_sync_async_harness_api_parity() -> None:
-    """Guard method presence and typed parameter parity between sync and async harnesses."""
+    """Guard method presence, param names/kinds/defaults, and live fail_fast=False parity."""
+    import asyncio
+    import base64
     import inspect
+    import sqlite3
+    import tempfile
+    from types import SimpleNamespace
 
+    import httpx
+
+    from reinwright.api.async_client import AsyncReinwrightAPIClient
+    from reinwright.api.client import ReinwrightAPIClient
+    from reinwright.audits.a11y import arun_a11y_audit
+    from reinwright.exceptions import (
+        SecurityViolationError,
+        VisualRegressionError,
+        ZeroTrustViolationError,
+    )
     from reinwright.harness.assertions import AssertionHarness
     from reinwright.harness.async_harness import AsyncAssertionHarness
+    from reinwright.harness.oracles import WebhookCall
+    from reinwright.harness.upstream_mock import AsyncUpstreamMockServer, UpstreamMockServer
+    from reinwright.types import AuthMatrixCase, PageSnapshot
+
+    assert inspect.iscoroutinefunction(arun_a11y_audit)
+    assert issubclass(AsyncUpstreamMockServer, UpstreamMockServer)
+    assert isinstance(AssertionHarness.driver, property)
+    assert AssertionHarness.driver.fset is None
+    assert inspect.iscoroutinefunction(AsyncAssertionHarness.averify)
+    assert inspect.iscoroutinefunction(AsyncAssertionHarness.afinalize)
+    assert inspect.iscoroutinefunction(AsyncAssertionHarness.require_url)
+
+    async_harness_inst = AsyncAssertionHarness(test_name="upstream_type_check")
+    assert isinstance(async_harness_inst.mock_upstream(), AsyncUpstreamMockServer)
 
     for method_name in sorted(_REQUIRED_HARNESS_PARITY_METHODS):
         if method_name in _KNOWN_HARNESS_PARITY_DRIFT:
@@ -1089,17 +1118,12 @@ def test_sync_async_harness_api_parity() -> None:
         assert async_fn is not None, f"AsyncAssertionHarness missing {method_name!r}"
 
         sync_params = {
-            name: p
-            for name, p in inspect.signature(sync_fn).parameters.items()
-            if name != "self"
+            name: p for name, p in inspect.signature(sync_fn).parameters.items() if name != "self"
         }
         async_params = {
-            name: p
-            for name, p in inspect.signature(async_fn).parameters.items()
-            if name != "self"
+            name: p for name, p in inspect.signature(async_fn).parameters.items() if name != "self"
         }
 
-        # Async twin must not collapse typed sync parameters into untyped `**kwargs`
         if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sync_params.values()):
             assert not (
                 len(async_params) <= 2
@@ -1107,11 +1131,208 @@ def test_sync_async_harness_api_parity() -> None:
                 and len(sync_params) > 3
             ), f"AsyncAssertionHarness.{method_name} collapses typed parameters into **kwargs"
 
-        # Every sync parameter must exist by name on async (async may add `timeout_s`)
         missing = sorted(set(sync_params) - set(async_params))
         assert not missing, (
             f"AsyncAssertionHarness.{method_name} missing sync parameter(s): {missing}"
         )
+
+        # Verify Parameter.kind and default value match for every shared parameter
+        for pname, sp in sync_params.items():
+            ap = async_params[pname]
+            assert ap.kind == sp.kind, (
+                f"{method_name}({pname}): sync kind={sp.kind.name} != async kind={ap.kind.name}"
+            )
+            assert ap.default == sp.default, (
+                f"{method_name}({pname}): sync default={sp.default!r} != async default={ap.default!r}"
+            )
+
+    # Every shared expect_* method must default to fail_fast=False and NOT raise until verify()/averify()
+    shared_expect_methods = (
+        "expect_url",
+        "expect_title",
+        "expect_text",
+        "expect_cookie",
+        "expect_local_storage",
+        "expect_sql_row",
+        "expect_webhook",
+        "expect_auth_matrix",
+        "expect_idempotent",
+        "expect_visual_match",
+    )
+    for ename in shared_expect_methods:
+        for cls in (AssertionHarness, AsyncAssertionHarness):
+            p = inspect.signature(getattr(cls, ename)).parameters.get("fail_fast")
+            assert p is not None and p.default is False, (
+                f"{cls.__name__}.{ename} must declare fail_fast: bool = False"
+            )
+
+    png_a = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    png_b = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+
+    class _SyncDrv:
+        def attach_observer(self, **_kw: object) -> None:
+            pass
+
+        def current_url(self) -> str:
+            return "https://app.test/actual"
+
+        def title(self) -> str:
+            return "Actual"
+
+        def page_text(self) -> str:
+            return "Actual body"
+
+        def cookies(self) -> list[dict[str, object]]:
+            return [{"name": "sid", "value": "wrong"}]
+
+        def local_storage(self) -> dict[str, str]:
+            return {"k": "wrong"}
+
+        def session_storage(self) -> dict[str, str]:
+            return {"s": "wrong"}
+
+        def snapshot(self) -> PageSnapshot:
+            return PageSnapshot(
+                url="https://app.test/actual",
+                title="Actual",
+                text_excerpt="Actual body",
+                screenshot_b64=base64.b64encode(png_b).decode("ascii"),
+            )
+
+    class _AsyncDrv:
+        def __init__(self) -> None:
+            self.page = SimpleNamespace(url="https://app.test/actual")
+
+        def attach_observer(self, **_kw: object) -> None:
+            pass
+
+        def detach_observer(self, **_kw: object) -> None:
+            pass
+
+        async def current_url(self) -> str:
+            return "https://app.test/actual"
+
+        async def title(self) -> str:
+            return "Actual"
+
+        async def page_text(self) -> str:
+            return "Actual body"
+
+        async def cookies(self) -> list[dict[str, object]]:
+            return [{"name": "sid", "value": "wrong"}]
+
+        async def local_storage(self) -> dict[str, str]:
+            return {"k": "wrong"}
+
+        async def session_storage(self) -> dict[str, str]:
+            return {"s": "wrong"}
+
+        async def snapshot(self) -> PageSnapshot:
+            return PageSnapshot(
+                url="https://app.test/actual",
+                title="Actual",
+                text_excerpt="Actual body",
+                screenshot_b64=base64.b64encode(png_b).decode("ascii"),
+            )
+
+    def _bad_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/secret":
+            return httpx.Response(200, json={"leaked": True})
+        return httpx.Response(200, json={"id": req.headers.get("x-seq", "dup")})
+
+    auth_cases = [
+        AuthMatrixCase(
+            name="deny_anon",
+            method="GET",
+            path="/secret",
+            expected_statuses={"anon": {401}},
+        )
+    ]
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t (id INTEGER)")
+    conn.commit()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline_dir = Path(tmp)
+            (baseline_dir / "vis.png").write_bytes(png_a)
+
+            # Sync harness: fail_fast=False never raises; verify() raises
+            sh = AssertionHarness(_SyncDrv(), test_name="sync_fail_fast")  # type: ignore[arg-type]
+            assert sh.driver is not None
+            assert sh.expect_url("/missing").passed is False
+            assert sh.expect_title("Missing").passed is False
+            assert sh.expect_text("Missing").passed is False
+            assert sh.expect_cookie("sid", value="right").passed is False
+            assert sh.expect_local_storage("k", value="right").passed is False
+            assert sh.expect_sql_row(conn, "SELECT id FROM t", min_rows=1).passed is False
+            assert sh.expect_webhook([WebhookCall(method="POST", path="/a")], "/b").passed is False
+            assert (
+                sh.expect_visual_match("vis", baseline_dir=baseline_dir, threshold=0.0).passed
+                is False
+            )
+            with ReinwrightAPIClient(
+                base_url="https://api.test", transport=httpx.MockTransport(_bad_handler)
+            ) as sc:
+                assert sh.expect_auth_matrix(sc, auth_cases, roles={"anon": {}}).passed is False
+                assert (
+                    sh.expect_idempotent(
+                        sc, "POST", "/pay", concurrency=2, allowed_statuses={201}
+                    ).passed
+                    is False
+                )
+            with pytest.raises(ZeroTrustViolationError):
+                sh.verify()
+
+            # Async harness: fail_fast=False never raises; fail_fast=True raises immediately
+            async def _check_async() -> None:
+                ah = AsyncAssertionHarness(test_name="async_fail_fast")
+                ah.attach_async_driver(_AsyncDrv())
+                assert (await ah.expect_url("/missing")).passed is False
+                assert (await ah.expect_title("Missing")).passed is False
+                assert (await ah.expect_text("Missing")).passed is False
+                assert (await ah.expect_cookie("sid", value="right")).passed is False
+                assert (await ah.expect_local_storage("k", value="right")).passed is False
+                assert (await ah.expect_sql_row(conn, "SELECT id FROM t", min_rows=1)).passed is False
+                assert (
+                    ah.expect_webhook([WebhookCall(method="POST", path="/a")], "/b").passed
+                    is False
+                )
+                assert (
+                    await ah.expect_visual_match("vis", baseline_dir=baseline_dir, threshold=0.0)
+                ).passed is False
+                async with AsyncReinwrightAPIClient(
+                    base_url="https://api.test", transport=httpx.MockTransport(_bad_handler)
+                ) as ac:
+                    assert (
+                        await ah.expect_auth_matrix(ac, auth_cases, roles={"anon": {}})
+                    ).passed is False
+                    assert (
+                        await ah.expect_idempotent(
+                            ac, "POST", "/pay", concurrency=2, allowed_statuses={201}
+                        )
+                    ).passed is False
+                    with pytest.raises(SecurityViolationError):
+                        await ah.expect_auth_matrix(
+                            ac, auth_cases, roles={"anon": {}}, fail_fast=True
+                        )
+                with pytest.raises(ZeroTrustViolationError):
+                    await ah.expect_url("/missing", fail_fast=True)
+                with pytest.raises(ZeroTrustViolationError):
+                    await ah.require_url("/missing")
+                with pytest.raises(VisualRegressionError):
+                    await ah.expect_visual_match(
+                        "vis", baseline_dir=baseline_dir, threshold=0.0, fail_fast=True
+                    )
+                with pytest.raises(ZeroTrustViolationError):
+                    await ah.averify()
+
+            asyncio.run(_check_async())
+    finally:
+        conn.close()
 
 
 def test_no_blocking_calls_in_async_functions() -> None:

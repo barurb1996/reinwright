@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import http.server
 import os
+import sys
 import threading
 from collections.abc import Generator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -19,6 +21,9 @@ from reinwright.harness.async_harness import AsyncAssertionHarness
 from reinwright.types import ActionType, AgentAction, AgentConfig
 
 pytestmark = [pytest.mark.browser, pytest.mark.asyncio]
+pytest_plugins = ["pytester"]
+_REAL_USER_HOME = Path.home()
+_REAL_PW_BROWSERS_PATH = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
 
 
 def _make_async_test_server() -> tuple[http.server.ThreadingHTTPServer, str]:
@@ -156,3 +161,80 @@ async def test_real_chromium_async_bridge_catches_500_html_secret_leak(async_dem
             assert any(v.rule == "no_secret_leaks" for v in exc_info.value.report.invariant_violations)
         finally:
             await browser.close()
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_real_chromium_pytest_asyncio_fixtures_zero_leaks(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    async_demo_server: str,
+) -> None:
+    """Non-mocked acceptance gate: 3 consecutive tests using built-in async_driver + async_harness."""
+    import subprocess
+
+    pytest.importorskip("playwright.async_api")
+    if _REAL_PW_BROWSERS_PATH:
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", _REAL_PW_BROWSERS_PATH)
+    else:
+        cache_dir = (
+            _REAL_USER_HOME / "Library" / "Caches" / "ms-playwright"
+            if sys.platform == "darwin"
+            else (
+                _REAL_USER_HOME / "AppData" / "Local" / "ms-playwright"
+                if sys.platform == "win32"
+                else _REAL_USER_HOME / ".cache" / "ms-playwright"
+            )
+        )
+        if cache_dir.exists():
+            monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(cache_dir))
+
+    def _playwright_child_pids() -> set[int]:
+        out = subprocess.check_output(["ps", "-axo", "pid,args"], text=True)
+        pids: set[int] = set()
+        for line in out.splitlines():
+            low = line.lower()
+            if "chrome-headless-shell" in low or "playwright/driver" in low or "chromium" in low:
+                parts = line.strip().split(None, 1)
+                if parts and parts[0].isdigit():
+                    pids.add(int(parts[0]))
+        return pids
+
+    before_pids = _playwright_child_pids()
+    pytester.makepyfile(
+        test_three_async_browser_tests=f"""
+        import pytest
+
+        pytestmark = [pytest.mark.browser, pytest.mark.asyncio]
+
+        async def test_one(async_driver, async_harness):
+            await async_driver.goto("{async_demo_server}/")
+            await async_harness.expect_title("Async E2E App")
+            await async_harness.expect_text("Async Checkout")
+
+        async def test_two(async_driver, async_harness):
+            await async_driver.goto("{async_demo_server}/")
+            await async_harness.expect_url("{async_demo_server}")
+            res = await async_harness.expect_text("Pay Now")
+            assert res.passed is True
+
+        async def test_three(async_driver, async_harness):
+            await async_driver.goto("{async_demo_server}/")
+            await async_harness.expect_selector_visible("#pay-btn")
+            await async_harness.expect_text("idle")
+        """
+    )
+    proc = pytester.runpytest_subprocess(
+        "-W",
+        "error::ResourceWarning",
+        "-o",
+        "asyncio_default_fixture_loop_scope=function",
+        f"--reinwright-report-dir={pytester.path / 'rpt'}",
+        "-v",
+    )
+    assert proc.ret == 0, f"STDOUT:\n{proc.stdout.str()}\nSTDERR:\n{proc.stderr.str()}"
+    proc.stdout.fnmatch_lines(["*3 passed*"])
+    assert "ResourceWarning" not in proc.stderr.str()
+    assert "ResourceWarning" not in proc.stdout.str()
+    leaked_pids = _playwright_child_pids() - before_pids
+    assert not leaked_pids, f"Leaked Chromium/Playwright child process PIDs: {sorted(leaked_pids)}"

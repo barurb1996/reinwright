@@ -808,12 +808,14 @@ class TestAsyncPlaywrightBridgeAndHarness:
             with pytest.raises(NetworkContractError):
                 harness_missing.expect_network_called("/never-called")
 
-            # Failing DOM assertion raises ZeroTrustViolationError
+            # Failing DOM assertion raises ZeroTrustViolationError when fail_fast=True
             page = _FakeAsyncPage(url="https://app.example.com/wrong")
             harness_dom = AsyncAssertionHarness(test_name="test_dom_fail")
             harness_dom.attach_async_page(page)
             with pytest.raises(ZeroTrustViolationError):
-                await harness_dom.expect_url("https://app.example.com/expected", exact=True)
+                await harness_dom.expect_url(
+                    "https://app.example.com/expected", exact=True, fail_fast=True
+                )
             harness_dom._detach_sync()
 
         asyncio.run(_run())
@@ -875,17 +877,23 @@ class TestAsyncPlaywrightBridgeAndHarness:
             h_red = AsyncAssertionHarness(test_name="async_storage_redaction")
             h_red.attach_async_page(red_page)
             with pytest.raises(ZeroTrustViolationError) as cookie_exc:
-                await h_red.expect_cookie("session_id", value="wrong-cookie-secret")
+                await h_red.expect_cookie(
+                    "session_id", value="wrong-cookie-secret", fail_fast=True
+                )
             assert "super-secret-cookie-val" not in str(cookie_exc.value)
             assert "wrong-cookie-secret" not in str(cookie_exc.value)
 
             with pytest.raises(ZeroTrustViolationError) as ls_exc:
-                await h_red.expect_local_storage("api_key", value="sk-live-expected00000000000000")
+                await h_red.expect_local_storage(
+                    "api_key", value="sk-live-expected00000000000000", fail_fast=True
+                )
             assert "sk-live-secret9999999999999999" not in str(ls_exc.value)
             assert "sk-live-expected00000000000000" not in str(ls_exc.value)
 
             with pytest.raises(ZeroTrustViolationError) as ss_exc:
-                await h_red.expect_session_storage("auth_token", value="ghp_expected00000000000000000")
+                await h_red.expect_session_storage(
+                    "auth_token", value="ghp_expected00000000000000000", fail_fast=True
+                )
             assert "ghp_1234567890abcdefghij123456" not in str(ss_exc.value)
             assert "ghp_expected00000000000000000" not in str(ss_exc.value)
             h_red._detach_sync()
@@ -1180,25 +1188,27 @@ class TestZeroConfigDropInPlugin:
         )
         pytester.makepyfile(
             test_async_fixtures="""
-            import asyncio
+            import pytest
 
-            def test_async_fixtures_pass(async_harness, async_api_client):
-                async def _run():
-                    async with async_api_client as client:
-                        resp = await client.get("/ok")
-                        async_harness.expect_api(resp, status=200, json_path=("ok", True))
-                        async_harness.expect_network_called("/ok", status=200)
-                asyncio.run(_run())
+            @pytest.mark.asyncio
+            async def test_async_fixtures_pass(async_harness, async_api_client):
+                async with async_api_client as client:
+                    resp = await client.get("/ok")
+                    async_harness.expect_api(resp, status=200, json_path=("ok", True))
+                    async_harness.expect_network_called("/ok", status=200)
 
-            def test_async_fixtures_catch_5xx(async_harness, async_api_client):
-                async def _run():
-                    async with async_api_client as client:
-                        await client.get("/fail")
-                asyncio.run(_run())
+            @pytest.mark.asyncio
+            async def test_async_fixtures_catch_5xx(async_harness, async_api_client):
+                async with async_api_client as client:
+                    await client.get("/fail")
             """
         )
         report_dir = pytester.path / "fixture-report"
-        result = pytester.runpytest(f"--reinwright-report-dir={report_dir}")
+        result = pytester.runpytest(
+            "-o",
+            "asyncio_default_fixture_loop_scope=function",
+            f"--reinwright-report-dir={report_dir}",
+        )
         result.assert_outcomes(passed=1, failed=1)
         assert (report_dir / "evidence.json").exists()
         assert (report_dir / "report.html").exists()
@@ -1352,14 +1362,12 @@ class TestZeroConfigDropInPlugin:
                 harness.attach(page).invariants(secure_cookies=True)
                 assert False, "intentional call failure"
 
-            def test_async_api_client_teardown_does_not_call_asyncio_run(
+            @pytest.mark.asyncio
+            async def test_async_api_client_teardown_does_not_call_asyncio_run(
                 async_api_client, monkeypatch
             ):
-                async def _run():
-                    # Leave client unclosed intentionally so fixture teardown handles it
-                    assert async_api_client.closed is False
-
-                asyncio.run(_run())
+                # Leave client unclosed intentionally so fixture teardown handles it
+                assert async_api_client.closed is False
                 orig_run = asyncio.run
 
                 def _forbid_new_loop(*args, **kwargs):
@@ -1371,6 +1379,8 @@ class TestZeroConfigDropInPlugin:
         )
         report_dir = pytester.path / "teardown-order"
         result = pytester.runpytest(
+            "-o",
+            "asyncio_default_fixture_loop_scope=function",
             "--reinwright-no-auto-verify",
             f"--reinwright-report-dir={report_dir}",
         )

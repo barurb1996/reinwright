@@ -1,15 +1,4 @@
-"""Deterministic WCAG 2.0/2.1/2.2 accessibility audits powered by axe-core.
-
-:func:`run_a11y_audit` executes the real ``axe-core`` engine via
-``axe-playwright-python`` (lazily imported from the optional ``reinwright[a11y]``
-or ``reinwright[web]`` extra), providing 90+ deterministic WCAG 2.0/2.1/2.2 &
-best-practice rules, modern CSS color space support (``oklch()``, ``lab()``,
-``color()``), proper ``:disabled`` exclusion, open Shadow DOM traversal, and
-same-origin ``<iframe>`` evaluation.
-
-It never returns a silent false-pass when live DOM evaluation
-(``page.evaluate``) is unavailable.
-"""
+"""Deterministic WCAG 2.0/2.1/2.2 accessibility audits powered by axe-core."""
 
 from __future__ import annotations
 
@@ -18,6 +7,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
+from reinwright._sans_io import maybe_await
 from reinwright.exceptions import ReinwrightError
 from reinwright.types import A11yImpact, A11yReport, A11yViolation
 
@@ -53,10 +43,13 @@ _AXE_INSTALL_HINT = (
 _LOGGER = logging.getLogger(__name__)
 
 
-def _load_axe_class() -> type[Any]:
-    """Lazily import ``Axe`` from ``axe_playwright_python.sync_playwright``."""
+def _load_axe_class(*, async_mode: bool = False) -> type[Any]:
+    """Lazily import ``Axe`` from ``axe_playwright_python.{sync,async}_playwright``."""
     try:
-        from axe_playwright_python.sync_playwright import Axe
+        if async_mode:
+            from axe_playwright_python.async_playwright import Axe
+        else:
+            from axe_playwright_python.sync_playwright import Axe
     except ImportError as exc:
         raise ImportError(_AXE_INSTALL_HINT) from exc
     return Axe
@@ -104,75 +97,73 @@ def _flatten_axe_target(target: Any) -> str:
     return " >>> ".join(parts)
 
 
-def _format_axe_node_message(
-    violation: Mapping[str, Any],
-    node: Mapping[str, Any] | None,
-) -> str:
-    """Combine axe-core violation help/description with node-level failure diagnostics."""
+def _format_axe_node_message(violation: Mapping[str, Any], node: Mapping[str, Any] | None) -> str:
     help_text = str(violation.get("help") or "").strip()
-    description = str(violation.get("description") or "").strip()
-    header = help_text or description
-    if help_text and description and description != help_text and help_text not in description:
-        header = f"{help_text}: {description}"
-
+    desc = str(violation.get("description") or "").strip()
+    header = (
+        f"{help_text}: {desc}"
+        if help_text and desc and desc != help_text and help_text not in desc
+        else (help_text or desc)
+    )
     detail = ""
     if node is not None:
-        failure_summary = str(node.get("failureSummary") or "").strip()
-        if failure_summary:
-            lines = [line.strip() for line in failure_summary.splitlines() if line.strip()]
-            detail = " ".join(lines)
+        if fs := str(node.get("failureSummary") or "").strip():
+            detail = " ".join(line.strip() for line in fs.splitlines() if line.strip())
         else:
-            check_msgs: list[str] = []
+            msgs: list[str] = []
             for bucket in ("all", "any", "none"):
                 checks = node.get(bucket)
                 if isinstance(checks, Sequence) and not isinstance(checks, (str, bytes, bytearray)):
                     for chk in checks:
-                        if isinstance(chk, Mapping):
-                            msg = str(chk.get("message") or "").strip()
-                            if msg and msg not in check_msgs:
-                                check_msgs.append(msg)
-            if check_msgs:
-                detail = "; ".join(check_msgs)
-
+                        if (
+                            isinstance(chk, Mapping)
+                            and (m := str(chk.get("message") or "").strip())
+                            and m not in msgs
+                        ):
+                            msgs.append(m)
+            detail = "; ".join(msgs)
     if header and detail:
         return f"{header} — {detail}"
-    if detail:
-        return detail
-    if header:
-        return header
-    rule_id = str(violation.get("id") or "unknown")
-    return f"Accessibility rule {rule_id!r} violated."
+    return detail or header or f"Accessibility rule {violation.get('id') or 'unknown'!r} violated."
 
 
 def _build_axe_options(
     *,
     tags: Sequence[str] | None = None,
+    rules: Sequence[str] | Mapping[str, Any] | None = None,
     options: Mapping[str, Any] | None = None,
     include_frames: bool = True,
 ) -> dict[str, Any]:
     """Build axe-core ``options`` dict ensuring ``violations`` and ``passes`` are collected."""
     resolved: dict[str, Any] = dict(options) if options is not None else {}
-
-    raw_result_types = resolved.get("resultTypes")
-    if isinstance(raw_result_types, Sequence) and not isinstance(
-        raw_result_types, (str, bytes, bytearray)
-    ):
-        result_types = [str(rt) for rt in raw_result_types if str(rt).strip()]
-    else:
-        result_types = []
-    for required_type in ("violations", "passes"):
-        if required_type not in result_types:
-            result_types.append(required_type)
+    raw_rt = resolved.get("resultTypes")
+    result_types = (
+        [str(rt) for rt in raw_rt if str(rt).strip()]
+        if isinstance(raw_rt, Sequence) and not isinstance(raw_rt, (str, bytes, bytearray))
+        else []
+    )
+    for req in ("violations", "passes"):
+        if req not in result_types:
+            result_types.append(req)
     resolved["resultTypes"] = result_types
-
-    if tags is not None:
-        cleaned_tags = [str(tag).strip() for tag in tags if str(tag).strip()]
-        if cleaned_tags and "runOnly" not in resolved:
-            resolved["runOnly"] = {"type": "tag", "values": cleaned_tags}
-
-    if not include_frames and "iframes" not in resolved:
-        resolved["iframes"] = False
-
+    if (
+        tags is not None
+        and "runOnly" not in resolved
+        and (cleaned := [str(t).strip() for t in tags if str(t).strip()])
+    ):
+        resolved["runOnly"] = {"type": "tag", "values": cleaned}
+    if rules is not None:
+        if isinstance(rules, Mapping):
+            resolved.setdefault("rules", dict(rules))
+        elif (
+            isinstance(rules, Sequence)
+            and not isinstance(rules, (str, bytes, bytearray))
+            and "runOnly" not in resolved
+            and (cleaned_r := [str(r).strip() for r in rules if str(r).strip()])
+        ):
+            resolved["runOnly"] = {"type": "rule", "values": cleaned_r}
+    if not include_frames:
+        resolved.setdefault("iframes", False)
     return resolved
 
 
@@ -260,92 +251,119 @@ def evaluate_axe_results(
     )
 
 
-def _extract_url(page_or_driver: Any, target: Any) -> str:
-    current_url = getattr(page_or_driver, "current_url", None)
-    if callable(current_url):
-        with contextlib.suppress(Exception):
-            val = current_url()
-            if isinstance(val, str):
-                return val
+def _url_candidates(page_or_driver: Any, target: Any) -> list[tuple[str, Any]]:
+    cands: list[tuple[str, Any]] = []
+    if callable(cur := getattr(page_or_driver, "current_url", None)):
+        cands.append(("call", cur))
     for obj in (target, page_or_driver):
-        url_attr = getattr(obj, "url", None)
-        if callable(url_attr):
-            with contextlib.suppress(Exception):
-                val = url_attr()
-                if isinstance(val, str):
-                    return val
-        elif isinstance(url_attr, str):
-            return url_attr
+        u = getattr(obj, "url", None)
+        if callable(u):
+            cands.append(("call", u))
+        elif isinstance(u, str):
+            cands.append(("str", u))
+    return cands
+
+
+def _extract_url(page_or_driver: Any, target: Any) -> str:
+    for kind, val in _url_candidates(page_or_driver, target):
+        if kind == "str":
+            return str(val)
+        with contextlib.suppress(Exception):
+            if isinstance(out := val(), str):
+                return out
+    return ""
+
+
+async def _aextract_url(page_or_driver: Any, target: Any) -> str:
+    for kind, val in _url_candidates(page_or_driver, target):
+        if kind == "str":
+            return str(val)
+        with contextlib.suppress(Exception):
+            if isinstance(out := await maybe_await(val()), str):
+                return out
     return ""
 
 
 def _resolve_eval_target(page_or_driver: Any) -> Any:
-    """Resolve a Playwright-compatible page exposing ``.evaluate()`` or raise ``ReinwrightError``."""
     if page_or_driver is None:
         raise ReinwrightError(
-            "run_a11y_audit requires a Playwright Page or a BrowserDriver exposing "
-            ".page with .evaluate(); got None."
+            "run_a11y_audit requires a Playwright Page or a BrowserDriver exposing .page with .evaluate(); got None."
         )
-    inner_page = getattr(page_or_driver, "page", None)
-    if inner_page is not None and callable(getattr(inner_page, "evaluate", None)):
-        return inner_page
+    inner = getattr(page_or_driver, "page", None)
+    if inner is not None and callable(getattr(inner, "evaluate", None)):
+        return inner
     if callable(getattr(page_or_driver, "evaluate", None)):
         return page_or_driver
     raise ReinwrightError(
-        f"run_a11y_audit requires a Playwright Page or a BrowserDriver exposing .page "
-        f"with .evaluate() (got {type(page_or_driver).__name__!r}). Refusing to return "
-        "a silent false-pass accessibility report without live DOM evaluation."
+        f"run_a11y_audit requires a Playwright Page or a BrowserDriver exposing .page with .evaluate() "
+        f"(got {type(page_or_driver).__name__!r}). Refusing to return a silent false-pass accessibility report."
     )
 
 
-def _inject_axe_into_child_frames(target: Any, axe_script: str) -> None:
-    """Inject axe-core into accessible child frames so ``axe.run()`` audits same-origin iframes."""
+def _iter_child_frames(target: Any) -> list[tuple[int, Any]]:
     frames_attr = getattr(target, "frames", None)
     if not isinstance(frames_attr, Sequence) or isinstance(frames_attr, (str, bytes, bytearray)):
-        return
+        return []
+    main = getattr(target, "main_frame", None)
+    return [
+        (i, f)
+        for i, f in enumerate(frames_attr)
+        if f is not None
+        and f is not target
+        and f is not main
+        and callable(getattr(f, "evaluate", None))
+    ]
 
-    main_frame = getattr(target, "main_frame", None)
-    for idx, frame in enumerate(frames_attr):
-        if frame is None or frame is target or frame is main_frame:
-            continue
-        evaluate_fn = getattr(frame, "evaluate", None)
-        if not callable(evaluate_fn):
-            continue
+
+def _inject_axe_into_child_frames(target: Any, axe_script: str) -> None:
+    for idx, frame in _iter_child_frames(target):
         try:
-            evaluate_fn(axe_script)
+            frame.evaluate(axe_script)
         except Exception as exc:
             _LOGGER.debug("Skipping child frame #%d during axe-core injection: %s", idx, exc)
 
 
-def _run_axe_audit(
+async def _ainject_axe_into_child_frames(target: Any, axe_script: str) -> None:
+    for idx, frame in _iter_child_frames(target):
+        try:
+            await maybe_await(frame.evaluate(axe_script))
+        except Exception as exc:
+            _LOGGER.debug("Skipping child frame #%d during async axe-core injection: %s", idx, exc)
+
+
+def _prepare_axe(
     page_or_driver: Any,
     *,
-    min_impact: A11yImpact,
+    engine: A11yEngine,
+    async_mode: bool,
     tags: Sequence[str] | None,
-    context: str | list[Any] | dict[str, Any] | None,
+    rules: Sequence[str] | Mapping[str, Any] | None,
     options: Mapping[str, Any] | None,
     include_frames: bool,
-) -> A11yReport:
-    axe_cls = _load_axe_class()
+) -> tuple[Any, Any, str | None, dict[str, Any]]:
+    if engine != "axe":
+        raise ValueError(f"Unsupported a11y engine {engine!r}; only 'axe' is supported.")
+    axe = _load_axe_class(async_mode=async_mode)()
     target = _resolve_eval_target(page_or_driver)
-
-    axe = axe_cls()
-    if include_frames:
-        axe_script = getattr(axe, "axe_script", None)
-        if isinstance(axe_script, str) and axe_script:
-            _inject_axe_into_child_frames(target, axe_script)
-
-    axe_options = _build_axe_options(
-        tags=tags,
-        options=options,
-        include_frames=include_frames,
+    raw_script = getattr(axe, "axe_script", None) if include_frames else None
+    script = raw_script if isinstance(raw_script, str) and raw_script else None
+    return (
+        axe,
+        target,
+        script,
+        _build_axe_options(tags=tags, rules=rules, options=options, include_frames=include_frames),
     )
-    axe_results = axe.run(target, context=context, options=axe_options)
-    fallback_url = _extract_url(page_or_driver, target)
+
+
+def _finalize_axe_report(
+    axe_results: Any, *, min_impact: A11yImpact, fallback_url: str
+) -> A11yReport:
     report = evaluate_axe_results(axe_results, min_impact=min_impact)
-    if not report.url and fallback_url:
-        report = report.model_copy(update={"url": fallback_url})
-    return report
+    return (
+        report.model_copy(update={"url": fallback_url})
+        if not report.url and fallback_url
+        else report
+    )
 
 
 def run_a11y_audit(
@@ -354,40 +372,56 @@ def run_a11y_audit(
     min_impact: A11yImpact = A11yImpact.SERIOUS,
     engine: A11yEngine = "axe",
     tags: Sequence[str] | None = None,
+    rules: Sequence[str] | Mapping[str, Any] | None = None,
     context: str | list[Any] | dict[str, Any] | None = None,
     options: Mapping[str, Any] | None = None,
     include_frames: bool = True,
 ) -> A11yReport:
-    """Run a deterministic ``axe-core`` accessibility audit on a Playwright Page or BrowserDriver.
-
-    Args:
-        page_or_driver: A Playwright ``Page`` (exposing ``.evaluate``) or a
-            Reinwright ``BrowserDriver`` exposing ``.page``.
-        min_impact: Minimum violation impact severity required to fail the audit.
-        engine: Must be ``"axe"`` (executes real ``axe-core`` via ``axe-playwright-python``).
-        tags: Optional axe-core standard tags (e.g. ``["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]``)
-            forwarded to ``axe.run`` via ``options["runOnly"]``.
-        context: Optional axe-core context selector/object (include/exclude).
-        options: Optional raw axe-core ``options`` mapping.
-        include_frames: When ``True`` (default), injects/evaluates accessible
-            child frames as well.
-
-    Raises:
-        ImportError: When ``axe-playwright-python`` is not installed.
-        ReinwrightError: When ``page_or_driver`` does not expose a live Playwright
-            page with ``.evaluate()``.
-        ValueError: When ``engine`` is not ``"axe"``.
-    """
-    if engine != "axe":
-        raise ValueError(f"Unsupported a11y engine {engine!r}; only 'axe' is supported.")
-
-    return _run_axe_audit(
+    """Run a deterministic ``axe-core`` accessibility audit on a Playwright Page or BrowserDriver."""
+    axe, target, script, axe_options = _prepare_axe(
         page_or_driver,
-        min_impact=min_impact,
+        engine=engine,
+        async_mode=False,
         tags=tags,
-        context=context,
+        rules=rules,
         options=options,
         include_frames=include_frames,
+    )
+    if script is not None:
+        _inject_axe_into_child_frames(target, script)
+    return _finalize_axe_report(
+        axe.run(target, context=context, options=axe_options),
+        min_impact=min_impact,
+        fallback_url=_extract_url(page_or_driver, target),
+    )
+
+
+async def arun_a11y_audit(
+    page_or_driver: Any = None,
+    *,
+    min_impact: A11yImpact = A11yImpact.SERIOUS,
+    engine: A11yEngine = "axe",
+    tags: Sequence[str] | None = None,
+    rules: Sequence[str] | Mapping[str, Any] | None = None,
+    context: str | list[Any] | dict[str, Any] | None = None,
+    options: Mapping[str, Any] | None = None,
+    include_frames: bool = True,
+) -> A11yReport:
+    """Run a deterministic async ``axe-core`` accessibility audit on a Page or AsyncBrowserDriver."""
+    axe, target, script, axe_options = _prepare_axe(
+        page_or_driver,
+        engine=engine,
+        async_mode=True,
+        tags=tags,
+        rules=rules,
+        options=options,
+        include_frames=include_frames,
+    )
+    if script is not None:
+        await _ainject_axe_into_child_frames(target, script)
+    axe_results = await axe.run(target, context=context, options=axe_options)
+    return _finalize_axe_report(
+        axe_results, min_impact=min_impact, fallback_url=await _aextract_url(page_or_driver, target)
     )
 
 
@@ -397,6 +431,7 @@ def audit_accessibility(
     min_impact: A11yImpact = A11yImpact.SERIOUS,
     engine: A11yEngine = "axe",
     tags: Sequence[str] | None = None,
+    rules: Sequence[str] | Mapping[str, Any] | None = None,
     context: str | list[Any] | dict[str, Any] | None = None,
     options: Mapping[str, Any] | None = None,
     include_frames: bool = True,
@@ -407,6 +442,7 @@ def audit_accessibility(
         min_impact=min_impact,
         engine=engine,
         tags=tags,
+        rules=rules,
         context=context,
         options=options,
         include_frames=include_frames,
@@ -415,6 +451,7 @@ def audit_accessibility(
 
 __all__ = [
     "A11yEngine",
+    "arun_a11y_audit",
     "audit_accessibility",
     "evaluate_axe_results",
     "run_a11y_audit",
