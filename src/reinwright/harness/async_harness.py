@@ -29,6 +29,7 @@ from reinwright.harness.async_playwright_bridge import (
     AsyncPlaywrightZeroTrustBridge,
     attach_async_playwright_page,
 )
+from reinwright.harness.evaluator import _format_exc_chain
 from reinwright.harness.subsystems.oracles import _redact_storage_value
 from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import (
@@ -825,7 +826,7 @@ class AsyncAssertionHarness:
         try:
             return await coro
         except Exception as exc:
-            err_text = redact_inline_secrets(str(exc))
+            err_text = _format_exc_chain(exc)
             for rule in active_rules:
                 violations.append(
                     InvariantViolation(
@@ -1322,7 +1323,7 @@ class AsyncAssertionHarness:
             else f"Expected URL {mode_desc} {safe_expected!r}, got {safe_actual!r}."
         )
         return await self._arecord_and_raise_if_failed(
-            name=name or f"url:{safe_expected}",
+            name=redact_inline_secrets(name) if name is not None else f"url:{safe_expected}",
             passed=passed,
             message=msg,
             expected=safe_expected,
@@ -1346,17 +1347,16 @@ class AsyncAssertionHarness:
             return ((actual == expected) if use_exact else (expected in actual)), actual
 
         passed, actual = await self._poll(_check, timeout_s=timeout_s)
+        safe_expected, safe_actual = redact_inline_secrets(expected), redact_inline_secrets(actual)
+        mode = "equal to" if use_exact else "containing"
         msg = (
-            f"Title {actual!r} matched {expected!r}."
+            f"Title {safe_actual!r} matched {safe_expected!r}."
             if passed
-            else f"Expected title {'equal to' if use_exact else 'containing'} {expected!r}, got {actual!r}."
+            else f"Expected title {mode} {safe_expected!r}, got {safe_actual!r}."
         )
         return await self._arecord_and_raise_if_failed(
-            name=name or f"title:{expected}",
-            passed=passed,
-            message=msg,
-            expected=expected,
-            actual=actual,
+            name=redact_inline_secrets(name) if name is not None else f"title:{safe_expected}",
+            passed=passed, message=msg, expected=safe_expected, actual=safe_actual,
         )
 
     async def expect_text(
@@ -1376,19 +1376,12 @@ class AsyncAssertionHarness:
         passed, body = await self._poll(_check, timeout_s=timeout_s)
         safe_text, safe_body = redact_inline_secrets(text), redact_inline_secrets(body[:200])
         if present:
-            msg = (
-                f"Found visible text {safe_text!r} on page."
-                if passed
-                else f"Expected visible text {safe_text!r} was not found on page."
-            )
+            msg = f"Found visible text {safe_text!r} on page." if passed else f"Expected visible text {safe_text!r} was not found on page."
         else:
-            msg = (
-                f"Confirmed text {safe_text!r} is absent from page."
-                if passed
-                else f"Forbidden text {safe_text!r} was unexpectedly found on page."
-            )
+            msg = f"Confirmed text {safe_text!r} is absent from page." if passed else f"Forbidden text {safe_text!r} was unexpectedly found on page."
+        label = redact_inline_secrets(name) if name is not None else (f"text_visible:{safe_text}" if present else f"text_absent:{safe_text}")
         return await self._arecord_and_raise_if_failed(
-            name=name or (f"text_visible:{safe_text}" if present else f"text_absent:{safe_text}"),
+            name=label,
             passed=passed,
             message=msg,
             expected=safe_text if present else {"text": safe_text, "present": False},
@@ -1556,11 +1549,7 @@ class AsyncAssertionHarness:
                 last_exc = exc
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                detail = (
-                    f" (last error: {type(last_exc).__name__}: {redact_inline_secrets(str(last_exc))})"
-                    if last_exc
-                    else ""
-                )
+                detail = f" (last error: {type(last_exc).__name__}: {_format_exc_chain(last_exc)})" if last_exc else ""
                 raise TimeoutError(
                     f"Timed out after {timeout_s:.2f}s waiting for {description}{detail}."
                 )

@@ -33,6 +33,7 @@ from reinwright.redaction import (
     is_sensitive_query_param,
     redact_inline_secrets,
     redact_secret,
+    redact_url,
 )
 from reinwright.types import ActionType, AgentAction, ElementMark
 
@@ -817,40 +818,34 @@ def sanitize_action_for_cache(
     raw_secret: str | None = None
 
     if action.action in (ActionType.FILL, ActionType.TYPE) and action.text:
-        env_match = ENV_SECRET_REF_RE.match(action.text)
-        data_match = DATA_SECRET_REF_RE.match(action.text)
-        if env_match is not None:
-            secret_meta["secret_redacted"] = True
-            secret_meta["secret_env_var"] = env_match.group(1)
-        elif data_match is not None:
-            secret_meta["secret_redacted"] = True
-            secret_meta["secret_data_key"] = data_match.group(1)
+        if (env_match := ENV_SECRET_REF_RE.match(action.text)) is not None:
+            secret_meta.update(secret_redacted=True, secret_env_var=env_match.group(1))
+        elif (data_match := DATA_SECRET_REF_RE.match(action.text)) is not None:
+            secret_meta.update(secret_redacted=True, secret_data_key=data_match.group(1))
         elif action.text == REDACTED:
             secret_meta["secret_redacted"] = True
         elif is_sensitive_action_text(action.text, target_fp=target_fp, target_mark=target_mark):
-            raw_secret = action.text
-            secret_meta["secret_redacted"] = True
+            raw_secret, secret_meta["secret_redacted"] = action.text, True
             if secret_env_var and secret_env_var.strip():
                 env_name = secret_env_var.strip()
-                updates["text"] = f"${{ENV:{env_name}}}"
-                secret_meta["secret_env_var"] = env_name
+                updates["text"], secret_meta["secret_env_var"] = f"${{ENV:{env_name}}}", env_name
+            elif (prefixed_env := _find_prefixed_env_secret_var(action.text)) is not None:
+                updates["text"], secret_meta["secret_env_var"] = f"${{ENV:{prefixed_env}}}", prefixed_env
+            elif (data_key := _find_data_secret_key(action.text, data)) is not None:
+                updates["text"], secret_meta["secret_data_key"] = f"${{DATA:{data_key}}}", data_key
             else:
-                prefixed_env = _find_prefixed_env_secret_var(action.text)
-                if prefixed_env is not None:
-                    updates["text"] = f"${{ENV:{prefixed_env}}}"
-                    secret_meta["secret_env_var"] = prefixed_env
-                else:
-                    data_key = _find_data_secret_key(action.text, data)
-                    if data_key is not None:
-                        updates["text"] = f"${{DATA:{data_key}}}"
-                        secret_meta["secret_data_key"] = data_key
-                    else:
-                        updates["text"] = REDACTED
+                updates["text"] = REDACTED
+    elif action.text and (safe_text := redact_inline_secrets(action.text)) != action.text:
+        updates["text"] = safe_text
 
+    if action.url and (safe_url := redact_inline_secrets(redact_url(action.url))) != action.url:
+        updates["url"] = safe_url
+    if action.dialog_prompt_text:
+        is_sens_prompt = is_sensitive_action_text(action.dialog_prompt_text, target_fp=target_fp, target_mark=target_mark) or is_sensitive_field(action.reason)
+        if (safe_prompt := REDACTED if is_sens_prompt else redact_inline_secrets(action.dialog_prompt_text)) != action.dialog_prompt_text:
+            updates["dialog_prompt_text"] = safe_prompt
     if action.reason:
-        safe_reason = redact_inline_secrets(action.reason)
-        if raw_secret:
-            safe_reason = redact_secret(safe_reason, raw_secret)
+        safe_reason = redact_secret(redact_inline_secrets(action.reason), raw_secret) if raw_secret else redact_inline_secrets(action.reason)
         if safe_reason != action.reason:
             updates["reason"] = safe_reason
 

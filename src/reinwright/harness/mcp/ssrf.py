@@ -142,7 +142,7 @@ _WINDOWS_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
 def _stderr_log(message: str) -> None:
     """Emit diagnostic messages strictly to ``sys.stderr`` (never ``stdout``)."""
     with contextlib.suppress(Exception):
-        sys.stderr.write(f"[reinwright-mcp] {message}\n")
+        sys.stderr.write(f"[reinwright-mcp] {_redact_strict_text(message)}\n")
         sys.stderr.flush()
 
 

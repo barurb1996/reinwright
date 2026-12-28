@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import IdempotencyReport
 
 if TYPE_CHECKING:
@@ -154,22 +155,37 @@ class ChaosSubsystem:
         concurrency: int,
         name: str | None = None,
     ) -> IdempotencyReport:
+        safe_path = redact_inline_secrets(redact_url(path))
+        safe_report = report.model_copy(
+            update={
+                "path": redact_inline_secrets(redact_url(report.path)),
+                "message": redact_inline_secrets(report.message),
+                "unique_ids": [redact_inline_secrets(uid) for uid in report.unique_ids],
+                "idempotency_key": (
+                    redact_inline_secrets(report.idempotency_key)
+                    if report.idempotency_key is not None
+                    else None
+                ),
+            }
+        )
         with self._harness._lock:
-            self._harness._idempotency_reports.append(report)
+            self._harness._idempotency_reports.append(safe_report)
         self._harness.record_assertion(
-            name or f"idempotency:{method.upper()} {path}",
-            passed=report.passed,
-            message=report.message,
+            redact_inline_secrets(name)
+            if name is not None
+            else f"idempotency:{method.upper()} {safe_path}",
+            passed=safe_report.passed,
+            message=safe_report.message,
             expected={"concurrency": concurrency, "duplicate_ids_detected": False},
             actual={
-                "statuses": report.statuses,
-                "unique_ids": report.unique_ids,
-                "duplicate_ids_detected": report.duplicate_ids_detected,
-                "state_check_passed": report.state_check_passed,
+                "statuses": safe_report.statuses,
+                "unique_ids": safe_report.unique_ids,
+                "duplicate_ids_detected": safe_report.duplicate_ids_detected,
+                "state_check_passed": safe_report.state_check_passed,
             },
             category="api",
         )
-        return report
+        return safe_report
 
     def expect_idempotent(
         self,

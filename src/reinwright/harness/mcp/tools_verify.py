@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from reinwright.harness.evaluator import _format_exc_chain
 from reinwright.harness.mcp.ssrf import (
     _ALLOWED_CACHE_MODES,
     _ALLOWED_TRACE_MODES,
@@ -28,7 +29,6 @@ from reinwright.harness.mcp.ssrf import (
     _redact_strict_nested,
     _redact_strict_text,
     _redact_strict_url,
-    _redact_text,
     _resolve_allow_private_network,
     _stderr_log,
     _tail_lines,
@@ -169,8 +169,9 @@ def _run_probe_with_driver(
                 if web_vitals_payload is not None and vitals_budget_violations:
                     web_vitals_payload["budget_violations"] = vitals_budget_violations
             except Exception as exc:
-                err_msg = _redact_strict_text(f"Web Vitals collection failed: {exc}")
-                _stderr_log(f"web_vitals collection failed for {final_url}: {exc}")
+                err_detail = _format_exc_chain(exc)
+                err_msg = _redact_strict_text(f"Web Vitals collection failed: {err_detail}")
+                _stderr_log(f"web_vitals collection failed for {final_url}: {err_detail}")
                 web_vitals_payload = {"passed": False, "error": err_msg}
                 audit_errors.append(("web_vitals", err_msg))
 
@@ -190,14 +191,9 @@ def _run_probe_with_driver(
                 last_exc = exc
 
             if a11y_report is None:
-                err_msg = (
-                    _A11Y_MISSING_EXTRA_MSG
-                    if a11y_missing_extra
-                    else _redact_strict_text(
-                        f"Accessibility audit failed: {last_exc or 'unknown error'}"
-                    )
-                )
-                _stderr_log(f"a11y audit failed for {final_url}: {last_exc}")
+                err_detail = _format_exc_chain(last_exc) if last_exc is not None else "unknown error"
+                err_msg = _A11Y_MISSING_EXTRA_MSG if a11y_missing_extra else _redact_strict_text(f"Accessibility audit failed: {err_detail}")
+                _stderr_log(f"a11y audit failed for {final_url}: {err_detail}")
                 audit_errors.append(("a11y", err_msg))
                 a11y_payload = {
                     "passed": False,
@@ -251,8 +247,9 @@ def _run_probe_with_driver(
                     ],
                 }
             except Exception as exc:
-                err_msg = _redact_strict_text(f"Security audit failed: {exc}")
-                _stderr_log(f"security audit failed for {final_url}: {exc}")
+                err_detail = _format_exc_chain(exc)
+                err_msg = _redact_strict_text(f"Security audit failed: {err_detail}")
+                _stderr_log(f"security audit failed for {final_url}: {err_detail}")
                 security_payload = {
                     "passed": False,
                     "finding_count": 0,
@@ -321,8 +318,8 @@ def _execute_browser_probe(
             raise RuntimeError(
                 f"Unable to run Playwright Chromium browser pool for {tool_label}. "
                 "Ensure Playwright and Chromium are installed (`playwright install chromium`). "
-                f"Cause: {exc}"
-            ) from exc
+                f"Cause: {_redact_strict_text(_format_exc_chain(exc))}"
+            ) from None
 
     from reinwright.core.driver import PlaywrightDriver
 
@@ -334,8 +331,8 @@ def _execute_browser_probe(
         raise RuntimeError(
             f"Unable to launch Playwright Chromium browser for {tool_label}. "
             "Ensure Playwright and Chromium are installed (`playwright install chromium`). "
-            f"Cause: {exc}"
-        ) from exc
+            f"Cause: {_redact_strict_text(_format_exc_chain(exc))}"
+        ) from None
 
     return _run(driver)
 
@@ -601,7 +598,7 @@ def _emit_progress_safe(
     try:
         progress_callback(progress, total, _redact_strict_text(message))
     except Exception as exc:
-        _stderr_log(f"progress callback failed: {_redact_text(str(exc))}")
+        _stderr_log(f"progress callback failed: {_format_exc_chain(exc)}")
 
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
@@ -646,7 +643,7 @@ def _run_pytest_subprocess(
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(
-                f"{label} timed out after {timeout_s}s for target {target!r}."
+                f"{label} timed out after {timeout_s}s for target {safe_target!r}."
             ) from exc
 
     start_time = time.monotonic()
@@ -810,13 +807,8 @@ def _validate_replay_cache_file(
                 for key, raw_action in raw_entries.items():
                     entries_count += 1
                     if not isinstance(raw_action, dict):
-                        failures.append(
-                            {
-                                "category": "replay_cache_entry_invalid",
-                                "target": _redact_strict_text(str(key)),
-                                "message": f"Cache entry {str(key)!r} is not a JSON object.",
-                            }
-                        )
+                        safe_key = _redact_strict_text(str(key))
+                        failures.append({"category": "replay_cache_entry_invalid", "target": safe_key, "message": f"Cache entry {safe_key!r} is not a JSON object."})
                         continue
                     try:
                         AgentAction.model_validate(raw_action)

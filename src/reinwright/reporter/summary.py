@@ -10,12 +10,9 @@ from typing import Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-from reinwright.redaction import (
-    SENSITIVE_FIELD_RE,
-)
-from reinwright.redaction import (
-    redact_inline_secrets as _redact_inline_secrets,
-)
+from reinwright.redaction import SENSITIVE_FIELD_RE
+from reinwright.redaction import redact_inline_secrets as _redact_inline_secrets
+from reinwright.redaction import redact_url as _redact_url
 from reinwright.reporter._sanitize import (
     _prepare_evidence_for_storage,
     _sanitize_evidence_for_disk,
@@ -526,7 +523,7 @@ def _collect_test_violations(ev: TestEvidence) -> list[dict[str, str]]:
     ver = ev.verification
 
     def _add(category: str, rule: str, message: str) -> None:
-        findings.append({"category": category, "rule": rule, "message": message})
+        findings.append({"category": category, "rule": _redact_inline_secrets(rule), "message": _redact_inline_secrets(message)})
 
     if ver is not None:
         for inv in ver.invariant_violations:
@@ -635,24 +632,20 @@ def build_summary_payload(
                     action_label = f"{action_label} (mark #{step.action.mark_id})"
                 healed_steps_list.append(
                     {
-                        "test_name": ev.test_name,
+                        "test_name": _redact_inline_secrets(ev.test_name),
                         "step_index": step.step_index,
                         "action": action_label,
-                        "url": step.url_after or step.url_before,
-                        "reason": step.action.reason,
+                        "url": _redact_inline_secrets(_redact_url(step.url_after or step.url_before)),
+                        "reason": _redact_inline_secrets(step.action.reason),
                     }
                 )
 
         ev_findings = _collect_test_violations(ev)
         total_a11y_violations += sum(1 for f in ev_findings if f["category"] == "a11y")
         total_security_findings += sum(1 for f in ev_findings if f["category"] == "security")
+        safe_test_name = _redact_inline_secrets(ev.test_name)
         if ev_findings:
-            violations_list.append(
-                {
-                    "test_name": ev.test_name,
-                    "findings": ev_findings,
-                }
-            )
+            violations_list.append({"test_name": safe_test_name, "findings": ev_findings})
 
         if ev.status == TestStatus.PASSED and not zt_failed:
             effective_status = "passed"
@@ -663,7 +656,7 @@ def build_summary_payload(
 
         tests_payload.append(
             {
-                "test_name": ev.test_name,
+                "test_name": safe_test_name,
                 "status": effective_status,
                 "steps": len(ev.steps),
                 "cache_hits": ev_cache_hits,
@@ -678,7 +671,7 @@ def build_summary_payload(
 
     all_ok = failed == 0 and errors == 0 and zt_violations == 0
     return {
-        "title": title,
+        "title": _redact_inline_secrets(title),
         "status": "passed" if all_ok else "failed",
         "summary": {
             "total": total,
@@ -715,7 +708,7 @@ def format_markdown_summary(
     status_label = "PASS" if overall_pass else "FAIL"
 
     lines: list[str] = [
-        f"## {status_emoji} {_md_escape(title)} — {status_label}",
+        f"## {status_emoji} {_md_escape(payload['title'])} — {status_label}",
         "",
     ]
 

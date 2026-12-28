@@ -1,7 +1,7 @@
 """Unified stdlib-only secret redaction and evidence masking for Reinwright.
 
-Lives in the Foundation layer (stdlib-only) so all 5 independent pillars
-(`core`, `api`, `perf`, `audits`, `reporter`) and `harness/` share
+Lives in the Foundation layer (stdlib-only) so all 4 independent pillars
+(`core`, `api`, `audits`, `reporter`) and `harness/` share
 a single canonical source of truth for header, URL, payload, and inline-secret
 redaction without circular imports or duplicated regex catalogs.
 """
@@ -248,7 +248,7 @@ DB_URI_SCHEMES: tuple[str, ...] = (
     "amqp",
     "amqps",
 )
-_URI_SCHEME_PATTERN = r"https?|wss?|ftp|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?"
+_URI_SCHEME_PATTERN = r"https?|wss?|ftp|(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?|sqlite|mssql|oracle)(?:\+[a-z0-9_.-]+)?"
 URL_USERINFO_PAIR_RE = re.compile(
     rf"(?i)((?:{_URI_SCHEME_PATTERN})://)([^/@?#\s:'\"<>]*):([^/@?#\s'\"<>]+)@"
 )
@@ -264,7 +264,7 @@ QUERY_SECRET_SCAN_RE = re.compile(
 TEXT_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&#])("
     r"[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|token|secret|password|passwd|passcode|private[_-]?key|signature|credential|pwd|pin|cvc|cvv)[A-Za-z0-9_.-]*"
-    r"|key|auth|sig"
+    r"|key|auth|sig|session(?:[_-]?id)?"
     r")(=)(?!\[REDACTED\](?:[&#\s'\"<>)\]]|$))([^&#\s'\"<>)\]]+)"
 )
 JSON_SECRET_KV_RE = re.compile(
@@ -493,7 +493,7 @@ def redact_headers(
     *,
     extra_secret_names: frozenset[str] | set[str] | None = None,
     lowercase_keys: bool = False,
-    redact_values: bool = False,
+    redact_values: bool = True,
 ) -> dict[str, str]:
     """Return a copy of *headers* with sensitive auth/cookie/token values masked."""
     items = headers.items() if isinstance(headers, Mapping) else list(headers)

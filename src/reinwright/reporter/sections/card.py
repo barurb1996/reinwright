@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from urllib.parse import unquote, urlsplit, urlunsplit
 
+from reinwright.redaction import redact_url
 from reinwright.reporter.sections.api_waterfall import (
     _render_network_section,
     _render_performance_section,
@@ -109,7 +111,7 @@ def _render_llm_cost_section(ev: TestEvidence) -> str:
 
 
 def _safe_trace_href(trace_path: str) -> str | None:
-    """Return *trace_path* when it is a safe relative href, or ``None`` for unsafe schemes."""
+    """Return a confined, query-redacted relative href for *trace_path*, or ``None`` if unsafe."""
     cleaned = trace_path.strip()
     if not cleaned:
         return None
@@ -118,16 +120,30 @@ def _safe_trace_href(trace_path: str) -> str | None:
     lowered_compact = re.sub(r"\s+", "", cleaned).lower()
     if (
         ":" in cleaned
-        or lowered_compact.startswith(("javascript:", "data:", "vbscript:", "//"))
+        or lowered_compact.startswith(("javascript:", "data:", "vbscript:", "//", "/"))
         or "\\" in cleaned
     ):
         return None
-    return cleaned
+    parsed = urlsplit(cleaned)
+    decoded_path = unquote(parsed.path)
+    if (
+        decoded_path.startswith("/")
+        or "\\" in decoded_path
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_path)
+        or any(seg == ".." for seg in parsed.path.split("/"))
+        or any(seg == ".." for seg in decoded_path.split("/"))
+    ):
+        return None
+    if not parsed.query and not parsed.fragment:
+        return cleaned
+    red_parsed = urlsplit(_redact_inline_secrets(redact_url(cleaned)))
+    return urlunsplit(("", "", parsed.path, red_parsed.query, red_parsed.fragment))
 
 
 def _render_trace_bar(trace_path: str) -> str:
     """Render an XSS-safe Playwright trace download bar with CLI inspection hint."""
     safe_href = _safe_trace_href(trace_path)
+    safe_display = _redact_inline_secrets(redact_url(trace_path))
     if safe_href is not None:
         link_html = (
             f'<a class="trace-link" href="{esc(safe_href)}" download '
@@ -143,7 +159,7 @@ def _render_trace_bar(trace_path: str) -> str:
         "justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:14px;"
         'border:1px solid var(--border);border-radius:8px;background:var(--surface-alt)">'
         f"{link_html}"
-        f'<span class="small muted">Inspect: <code>playwright show-trace {esc(trace_path)}</code></span>'
+        f'<span class="small muted">Inspect: <code>playwright show-trace {esc(safe_display)}</code></span>'
         "</div>"
     )
 

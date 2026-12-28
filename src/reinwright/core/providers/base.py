@@ -646,7 +646,7 @@ def parse_json_payload(raw_text: str, *, provider: str, secret: str | None = Non
     if candidates:
         return _select_best_json_candidate(candidates)
 
-    snippet = redact_secret(cleaned[:300], secret)
+    snippet = redact_inline_secrets(redact_secret(cleaned[:600], secret))[:300]
     raise ProviderError(
         f"Provider {provider!r} returned non-JSON output: {snippet!r}",
         provider=provider,
@@ -682,7 +682,7 @@ def parse_agent_action(
     try:
         return AgentAction.model_validate(data)
     except ValidationError as exc:
-        msg = redact_secret(str(exc), secret)
+        msg = redact_inline_secrets(redact_secret(str(exc), secret))
         raise ProviderError(
             f"Provider {provider!r} returned invalid AgentAction JSON: {msg}",
             provider=provider,

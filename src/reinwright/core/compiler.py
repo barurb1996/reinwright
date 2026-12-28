@@ -31,6 +31,7 @@ from reinwright.redaction import (
     is_sensitive_field,
     is_sensitive_key,
     redact_inline_secrets,
+    redact_url,
 )
 from reinwright.types import ActionType, AgentAction, ElementMark, StepRecord, TestEvidence
 
@@ -1590,7 +1591,13 @@ def _compile_single_test(
             initial_raw_url = st.url_before
             break
 
-    initial_url = _rewrite_url(initial_raw_url, options.base_url) if initial_raw_url else ""
+    def _r_url(url: str) -> str:
+        return redact_inline_secrets(redact_url(url)) if options.redact_sensitive_fills and url else url
+
+    def _r_txt(text: str) -> str:
+        return redact_inline_secrets(text) if options.redact_sensitive_fills and text else text
+
+    initial_url = _r_url(_rewrite_url(initial_raw_url, options.base_url)) if initial_raw_url else ""
     current_url = ""
     last_asserted_url = ""
     last_asserted_path_only = ""
@@ -1633,10 +1640,8 @@ def _compile_single_test(
 
     def _maybe_emit_step_url_transition(step: _NormalizedStep) -> None:
         nonlocal current_url, current_url_from_cache_after
-        step_url_before = (
-            _rewrite_url(step.url_before, options.base_url) if step.url_before else current_url
-        )
-        step_url_after = _rewrite_url(step.url_after, options.base_url) if step.url_after else ""
+        step_url_before = _r_url(_rewrite_url(step.url_before, options.base_url)) if step.url_before else current_url
+        step_url_after = _r_url(_rewrite_url(step.url_after, options.base_url)) if step.url_after else ""
         cache_after_only = bool(step.from_cache and step.url_after)
         same_as_before = (
             _extract_url_path_only(step_url_after) == _extract_url_path_only(step_url_before)
@@ -1672,19 +1677,15 @@ def _compile_single_test(
     for idx, step in enumerate(test_input.steps, start=1):
         compiled_step_count += 1
         if step.goal and step.goal != last_goal:
-            body_lines.append(f"# Goal: {_sanitize_comment(step.goal)}")
+            body_lines.append(f"# Goal: {_sanitize_comment(_r_txt(step.goal))}")
             last_goal = step.goal
 
         action_name = step.action_name
         action = step.action
 
         # Detect URL transition observed between previous step and this step (e.g. ReplayCacheStore `path`)
-        if (
-            idx > 1
-            and step.url_before
-            and action_name not in (ActionType.NAVIGATE.value, ActionType.DONE.value)
-        ):
-            observed_before = _rewrite_url(step.url_before, options.base_url)
+        if idx > 1 and step.url_before and action_name not in (ActionType.NAVIGATE.value, ActionType.DONE.value):
+            observed_before = _r_url(_rewrite_url(step.url_before, options.base_url))
             if (
                 observed_before
                 and current_url
@@ -1704,7 +1705,7 @@ def _compile_single_test(
                 or step.url_after
                 or step.url_before
             )
-            nav_url = _rewrite_url(raw_nav, options.base_url)
+            nav_url = _r_url(_rewrite_url(raw_nav, options.base_url))
             if nav_url:
                 if _is_full_http_url(nav_url):
                     body_lines.append(f"{await_prefix}page.goto({_py_str(nav_url)})")
@@ -1722,21 +1723,17 @@ def _compile_single_test(
             continue
 
         if action_name == ActionType.DONE.value:
-            reason_note = _sanitize_comment(step.reason) if step.reason else "flow completed"
+            reason_note = _sanitize_comment(_r_txt(step.reason)) if step.reason else "flow completed"
             body_lines.append(f"# Recorded completion: {reason_note}")
             done_from_cache_after = bool(step.from_cache and step.url_after)
-            if done_url := _rewrite_url(
-                step.url_after or step.url_before or current_url, options.base_url
-            ):
+            if done_url := _r_url(_rewrite_url(step.url_after or step.url_before or current_url, options.base_url)):
                 current_url = done_url
                 current_url_from_cache_after = done_from_cache_after
             _emit_url_expect(current_url, use_path_only=done_from_cache_after)
             continue
 
         if action_name in (ActionType.FAIL.value, "abort"):
-            reason_note = (
-                _sanitize_comment(step.reason) if step.reason else "recorded failure/abort"
-            )
+            reason_note = _sanitize_comment(_r_txt(step.reason)) if step.reason else "recorded failure/abort"
             body_lines.append(f"# Recorded abort: {reason_note}")
             warnings.append(f"{func_name} step {idx}: recorded {action_name} ({reason_note})")
             continue
@@ -1772,6 +1769,8 @@ def _compile_single_test(
                 .lower()
             )
             prompt_text = action.dialog_prompt_text if action is not None else None
+            if prompt_text is not None and options.redact_sensitive_fills:
+                prompt_text = REDACTED if is_sensitive_field(f"{step.goal} {step.reason} {step.target_description}") else _r_txt(prompt_text)
             is_dismiss = dlg_action == "dismiss"
             body_lines.append(
                 f"# Recorded dialog handling: {'dismiss' if is_dismiss else 'accept'}"
@@ -1899,9 +1898,7 @@ def _compile_single_test(
                     f"{await_prefix}{locator_expr}.select_option({_py_str(option_val)})"
                 )
             else:
-                body_lines.append(
-                    f"# Skipped select ({_sanitize_comment(option_val)}): missing target locator"
-                )
+                body_lines.append(f"# Skipped select ({_sanitize_comment(_r_txt(option_val))}): missing target locator")
                 warnings.append(f"{func_name} step {idx}: select missing target locator")
 
         elif action_name == ActionType.DRAG_AND_DROP.value:
@@ -1977,7 +1974,7 @@ def _compile_single_test(
     func_lines.extend(
         [
             f"{def_kw} {func_name}(page: Page{harness_param}) -> None:",
-            f'    """Ejected Playwright test compiled from {_sanitize_docstring(test_input.original_name)}."""',
+            f'    """Ejected Playwright test compiled from {_sanitize_docstring(_r_url(test_input.original_name))}."""',
         ]
     )
 
@@ -2039,7 +2036,8 @@ def _assemble_module(
     all_warnings: list[str] = []
 
     for test_input in test_inputs:
-        base_name = _sanitize_test_identifier(test_input.original_name)
+        safe_orig = redact_inline_secrets(redact_url(test_input.original_name)) if options.redact_sensitive_fills else test_input.original_name
+        base_name = _sanitize_test_identifier(safe_orig)
         func_name = _deduplicate_test_name(base_name, used_names)
         func_lines, spec = _compile_single_test(
             test_input,

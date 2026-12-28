@@ -1,0 +1,513 @@
+"""Parameterized contract test enforcing unconditional secret redaction across all 7 sink groups."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from reinwright.api.async_client import AsyncReinwrightAPIClient
+from reinwright.api.client import ReinwrightAPIClient
+from reinwright.core.compiler import EjectOptions, compile_steps_to_playwright
+from reinwright.core.providers.base import parse_agent_action, parse_json_payload
+from reinwright.core.replay_cache import sanitize_action_for_cache
+from reinwright.exceptions import ProviderError, ZeroTrustViolationError
+from reinwright.harness.assertions import AssertionHarness, _format_failure_report
+from reinwright.harness.async_harness import AsyncAssertionHarness
+from reinwright.harness.evaluator import ZeroTrustEvaluator
+from reinwright.harness.mcp import ssrf as mcp_ssrf
+from reinwright.harness.mcp import tools_verify as mcp_tools_verify
+from reinwright.harness.upstream_mock import UpstreamMockServer, UpstreamRequest
+from reinwright.redaction import redact_headers, redact_inline_secrets
+from reinwright.reporter.sections.card import _render_trace_bar, _safe_trace_href
+from reinwright.reporter.summary import build_summary_payload, format_markdown_summary
+from reinwright.types import (
+    ActionOutcome,
+    ActionType,
+    AgentAction,
+    AssertionResult,
+    IdempotencyReport,
+    InvariantConfig,
+    InvariantViolation,
+    NetworkRecord,
+    StepRecord,
+    TestEvidence,
+    TestStatus,
+    VerificationReport,
+)
+from tests.conftest import FakeBrowserDriver
+
+CANARY_JWT = (
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+    "eyJzdWIiOiJjYW5hcnkiLCJyb2xlIjoiYWRtaW4ifQ."
+    "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+)
+CANARY_JWT_MID = "eyJzdWIiOiJjYW5hcnkiLCJyb2xlIjoiYWRtaW4ifQ"
+CANARY_OPENAI = "sk-1234567890abcdef1234567890"
+CANARY_OPENAI_MID = "1234567890abcdef"
+CANARY_DB_PASS = "SuperSecretPass"
+CANARY_DB_URI = f"postgresql+asyncpg://admin:{CANARY_DB_PASS}@db.internal:5432/prod"
+CANARY_API_KEY = "KEY_CANARY_111"
+CANARY_SESSION_ID = "SESS_CANARY_222"
+
+CANARY_HEADERS = {
+    "Referer": f"https://app.example.test/reset?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}",
+    "Location": f"https://app.example.test/cb?jwt={CANARY_JWT}&key={CANARY_OPENAI}",
+    "X-Debug-DB": CANARY_DB_URI,
+}
+
+CANARY_NEEDLES: tuple[str, ...] = (
+    CANARY_JWT,
+    CANARY_JWT_MID,
+    CANARY_OPENAI,
+    CANARY_OPENAI_MID,
+    CANARY_DB_PASS,
+    CANARY_DB_URI,
+    CANARY_API_KEY,
+    CANARY_SESSION_ID,
+)
+
+CANARY_BLOB = (
+    f"jwt={CANARY_JWT} openai={CANARY_OPENAI} db={CANARY_DB_URI} "
+    f"https://app.example.test/path?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}"
+)
+
+
+def _assert_no_canaries(output: str, *, label: str) -> None:
+    leaked = [needle for needle in CANARY_NEEDLES if needle in output]
+    assert not leaked, f"Canary secret(s) leaked in {label}: {leaked}\nOutput:\n{output}"
+
+
+def _make_chained_secret_exc() -> RuntimeError:
+    cause = ValueError(f"DB connection failed: {CANARY_BLOB}")
+    outer = RuntimeError("outer verification probe failure")
+    outer.__cause__ = cause
+    return outer
+
+
+class _FakeAsyncPage:
+    def __init__(self, *, url: str = "https://app.example.test/", title: str = "") -> None:
+        self.url = url
+        self._title = title
+
+    async def title(self) -> str:
+        return self._title
+
+    async def evaluate(self, _js: str, *_args: Any) -> Any:
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# Group 1: redaction.py + ReinwrightAPIClient / AsyncReinwrightAPIClient
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("secret_label", "sample", "forbidden"),
+    [
+        ("jwt", CANARY_JWT, CANARY_JWT_MID),
+        ("openai", CANARY_OPENAI, CANARY_OPENAI_MID),
+        ("sqlalchemy_db_uri", CANARY_DB_URI, CANARY_DB_PASS),
+        ("api_key_query", f"https://app.test/?api_key={CANARY_API_KEY}", CANARY_API_KEY),
+        ("session_id_query", f"https://app.test/?session_id={CANARY_SESSION_ID}", CANARY_SESSION_ID),
+    ],
+)
+def test_group1_redaction_inline_and_headers_default(
+    secret_label: str, sample: str, forbidden: str
+) -> None:
+    assert forbidden not in redact_inline_secrets(sample), f"inline failed for {secret_label}"
+    red_hdrs = redact_headers({"Referer": sample, "Location": sample})
+    assert forbidden not in red_hdrs["Referer"], f"Referer failed for {secret_label}"
+    assert forbidden not in red_hdrs["Location"], f"Location failed for {secret_label}"
+
+
+def test_group1_api_clients_redact_referer_and_location_headers() -> None:
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={"Location": CANARY_HEADERS["Location"], "X-Debug-DB": CANARY_DB_URI},
+            json={"ok": True},
+        )
+
+    with ReinwrightAPIClient(
+        base_url="https://api.example.test",
+        transport=httpx.MockTransport(_handler),
+    ) as client:
+        client.get("/start", headers={"Referer": CANARY_HEADERS["Referer"]})
+        _assert_no_canaries(client.records[0].model_dump_json(), label="sync ReinwrightAPIClient")
+
+    async def _run_async() -> str:
+        async with AsyncReinwrightAPIClient(
+            base_url="https://api.example.test",
+            transport=httpx.MockTransport(_handler),
+        ) as aclient:
+            await aclient.get("/start", headers={"Referer": CANARY_HEADERS["Referer"]})
+            return aclient.records[0].model_dump_json()
+
+    _assert_no_canaries(asyncio.run(_run_async()), label="async AsyncReinwrightAPIClient")
+
+
+# ---------------------------------------------------------------------------
+# Group 2: Evaluator, AssertionHarness, OraclesSubsystem, AsyncHarness, Chaos + __cause__
+# ---------------------------------------------------------------------------
+
+
+def test_group2_default_harness_verify_and_format_report_redact_with_no_secret_leaks_false() -> None:
+    driver = FakeBrowserDriver(
+        url=f"https://app.example.test/checkout?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}",
+        title=f"Checkout {CANARY_BLOB}",
+        page_text=f"Body {CANARY_BLOB}",
+    )
+    harness = AssertionHarness(driver, test_name=f"test_{CANARY_BLOB}")
+    harness.invariants(
+        no_secret_leaks=False,
+        no_5xx=True,
+        no_console_errors=True,
+        no_page_errors=True,
+        https_only=True,
+        secure_cookies=True,
+    )
+    harness.record_network(
+        NetworkRecord(
+            method="GET",
+            url=f"http://app.example.test/api?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}&db={CANARY_DB_URI}",
+            status=500,
+        )
+    )
+    harness.record_console_error(f"Console leak: {CANARY_BLOB}")
+    harness.record_page_error(f"Page leak: {CANARY_BLOB}")
+    harness.oracles.expect_text(f"missing {CANARY_BLOB}")
+    harness.oracles.expect_title(f"wrong {CANARY_BLOB}")
+    harness.chaos._record_idempotency_report(
+        IdempotencyReport(
+            passed=False,
+            method="POST",
+            path=f"/pay?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}",
+            concurrency=2,
+            statuses=[200, 200],
+            unique_ids=[CANARY_OPENAI],
+            duplicate_ids_detected=True,
+            idempotency_key=CANARY_JWT,
+            message=f"duplicate {CANARY_BLOB}",
+        ),
+        method="POST",
+        path=f"/pay?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}",
+        concurrency=2,
+    )
+
+    with pytest.raises(ZeroTrustViolationError) as exc_info:
+        harness.verify()
+
+    _assert_no_canaries(str(exc_info.value), label="ZeroTrustViolationError")
+    assert exc_info.value.report is not None
+    _assert_no_canaries(exc_info.value.report.model_dump_json(), label="VerificationReport JSON")
+    _assert_no_canaries(
+        _format_failure_report(harness.test_name, exc_info.value.report),
+        label="_format_failure_report",
+    )
+
+
+def test_group2_evaluator_and_chained_cause_exceptions_are_redacted() -> None:
+    def _boom_validator(_body: Any) -> bool:
+        raise _make_chained_secret_exc()
+
+    evaluator = ZeroTrustEvaluator()
+    from reinwright.harness.evaluator import RegisteredNetworkRule
+    from reinwright.types import NetworkExpectation
+
+    rec = NetworkRecord(
+        method="POST",
+        url=f"https://api.example.test/pay?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}",
+        status=200,
+        request_body={"ok": True},
+    )
+    report = evaluator.evaluate(
+        invariants=InvariantConfig(no_secret_leaks=False, no_5xx=True, no_console_errors=True),
+        network_records=[rec],
+        network_rules=[
+            RegisteredNetworkRule(
+                expectation=NetworkExpectation(
+                    url_pattern=f"https://api.example.test/pay?api_key={CANARY_API_KEY}",
+                    method="POST",
+                    description=f"pay {CANARY_BLOB}",
+                ),
+                request_validator=_boom_validator,
+            )
+        ],
+        console_errors=[f"console {CANARY_BLOB}"],
+        page_errors=[],
+        steps=[],
+        assertions=[],
+    )
+    _assert_no_canaries(report.model_dump_json(), label="evaluator chained __cause__")
+
+    class _BoomDriver(FakeBrowserDriver):
+        def local_storage(self) -> dict[str, str]:
+            raise _make_chained_secret_exc()
+
+    h = AssertionHarness(_BoomDriver(url="https://app.example.test/"))
+    h.invariants(no_secret_leaks=True)
+    _assert_no_canaries(h.evaluate().model_dump_json(), label="sync probe chained __cause__")
+
+    async def _run_async_title_and_probe() -> None:
+        ah = AsyncAssertionHarness(test_name="async_redaction")
+        ah._page = _FakeAsyncPage(title=f"Secret {CANARY_BLOB}")
+        with pytest.raises(ZeroTrustViolationError) as exc_info:
+            await ah.expect_title(f"Expected {CANARY_BLOB}")
+        _assert_no_canaries(str(exc_info.value), label="AsyncAssertionHarness.expect_title")
+        assert exc_info.value.report is not None
+        _assert_no_canaries(
+            exc_info.value.report.model_dump_json(),
+            label="AsyncAssertionHarness.expect_title report",
+        )
+
+    asyncio.run(_run_async_title_and_probe())
+
+
+# ---------------------------------------------------------------------------
+# Group 3: replay_cache.sanitize_action_for_cache
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        AgentAction(
+            action=ActionType.NAVIGATE,
+            url=f"https://app.example.test/auth?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}&db={CANARY_DB_URI}",
+            reason=f"nav {CANARY_BLOB}",
+        ),
+        AgentAction(
+            action=ActionType.HANDLE_DIALOG,
+            dialog_action="accept",
+            dialog_prompt_text=f"prompt {CANARY_BLOB}",
+            reason=f"dialog {CANARY_BLOB}",
+        ),
+        AgentAction(
+            action=ActionType.FILL,
+            mark_id=1,
+            text=f"fill {CANARY_BLOB}",
+            reason=f"fill reason {CANARY_BLOB}",
+        ),
+        AgentAction(
+            action=ActionType.TYPE,
+            mark_id=1,
+            text=f"type {CANARY_BLOB}",
+            reason=f"type reason {CANARY_BLOB}",
+        ),
+        AgentAction(
+            action=ActionType.SELECT,
+            mark_id=1,
+            text=f"opt {CANARY_BLOB}",
+            reason=f"select reason {CANARY_BLOB}",
+        ),
+    ],
+)
+def test_group3_sanitize_action_for_cache_redacts_all_fields(action: AgentAction) -> None:
+    sanitized, _meta = sanitize_action_for_cache(action)
+    _assert_no_canaries(sanitized.model_dump_json(), label=f"sanitize_action_for_cache({action.action})")
+
+
+# ---------------------------------------------------------------------------
+# Group 4: compiler.compile_steps_to_playwright (sync & async)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_group4_compile_steps_to_playwright_redacts_all_emitted_surfaces(async_mode: bool) -> None:
+    steps = [
+        StepRecord(
+            step_index=1,
+            goal=f"Open page {CANARY_BLOB}",
+            url_before=f"https://app.example.test/start?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}",
+            url_after=f"https://app.example.test/next?api_key={CANARY_API_KEY}",
+            action=AgentAction(
+                action=ActionType.NAVIGATE,
+                url=f"https://app.example.test/go?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}&jwt={CANARY_JWT}",
+                reason=f"nav reason {CANARY_BLOB}",
+            ),
+            outcome=ActionOutcome(success=True),
+        ),
+        StepRecord(
+            step_index=2,
+            goal=f"Accept dialog {CANARY_BLOB}",
+            url_before=f"https://app.example.test/next?api_key={CANARY_API_KEY}",
+            action=AgentAction(
+                action=ActionType.HANDLE_DIALOG,
+                dialog_action="accept",
+                dialog_prompt_text=f"reply {CANARY_BLOB}",
+                reason=f"dlg reason {CANARY_BLOB}",
+            ),
+            outcome=ActionOutcome(success=True),
+        ),
+        StepRecord(
+            step_index=3,
+            goal=f"Finish {CANARY_BLOB}",
+            url_before=f"https://app.example.test/next?api_key={CANARY_API_KEY}",
+            action=AgentAction(action=ActionType.DONE, reason=f"done {CANARY_BLOB}"),
+            outcome=ActionOutcome(success=True),
+        ),
+    ]
+    res = compile_steps_to_playwright(
+        steps,
+        test_name=f"test_flow_{CANARY_OPENAI}_{CANARY_API_KEY}_{CANARY_SESSION_ID}_{CANARY_DB_PASS}",
+        options=EjectOptions(redact_sensitive_fills=True, async_mode=async_mode),
+    )
+    assert res.ast_valid is True
+    _assert_no_canaries(res.code, label=f"compiler async_mode={async_mode}")
+    _assert_no_canaries(" ".join(res.warnings), label=f"compiler warnings async_mode={async_mode}")
+
+
+# ---------------------------------------------------------------------------
+# Group 5: reporter/summary.py
+# ---------------------------------------------------------------------------
+
+
+def test_group5_summary_payload_and_markdown_redact_all_fields() -> None:
+    ev = TestEvidence(
+        test_name=f"tests/test_sec.py::{CANARY_BLOB}",
+        status=TestStatus.FAILED,
+        error_message=f"Boom {CANARY_BLOB}",
+        duration_ms=25.0,
+        steps=[
+            StepRecord(
+                step_index=1,
+                goal="Heal step",
+                url_before=f"https://app.example.test/?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}",
+                url_after=f"https://app.example.test/done?jwt={CANARY_JWT}",
+                action=AgentAction(action=ActionType.CLICK, mark_id=1, reason=f"heal {CANARY_BLOB}"),
+                outcome=ActionOutcome(success=True),
+                healed=True,
+            )
+        ],
+        verification=VerificationReport(
+            passed=False,
+            invariant_violations=[InvariantViolation(rule="no_5xx", message=f"500 at {CANARY_BLOB}")],
+            assertion_results=[
+                AssertionResult(
+                    name=f"assert {CANARY_BLOB}",
+                    passed=False,
+                    message=f"failed {CANARY_BLOB}",
+                )
+            ],
+        ),
+    )
+    payload = build_summary_payload([ev], title=f"Summary {CANARY_BLOB}")
+    _assert_no_canaries(json.dumps(payload), label="build_summary_payload")
+    md = format_markdown_summary([ev], title=f"Summary {CANARY_BLOB}")
+    _assert_no_canaries(md, label="format_markdown_summary")
+
+
+# ---------------------------------------------------------------------------
+# Group 6: reporter/sections/card.py::_safe_trace_href & _render_trace_bar
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "../../etc/passwd",
+        "traces/../../secret.zip",
+        "traces/%2e%2e/secret.zip",
+        "/abs/trace.zip?token=SECRET",
+        "/abs/trace.zip",
+        "//evil.example/trace.zip",
+    ],
+)
+def test_group6_safe_trace_href_rejects_traversal_and_absolute_paths(bad_path: str) -> None:
+    assert _safe_trace_href(bad_path) is None
+
+
+def test_group6_safe_trace_href_and_trace_bar_redact_queries() -> None:
+    safe = _safe_trace_href(
+        f"traces/run.zip?token=SECRET&api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}"
+    )
+    assert safe is not None
+    assert "SECRET" not in safe
+    _assert_no_canaries(safe, label="_safe_trace_href query")
+
+    bar_html = _render_trace_bar(f"/abs/trace.zip?token=SECRET&api_key={CANARY_API_KEY}")
+    assert "SECRET" not in bar_html
+    assert CANARY_API_KEY not in bar_html
+    assert '<a class="trace-link"' not in bar_html
+
+
+# ---------------------------------------------------------------------------
+# Group 7: UpstreamRequest, providers/base.py, and MCP _stderr_log / tools_verify
+# ---------------------------------------------------------------------------
+
+
+def test_group7_upstream_request_and_mock_capture_redact_secrets() -> None:
+    direct = UpstreamRequest(
+        method="POST",
+        path=f"/hook/{CANARY_OPENAI}",
+        query=f"api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}",
+        headers=dict(CANARY_HEADERS),
+        body={"password": CANARY_DB_PASS, "note": CANARY_BLOB},
+        raw_body=json.dumps({"password": CANARY_DB_PASS, "note": CANARY_BLOB}),
+    )
+    _assert_no_canaries(direct.model_dump_json(), label="UpstreamRequest direct")
+
+    server = UpstreamMockServer(profile="ok")
+    server._plan_and_record(
+        method="POST",
+        path=f"/hook/{CANARY_OPENAI}",
+        query=f"api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}",
+        headers=dict(CANARY_HEADERS),
+        body={"password": CANARY_DB_PASS, "note": CANARY_BLOB},
+        raw_body=f"raw {CANARY_BLOB}",
+    )
+    _assert_no_canaries(server.requests[0].model_dump_json(), label="UpstreamMockServer._plan_and_record")
+
+
+def test_group7_provider_parse_errors_redact_inline_secrets() -> None:
+    with pytest.raises(ProviderError) as exc_json:
+        parse_json_payload(f"not json at all {CANARY_BLOB}", provider="openai", secret="other-key")
+    _assert_no_canaries(str(exc_json.value), label="parse_json_payload")
+
+    with pytest.raises(ProviderError) as exc_action:
+        parse_agent_action({"action": "bogus", "reason": CANARY_BLOB}, provider="openai")
+    _assert_no_canaries(str(exc_action.value), label="parse_agent_action")
+
+
+def test_group7_mcp_stderr_log_and_tools_verify_redact_chained_cause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buf = io.StringIO()
+    monkeypatch.setattr(mcp_ssrf.sys, "stderr", buf)
+
+    mcp_ssrf._stderr_log(f"direct stderr {CANARY_BLOB}")
+    _assert_no_canaries(buf.getvalue(), label="mcp _stderr_log direct")
+
+    buf.truncate(0)
+    buf.seek(0)
+
+    class _ExplodingDriver(FakeBrowserDriver):
+        def evaluate(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise _make_chained_secret_exc()
+
+        def route(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    outcome = mcp_tools_verify._run_probe_with_driver(
+        driver=_ExplodingDriver(url="http://127.0.0.1:8000/"),
+        tool_label="verify_url",
+        normalized_url="http://127.0.0.1:8000/",
+        wait_until="load",
+        check_a11y=False,
+        check_security=False,
+        check_vitals=True,
+        no_4xx=False,
+        max_lcp_ms=None,
+        max_cls=None,
+        allow_private_network=True,
+    )
+    stderr_out = buf.getvalue()
+    assert "DB connection failed" in stderr_out
+    _assert_no_canaries(stderr_out, label="tools_verify _stderr_log chained __cause__")
+    _assert_no_canaries(json.dumps(outcome.web_vitals), label="tools_verify web_vitals error")
+    _assert_no_canaries(json.dumps(outcome.audit_errors), label="tools_verify audit_errors")

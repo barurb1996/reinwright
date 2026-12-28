@@ -287,7 +287,7 @@ def check_security_invariants(
 ) -> None:
     """Evaluate security header, secret leak, HTTPS-only, and cookie invariants."""
     existing_findings = [f for rep in security_reports for f in rep.findings]
-    redact_secrets = bool(invariants.no_secret_leaks)
+    redact_secrets = True
 
     if invariants.require_security_headers:
         _check_security_headers(

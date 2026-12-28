@@ -27,7 +27,7 @@ from reinwright.exceptions import (
     VisualRegressionError,
     ZeroTrustViolationError,
 )
-from reinwright.harness.evaluator import ZeroTrustEvaluator
+from reinwright.harness.evaluator import ZeroTrustEvaluator, _format_exc_chain
 from reinwright.protocols import BrowserDriver
 from reinwright.redaction import redact_inline_secrets
 from reinwright.types import (
@@ -75,11 +75,9 @@ def _fwd(ns: dict[str, Any]) -> dict[str, Any]:
 
 
 def _format_failure_report(test_name: str, report: VerificationReport) -> str:
-    lines = [
-        f"Zero-Trust verification failed for {test_name!r} ({len(report.all_failures)} failure(s)):"
-    ]
-    for item in report.all_failures:
-        lines.append(f"  - {item}")
+    safe_name = redact_inline_secrets(test_name)
+    lines = [f"Zero-Trust verification failed for {safe_name!r} ({len(report.all_failures)} failure(s)):"]
+    lines.extend(f"  - {redact_inline_secrets(item)}" for item in report.all_failures)
     return "\n".join(lines)
 
 
@@ -1110,7 +1108,7 @@ class AssertionHarness:
         try:
             return fn()
         except Exception as exc:
-            err_text = redact_inline_secrets(str(exc))
+            err_text = _format_exc_chain(exc)
             for rule in active_rules:
                 violations.append(
                     InvariantViolation(

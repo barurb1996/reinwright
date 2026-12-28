@@ -96,18 +96,24 @@ class OraclesSubsystem:
         """Assert that the current page title equals or contains *expected*."""
         actual_title = self._harness.title
         passed = actual_title == expected if exact else expected in actual_title
-        label = name or f"title matches {expected!r}"
+        safe_expected = redact_inline_secrets(expected)
+        safe_actual = redact_inline_secrets(actual_title)
+        label = (
+            redact_inline_secrets(name)
+            if name is not None
+            else f"title matches {safe_expected!r}"
+        )
         message = (
-            f"Title {actual_title!r} matched {expected!r}."
+            f"Title {safe_actual!r} matched {safe_expected!r}."
             if passed
-            else f"Expected title to match {expected!r} (exact={exact}), got {actual_title!r}."
+            else f"Expected title to match {safe_expected!r} (exact={exact}), got {safe_actual!r}."
         )
         return self._harness.record_assertion(
             label,
             passed=passed,
             message=message,
-            expected=expected,
-            actual=actual_title,
+            expected=safe_expected,
+            actual=safe_actual,
             category="state",
         )
 
@@ -219,24 +225,29 @@ class OraclesSubsystem:
         body = self._harness.page_text
         found = text in body
         passed = found if present else not found
-        label = name or (f"page contains {text!r}" if present else f"page omits {text!r}")
+        safe_text = redact_inline_secrets(text)
+        label = (
+            redact_inline_secrets(name)
+            if name is not None
+            else (f"page contains {safe_text!r}" if present else f"page omits {safe_text!r}")
+        )
         if present:
             message = (
-                f"Found expected text {text!r} on page."
+                f"Found expected text {safe_text!r} on page."
                 if passed
-                else f"Expected text {text!r} was not found in page body."
+                else f"Expected text {safe_text!r} was not found in page body."
             )
         else:
             message = (
-                f"Confirmed text {text!r} is absent from page."
+                f"Confirmed text {safe_text!r} is absent from page."
                 if passed
-                else f"Forbidden text {text!r} was unexpectedly found on page."
+                else f"Forbidden text {safe_text!r} was unexpectedly found on page."
             )
         return self._harness.record_assertion(
             label,
             passed=passed,
             message=message,
-            expected={"text": text, "present": present},
+            expected={"text": safe_text, "present": present},
             actual={"found": found},
             category="state",
         )
@@ -368,14 +379,17 @@ class OraclesSubsystem:
             and not _is_ignored(r.url, ignore_urls)
             and not _is_expected_error_status(r, rules)
         ]
-        summary = ", ".join(f"{r.method} {r.url} -> {r.status}" for r in bad[:5])
+        bad_urls = [redact_inline_secrets(redact_url(r.url)) for r in bad]
+        summary = ", ".join(
+            f"{r.method} {u} -> {r.status}" for r, u in zip(bad[:5], bad_urls[:5], strict=True)
+        )
         return self._finish_invariant_check(
             "no_5xx",
             bad,
             "No HTTP 5xx responses detected.",
             f"Detected {len(bad)} HTTP 5xx response(s): {summary}",
             "responses",
-            [f"{r.method} {r.url} ({r.status})" for r in bad],
+            [f"{r.method} {u} ({r.status})" for r, u in zip(bad, bad_urls, strict=True)],
         )
 
     def _check_no_console_errors(self) -> AssertionResult:
@@ -442,14 +456,15 @@ class OraclesSubsystem:
             len(matched),
             len(matched) >= min_calls and (max_calls is None or len(matched) <= max_calls),
         )
+        safe_pattern = redact_inline_secrets(redact_url(url_pattern))
         expected_desc = f"{min_calls}..{max_calls}" if max_calls is not None else f">={min_calls}"
         msg = (
-            f"Observed {count} matching request(s) for {url_pattern!r} (expected {expected_desc})."
+            f"Observed {count} matching request(s) for {safe_pattern!r} (expected {expected_desc})."
             if passed
-            else f"Expected {expected_desc} matching request(s) for {url_pattern!r}, observed {count}."
+            else f"Expected {expected_desc} matching request(s) for {safe_pattern!r}, observed {count}."
         )
         result = self._harness.record_assertion(
-            f"network_called:{method.upper() + ' ' if method else ''}{url_pattern}",
+            f"network_called:{method.upper() + ' ' if method else ''}{safe_pattern}",
             passed=passed,
             message=msg,
             expected=expected_desc,
@@ -515,7 +530,9 @@ class OraclesSubsystem:
             if no_graphql_errors:
                 response.expect_no_graphql_errors()
         except AssertionError as exc:
-            raise ZeroTrustViolationError(str(exc), report=self._harness.evaluate()) from exc
+            raise ZeroTrustViolationError(
+                redact_inline_secrets(str(exc)), report=self._harness.evaluate()
+            ) from None
         finally:
             if has_cb and not already_wired:
                 response._on_assertion = prev_cb

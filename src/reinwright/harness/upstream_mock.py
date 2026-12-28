@@ -20,7 +20,7 @@ from http.server import ThreadingHTTPServer
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from reinwright.harness._http_server_common import (
     DEFAULT_MAX_BODY_BYTES as _DEFAULT_MAX_BODY_BYTES,
@@ -41,6 +41,7 @@ from reinwright.harness._http_server_common import (
 from reinwright.harness._http_server_common import (
     redact_http_headers as _redact_headers,
 )
+from reinwright.redaction import redact_body, redact_headers, redact_inline_secrets, redact_url
 from reinwright.types import utc_now
 
 __all__ = [
@@ -96,6 +97,21 @@ class UpstreamRequest(BaseModel):
     fault_injected: str | None = None
     delay_ms: float = 0.0
     received_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def _redact_sensitive_fields(self) -> UpstreamRequest:
+        raw_target = f"{self.path}?{self.query}" if self.query else self.path
+        safe_parsed = urlsplit(redact_inline_secrets(redact_url(raw_target)))
+        self.path = safe_parsed.path
+        self.query = safe_parsed.query
+        self.headers = redact_headers(self.headers)
+        self.body = redact_body(self.body)
+        if self.raw_body:
+            red_raw = redact_body(self.raw_body)
+            self.raw_body = (
+                red_raw if isinstance(red_raw, str) else redact_inline_secrets(str(red_raw))
+            )
+        return self
 
 
 @dataclass(frozen=True, slots=True)

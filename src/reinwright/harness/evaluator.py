@@ -25,6 +25,7 @@ from reinwright.redaction import (
 )
 from reinwright.redaction import (
     redact_inline_secrets,
+    redact_url,
 )
 from reinwright.types import (
     A11yReport,
@@ -98,6 +99,22 @@ class RegisteredNetworkRule:
     response_validator: Callable[[Any], bool] | None = None
     predicate: Callable[[NetworkRecord], bool] | None = None
     allowed_statuses: tuple[int, ...] | None = None
+
+
+def _format_exc_chain(exc: BaseException) -> str:
+    """Format an exception and its causal chain with inline secrets redacted."""
+    parts: list[str] = []
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        parts.append(str(cur) if cur is exc else f"{type(cur).__name__}: {cur}")
+        cur = (
+            cur.__cause__
+            if cur.__cause__ is not None
+            else (None if cur.__suppress_context__ else cur.__context__)
+        )
+    return redact_inline_secrets(" <- ".join(parts))
 
 
 def _validate_schema(schema: Any, payload: Any) -> str | None:
@@ -234,7 +251,7 @@ class ZeroTrustEvaluator:
         from reinwright.harness.invariants._common import _is_ignored, _merge_patterns
 
         violations: list[InvariantViolation] = []
-        redact_secrets = bool(invariants.no_secret_leaks)
+        redact_secrets = True
         effective_ignore_console = _merge_patterns(
             invariants.ignore_console_patterns,
             ignore_console_patterns,
@@ -374,7 +391,12 @@ class ZeroTrustEvaluator:
 
         exp = rule.expectation
         method_prefix = f"{exp.method.upper()} " if exp.method else ""
-        label = exp.description or f"{method_prefix}{exp.url_pattern}"
+        safe_url_pattern = redact_inline_secrets(redact_url(exp.url_pattern))
+        label = (
+            redact_inline_secrets(exp.description)
+            if exp.description
+            else f"{method_prefix}{safe_url_pattern}"
+        )
 
         matched = [
             rec
@@ -391,17 +413,18 @@ class ZeroTrustEvaluator:
         if len(matched) < exp.min_calls:
             errors.append(
                 f"expected at least {exp.min_calls} call(s) matching "
-                f"{method_prefix}{exp.url_pattern!r}, captured {len(matched)}"
+                f"{method_prefix}{safe_url_pattern!r}, captured {len(matched)}"
             )
         if exp.max_calls is not None and len(matched) > exp.max_calls:
             errors.append(
                 f"expected at most {exp.max_calls} call(s) matching "
-                f"{method_prefix}{exp.url_pattern!r}, captured {len(matched)}"
+                f"{method_prefix}{safe_url_pattern!r}, captured {len(matched)}"
             )
 
         for idx, rec in enumerate(matched, start=1):
             raw_rec = rec.unredacted_record()
-            prefix = f"call #{idx} ({rec.method} {rec.url})"
+            safe_rec_url = redact_inline_secrets(redact_url(rec.url))
+            prefix = f"call #{idx} ({rec.method} {safe_rec_url})"
 
             if exp.status is not None and rec.status != exp.status:
                 errors.append(f"{prefix}: status {rec.status} != expected {exp.status}")
@@ -447,7 +470,7 @@ class ZeroTrustEvaluator:
                 except Exception as exc:
                     errors.append(
                         f"{prefix}: request_validator raised {type(exc).__name__}: "
-                        f"{redact_inline_secrets(str(exc))}"
+                        f"{_format_exc_chain(exc)}"
                     )
                 else:
                     if not ok:
@@ -459,7 +482,7 @@ class ZeroTrustEvaluator:
                 except Exception as exc:
                     errors.append(
                         f"{prefix}: response_validator raised {type(exc).__name__}: "
-                        f"{redact_inline_secrets(str(exc))}"
+                        f"{_format_exc_chain(exc)}"
                     )
                 else:
                     if not ok:
@@ -471,14 +494,14 @@ class ZeroTrustEvaluator:
                 except Exception as exc:
                     errors.append(
                         f"{prefix}: predicate raised {type(exc).__name__}: "
-                        f"{redact_inline_secrets(str(exc))}"
+                        f"{_format_exc_chain(exc)}"
                     )
                 else:
                     if not ok:
                         errors.append(f"{prefix}: predicate returned False")
 
         expected_summary: dict[str, Any] = {
-            "url_pattern": exp.url_pattern,
+            "url_pattern": safe_url_pattern,
             "min_calls": exp.min_calls,
         }
         if exp.method is not None:
@@ -520,6 +543,7 @@ class ZeroTrustEvaluator:
 __all__ = [
     "RegisteredNetworkRule",
     "ZeroTrustEvaluator",
+    "_format_exc_chain",
     "_redact_inline_secrets",
     "matches_pattern",
     "redact_inline_secrets",
