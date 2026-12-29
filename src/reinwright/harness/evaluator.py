@@ -125,6 +125,8 @@ class ZeroTrustEvaluator:
         local_storage: Mapping[str, str] | None = None,
         session_storage: Mapping[str, str] | None = None,
         extra_invariant_violations: Sequence[InvariantViolation] = (),
+        raw_console_errors: Sequence[str] | None = None,
+        raw_page_errors: Sequence[str] | None = None,
     ) -> VerificationReport:
         """Evaluate all invariants, network contracts, pillars, and human assertions."""
         invariant_violations = self._evaluate_invariants(
@@ -133,6 +135,8 @@ class ZeroTrustEvaluator:
             network_rules=network_rules,
             console_errors=console_errors,
             page_errors=page_errors,
+            raw_console_errors=raw_console_errors,
+            raw_page_errors=raw_page_errors,
             steps=steps,
             ignore_http_urls=ignore_http_urls,
             ignore_console_patterns=ignore_console_patterns,
@@ -198,6 +202,8 @@ class ZeroTrustEvaluator:
         current_url: str = "",
         local_storage: Mapping[str, str] | None = None,
         session_storage: Mapping[str, str] | None = None,
+        raw_console_errors: Sequence[str] | None = None,
+        raw_page_errors: Sequence[str] | None = None,
     ) -> list[InvariantViolation]:
         from reinwright.harness.invariants import (
             check_a11y_invariants,
@@ -291,11 +297,20 @@ class ZeroTrustEvaluator:
                 invariants.secure_cookies,
             )
         ):
+            scan_console = (
+                [
+                    msg
+                    for msg in raw_console_errors
+                    if not _is_ignored(msg, effective_ignore_console)
+                ]
+                if raw_console_errors is not None
+                else active_console_errors
+            )
             self._check_security_invariants(
                 invariants=invariants,
                 checked_network=checked_network,
-                console_errors=active_console_errors,
-                page_errors=page_errors,
+                console_errors=scan_console,
+                page_errors=raw_page_errors if raw_page_errors is not None else page_errors,
                 steps=steps,
                 security_reports=security_reports,
                 cookies=cookies,

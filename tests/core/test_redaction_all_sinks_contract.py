@@ -923,3 +923,88 @@ def test_a4_assertion_harness_record_methods_redact_at_ingestion() -> None:
     _assert_no_canaries(json.dumps(harness._console_errors), label="record_console_error ingested")
     _assert_no_canaries(json.dumps(harness._page_errors), label="record_page_error ingested")
     _assert_no_canaries(harness._assertions[0].model_dump_json(), label="record_assertion ingested")
+
+
+def test_a4_r1_ingestion_redaction_preserves_secret_leak_detection() -> None:
+    # (a) Console and page errors are redacted publicly yet still fail no_secret_leaks & audit_security
+    harness = AssertionHarness(test_name="secret_leak_detection_preserved")
+    harness.invariants(no_secret_leaks=True, no_console_errors=False, no_page_errors=False)
+    ant_key = "sk-" + "ant-api03-ABCDEF1234567890abcdef"
+    db_err = "postgres://admin:SuperSecretPass!@db.example.com/app"
+    harness.record_console_error(f"Oops leaked key {ant_key}")
+    harness.record_page_error(f"Crash with {db_err}")
+
+    assert ant_key not in json.dumps(harness.console_errors)
+    assert "SuperSecretPass!" not in json.dumps(harness.page_errors)
+    ev = harness.build_evidence()
+    assert ant_key not in ev.model_dump_json()
+    assert "SuperSecretPass!" not in ev.model_dump_json()
+
+    sec_rep = harness.audit_security(check_headers=False, check_cookies=False, check_secrets=True)
+    assert sec_rep.passed is False
+    assert any(f.rule_id == "secret-anthropic-key" for f in sec_rep.findings)
+    assert any(f.rule_id == "secret-url-userinfo" for f in sec_rep.findings)
+    assert ant_key not in sec_rep.model_dump_json()
+    assert "SuperSecretPass!" not in sec_rep.model_dump_json()
+
+    ver_rep = harness.evaluate()
+    assert ver_rep.passed is False
+    assert any(v.rule == "no_secret_leaks" for v in ver_rep.invariant_violations)
+    assert ant_key not in ver_rep.model_dump_json()
+    assert "SuperSecretPass!" not in ver_rep.model_dump_json()
+
+    # (b) Partial _raw_snapshot (only url) must not discard unredacted response_body
+    partial_rec = NetworkRecord(
+        method="GET",
+        url=f"https://api.example.test/profile?api_key={CANARY_API_KEY}",
+        status=200,
+        response_body={"leaked_key": CANARY_OPENAI},
+    ).with_raw_snapshot(url=f"https://api.example.test/profile?api_key={CANARY_API_KEY}")
+    h_partial = AssertionHarness(test_name="partial_raw_snapshot")
+    h_partial.record_network(partial_rec)
+    assert CANARY_OPENAI not in h_partial.network_records[0].model_dump_json()
+    partial_sec = h_partial.audit_security(
+        check_headers=False, check_cookies=False, check_secrets=True
+    )
+    assert partial_sec.passed is False
+    assert any(f.rule_id == "secret-openai-key" for f in partial_sec.findings)
+
+    # (c) Non-standard header secret is redacted on record yet caught by audit_security(check_secrets=True)
+    h_hdr = AssertionHarness(test_name="nonstandard_header_secret")
+    h_hdr.record_network(
+        NetworkRecord(
+            method="GET",
+            url="https://api.example.test/info",
+            status=200,
+            response_headers={"X-Debug-Info": f"Bearer {CANARY_JWT}"},
+        )
+    )
+    assert CANARY_JWT not in h_hdr.network_records[0].response_headers["X-Debug-Info"]
+    hdr_sec = h_hdr.audit_security(check_headers=False, check_cookies=False, check_secrets=True)
+    assert hdr_sec.passed is False
+    assert any("jwt" in f.rule_id or "bearer" in f.rule_id for f in hdr_sec.findings)
+    assert CANARY_JWT not in hdr_sec.model_dump_json()
+
+
+def test_a4_r1_cookie_and_digest_json_dict_and_x_set_cookie_redaction() -> None:
+    json_cookie = '{"note": "Set-Cookie: sid=SECRET123"}'
+    red_jc = redact_inline_secrets(json_cookie)
+    assert "SECRET123" not in red_jc
+    assert json.loads(red_jc) == {"note": "Set-Cookie: [REDACTED]"}
+
+    dict_cookie = "headers={'Cookie': 'sid=secret123'}"
+    red_dc = redact_inline_secrets(dict_cookie)
+    assert "secret123" not in red_dc
+    assert red_dc == "headers={'Cookie': '[REDACTED]'}"
+
+    x_sc = "X-Set-Cookie: sid=abc123"
+    red_xsc = redact_inline_secrets(x_sc)
+    assert "abc123" not in red_xsc
+    assert red_xsc == "X-Set-Cookie: [REDACTED]"
+
+    json_digest = '{"Authorization": "Digest username=\\"a\\", response=\\"secret123\\"", "Accept": "*/*"}'
+    red_jd = redact_inline_secrets(json_digest)
+    assert "secret123" not in red_jd
+    parsed_jd = json.loads(red_jd)
+    assert parsed_jd["Accept"] == "*/*"
+    assert parsed_jd["Authorization"] == "[REDACTED]"

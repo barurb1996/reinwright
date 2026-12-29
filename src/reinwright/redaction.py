@@ -230,10 +230,15 @@ _TEXT_FILENAME_RE = re.compile(
 _BLOB_SECRET_HINT_RE = re.compile(
     r"(?i)(?:password|secret|token|api[_-]?key|bearer |basic |digest |private key|sk-|akia|asia|eyj|cookie:)"
 )
-COOKIE_HEADER_RE = re.compile(r"(?im)((?:^|(?<=[\s{,]))(?:set-)?cookie\s*:\s*)([^\r\n]+)")
+_COOKIE_KV_RE = re.compile(
+    r"""(?i)((["'])(?:x-)?(?:set-)?cookie\2\s*:\s*)(?:(")((?:\\.|[^"\\\r\n])*)"|(')((?:\\.|[^'\\\r\n])*)')"""
+)
+COOKIE_HEADER_RE = re.compile(
+    r"""(?im)((?:^|(?<=[\s{,'"]))(?:x-)?(?:set-)?cookie\s*:\s*)([^\r\n]+)"""
+)
 AUTH_DIGEST_RE = re.compile(
-    r"(?i)\b((?:proxy-)?authorization\s*:\s*digest\s+|"
-    r"digest\s+(?=username=|realm=|nonce=|uri=|response=|opaque=))([^\r\n]+)"
+    r"""(?i)\b((?:proxy-)?authorization\s*:\s*digest\s+|"""
+    r"""digest\s+(?=username=|realm=|nonce=|uri=|response=|opaque=))([^\r\n]+)"""
 )
 AWS_KEY_INLINE_RE = re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16,})(?![A-Za-z0-9])")
 INLINE_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -551,13 +556,33 @@ def _replace_inline_kv_secret(match: re.Match[str], *, masker: Callable[[str], s
     )
 
 
-def _scrub_header_value(
-    match: re.Match[str], *, masker: Callable[[str], str], skip_placeholders: bool
+def _scrub_prefixed_header(
+    text: str,
+    pattern: re.Pattern[str],
+    *,
+    masker: Callable[[str], str],
+    skip_placeholders: bool,
 ) -> str:
-    val = match.group(2)
-    if skip_placeholders and is_placeholder_value(val):
-        return match.group(0)
-    return f"{match.group(1)}{masker(val)}"
+    def _repl(m: re.Match[str]) -> str:
+        prefix, val = m.group(1), m.group(2)
+        pos = m.start(1)
+        open_q = text[pos - 1] if pos > 0 and text[pos - 1] in "\"'" else ""
+        tail = ""
+        if open_q:
+            i = 0
+            while i < len(val):
+                if val[i] == "\\":
+                    i += 2
+                    continue
+                if val[i] == open_q:
+                    val, tail = val[:i], val[i:]
+                    break
+                i += 1
+        if skip_placeholders and is_placeholder_value(val):
+            return m.group(0)
+        return f"{prefix}{masker(val)}{tail}"
+
+    return pattern.sub(_repl, text)
 
 
 def _scrub_inline_secrets(
@@ -570,11 +595,19 @@ def _scrub_inline_secrets(
     out = PEM_HEADER_RE.sub(lambda m: masker(m.group(0)), out)
     out = URL_USERINFO_PAIR_RE.sub(_replace_url_userinfo_pair, out)
     out = URL_USERINFO_USER_RE.sub(rf"\1{REDACTED}@", out)
-    out = COOKIE_HEADER_RE.sub(
-        lambda m: _scrub_header_value(m, masker=masker, skip_placeholders=skip_placeholders), out
+    out = _COOKIE_KV_RE.sub(
+        lambda m: (
+            m.group(0)
+            if skip_placeholders and is_placeholder_value(m.group(4) if m.group(3) else m.group(6))
+            else f"{m.group(1)}{m.group(3) or m.group(5)}{masker(m.group(4) if m.group(3) else m.group(6))}{m.group(3) or m.group(5)}"
+        ),
+        out,
     )
-    out = AUTH_DIGEST_RE.sub(
-        lambda m: _scrub_header_value(m, masker=masker, skip_placeholders=skip_placeholders), out
+    out = _scrub_prefixed_header(
+        out, COOKIE_HEADER_RE, masker=masker, skip_placeholders=skip_placeholders
+    )
+    out = _scrub_prefixed_header(
+        out, AUTH_DIGEST_RE, masker=masker, skip_placeholders=skip_placeholders
     )
     out = TEXT_QUERY_SECRET_RE.sub(
         lambda m: _replace_text_query_secret(m, masker=masker, skip_placeholders=skip_placeholders),

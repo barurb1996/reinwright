@@ -51,22 +51,17 @@ def _redact_network_record(record: NetworkRecord) -> NetworkRecord:
     }
     if not any(getattr(record, k) != v for k, v in updates.items()):
         return record
+    fresh_raw: dict[str, Any] = {
+        "url": record.url,
+        "request_headers": dict(record.request_headers),
+        "response_headers": dict(record.response_headers),
+        "request_body": record.request_body,
+        "response_body": record.response_body,
+        "failure_text": record.failure_text,
+    }
     raw_existing = getattr(record, "_raw_snapshot", None)
     redacted = record.model_copy(update=updates)
-    if raw_existing:
-        redacted._raw_snapshot = dict(raw_existing)
-    else:
-        redacted.with_raw_snapshot(
-            url=record.url,
-            request_headers=dict(record.request_headers),
-            response_headers=dict(record.response_headers),
-            request_body=record.request_body,
-            response_body=record.response_body,
-            failure_text=record.failure_text,
-            has_request_body=True,
-            has_response_body=True,
-            has_failure_text=record.failed,
-        )
+    redacted._raw_snapshot = {**fresh_raw, **raw_existing} if raw_existing else fresh_raw
     return redacted
 
 

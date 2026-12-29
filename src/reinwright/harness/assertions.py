@@ -111,6 +111,8 @@ class AssertionHarness:
         self._network_records: list[NetworkRecord] = []
         self._console_errors: list[str] = []
         self._page_errors: list[str] = []
+        self._raw_console_errors: list[str] = []
+        self._raw_page_errors: list[str] = []
 
         self._goals: list[str] = []
         self._goal_results: list[GoalResult] = []
@@ -1097,12 +1099,14 @@ class AssertionHarness:
         safe = redact_inline_secrets(message)
         with self._lock:
             self._console_errors.append(safe)
+            self._raw_console_errors.append(message)
 
     def record_page_error(self, message: str) -> None:
         """Record an uncaught JavaScript exception observed from the browser."""
         safe = redact_inline_secrets(message)
         with self._lock:
             self._page_errors.append(safe)
+            self._raw_page_errors.append(message)
 
     def record_oracle_violation(self, event: OracleGuardEvent) -> None:
         """Record a Zero-Trust AI Oracle Guard violation or warning event."""
@@ -1172,6 +1176,8 @@ class AssertionHarness:
                 "network_rules": list(self._network_rules),
                 "console_errors": list(self._console_errors),
                 "page_errors": list(self._page_errors),
+                "raw_console_errors": list(self._raw_console_errors),
+                "raw_page_errors": list(self._raw_page_errors),
                 "steps": list(self._steps),
                 "assertions": list(self._assertions),
                 "ignore_http_urls": list(self._ignore_http_urls),

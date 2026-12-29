@@ -105,14 +105,8 @@ def _sanitize_security_findings(
 def _sanitize_security_reports(
     reports: Sequence[SecurityReport],
 ) -> tuple[list[SecurityReport], bool]:
-    def _one(rep: SecurityReport) -> tuple[SecurityReport, bool]:
-        red_url = _redact_url(rep.url)
-        red_findings, f_changed = _sanitize_security_findings(rep.findings)
-        if red_url != rep.url or f_changed:
-            return rep.model_copy(update={"url": red_url, "findings": red_findings}), True
-        return rep, False
-
-    return _sanitize_seq(reports, _one)
+    spec = (("url", _redact_url), ("findings", lambda xs: _sanitize_security_findings(xs)[0]))
+    return _sanitize_seq(reports, lambda rep: _redact_fields(rep, spec))
 
 
 def _sanitize_a11y_reports(reports: Sequence[A11yReport]) -> tuple[list[A11yReport], bool]:
@@ -121,15 +115,11 @@ def _sanitize_a11y_reports(reports: Sequence[A11yReport]) -> tuple[list[A11yRepo
         ("selector", _redact_inline_secrets),
         ("html_snippet", _redact_inline_secrets),
     )
-
-    def _one(rep: A11yReport) -> tuple[A11yReport, bool]:
-        red_url = _redact_url(rep.url)
-        new_viols, v_changed = _sanitize_seq(rep.violations, lambda v: _redact_fields(v, v_spec))
-        if red_url != rep.url or v_changed:
-            return rep.model_copy(update={"url": red_url, "violations": new_viols}), True
-        return rep, False
-
-    return _sanitize_seq(reports, _one)
+    spec = (
+        ("url", _redact_url),
+        ("violations", lambda xs: _sanitize_seq(xs, lambda v: _redact_fields(v, v_spec))[0]),
+    )
+    return _sanitize_seq(reports, lambda rep: _redact_fields(rep, spec))
 
 
 def _sanitize_assertion_results(
@@ -153,53 +143,24 @@ def _sanitize_auth_matrix_reports(
         ("message", _redact_inline_secrets),
         ("redacted_request_headers", _redact_header_map),
     )
-
-    def _one(rep: AuthMatrixReport) -> tuple[AuthMatrixReport, bool]:
-        updates: dict[str, Any] = {}
-        for attr in ("results", "violations"):
-            new_items, ch = _sanitize_seq(
-                getattr(rep, attr), lambda it: _redact_fields(it, item_spec)
-            )
-            if ch:
-                updates[attr] = new_items
-        red_sec, sec_ch = _sanitize_security_findings(rep.security_findings)
-        if sec_ch:
-            updates["security_findings"] = red_sec
-        return (rep.model_copy(update=updates), True) if updates else (rep, False)
-
-    return _sanitize_seq(reports, _one)
+    spec = (
+        ("results", lambda xs: _sanitize_seq(xs, lambda it: _redact_fields(it, item_spec))[0]),
+        ("violations", lambda xs: _sanitize_seq(xs, lambda it: _redact_fields(it, item_spec))[0]),
+        ("security_findings", lambda xs: _sanitize_security_findings(xs)[0]),
+    )
+    return _sanitize_seq(reports, lambda rep: _redact_fields(rep, spec))
 
 
 def _sanitize_idempotency_reports(
     reports: Sequence[IdempotencyReport],
 ) -> tuple[list[IdempotencyReport], bool]:
-    def _one(rep: IdempotencyReport) -> tuple[IdempotencyReport, bool]:
-        red_path = _redact_url(rep.path)
-        red_msg = _redact_inline_secrets(rep.message)
-        red_key = (
-            _redact_inline_secrets(rep.idempotency_key) if rep.idempotency_key is not None else None
-        )
-        red_uids = [_redact_inline_secrets(uid) for uid in rep.unique_ids]
-        if (
-            red_path != rep.path
-            or red_msg != rep.message
-            or red_key != rep.idempotency_key
-            or red_uids != rep.unique_ids
-        ):
-            return (
-                rep.model_copy(
-                    update={
-                        "path": red_path,
-                        "message": red_msg,
-                        "idempotency_key": red_key,
-                        "unique_ids": red_uids,
-                    }
-                ),
-                True,
-            )
-        return rep, False
-
-    return _sanitize_seq(reports, _one)
+    spec = (
+        ("path", _redact_url),
+        ("message", _redact_inline_secrets),
+        ("idempotency_key", _redact_inline_secrets),
+        ("unique_ids", lambda xs: [_redact_inline_secrets(u) for u in xs]),
+    )
+    return _sanitize_seq(reports, lambda rep: _redact_fields(rep, spec))
 
 
 def _sanitize_metadata_value(value: Any) -> Any:

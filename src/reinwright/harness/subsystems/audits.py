@@ -162,8 +162,8 @@ class AuditsSubsystem:
         with self._harness._lock:
             net, con, pge = (
                 list(self._harness._network_records),
-                list(self._harness._console_errors),
-                list(self._harness._page_errors),
+                list(self._harness._raw_console_errors),
+                list(self._harness._raw_page_errors),
             )
         report = run_security_audit(
             url=url,

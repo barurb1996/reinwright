@@ -6,6 +6,7 @@ import ast
 import collections.abc as _abc
 import dataclasses
 import enum
+import functools
 import re
 import types
 import typing
@@ -31,19 +32,20 @@ def _rx(pattern: str, flags: int = re.IGNORECASE) -> re.Pattern[str]:
 _UI_NOUN = r"(?:button|btn|link|tab|label(?:ed|led)?|option|menu(?:item)?|field|input|checkbox|radio|switch|icon|item|heading|header|text|badge|chip|pill|tooltip|placeholder|banner|toast|modal|dialog|alert|notice|card|section|panel|message|title|page|screen|popup|popover|dropdown|combobox|listbox|select|filter|picker|control|przycisk|baner|komunikat|etykiet[aęy])"
 _UI_ACTION = r"(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|select(?:ing)?|choose|choosing|pick(?:ing)?|hover(?:ing)?|focus(?:ing)?|open(?:ing)?|read(?:ing)?|dismiss(?:ing)?|close|closing|locate|locating|find(?:ing)?|uncheck(?:ing)?|toggle|toggling|fill(?:ing)?(?:\s+(?:in|out))?|typ(?:e|ing)(?:\s+in(?:to)?)?|enter(?:ing)?(?:\s+in(?:to)?)?|navigat(?:e|ing)(?:\s+to)?|go(?:ing)?\s+to|visit(?:ing)?|scroll(?:ing)?(?:\s+to)?|follow(?:ing)?|switch(?:ing)?(?:\s+to)?|kliknij|naci[śs]nij|wybierz)"
 _NON_VERDICT_MOD = r"(?!(?:verif(?:y|ying|ies)|assert(?:ing|s)?|check(?:ing|s)?|confirm(?:ing|s)?|validat(?:e|ing|es)|ensur(?:e|ing|es)|determin(?:e|ing|es)|judg(?:e|ing|es)|sprawd[źz]|potwierd[źz]|zweryfikuj|oce[ńn])\b)[A-Za-z0-9_-]+"
-_PREFIX_CONN = rf"(?:\s*[:=]\s*|\s+(?:{_NON_VERDICT_MOD}\s+){{0,4}})"
-_SUFFIX_CONN = rf"\s+(?:{_NON_VERDICT_MOD}\s+){{0,2}}{_UI_NOUN}\b"
 _QUOTES = (
     r'"(?P<inner>(?:\\.|[^"\\])*)"',
     r"(?<!\w)'(?P<inner>(?:\\.|(?<=\w)'(?=\w)|[^'\\])*)'(?!\w)",
 )
-_UNQUOTED_WORD = r"(?!(?:that|if|whether|czy|[żz]e)\b)[A-Za-z0-9'_-]+"
-_UI_PREFIX_QUOTED_RES = tuple(
-    _rx(rf"(?P<prefix>\b(?:{_UI_ACTION}|{_UI_NOUN}){_PREFIX_CONN}){q}") for q in _QUOTES
+_PC, _SC = (
+    rf"(?:\s*[:=]\s*|\s+(?:{_NON_VERDICT_MOD}\s+){{0,4}})",
+    rf"\s+(?:{_NON_VERDICT_MOD}\s+){{0,2}}{_UI_NOUN}\b",
 )
-_UI_SUFFIX_QUOTED_RES = tuple(_rx(rf"{q}(?P<suffix>{_SUFFIX_CONN})") for q in _QUOTES)
+_UI_PREFIX_QUOTED_RES = tuple(
+    _rx(rf"(?P<prefix>\b(?:{_UI_ACTION}|{_UI_NOUN}){_PC}){q}") for q in _QUOTES
+)
+_UI_SUFFIX_QUOTED_RES = tuple(_rx(rf"{q}(?P<suffix>{_SC})") for q in _QUOTES)
 _UNQUOTED_UI_LABEL_RE = _rx(
-    rf"(?P<prefix>\b{_UI_ACTION}\s+(?:the|a|an)\s+(?:(?:blue|green|red|primary|secondary|top|bottom|left|right|main|next|first|last)\s+){{0,2}})(?P<inner>(?:{_UNQUOTED_WORD}\s+){{1,4}})(?P<suffix>{_UI_NOUN}\b)"
+    rf"(?P<prefix>\b{_UI_ACTION}\s+(?:the|a|an)\s+(?:(?:blue|green|red|primary|secondary|top|bottom|left|right|main|next|first|last)\s+){{0,2}})(?P<inner>(?:(?!(?:that|if|whether|czy|[żz]e)\b)[A-Za-z0-9'_-]+\s+){{1,4}})(?P<suffix>{_UI_NOUN}\b)"
 )
 _UNQUOTED_SELECT_FROM_UI_RE = _rx(
     rf"(?P<prefix>\b(?:select(?:ing)?|choose|choosing|pick(?:ing)?|click(?:ing)?|tap(?:ping)?|press(?:ing)?|filter(?:ing)?\s+by)\s+)(?P<inner>(?:(?!(?:that|if|whether|from|in|into|on|and|then|verif(?:y|ying|ies)|assert(?:ing|s)?|judg(?:e|ing|es)|validat(?:e|ing|es))\b)[^\s,.;:!?]+\s+){{1,4}})(?P<suffix>(?:from|in|into|on)\s+(?:the|a|an)\s+(?:[A-Za-z0-9_-]+\s+){{0,3}}{_UI_NOUN}\b)"
@@ -59,7 +61,7 @@ _SAFE_UI_STRIP_RES = (
         r"\bverif(?:y|ying)\s+(?:(?:(?:the|your|my|this|that)\s+)?(?:(?:2fa|mfa|otp|sms|verification|email|phone|identity|account|security)\s+(?:code|token|pin|step|link)\b|(?:2fa|mfa|otp|sms)\b(?!\s+(?:code|token|pin|step|link)\b))|(?:your|my)\s+(?:(?:shipping|billing|mailing|delivery|home|work)\s+)?(?:address|email|phone|identity|account|profile|details|info(?:rmation)?)\b)(?!(?:\s+(?:is|are|was|were|be|being|been|has|have|had|must|should|shall|will|would|can|could|may|might|shows?|displays?|contains?|equals?|matches?|exists?|appears?|renders?|works?|worked|loads?|loaded|returns?|returned|succeed(?:s|ed)?|pass(?:es|ed)?|fail(?:s|ed)?|changed|updated)\b|\s*(?:==|!=|>=|<=|=|>|<)))"
     ),
     _rx(
-        r"\b(?:check(?:ing|s)?\s+(?:if|whether)\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:modal|dialog|popup|popover|banner|toast|cookie|overlay|alert|notice|drawer|prompt|tooltip|sidebar|menu|panel|accordion|section|dropdown|checkbox|toggle|switch|tab|form)\b[^.!?\n]{0,40}\band\s+(?:close|dismiss|click|accept|reject|decline|skip|hide|cancel|expand|collapse|open|check|uncheck|toggle|select|enable|disable)|confirm(?:ing|s)?\s+that\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:modal|dialog|popup|popover|banner|cookie|overlay|drawer)\s+(?:is\s+|has\s+)?(?:gone|closed|dismissed|hidden|removed|disappeared)\s+before\s+(?:click(?:ing)?|press(?:ing)?|tap(?:ping)?|continu(?:e|ing)|submit(?:ting)?|open(?:ing)?|fill(?:ing)?)|ensur(?:e|ing|es)\s+that\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|toggle|switch|radio|option|field|input|dropdown|menu|sidebar|modal|dialog|panel|accordion|tab|drawer)\s+is\s+(?:not\s+)?(?:checked|unchecked|selected|enabled|disabled|open|closed|expanded|collapsed|empty|filled|visible|hidden)\s+and\s+(?:click|press|tap|submit|continue|proceed|save|close|dismiss|expand|collapse|open|fill|type|select|enable|disable|check|uncheck|toggle))\b"
+        r"\b(?:(?:check(?:ing|s)?\s+(?:if|whether)|ensur(?:e|ing|es)\s+that)\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:modal|dialog|popup|popover|banner|toast|cookie|overlay|alert|notice|drawer|prompt|tooltip|sidebar|menu|panel|accordion|section|dropdown|checkbox|toggle|switch|tab|form)\s+(?:(?:currently|already|still)\s+)?(?:is\s+(?:not\s+)?(?:open|closed|collapsed|expanded|visible|hidden|shown|checked|unchecked|enabled|disabled|selected|displayed|present|there|empty|filled|showing|gone|dismissed|removed|disappeared)|has\s+(?:closed|dismissed|disappeared)|appears?|pops?\s+up)\s+and\s+(?:close|dismiss|click|accept|reject|decline|skip|hide|cancel|expand|collapse|open|uncheck|toggle|select|enable|disable|submit|continue|proceed|save|fill|type)|confirm(?:ing|s)?\s+that\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:modal|dialog|popup|popover|banner|toast|cookie|overlay|alert|notice|drawer|prompt|tooltip|sidebar|menu|panel|accordion|section|dropdown|checkbox|toggle|switch|tab|form)\s+(?:is\s+|has\s+)?(?:gone|closed|dismissed|hidden|removed|disappeared)\s+before\s+(?:click(?:ing)?|press(?:ing)?|tap(?:ping)?|continu(?:e|ing)|submit(?:ting)?|open(?:ing)?|fill(?:ing)?))\b"
     ),
     _rx(r"https?://\S+"),
     _rx(r"(?<!\w)/[A-Za-z0-9._~%-]+(?:/[A-Za-z0-9._~%-]*)*(?:\?[^\s)'\"]*)?(?:#[^\s)'\"]*)?"),
@@ -73,13 +75,9 @@ _DIRECT_CLICK_FORBIDDEN = frozenset(
 _BOOL_CONTAINERS = frozenset(
     {list, set, frozenset, Sequence, _abc.MutableSequence, _abc.Collection}
 ) | {_abc.Iterable, _abc.Set, _abc.MutableSet}
-_BOOL_MAPPINGS = frozenset({dict, _abc.Mapping, _abc.MutableMapping})
-_AST_BOOL_CONTAINERS = frozenset({"list", "List", "set", "Set", "frozenset", "FrozenSet"}) | {
-    "Sequence",
-    "MutableSequence",
-    "Collection",
-    "Iterable",
-}
+_AST_BOOL_CONTAINERS = frozenset(
+    {"list", "List", "set", "Set", "frozenset", "FrozenSet"}
+) | frozenset({"Sequence", "MutableSequence", "Collection", "Iterable"})
 _AST_BOOL_MAPPINGS = frozenset({"dict", "Dict", "Mapping", "MutableMapping"})
 _WRAPPER_ORIGINS = frozenset({Annotated, typing.Required, typing.NotRequired})
 _AST_WRAPPERS = frozenset({"Optional", "Required", "NotRequired", "Annotated", "RootModel"})
@@ -131,7 +129,7 @@ _EXPLICIT_VERDICT_BOOLS = frozenset(
 _CONTEXTUAL_VERDICT_BOOLS = frozenset(
     {"passed", "is_passed", "ok", "is_ok", "success", "succeeded", "valid", "is_valid"}
 ) | {"failed", "results"}
-_VERDICT_ENUM_FIELDS = frozenset({"status", "outcome", "result"})
+_VERDICT_ENUM_FIELDS = frozenset({"status", "outcome", "result", "passed", "is_passed"})
 _VERDICT_AUX_FIELDS = frozenset(
     {"reason", "explanation", "message", "details", "detail", "error", "errors"}
 ) | {"confidence", "notes", "summary", "evidence", "rationale", "comment"}
@@ -152,11 +150,18 @@ def _norm(name: str) -> str:
 
 
 def _verdict_field_names(names: Sequence[str]) -> frozenset[str]:
-    if len(names) <= 1:
+    if len(names) <= 1 or all(
+        _norm(r) in (_ALL_VERDICT_BOOLS | _VERDICT_AUX_FIELDS) for r in names
+    ):
         return _ALL_VERDICT_BOOLS
-    nv = (n for r in names if (n := _norm(r)) not in _ALL_VERDICT_BOOLS)
+    return _EXPLICIT_VERDICT_BOOLS
+
+
+def _match_short_ui(m: re.Match[str], tmpl: str) -> str:
     return (
-        _ALL_VERDICT_BOOLS if all(n in _VERDICT_AUX_FIELDS for n in nv) else _EXPLICIT_VERDICT_BOOLS
+        tmpl.format(**m.groupdict())
+        if len(m.group("inner").strip()) <= _MAX_UI_LABEL_LEN
+        else m.group(0)
     )
 
 
@@ -170,15 +175,7 @@ def _match_prompt_verdict(text: str) -> str | None:
         (_UNQUOTED_UI_LABEL_RE, "{prefix} {suffix}"),
         (_UNQUOTED_SELECT_FROM_UI_RE, "{prefix} {suffix}"),
     ):
-
-        def _repl(m: re.Match[str], t: str = tmpl) -> str:
-            return (
-                t.format(**m.groupdict())
-                if len(m.group("inner").strip()) <= _MAX_UI_LABEL_LEN
-                else m.group(0)
-            )
-
-        cleaned = pat.sub(_repl, cleaned)
+        cleaned = pat.sub(functools.partial(_match_short_ui, tmpl=tmpl), cleaned)
     cleaned = _DIRECT_UI_CLICK_RE.sub(_strip_direct_click, cleaned)
     for pat in _SAFE_UI_STRIP_RES:
         cleaned = pat.sub(" ", cleaned)
@@ -258,7 +255,20 @@ def _strip_direct_click(m: re.Match[str]) -> str:
 
 
 def _pattern_is_verdict(pat: str) -> bool:
-    s = re.sub(r"^\^(?:\(\?:|\()?|(?:\))?\$$", "", pat.strip())
+    s = re.sub(
+        r"^\^(?:\\s\*|\s*)|(?:\\s\*|\s*)\$$",
+        "",
+        re.sub(r"^(?:\(\?[a-zA-Z-]+\))+", "", pat.strip()).strip(),
+    ).strip()
+    while s.startswith("(") and s.endswith(")"):
+        inner, depth = (s[3:-1] if s.startswith("(?:") else s[1:-1]), 0
+        for ch in inner:
+            depth += (ch == "(") - (ch == ")")
+            if depth < 0:
+                break
+        if depth != 0:
+            break
+        s = inner.strip()
     return {p.strip().lower() for p in s.split("|") if p.strip()} in _VERDICT_LITERAL_PAIRS
 
 
@@ -337,7 +347,7 @@ def _type_matches(tp: Any, mode: str, visited: frozenset[int] = frozenset()) -> 
             if mode == "bool"
             else _is_verdict_literal_values(args)
         )
-    if mode == "verdict" and origin in _BOOL_MAPPINGS:
+    if mode == "verdict" and origin in (dict, _abc.Mapping, _abc.MutableMapping):
         return len(args) == 2 and _type_matches(args[1], "verdict", visited)
     if mode != "top":
         return False
@@ -398,7 +408,7 @@ def _resolve_json_ref(ref: str, root: Mapping[str, Any]) -> Mapping[str, Any] | 
 
 
 def _json_is_scalar(sub: Mapping[str, Any], target: str) -> bool:
-    rt = sub.get("type")
+    rt, el = sub.get("type"), sub.get("enum")
     if rt == target or (
         isinstance(rt, list)
         and bool(nn := [t for t in rt if t != "null"])
@@ -407,11 +417,7 @@ def _json_is_scalar(sub: Mapping[str, Any], target: str) -> bool:
         return True
     if target == "boolean" and (
         isinstance(sub.get("const"), bool)
-        or (
-            isinstance((el := sub.get("enum")), list)
-            and el
-            and all(isinstance(v, bool) for v in el)
-        )
+        or (isinstance(el, list) and bool(el) and all(isinstance(v, bool) for v in el))
     ):
         return True
     return any(
@@ -517,9 +523,8 @@ def _inspect_json(
             if found := scan(prop):
                 return found
     for lk in ("prefixItems", "items"):
-        val = schema.get(lk)
-        if isinstance(val, list):
-            if (
+        if isinstance((val := schema.get(lk)), list):
+            ok_pair = (
                 is_top_level
                 and all(isinstance(i, Mapping) for i in val)
                 and _is_pair_or_all_verdict(
@@ -530,28 +535,21 @@ def _inspect_json(
                         else _json_is_scalar(m, "boolean" if k == "bool" else "string")
                     ),
                 )
-            ):
+            )
+            if ok_pair:
                 return "schema_bare_bool"
             if found := _first(val, scan):
                 return found
-    for sk, check_top in (
-        ("items", is_top_level),
-        ("additionalProperties", is_top_level and not props),
-    ):
-        val = schema.get(sk)
-        if isinstance(val, Mapping) and (
-            found := (
-                "schema_bare_bool" if check_top and _json_is_verdict(val, root) else scan(val)
-            )
+    for sk, top in (("items", is_top_level), ("additionalProperties", is_top_level and not props)):
+        if isinstance((val := schema.get(sk)), Mapping) and (
+            found := "schema_bare_bool" if top and _json_is_verdict(val, root) else scan(val)
         ):
             return found
     for k in ("anyOf", "oneOf", "allOf"):
-        br = schema.get(k)
-        if isinstance(br, list):
+        if isinstance((br := schema.get(k)), list):
             nn = [b for b in br if isinstance(b, Mapping) and b.get("type") != "null"]
-            only_one = is_top_level and len(nn) == 1
             for b in nn:
-                if found := scan(b, only_one):
+                if found := scan(b, is_top_level and len(nn) == 1):
                     return found
     defs = (d for k in ("$defs", "definitions") if isinstance((d := schema.get(k)), Mapping))
     return _first(defs, lambda d: _first(d.values(), scan))
@@ -560,14 +558,14 @@ def _inspect_json(
 def _alias_names(obj: Any) -> list[str]:
     if isinstance(obj, str) and obj:
         return [obj]
-    if isinstance((choices := getattr(obj, "choices", None)), Sequence) and not isinstance(
-        choices, (str, bytes)
-    ):
-        return [n for i in choices for n in _alias_names(i)]
-    if isinstance((path := getattr(obj, "path", None)), Sequence) and not isinstance(
-        path, (str, bytes)
-    ):
-        return [i for i in path if isinstance(i, str) and i]
+    for attr in ("choices", "path"):
+        seq = getattr(obj, attr, None)
+        if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
+            return (
+                [n for i in seq for n in _alias_names(i)]
+                if attr == "choices"
+                else [i for i in seq if isinstance(i, str) and i]
+            )
     return []
 
 
@@ -577,7 +575,7 @@ def _field_hit(
     n = _norm(name)
     if n in v_names and (not has_ann or _type_matches(ann, "top")):
         return True
-    non_bool = has_ann and _type_matches(ann, "verdict") and not _type_matches(ann, "bool")
+    non_bool = has_ann and _type_matches(ann, "top") and not _type_matches(ann, "bool")
     return n in (v_names | _VERDICT_ENUM_FIELDS) and (has_pat or non_bool)
 
 
@@ -740,9 +738,9 @@ def validate_no_ai_oracle(
     if on_violation is not None:
         on_violation(event)
     if mode == "warn":
-        extra = f" Prompt excerpt: {excerpt!r}." if excerpt else ""
+        ex = f" Prompt excerpt: {excerpt!r}." if excerpt else ""
         warnings.warn(
-            f"Zero-Trust Oracle Guard warning on `{entrypoint}` (rule={rule}).{extra} Suggestion: {suggestion}",
+            f"Zero-Trust Oracle Guard warning on `{entrypoint}` (rule={rule}).{ex} Suggestion: {suggestion}",
             UserWarning,
             stacklevel=3,
         )

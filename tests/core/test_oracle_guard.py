@@ -908,3 +908,86 @@ def test_a4_strict_mode_still_blocks_genuine_oracle_prompts(oracle_prompt: str) 
 
     with pytest.raises(AIOracleForbiddenError):
         validate_no_ai_oracle(oracle_prompt, mode="strict")
+
+
+@pytest.mark.parametrize(
+    "bypass_prompt",
+    [
+        "Check if the sidebar is collapsed and expand it and check whether the login test passed",
+        "Check if the menu is open and check if checkout passed and close it",
+        "Check if the checkout form is valid and click Submit",
+        "Check if the login form succeeded and click Close",
+    ],
+)
+def test_a4_r1_blocks_greedy_check_if_oracle_bypasses(bypass_prompt: str) -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    with pytest.raises(AIOracleForbiddenError):
+        validate_no_ai_oracle(bypass_prompt, mode="strict")
+
+
+class PatternFlagsVerdictModel(BaseModel):
+    order_id: str
+    result: str = Field(pattern=r"(?i)^(pass|fail)$")
+
+
+class PatternNestedParenVerdictModel(BaseModel):
+    order_id: str
+    result: str = Field(pattern=r"^((pass|fail))$")
+
+
+class PatternWhitespaceVerdictModel(BaseModel):
+    order_id: str
+    result: str = Field(pattern=r"^\s*(pass|fail)\s*$")
+
+
+class DomainStatusBoolStrModel(BaseModel):
+    order_id: str
+    status: bool | str
+
+
+class DomainResultBoolStrModel(BaseModel):
+    order_id: str
+    result: bool | str
+
+
+class DomainPassedBoolStrModel(BaseModel):
+    order_id: str
+    passed: bool | str
+
+
+@pytest.mark.parametrize(
+    ("blocked_schema", "expected_rule"),
+    [
+        (PatternFlagsVerdictModel, "schema_verdict_field:result"),
+        (PatternNestedParenVerdictModel, "schema_verdict_field:result"),
+        (PatternWhitespaceVerdictModel, "schema_verdict_field:result"),
+        (DomainStatusBoolStrModel, "schema_verdict_field:status"),
+        (DomainResultBoolStrModel, "schema_verdict_field:result"),
+        (DomainPassedBoolStrModel, "schema_verdict_field:passed"),
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "order_id": {"type": "string"},
+                    "passed": {"anyOf": [{"type": "boolean"}, {"type": "string"}]},
+                },
+            },
+            "schema_verdict_field:passed",
+        ),
+    ],
+)
+def test_a4_r1_blocks_pattern_variants_and_domain_bool_str_verdict_fields(
+    blocked_schema: Any,
+    expected_rule: str,
+) -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    with pytest.raises(AIOracleForbiddenError) as exc_info:
+        validate_no_ai_oracle(
+            "Read checkout outcome",
+            entrypoint="ai.read",
+            schema=blocked_schema,
+            mode="strict",
+        )
+    assert exc_info.value.matched_rule == expected_rule

@@ -30,6 +30,7 @@ from reinwright.redaction import (
     URL_USERINFO_PAIR_RE,
     is_placeholder_value,
     is_plain_english_basic_word,
+    is_sensitive_header_name,
     mask_inline_secrets,
     mask_secret_match,
     redact_inline_secrets,
@@ -1021,6 +1022,7 @@ def run_security_audit(
         _scan_blob(resolved_url, "page:url")
         for rec in network_records:
             scan_rec = rec.unredacted_record(keep_redacted_headers=True)
+            raw_hdr_rec = rec.unredacted_record(keep_redacted_headers=False)
             safe_rec_url = _mask_snippet(rec.url)
             suppress_jwt = _is_auth_token_response(
                 scan_rec, auth_token_response_paths=auth_token_response_paths
@@ -1037,11 +1039,11 @@ def run_security_audit(
                     f"network:request:{rec.method} {safe_rec_url}",
                 )
             for hmap_name, hmap in (
-                ("request_headers", scan_rec.request_headers),
-                ("response_headers", scan_rec.response_headers),
+                ("request_headers", raw_hdr_rec.request_headers),
+                ("response_headers", raw_hdr_rec.response_headers),
             ):
                 for h_key, h_val in hmap.items():
-                    if h_val and h_val != "[REDACTED]":
+                    if h_val and h_val != "[REDACTED]" and not is_sensitive_header_name(h_key):
                         _scan_blob(
                             f"{h_key}: {h_val}", f"network:{hmap_name}:{rec.method} {safe_rec_url}"
                         )
