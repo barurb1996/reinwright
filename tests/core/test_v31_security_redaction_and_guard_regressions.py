@@ -120,20 +120,21 @@ def test_ssrf_cross_origin_redirect_strips_all_sensitive_headers_and_checks_serv
     fulfilled: list[object] = []
 
     class _FakeRequest:
-        url = "https://origin-a.example.com/start"
-        method = "GET"
-        headers = {
-            "Authorization": "Bearer secret-tok",
-            "X-API-Key": "secret-api-key",
-            "X-Auth-Token": "secret-auth-tok",
-            "X-CSRF-Token": "secret-csrf",
-            "Accept": "text/html",
-        }
+        def __init__(self, url: str, redirected_from: object = None) -> None:
+            self.url = url
+            self.method = "GET"
+            self.headers = {
+                "Authorization": "Bearer secret-tok",
+                "X-API-Key": "secret-api-key",
+                "X-Auth-Token": "secret-auth-tok",
+                "X-CSRF-Token": "secret-csrf",
+                "Accept": "text/html",
+            }
+            self.redirected_from = redirected_from
 
     class _FakeRoute:
-        request = _FakeRequest()
-
-        def __init__(self, responses: list[_FakeResp]) -> None:
+        def __init__(self, req: _FakeRequest, responses: list[_FakeResp]) -> None:
+            self.request = req
             self._responses = list(responses)
 
         def fetch(self, **kwargs: object) -> _FakeResp:
@@ -151,14 +152,11 @@ def test_ssrf_cross_origin_redirect_strips_all_sensitive_headers_and_checks_serv
         guard = handlers[0]
         assert callable(guard)
 
-        # Case A: cross-origin redirect strips ALL sensitive headers
-        route_a = _FakeRoute(
-            [
-                _FakeResp(302, {"Location": "https://origin-b.example.org/final"}),
-                _FakeResp(200, {"Content-Type": "text/html"}),
-            ]
-        )
-        guard(route_a)
+        # Case A: cross-origin redirect fulfills 3xx then strips ALL sensitive headers on hop 2
+        req_a1 = _FakeRequest("https://origin-a.example.com/start")
+        guard(_FakeRoute(req_a1, [_FakeResp(302, {"Location": "https://origin-b.example.org/final"})]))
+        req_a2 = _FakeRequest("https://origin-b.example.org/final", redirected_from=req_a1)
+        guard(_FakeRoute(req_a2, [_FakeResp(200, {"Content-Type": "text/html"})]))
         assert len(seen_hop_kwargs) == 2
         hop_headers = {str(k).lower() for k in seen_hop_kwargs[1].get("headers", {})}  # type: ignore[union-attr]
         assert "authorization" not in hop_headers
@@ -166,13 +164,16 @@ def test_ssrf_cross_origin_redirect_strips_all_sensitive_headers_and_checks_serv
         assert "x-auth-token" not in hop_headers
         assert "x-csrf-token" not in hop_headers
         assert "accept" in hop_headers
-        assert len(fulfilled) == 1
+        assert len(fulfilled) == 2
 
         # Case B: DNS rebinding where server_addr() resolved to AWS IMDS 169.254.169.254 -> abort!
-        route_b = _FakeRoute([_FakeResp(200, {"Content-Type": "text/plain"}, ip="169.254.169.254")])
+        route_b = _FakeRoute(
+            _FakeRequest("https://origin-a.example.com/data"),
+            [_FakeResp(200, {"Content-Type": "text/plain"}, ip="169.254.169.254")],
+        )
         guard(route_b)
         assert len(aborted) == 1
-        assert len(fulfilled) == 1
+        assert len(fulfilled) == 2
 
 
 # ---------------------------------------------------------------------------

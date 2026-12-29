@@ -661,6 +661,47 @@ class TestVerifyFlowProgressNotifications:
         assert elapsed < 5.0
         assert any("timed out" in m for _, _, m in events)
 
+    def test_run_pytest_subprocess_kills_process_group_on_timeout_without_callback(
+        self, tmp_path: Path
+    ) -> None:
+        import os
+
+        if os.name == "nt":
+            pytest.skip("POSIX process group kill test")
+        pid_file = tmp_path / "child.pid"
+        script = (
+            "import pathlib, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+            "time.sleep(30)\n"
+        )
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="timed out"):
+            _run_pytest_subprocess(
+                [sys.executable, "-c", script],
+                cwd=tmp_path,
+                timeout_s=0.6,
+                label="timeout group test",
+                target="tests/test_slow_child.py",
+                progress_callback=None,
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 5.0
+        assert pid_file.is_file()
+        child_pid = int(pid_file.read_text().strip())
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        if alive:
+            os.kill(child_pid, 9)
+        assert not alive, f"Orphaned child process {child_pid} survived timeout!"
+
     def test_in_process_server_call_tool_forwards_progress_callback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

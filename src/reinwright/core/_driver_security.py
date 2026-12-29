@@ -396,6 +396,8 @@ def _validate_upload_paths(
 
 
 def _normalize_origin_tuple(raw: str) -> tuple[str, str, int] | None:
+    if any(ch == "\\" or ord(ch) < 0x20 or ch == "\x7f" for ch in raw):
+        return None
     cleaned = raw.strip()
     if not cleaned:
         return None
@@ -438,8 +440,11 @@ def validate_navigate_url(
     allowed_domains: Sequence[str] | None = None,
 ) -> str:
     """Validate a `NAVIGATE` URL against http/https scheme and optional origin/domain allowlists."""
-    raw = (url or "").strip()
-    if not raw or any(ch in raw for ch in ("\x00", "\r", "\n")):
+    raw_in = url or ""
+    if any(ch == "\\" or ord(ch) < 0x20 or ch == "\x7f" for ch in raw_in):
+        raise ValueError(f"invalid URL {url!r}")
+    raw = raw_in.strip()
+    if not raw:
         raise ValueError(f"invalid URL {url!r}")
     parsed = urlparse(raw)
     scheme = parsed.scheme.lower()

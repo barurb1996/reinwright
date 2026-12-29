@@ -72,19 +72,20 @@ class TestVerifyFlowStaleEvidencePurge:
         unrelated = ev_dir / "trends.json"
         unrelated.write_text('{"runs": []}', encoding="utf-8")
 
-        def _collection_error_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        from tests.fakes import FakePopen
+
+        def _collection_error_popen(cmd: list[str], **kwargs: Any) -> FakePopen:
             assert not (ev_dir / "evidence.json").exists()
             assert not (ev_dir / "evidence.gw0.json").exists()
             assert not (ev_dir / "workers" / "gw1.json").exists()
             assert unrelated.exists()
-            return subprocess.CompletedProcess(
-                args=cmd,
+            return FakePopen(
+                cmd,
                 returncode=2,
-                stdout="",
                 stderr="ERROR collecting tests/test_broken.py\nSyntaxError: invalid syntax\n",
             )
 
-        monkeypatch.setattr(subprocess, "run", _collection_error_run)
+        monkeypatch.setattr(subprocess, "Popen", _collection_error_popen)
 
         res = verify_flow("tests/test_broken.py", evidence_dir=str(ev_dir))
         assert res["exit_code"] == 2
@@ -104,15 +105,17 @@ class TestVerifyFlowStaleEvidencePurge:
             ev_dir / "evidence.json",
         )
 
-        def _fresh_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        from tests.fakes import FakePopen
+
+        def _fresh_popen(cmd: list[str], **kwargs: Any) -> FakePopen:
             assert not (ev_dir / "evidence.json").exists()
             save_evidence(
                 [TestEvidence(test_name="test_fresh_pass", status=TestStatus.PASSED)],
                 ev_dir / "evidence.json",
             )
-            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="1 passed\n", stderr="")
+            return FakePopen(cmd, returncode=0, stdout="1 passed\n")
 
-        monkeypatch.setattr(subprocess, "run", _fresh_run)
+        monkeypatch.setattr(subprocess, "Popen", _fresh_popen)
 
         res = verify_flow("tests/test_fresh.py", evidence_dir=str(ev_dir))
         assert res["passed"] is True

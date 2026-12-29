@@ -629,22 +629,6 @@ def _run_pytest_subprocess(
     heartbeat_interval_s: float = _DEFAULT_PROGRESS_HEARTBEAT_S,
 ) -> subprocess.CompletedProcess[str]:
     safe_target = _redact_strict_text(target)
-    if progress_callback is None:
-        try:
-            return subprocess.run(
-                cmd,
-                cwd=str(cwd),
-                shell=False,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                f"{label} timed out after {timeout_s}s for target {safe_target!r}."
-            ) from exc
-
     start_time = time.monotonic()
     deadline = start_time + timeout_s
     heartbeat = max(0.05, float(heartbeat_interval_s))
@@ -894,11 +878,15 @@ def _purge_stale_evidence_artifacts(resolved_report_dir: Path, workspace_root: P
 
 
 def _purge_stale_flow_artifacts(resolved_ev_dir: Path, workspace_root: Path) -> None:
-    """Remove stale evidence files/shards and ``*.zip`` traces before starting pytest."""
+    """Remove stale evidence files/shards and flow trace zips before starting pytest."""
     if not resolved_ev_dir.is_dir():
         return
     _purge_stale_evidence_artifacts(resolved_ev_dir, workspace_root)
-    for candidate in resolved_ev_dir.rglob("*.zip"):
+    candidates: list[Path] = list(resolved_ev_dir.glob("*.trace.zip"))
+    traces_dir = resolved_ev_dir / "traces"
+    if traces_dir.is_dir():
+        candidates.extend(traces_dir.glob("*.zip"))
+    for candidate in candidates:
         with contextlib.suppress(OSError):
             if candidate.is_file() and candidate.resolve().is_relative_to(workspace_root):
                 candidate.unlink()

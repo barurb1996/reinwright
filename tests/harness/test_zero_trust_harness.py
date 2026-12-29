@@ -186,6 +186,20 @@ class TestZeroTrustInvariants:
         assert "allowed_domains" in rules
         assert "forbidden_url_patterns" in rules
 
+    def test_allowed_domains_backslash_and_empty_host_fail_closed(self) -> None:
+        from reinwright.harness.invariants.network import _is_domain_allowed
+
+        for bad in (
+            "http://169.254.169.254\\@public.example/latest/meta-data/",
+            "ws://127.0.0.1\\@public.example/admin",
+            "http://127.0.0.1\t@public.example/",
+            "http:///no-host",
+            "https://",
+        ):
+            assert _is_domain_allowed(bad, ["public.example"]) is False, bad
+        assert _is_domain_allowed("about:blank", ["public.example"]) is True
+        assert _is_domain_allowed("https://app.public.example/ok", ["public.example"]) is True
+
     def test_max_step_duration_ms_invariant(self) -> None:
         driver = FakeBrowserDriver(step_duration_ms=250.0)
         harness = AssertionHarness(driver, test_name="test_slow_step")

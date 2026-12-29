@@ -795,18 +795,19 @@ class TestVerifyFlowTool:
         ev_path = ev_dir / "evidence.json"
         captured: dict[str, Any] = {}
 
-        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        def _fake_popen(cmd: list[str], **kwargs: Any) -> Any:
+            from tests.fakes import FakePopen
+
             captured["cmd"] = cmd
             captured["kwargs"] = kwargs
             _build_rich_failure_evidence(ev_dir)
-            return subprocess.CompletedProcess(
-                args=cmd,
+            return FakePopen(
+                cmd,
                 returncode=1,
                 stdout=f"FAILED tests/test_checkout.py::test_checkout_broken ({_SECRET_API_KEY})\n",
-                stderr="",
             )
 
-        monkeypatch.setattr(subprocess, "run", _fake_run)
+        monkeypatch.setattr(subprocess, "Popen", _fake_popen)
 
         result = verify_flow(
             target="tests/test_checkout.py::test_checkout_broken",
@@ -818,7 +819,12 @@ class TestVerifyFlowTool:
         )
 
         assert captured["kwargs"]["shell"] is False
-        assert captured["kwargs"]["timeout"] == 60.0
+        assert captured["kwargs"]["stdout"] is subprocess.PIPE
+        assert captured["kwargs"]["stderr"] is subprocess.PIPE
+        import os
+
+        if os.name != "nt":
+            assert captured["kwargs"]["start_new_session"] is True
         assert "--reinwright-cache=replay" in captured["cmd"]
         assert "--reinwright-trace=on-failure" in captured["cmd"]
         assert "--reinwright-report-dir=.rw-flow-report" in captured["cmd"]
@@ -976,6 +982,95 @@ class TestVerifyFlowTool:
         monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
         with pytest.raises(ValueError):
             verify_flow(target=bad_target, extra_args=bad_extra, trace=bad_trace)
+
+    def test_verify_flow_rejects_root_and_purge_stale_preserves_unrelated_zips(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from reinwright.harness.mcp.ssrf import _validate_report_dir
+        from reinwright.harness.mcp.tools_verify import _purge_stale_flow_artifacts
+
+        monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
+        for bad_dir in (".", "./", str(tmp_path)):
+            with pytest.raises(ValueError, match="workspace root|dedicated subdirectory"):
+                _validate_report_dir(bad_dir)
+            with pytest.raises(ValueError, match="workspace root|dedicated subdirectory"):
+                verify_flow(target="tests/test_a.py", evidence_dir=bad_dir)
+
+        ev_dir = tmp_path / ".rw-report"
+        traces_dir = ev_dir / "traces"
+        nested_dir = ev_dir / "sub"
+        nested_traces = traces_dir / "nested"
+        nested_dir.mkdir(parents=True)
+        nested_traces.mkdir(parents=True)
+
+        stale_ev = ev_dir / "evidence.json"
+        stale_trace = traces_dir / "stale_test.zip"
+        top_trace = ev_dir / "run.trace.zip"
+        backup_zip = ev_dir / "backup.zip"
+        nested_backup = nested_dir / "backup.zip"
+        nested_trace_keep = nested_traces / "keep.zip"
+        for f in (stale_ev, stale_trace, top_trace, backup_zip, nested_backup, nested_trace_keep):
+            f.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+        _purge_stale_flow_artifacts(ev_dir.resolve(), tmp_path.resolve())
+
+        assert not stale_ev.exists()
+        assert not stale_trace.exists()
+        assert not top_trace.exists()
+        assert backup_zip.exists()
+        assert nested_backup.exists()
+        assert nested_trace_keep.exists()
+
+    def test_backslash_and_control_char_ssrf_differential_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from reinwright.core._driver_security import validate_navigate_url
+        from reinwright.harness.invariants.network import _is_domain_allowed
+        from reinwright.harness.mcp.ssrf import (
+            _install_ssrf_route_guard,
+            _validate_http_url,
+            _validate_ws_url,
+        )
+        from tests.fakes import FakeDriverWrapper, FakePage, FakeRoute
+
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda _host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))
+            ],
+        )
+
+        bad_urls = (
+            "http://169.254.169.254\\@public.example/latest/meta-data/",
+            "ws://127.0.0.1\\@public.example/admin",
+            "http://127.0.0.1\t@public.example/",
+            "\thttp://127.0.0.1/admin",
+            "http://public.example/\x7fpath",
+        )
+        for bad in bad_urls:
+            with pytest.raises(ValueError, match="backslash|control"):
+                _validate_http_url(bad, allow_private_network=True)
+            with pytest.raises(ValueError, match="backslash|control"):
+                _validate_ws_url(bad, allow_private_network=True)
+            with pytest.raises(ValueError):
+                validate_navigate_url(bad)
+            assert _is_domain_allowed(bad, ["public.example"]) is False, bad
+
+        assert _is_domain_allowed("http:///missing-host", ["public.example"]) is False
+        assert _is_domain_allowed("https://", ["public.example"]) is False
+
+        page = FakePage()
+        blocked = _install_ssrf_route_guard(FakeDriverWrapper(page), allow_private_network=False)
+        guard = page.routes[0][1]
+        for bad in (
+            "http://169.254.169.254\\@public.example/latest/meta-data/",
+            "\thttp://127.0.0.1/admin",
+        ):
+            route = FakeRoute(bad)
+            guard(route)
+            assert route.aborted is True, bad
+        assert len(blocked) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1152,6 +1247,78 @@ class TestVerifyUrlLiveChromium:
             assert buggy_res["a11y"]["passed"] is False
             assert buggy_res["security_headers"]["passed"] is False
             assert "sk-proj-LiveChromiumSecret1234567890abcdef" not in json.dumps(buggy_res)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_live_redirect_preserves_sop_relative_script_and_blocks_metadata(self) -> None:
+        from reinwright.harness.mcp.ssrf import _install_ssrf_route_guard
+
+        dash_html = (
+            b"<!doctype html><html lang='en'><head><title>Initial</title></head>"
+            b"<body><main><h1>Dashboard</h1><script src='./app.js'></script></main></body></html>"
+        )
+        app_js = b"window.__appJsLoaded = true; document.title = 'Dashboard Loaded';"
+        seen_paths: list[str] = []
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen_paths.append(self.path)
+                if self.path == "/start":
+                    self.send_response(302)
+                    self.send_header("Location", "/app/dashboard")
+                    self.end_headers()
+                elif self.path == "/app/dashboard":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Security-Policy", "default-src 'self'")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("X-Frame-Options", "DENY")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.end_headers()
+                    self.wfile.write(dash_html)
+                elif self.path == "/app/app.js":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript")
+                    self.end_headers()
+                    self.wfile.write(app_js)
+                elif self.path == "/evil-redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            try:
+                driver = PlaywrightDriver.launch(
+                    headless=True, timeout_ms=10_000, include_screenshots=False
+                )
+            except Exception as exc:
+                pytest.skip(f"Playwright Chromium unavailable: {exc}")
+            try:
+                blocked = _install_ssrf_route_guard(driver, allow_private_network=True)
+                driver.goto(f"http://127.0.0.1:{port}/start", wait_until="networkidle")
+                assert driver.current_url().endswith("/app/dashboard")
+                assert driver.page.evaluate("() => window.location.pathname") == "/app/dashboard"
+                assert driver.page.evaluate("() => window.__appJsLoaded") is True
+                assert driver.title() == "Dashboard Loaded"
+                assert "/app/app.js" in seen_paths
+                assert "/app.js" not in seen_paths
+
+                with pytest.raises(Exception, match="ERR_BLOCKED_BY_CLIENT|ERR_FAILED|blocked"):
+                    driver.goto(f"http://127.0.0.1:{port}/evil-redirect", wait_until="load")
+                assert any("169.254.169.254" in u for u in blocked)
+            finally:
+                driver.close()
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -1388,12 +1555,12 @@ class TestP0SdkAsyncAndToolFixes:
         assert list(ev_dir.rglob("*.zip"))
 
         # 1. Simulate pytest collection error (returncode=2, writes nothing) -> stale files MUST be gone!
-        def _collection_error_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(
-                args=cmd, returncode=2, stdout="ERROR collecting tests/broken.py\n", stderr=""
-            )
+        from tests.fakes import FakePopen
 
-        monkeypatch.setattr(subprocess, "run", _collection_error_run)
+        def _collection_error_popen(cmd: list[str], **kwargs: Any) -> FakePopen:
+            return FakePopen(cmd, returncode=2, stdout="ERROR collecting tests/broken.py\n")
+
+        monkeypatch.setattr(subprocess, "Popen", _collection_error_popen)
         res = verify_flow(target="tests/broken.py", evidence_dir=".rw-stale")
         assert res["gate_status"] == "FAIL"
         assert res["evidence_path"] is None
@@ -1401,7 +1568,7 @@ class TestP0SdkAsyncAndToolFixes:
         assert not stale_ev_path.exists()
 
         # 2. Multi-test evidence: Test 1 has structured violation, Test 2 only has error_message -> BOTH reported!
-        def _two_failures_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        def _two_failures_popen(cmd: list[str], **kwargs: Any) -> FakePopen:
             ev1 = TestEvidence(
                 test_name="tests/test_multi.py::test_one",
                 status=TestStatus.FAILED,
@@ -1416,9 +1583,9 @@ class TestP0SdkAsyncAndToolFixes:
                 error_message="AssertionError: expected 2 == 3",
             )
             save_evidence([ev1, ev2], ev_dir / "evidence.json")
-            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="2 failed\n", stderr="")
+            return FakePopen(cmd, returncode=1, stdout="2 failed\n")
 
-        monkeypatch.setattr(subprocess, "run", _two_failures_run)
+        monkeypatch.setattr(subprocess, "Popen", _two_failures_popen)
         res2 = verify_flow(target="tests/test_multi.py", evidence_dir=".rw-stale")
         reported_tests = {f.get("test_name") for f in res2["failures"]}
         assert "tests/test_multi.py::test_one" in reported_tests
@@ -1549,7 +1716,9 @@ class TestP0SdkAsyncAndToolFixes:
         ev_dir = tmp_path / ".rw-jsonl-report"
         ev_jsonl = ev_dir / "evidence.jsonl"
 
-        def _jsonl_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        from tests.fakes import FakePopen
+
+        def _jsonl_popen(cmd: list[str], **kwargs: Any) -> FakePopen:
             ev_dir.mkdir(parents=True, exist_ok=True)
             ev = TestEvidence(
                 test_name="tests/test_stream.py::test_jsonl",
@@ -1557,11 +1726,9 @@ class TestP0SdkAsyncAndToolFixes:
                 error_message="boom jsonl",
             )
             ev_jsonl.write_text(ev.model_dump_json() + "\n", encoding="utf-8")
-            return subprocess.CompletedProcess(
-                args=cmd, returncode=1, stdout="FAILED test_jsonl\n", stderr=""
-            )
+            return FakePopen(cmd, returncode=1, stdout="FAILED test_jsonl\n")
 
-        monkeypatch.setattr(subprocess, "run", _jsonl_run)
+        monkeypatch.setattr(subprocess, "Popen", _jsonl_popen)
         result = verify_flow(target="tests/test_stream.py::test_jsonl", evidence_dir=".rw-jsonl-report")
         assert result["gate_status"] == "FAIL"
         assert result["evidence_path"] == str(ev_jsonl)

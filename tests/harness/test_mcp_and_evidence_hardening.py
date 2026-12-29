@@ -248,16 +248,18 @@ class TestMCPWorkspaceConfinement:
 
         captured: dict[str, Any] = {}
 
-        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        from tests.fakes import FakePopen
+
+        def _fake_popen(cmd: list[str], **kwargs: Any) -> FakePopen:
             captured["cmd"] = cmd
             captured["kwargs"] = kwargs
             save_evidence(
                 TestEvidence(test_name="sandbox_only_test", status=TestStatus.PASSED),
                 sandbox / ".rw-out" / "evidence.json",
             )
-            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="1 passed\n", stderr="")
+            return FakePopen(cmd, returncode=0, stdout="1 passed\n")
 
-        monkeypatch.setattr(subprocess, "run", _fake_run)
+        monkeypatch.setattr(subprocess, "Popen", _fake_popen)
 
         result = verify_flow("tests/test_a.py", evidence_dir=".rw-out")
         assert captured["kwargs"]["cwd"] == str(sandbox.resolve())

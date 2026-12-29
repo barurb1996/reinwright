@@ -40,10 +40,15 @@ def _normalize_domain(domain: str) -> str:
 
 
 def _is_domain_allowed(url: str, allowed_domains: Sequence[str]) -> bool:
-    parsed = urlparse(url)
-    hostname = parsed.hostname
+    if any(ch == "\\" or ord(ch) < 0x20 or ch == "\x7f" for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+    except ValueError:
+        return False
     if not hostname:
-        return True
+        return parsed.scheme.lower() not in {"http", "https"}
     host = hostname.lower()
     normalized = [d for d in (_normalize_domain(item) for item in allowed_domains) if d]
     return any(host == dom or host.endswith(f".{dom}") for dom in normalized)

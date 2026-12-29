@@ -235,11 +235,19 @@ def _validate_target(target: str) -> str:
     return cleaned
 
 
+def _has_forbidden_url_chars(url: str) -> bool:
+    return any(ch == "\\" or ord(ch) < 0x20 or ch == "\x7f" for ch in url)
+
+
 def _validate_report_dir(report_dir: str) -> str:
     cleaned = _validate_clean_path_string(
         report_dir, field_name="report_dir", forbid_leading_dash=True
     )
-    _ensure_within_workspace(cleaned, field_name="report_dir")
+    resolved = _ensure_within_workspace(cleaned, field_name="report_dir")
+    if resolved == _get_workspace_root():
+        raise ValueError(
+            "report_dir must be a dedicated subdirectory inside the workspace, not the workspace root."
+        )
     return cleaned
 
 
@@ -430,8 +438,8 @@ def _validate_network_url(
     """Validate scheme, host, IP literal, metadata, and DNS resolution for HTTP(S)/WS(S) URLs."""
     if not isinstance(url, str) or not url.strip():
         raise ValueError("URL must be a non-empty string.")
-    if any(ch in url for ch in ("\x00", "\r", "\n")):
-        raise ValueError("URL must not contain control characters.")
+    if _has_forbidden_url_chars(url):
+        raise ValueError("URL must not contain backslashes or control characters.")
     cleaned = url.strip()
     parsed = urlparse(cleaned)
     scheme = parsed.scheme.lower()
@@ -519,12 +527,12 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
         or getattr(driver, "_context", None)
         or (getattr(page, "context", None) if page is not None else None)
     )
-    route_fn = getattr(context, "route", None) if context is not None else None
-    if not callable(route_fn):
-        route_fn = getattr(page, "route", None) if page is not None else None
-    ws_fn = getattr(context, "route_web_socket", None) if context is not None else None
-    if not callable(ws_fn):
-        ws_fn = getattr(page, "route_web_socket", None) if page is not None else None
+
+    def _pick(attr: str) -> Any:
+        fn = getattr(context, attr, None)
+        return fn if callable(fn) else getattr(page, attr, None)
+
+    route_fn, ws_fn = _pick("route"), _pick("route_web_socket")
     if not callable(route_fn) and not callable(ws_fn):
         return blocked_urls
 
@@ -561,34 +569,34 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
             return False
         return True
 
+    def _valid_or_block(url: str, label: str, route: Any, *, ws: bool = False) -> bool:
+        try:
+            (_validate_ws_url if ws else _validate_http_url)(
+                url, allow_private_network=allow_private_network
+            )
+        except ValueError as exc:
+            _block(url, f"{label} {_redact_text(url)}: {_redact_text(str(exc))}", route, ws=ws)
+            return False
+        return True
+
     def _guard_ws(ws_route: Any) -> None:
         ws_url = str(getattr(ws_route, "url", "") or "")
-        try:
-            _validate_ws_url(ws_url, allow_private_network=allow_private_network)
-        except ValueError as exc:
-            _block(
-                ws_url,
-                f"SSRF WS blocked {_redact_text(ws_url)}: {_redact_text(str(exc))}",
-                ws_route,
-                ws=True,
-            )
+        if not _valid_or_block(ws_url, "SSRF WS blocked", ws_route, ws=True):
             return
         if callable(connect_fn := getattr(ws_route, "connect_to_server", None)):
             connect_fn()
+
+    redirect_edges: dict[tuple[str, str], tuple[int, tuple[str, str], bool]] = {}
 
     def _guard_route(route: Any, request: Any = None) -> None:
         req = request if request is not None else getattr(route, "request", None)
         req_url = str(getattr(req, "url", "") or "")
         scheme = urlparse(req_url).scheme.lower()
-        if scheme in _HTTP_SCHEMES:
-            try:
-                _validate_http_url(req_url, allow_private_network=allow_private_network)
-            except ValueError as exc:
-                _block(
-                    req_url,
-                    f"SSRF blocked {_redact_text(req_url)}: {_redact_text(str(exc))}",
-                    route,
-                )
+        if scheme in _HTTP_SCHEMES or (
+            not req_url.lower().startswith(("data:", "blob:", "about:"))
+            and _has_forbidden_url_chars(req_url)
+        ):
+            if not _valid_or_block(req_url, "SSRF blocked", route):
                 return
         elif scheme and scheme not in {"data", "blob", "about"}:
             _block(req_url, f"SSRF blocked non-HTTP scheme {_redact_text(req_url)}", route)
@@ -599,53 +607,41 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
             return
         fetch_fn, fulfill_fn = getattr(route, "fetch", None), getattr(route, "fulfill", None)
         if callable(fetch_fn) and callable(fulfill_fn):
-            url = req_url
-            origin0 = (urlsplit(req_url).scheme.lower(), urlsplit(req_url).netloc.lower())
+            req_key = req_url.split("#", 1)[0]
+            rf = getattr(req, "redirected_from", None)
+            prev_key = str(getattr(rf, "url", "") or "").split("#", 1)[0] if rf is not None else ""
+            state = redirect_edges.pop((prev_key, req_key), None) if rf is not None else None
+            cur_origin = (urlsplit(req_url).scheme.lower(), urlsplit(req_url).netloc.lower())
+            hop, origin0, drop_body = state if state is not None else (0, cur_origin, False)
             method = str(getattr(req, "method", "GET") or "GET").upper()
-            drop_body = False
+            kw: dict[str, Any] = {"max_redirects": 0}
             hdrs_raw = getattr(req, "headers", None)
-            hdrs = (
-                {str(k): str(v) for k, v in hdrs_raw.items()}
-                if isinstance(hdrs_raw, Mapping)
-                else {}
-            )
-            for hop in range(_MAX_REDIRECT_HOPS + 1):
-                try:
-                    if hop == 0:
-                        resp = fetch_fn(max_redirects=0)
-                    else:
-                        kw: dict[str, Any] = {"url": url, "method": method, "max_redirects": 0}
-                        if (urlsplit(url).scheme.lower(), urlsplit(url).netloc.lower()) != origin0:
-                            kw["headers"] = {
-                                k: v
-                                for k, v in hdrs.items()
-                                if k.lower() != "host" and not is_sensitive_header_name(k)
-                            }
-                        if drop_body:
-                            kw["post_data"] = ""
-                        resp = fetch_fn(**kw)
-                except Exception as exc:
-                    _stderr_log(
-                        f"SSRF fetch failed for {_redact_text(url)}: {_redact_text(str(exc))}"
-                    )
-                    _abort_route(route, "failed")
-                    return
-                if not _check_peer(resp, url, route):
-                    return
-                status = int(getattr(resp, "status", 0) or 0)
-                location = _extract_location_header(resp) if status in _REDIRECT_STATUSES else None
-                if not location:
-                    fulfill_fn(response=resp)
-                    return
-                next_url = urljoin(url, location)
-                try:
-                    _validate_http_url(next_url, allow_private_network=allow_private_network)
-                except ValueError as exc:
-                    _block(
-                        next_url,
-                        f"SSRF blocked redirect {_redact_text(next_url)}: {_redact_text(str(exc))}",
-                        route,
-                    )
+            if state is not None and cur_origin != origin0:
+                items = hdrs_raw.items() if isinstance(hdrs_raw, Mapping) else ()
+                kw["headers"] = {
+                    str(k): str(v)
+                    for k, v in items
+                    if str(k).lower() != "host" and not is_sensitive_header_name(str(k))
+                }
+            if drop_body and (method != "GET" or getattr(req, "post_data", None)):
+                kw["method"], kw["post_data"] = "GET", ""
+            try:
+                resp = fetch_fn(**kw)
+            except Exception as exc:
+                _stderr_log(
+                    f"SSRF fetch failed for {_redact_text(req_url)}: {_redact_text(str(exc))}"
+                )
+                _abort_route(route, "failed")
+                return
+            if not _check_peer(resp, req_url, route):
+                return
+            status = int(getattr(resp, "status", 0) or 0)
+            location = _extract_location_header(resp) if status in _REDIRECT_STATUSES else None
+            if location:
+                next_url = (
+                    location if _has_forbidden_url_chars(location) else urljoin(req_url, location)
+                )
+                if not _valid_or_block(next_url, "SSRF blocked redirect", route):
                     return
                 if hop >= _MAX_REDIRECT_HOPS:
                     _block(
@@ -654,9 +650,14 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
                         route,
                     )
                     return
-                if status == 303 or (status in {301, 302} and method == "POST"):
-                    method, drop_body = "GET", True
-                url = next_url
+                if len(redirect_edges) >= 256:
+                    redirect_edges.pop(next(iter(redirect_edges)))
+                next_drop = (
+                    drop_body or status == 303 or (status in {301, 302} and method == "POST")
+                )
+                redirect_edges[(req_key, next_url.split("#", 1)[0])] = (hop + 1, origin0, next_drop)
+            fulfill_fn(response=resp)
+            return
         if callable(getattr(route, "continue_", None)):
             route.continue_()
 

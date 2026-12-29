@@ -8,6 +8,7 @@ Centralizes canonical fake implementations of Playwright's ``Page``, ``Context``
 
 from __future__ import annotations
 
+import io
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -625,3 +626,31 @@ class PrivatePageDriverWrapper:
 
     def __init__(self, page: Any) -> None:
         self._page = page
+
+
+class FakePopen:
+    """In-memory ``subprocess.Popen`` test double for offline ``verify_flow`` tests."""
+
+    def __init__(
+        self,
+        cmd: list[str],
+        *,
+        returncode: int = 0,
+        stdout: str = "",
+        stderr: str = "",
+    ) -> None:
+        self.args = cmd
+        self.pid = 424242
+        self.returncode = returncode
+        self.stdout = io.StringIO(stdout)
+        self.stderr = io.StringIO(stderr)
+
+    def poll(self) -> int:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        del timeout
+        return self.returncode
+
+    def kill(self) -> None:
+        pass

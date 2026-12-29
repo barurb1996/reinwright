@@ -16,8 +16,16 @@ from tests.fakes import FakeDriverWrapper, FakePage, FakeResponse, FakeRoute
 class _FetchableFakeRoute(FakeRoute):
     """FakeRoute supporting Playwright's ``route.fetch(max_redirects=0)`` for redirect tests."""
 
-    def __init__(self, url: str, responses_by_url: dict[str, FakeResponse], method: str = "GET") -> None:
+    def __init__(
+        self,
+        url: str,
+        responses_by_url: dict[str, FakeResponse],
+        method: str = "GET",
+        *,
+        redirected_from: Any = None,
+    ) -> None:
         super().__init__(url, method=method)
+        self.request.redirected_from = redirected_from
         self._responses = responses_by_url
         self.fetch_calls: list[dict[str, Any]] = []
 
@@ -202,36 +210,73 @@ def test_p0_ssrf_route_guard_validates_http_redirects_hop_by_hop(
     blocked_log = _install_ssrf_route_guard(driver, allow_private_network=False)
     guard = page.routes[0][1]
 
-    # Hop 1 -> Hop 2 (safe) -> Hop 3 (AWS metadata) MUST abort before touching metadata
+    # Hop 1 -> Hop 2 (safe) fulfills 3xx back to browser; Hop 2 -> AWS metadata MUST abort
+    hop1_resp = FakeResponse(
+        status=status_code, headers={"Location": "https://public.example.test/hop2"}
+    )
+    hop2_resp = FakeResponse(
+        status=status_code, headers={"Location": "http://169.254.169.254/latest/meta-data/"}
+    )
     responses = {
-        "https://public.example.test/start": FakeResponse(
-            status=status_code, headers={"Location": "https://public.example.test/hop2"}
-        ),
-        "https://public.example.test/hop2": FakeResponse(
-            status=status_code, headers={"Location": "http://169.254.169.254/latest/meta-data/"}
-        ),
+        "https://public.example.test/start": hop1_resp,
+        "https://public.example.test/hop2": hop2_resp,
     }
-    route_evil = _FetchableFakeRoute("https://public.example.test/start", responses)
+    route_hop1 = _FetchableFakeRoute("https://public.example.test/start", responses)
+    guard(route_hop1)
+    assert route_hop1.aborted is False
+    assert route_hop1.fulfilled == {"response": hop1_resp}
+    assert route_hop1.fetch_calls == [{"max_redirects": 0}]
+
+    route_evil = _FetchableFakeRoute(
+        "https://public.example.test/hop2",
+        responses,
+        redirected_from=route_hop1.request,
+    )
     guard(route_evil)
     assert route_evil.aborted is True
     assert route_evil.abort_reason == "blockedbyclient"
     assert route_evil.fulfilled is None
-    assert all(call.get("max_redirects") == 0 for call in route_evil.fetch_calls)
-    assert len(route_evil.fetch_calls) == 2
+    assert route_evil.fetch_calls == [{"max_redirects": 0}]
     assert any("169.254.169.254" in u for u in blocked_log)
 
-    # Safe redirect chain fulfills cleanly with final response
+    # Safe redirect chain fulfills 3xx on hop 1 so browser follows to hop 2 cleanly
+    redir_resp = FakeResponse(status=status_code, headers={"Location": "/final"})
     final_resp = FakeResponse(status=200, body='{"ok": true}')
     safe_responses = {
-        "https://public.example.test/go": FakeResponse(
-            status=status_code, headers={"Location": "/final"}
-        ),
+        "https://public.example.test/go": redir_resp,
         "https://public.example.test/final": final_resp,
     }
-    route_safe = _FetchableFakeRoute("https://public.example.test/go", safe_responses)
-    guard(route_safe)
-    assert route_safe.aborted is False
-    assert route_safe.fulfilled == {"response": final_resp}
+    route_safe1 = _FetchableFakeRoute("https://public.example.test/go", safe_responses)
+    guard(route_safe1)
+    assert route_safe1.aborted is False
+    assert route_safe1.fulfilled == {"response": redir_resp}
+
+    route_safe2 = _FetchableFakeRoute(
+        "https://public.example.test/final",
+        safe_responses,
+        redirected_from=route_safe1.request,
+    )
+    guard(route_safe2)
+    assert route_safe2.aborted is False
+    assert route_safe2.fulfilled == {"response": final_resp}
+
+    # Exceeding _MAX_REDIRECT_HOPS aborts cleanly
+    prev_req: Any = None
+    for idx in range(11):
+        cur_url = f"https://public.example.test/chain/{idx}"
+        nxt_url = f"https://public.example.test/chain/{idx + 1}"
+        chain_route = _FetchableFakeRoute(
+            cur_url,
+            {cur_url: FakeResponse(status=status_code, headers={"Location": nxt_url})},
+            redirected_from=prev_req,
+        )
+        guard(chain_route)
+        if idx < 10:
+            assert chain_route.aborted is False
+        else:
+            assert chain_route.aborted is True
+            assert chain_route.abort_reason == "blockedbyclient"
+        prev_req = chain_route.request
 
 
 def test_p0_ssrf_allow_private_hosts_false_overrides_allow_private_network_fail_closed() -> None:

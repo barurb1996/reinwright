@@ -210,14 +210,19 @@ def test_ssrf_blocks_ipv4_translated_and_server_addr_error_and_strips_host() -> 
     seen_kwargs: list[dict[str, Any]] = []
 
     class _FakeReq:
-        url = "https://origin-a.example.com/start"
-        method = "GET"
-        headers = {"Host": "origin-a.example.com", "Authorization": "Bearer secret", "Accept": "*/*"}
+        def __init__(self, url: str, redirected_from: Any = None) -> None:
+            self.url = url
+            self.method = "GET"
+            self.headers = {
+                "Host": "origin-a.example.com",
+                "Authorization": "Bearer secret",
+                "Accept": "*/*",
+            }
+            self.redirected_from = redirected_from
 
     class _FakeRoute:
-        request = _FakeReq()
-
-        def __init__(self, responses: list[Any]) -> None:
+        def __init__(self, req: _FakeReq, responses: list[Any]) -> None:
+            self.request = req
             self._responses = list(responses)
 
         def fetch(self, **kwargs: Any) -> Any:
@@ -235,10 +240,10 @@ def test_ssrf_blocks_ipv4_translated_and_server_addr_error_and_strips_host() -> 
         guard = handlers[0]
 
         # 1) server_addr() exception must fail closed (abort, NOT fulfill)
-        guard(_FakeRoute([_ExplodingAddrResp()]))
+        guard(_FakeRoute(_FakeReq("https://origin-a.example.com/start"), [_ExplodingAddrResp()]))
         assert aborted and not fulfilled
 
-        # 2) Cross-origin redirect must strip Host and Authorization
+        # 2) Cross-origin redirect fulfills 3xx then strips Host and Authorization on hop 2
         class _RedirectResp:
             def __init__(self, status: int, headers: dict[str, str]) -> None:
                 self.status = status
@@ -250,15 +255,12 @@ def test_ssrf_blocks_ipv4_translated_and_server_addr_error_and_strips_host() -> 
         seen_kwargs.clear()
         aborted.clear()
         fulfilled.clear()
-        guard(
-            _FakeRoute(
-                [
-                    _RedirectResp(302, {"Location": "https://origin-b.example.org/final"}),
-                    _RedirectResp(200, {"Content-Type": "text/html"}),
-                ]
-            )
-        )
+        req1 = _FakeReq("https://origin-a.example.com/start")
+        guard(_FakeRoute(req1, [_RedirectResp(302, {"Location": "https://origin-b.example.org/final"})]))
         assert len(fulfilled) == 1 and not aborted
+        req2 = _FakeReq("https://origin-b.example.org/final", redirected_from=req1)
+        guard(_FakeRoute(req2, [_RedirectResp(200, {"Content-Type": "text/html"})]))
+        assert len(fulfilled) == 2 and not aborted
         hop_hdrs = {k.lower(): v for k, v in seen_kwargs[1].get("headers", {}).items()}
         assert "host" not in hop_hdrs
         assert "authorization" not in hop_hdrs

@@ -213,21 +213,39 @@ def test_mcp_ssrf_cross_origin_redirect_strips_sensitive_headers_and_post_body(
         return SimpleNamespace(status=200, headers={})
 
     fulfilled: list[Any] = []
-    route = SimpleNamespace(
-        request=SimpleNamespace(
-            url="https://origin.example.com/submit",
-            method="POST",
-            headers={
-                "Authorization": "Bearer secret-tok",
-                "Cookie": "sid=abc",
-                "Accept": "application/json",
-            },
-        ),
+    req1 = SimpleNamespace(
+        url="https://origin.example.com/submit",
+        method="POST",
+        headers={
+            "Authorization": "Bearer secret-tok",
+            "Cookie": "sid=abc",
+            "Accept": "application/json",
+        },
+        redirected_from=None,
+    )
+    route1 = SimpleNamespace(
+        request=req1,
         fetch=_fake_fetch,
         fulfill=lambda **kw: fulfilled.append(kw),
         abort=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not abort")),
     )
-    guard(route)
+    guard(route1)
+    assert len(captured_calls) == 1
+    assert len(fulfilled) == 1
+
+    req2 = SimpleNamespace(
+        url="https://other.example.org/final",
+        method="POST",
+        headers=dict(req1.headers),
+        redirected_from=req1,
+    )
+    route2 = SimpleNamespace(
+        request=req2,
+        fetch=_fake_fetch,
+        fulfill=lambda **kw: fulfilled.append(kw),
+        abort=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not abort")),
+    )
+    guard(route2)
     assert len(captured_calls) == 2
     second = captured_calls[1]
     assert second["method"] == "GET"
@@ -235,7 +253,7 @@ def test_mcp_ssrf_cross_origin_redirect_strips_sensitive_headers_and_post_body(
     assert "Authorization" not in second["headers"]
     assert "Cookie" not in second["headers"]
     assert second["headers"]["Accept"] == "application/json"
-    assert len(fulfilled) == 1
+    assert len(fulfilled) == 2
 
 
 @pytest.mark.parametrize(

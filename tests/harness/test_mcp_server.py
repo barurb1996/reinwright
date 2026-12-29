@@ -371,18 +371,20 @@ class TestVerifyFlowToolValidation:
         report_dir = tmp_path / "mcp-report"
         captured: dict[str, Any] = {}
 
-        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        from tests.fakes import FakePopen
+
+        def _fake_popen(cmd: list[str], **kwargs: Any) -> FakePopen:
             captured["cmd"] = cmd
             captured["kwargs"] = kwargs
             save_evidence(_build_sample_evidences(), report_dir / "evidence.json")
-            return subprocess.CompletedProcess(
-                args=cmd,
+            return FakePopen(
+                cmd,
                 returncode=1,
                 stdout=f"line1\nleaked={_RAW_OPENAI_SECRET}\n1 failed, 1 passed\n",
                 stderr="warning line\n",
             )
 
-        monkeypatch.setattr(subprocess, "run", _fake_run)
+        monkeypatch.setattr(subprocess, "Popen", _fake_popen)
 
         result = verify_flow(
             target="tests/test_checkout.py::test_zero_trust_failure",
@@ -403,7 +405,8 @@ class TestVerifyFlowToolValidation:
         )
 
         assert captured["kwargs"]["shell"] is False
-        assert captured["kwargs"]["capture_output"] is True
+        assert captured["kwargs"]["stdout"] is subprocess.PIPE
+        assert captured["kwargs"]["stderr"] is subprocess.PIPE
         assert captured["kwargs"]["text"] is True
         assert captured["cmd"] == [
             sys.executable,
