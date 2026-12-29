@@ -152,28 +152,20 @@ def _run_probe_with_driver(
             try:
                 vitals = harness.collect_web_vitals()
                 web_vitals_payload = _redact_strict_nested(vitals.model_dump(mode="json"))
-                if (
-                    max_lcp_ms is not None
-                    and vitals.lcp_ms is not None
-                    and vitals.lcp_ms > max_lcp_ms
+                for metric, actual, limit, ndig, pdec, unit in (
+                    ("lcp_ms", vitals.lcp_ms, max_lcp_ms, 2, 1, "ms"),
+                    ("cls", vitals.cls, max_cls, 4, 4, ""),
                 ):
-                    vitals_budget_violations.append(
-                        {
-                            "metric": "lcp_ms",
-                            "actual": round(vitals.lcp_ms, 2),
-                            "threshold": max_lcp_ms,
-                            "message": f"LCP {vitals.lcp_ms:.1f}ms exceeded budget max_lcp_ms={max_lcp_ms:.1f}ms.",
-                        }
-                    )
-                if max_cls is not None and vitals.cls is not None and vitals.cls > max_cls:
-                    vitals_budget_violations.append(
-                        {
-                            "metric": "cls",
-                            "actual": round(vitals.cls, 4),
-                            "threshold": max_cls,
-                            "message": f"CLS {vitals.cls:.4f} exceeded budget max_cls={max_cls:.4f}.",
-                        }
-                    )
+                    if limit is not None and actual is not None and actual > limit:
+                        lbl = "LCP" if metric == "lcp_ms" else "CLS"
+                        vitals_budget_violations.append(
+                            {
+                                "metric": metric,
+                                "actual": round(actual, ndig),
+                                "threshold": limit,
+                                "message": f"{lbl} {actual:.{pdec}f}{unit} exceeded budget max_{metric}={limit:.{pdec}f}{unit}.",
+                            }
+                        )
                 if web_vitals_payload is not None and vitals_budget_violations:
                     web_vitals_payload["budget_violations"] = vitals_budget_violations
             except Exception as exc:
@@ -388,144 +380,125 @@ def verify_url(
     http_errors: list[dict[str, Any]] = []
     failed_request_count = 0
     for rec in out.network_records:
-        safe_url = _redact_strict_url(rec.url)
+        base = {
+            "method": rec.method,
+            "url": _redact_strict_url(rec.url),
+            "status": rec.status,
+            "resource_type": rec.resource_type,
+        }
         if rec.status is not None and rec.status >= 500:
             http_errors.append(
-                {
-                    "kind": "http_5xx",
-                    "method": rec.method,
-                    "url": safe_url,
-                    "status": rec.status,
-                    "duration_ms": round(rec.duration_ms, 2),
-                    "resource_type": rec.resource_type,
-                }
+                {"kind": "http_5xx", **base, "duration_ms": round(rec.duration_ms, 2)}
             )
         elif check_4xx and rec.status is not None and 400 <= rec.status < 500:
             http_errors.append(
-                {
-                    "kind": "http_4xx",
-                    "method": rec.method,
-                    "url": safe_url,
-                    "status": rec.status,
-                    "duration_ms": round(rec.duration_ms, 2),
-                    "resource_type": rec.resource_type,
-                }
+                {"kind": "http_4xx", **base, "duration_ms": round(rec.duration_ms, 2)}
             )
         if rec.failed or rec.status == 0:
             failed_request_count += 1
             http_errors.append(
                 {
                     "kind": "failed_request",
-                    "method": rec.method,
-                    "url": safe_url,
-                    "status": rec.status,
+                    **base,
                     "failure_text": _redact_strict_text(rec.failure_text or ""),
-                    "resource_type": rec.resource_type,
                 }
             )
 
+    http_issue_meta = {
+        "http_5xx": (
+            "backend_5xx",
+            "critical",
+            "Server returned HTTP {status} for {tgt}.",
+            "Inspect server route handler and application logs to fix the unhandled 5xx error.",
+        ),
+        "http_4xx": (
+            "http_4xx",
+            "high",
+            "Client/API request returned HTTP {status} for {tgt}.",
+            "Verify route path, auth headers, or asset availability for this 4xx response.",
+        ),
+        "failed_request": (
+            "network_failure",
+            "high",
+            "Network request failed: {fail}.",
+            "Verify upstream service availability, CORS/TLS configuration, and request URL.",
+        ),
+    }
     issues: list[dict[str, Any]] = []
-    for err in http_errors:
-        tgt = f"{err['method']} {err['url']}"
-        if err["kind"] == "http_5xx":
-            issues.append(
-                {
-                    "category": "backend_5xx",
-                    "severity": "critical",
-                    "target": tgt,
-                    "problem": f"Server returned HTTP {err['status']} for {tgt}.",
-                    "suggested_fix": "Inspect server route handler and application logs to fix the unhandled 5xx error.",
-                }
-            )
-        elif err["kind"] == "http_4xx":
-            issues.append(
-                {
-                    "category": "http_4xx",
-                    "severity": "high",
-                    "target": tgt,
-                    "problem": f"Client/API request returned HTTP {err['status']} for {tgt}.",
-                    "suggested_fix": "Verify route path, auth headers, or asset availability for this 4xx response.",
-                }
-            )
-        else:
-            issues.append(
-                {
-                    "category": "network_failure",
-                    "severity": "high",
-                    "target": tgt,
-                    "problem": f"Network request failed: {err.get('failure_text') or 'request aborted'}.",
-                    "suggested_fix": "Verify upstream service availability, CORS/TLS configuration, and request URL.",
-                }
-            )
 
-    for perr in out.page_errors:
+    def _add(category: str, severity: str, target: str, problem: str, suggested_fix: str) -> None:
         issues.append(
             {
-                "category": "frontend_page_error",
-                "severity": "critical",
-                "target": out.final_url,
-                "problem": f"Uncaught page error: {perr}",
-                "suggested_fix": "Fix the uncaught JavaScript exception in frontend application code.",
+                "category": category,
+                "severity": severity,
+                "target": target,
+                "problem": problem,
+                "suggested_fix": suggested_fix,
             }
         )
+
+    for err in http_errors:
+        tgt = f"{err['method']} {err['url']}"
+        cat, sev, prob_tmpl, fix = http_issue_meta[err["kind"]]
+        _add(
+            cat,
+            sev,
+            tgt,
+            prob_tmpl.format(
+                status=err["status"], tgt=tgt, fail=err.get("failure_text") or "request aborted"
+            ),
+            fix,
+        )
+    for perr in out.page_errors:
+        _add(
+            "frontend_page_error",
+            "critical",
+            out.final_url,
+            f"Uncaught page error: {perr}",
+            "Fix the uncaught JavaScript exception in frontend application code.",
+        )
     for cerr in out.console_errors:
-        issues.append(
-            {
-                "category": "console_error",
-                "severity": "medium",
-                "target": out.final_url,
-                "problem": f"Browser console.error: {cerr}",
-                "suggested_fix": "Resolve the runtime error logged to `console.error`.",
-            }
+        _add(
+            "console_error",
+            "medium",
+            out.final_url,
+            f"Browser console.error: {cerr}",
+            "Resolve the runtime error logged to `console.error`.",
         )
     if out.a11y is not None and not out.a11y["passed"]:
         for item in out.a11y.get("items", ()):
-            issues.append(
-                {
-                    "category": "a11y_violation",
-                    "severity": "high" if item["impact"] in {"critical", "serious"} else "medium",
-                    "target": item["selector"] or out.final_url,
-                    "problem": f"[{item['rule_id']} / WCAG {item['wcag']}] {item['message']}",
-                    "suggested_fix": _suggest_a11y_fix(item["rule_id"], item["selector"]),
-                }
+            _add(
+                "a11y_violation",
+                "high" if item["impact"] in {"critical", "serious"} else "medium",
+                item["selector"] or out.final_url,
+                f"[{item['rule_id']} / WCAG {item['wcag']}] {item['message']}",
+                _suggest_a11y_fix(item["rule_id"], item["selector"]),
             )
     if out.security is not None and not out.security["passed"]:
         for f in out.security.get("findings", ()):
-            issues.append(
-                {
-                    "category": "security_header",
-                    "severity": f["severity"],
-                    "target": f["location"] or out.final_url,
-                    "problem": f"[{f['rule_id']}] {f['message']}",
-                    "suggested_fix": _suggest_security_header_fix(f["rule_id"], f["category"]),
-                }
+            _add(
+                "security_header",
+                f["severity"],
+                f["location"] or out.final_url,
+                f"[{f['rule_id']}] {f['message']}",
+                _suggest_security_header_fix(f["rule_id"], f["category"]),
             )
     for vb in out.vitals_budget_violations:
-        issues.append(
-            {
-                "category": "perf_budget",
-                "severity": "medium",
-                "target": out.final_url,
-                "problem": vb["message"],
-                "suggested_fix": f"Optimize render-blocking assets or layout stability to bring `{vb['metric']}` within {vb['threshold']}.",
-            }
+        _add(
+            "perf_budget",
+            "medium",
+            out.final_url,
+            vb["message"],
+            f"Optimize render-blocking assets or layout stability to bring `{vb['metric']}` within {vb['threshold']}.",
         )
     for audit_name, err_msg in out.audit_errors:
-        suggested_fix = (
+        fix = (
             'Install the optional accessibility extra with `pip install "reinwright[a11y]"` '
             "or pass `check_a11y=False`."
             if audit_name == "a11y" and "reinwright[a11y]" in err_msg
             else f"Inspect the `{audit_name}` audit failure (gate fails closed on audit errors)."
         )
-        issues.append(
-            {
-                "category": "audit_error",
-                "severity": "high",
-                "target": f"{audit_name} ({out.final_url})",
-                "problem": err_msg,
-                "suggested_fix": suggested_fix,
-            }
-        )
+        _add("audit_error", "high", f"{audit_name} ({out.final_url})", err_msg, fix)
 
     a11y_ok = (not check_a11y) or (out.a11y is not None and bool(out.a11y.get("passed")))
     sec_ok = (not check_security) or (out.security is not None and bool(out.security.get("passed")))
@@ -612,10 +585,9 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
 
 
 def _is_pytest_progress_line(line: str) -> bool:
-    stripped = line.strip()
-    if not stripped:
-        return False
-    return any(tok in stripped for tok in _PYTEST_PROGRESS_TOKENS)
+    return bool(stripped := line.strip()) and any(
+        tok in stripped for tok in _PYTEST_PROGRESS_TOKENS
+    )
 
 
 def _run_pytest_subprocess(
@@ -629,13 +601,12 @@ def _run_pytest_subprocess(
     heartbeat_interval_s: float = _DEFAULT_PROGRESS_HEARTBEAT_S,
 ) -> subprocess.CompletedProcess[str]:
     safe_target = _redact_strict_text(target)
-    start_time = time.monotonic()
-    deadline = start_time + timeout_s
+    timeout_msg = f"{label} timed out after {timeout_s}s for target {safe_target!r}."
+    start_time, deadline = time.monotonic(), time.monotonic() + timeout_s
     heartbeat = max(0.05, float(heartbeat_interval_s))
     line_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
-
     popen_kwargs: dict[str, Any] = {
         "cwd": str(cwd),
         "shell": False,
@@ -646,7 +617,6 @@ def _run_pytest_subprocess(
     }
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
-
     proc = subprocess.Popen(cmd, **popen_kwargs)
 
     def _reader(stream: Any, stream_name: str, sink: list[str]) -> None:
@@ -670,29 +640,18 @@ def _run_pytest_subprocess(
     )
     t_out.start()
     t_err.start()
-
-    step = 0
-    done_streams = 0
+    step = done_streams = 0
     last_emit = start_time
-
     try:
         while done_streams < 2 or proc.poll() is None:
-            now = time.monotonic()
-            remaining = deadline - now
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _terminate_process_group(proc)
                 t_out.join(timeout=1.0)
                 t_err.join(timeout=1.0)
                 step += 1
-                _emit_progress_safe(
-                    progress_callback,
-                    step,
-                    None,
-                    f"{label} timed out after {timeout_s}s for target {safe_target!r}.",
-                )
-                raise RuntimeError(
-                    f"{label} timed out after {timeout_s}s for target {safe_target!r}."
-                )
+                _emit_progress_safe(progress_callback, step, None, timeout_msg)
+                raise RuntimeError(timeout_msg)
 
             wait_slice = min(remaining, heartbeat)
             try:
@@ -750,95 +709,70 @@ def _validate_replay_cache_file(
     from reinwright.types import AgentAction
 
     failures: list[dict[str, Any]] = []
-    cache_doc: dict[str, Any] = {}
     entries_count, extractions_count, test_name = 0, 0, None
-    try:
-        decoded = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        failures.append(
-            {
-                "category": "replay_cache_corrupt",
-                "message": _redact_strict_text(f"Failed to parse replay cache JSON: {exc}"),
-            }
-        )
-        decoded = None
 
-    if decoded is not None:
-        if not isinstance(decoded, dict):
-            failures.append(
-                {
-                    "category": "replay_cache_invalid",
-                    "message": "Replay cache root payload must be a JSON object.",
-                }
-            )
-        else:
-            cache_doc = decoded
-            raw_tn = decoded.get("test_name")
-            if isinstance(raw_tn, str) and raw_tn.strip():
-                test_name = _redact_strict_text(raw_tn.strip())
-            raw_entries = decoded.get("entries")
-            if raw_entries is None and "extractions" not in decoded:
-                raw_entries = decoded
-            if raw_entries is not None and not isinstance(raw_entries, dict):
-                failures.append(
-                    {
-                        "category": "replay_cache_invalid",
-                        "message": "Replay cache 'entries' must be a JSON object.",
-                    }
-                )
-            elif isinstance(raw_entries, dict):
-                for key, raw_action in raw_entries.items():
-                    entries_count += 1
-                    if not isinstance(raw_action, dict):
-                        safe_key = _redact_strict_text(str(key))
-                        failures.append(
-                            {
-                                "category": "replay_cache_entry_invalid",
-                                "target": safe_key,
-                                "message": f"Cache entry {safe_key!r} is not a JSON object.",
-                            }
-                        )
-                        continue
-                    try:
-                        AgentAction.model_validate(raw_action)
-                    except Exception as exc:
-                        failures.append(
-                            {
-                                "category": "replay_cache_entry_invalid",
-                                "target": _redact_strict_text(str(key)),
-                                "message": _redact_strict_text(
-                                    f"Invalid cached action for key {str(key)!r}: {exc}"
-                                ),
-                            }
-                        )
-            raw_ext = decoded.get("extractions")
-            if raw_ext is not None:
-                if not isinstance(raw_ext, dict):
-                    failures.append(
-                        {
-                            "category": "replay_cache_invalid",
-                            "message": "Replay cache 'extractions' must be a JSON object.",
-                        }
-                    )
-                else:
-                    extractions_count = len(raw_ext)
-            if not failures and entries_count == 0 and extractions_count == 0:
-                failures.append(
-                    {
-                        "category": "replay_cache_empty",
-                        "message": "Replay cache contains 0 recorded action or extraction entries.",
-                    }
-                )
-
-    return (
-        cache_doc,
-        failures,
-        {
+    def _stats() -> dict[str, Any]:
+        return {
             "entries_count": entries_count,
             "extractions_count": extractions_count,
             "test_name": test_name,
-        },
-    )
+        }
+
+    def _fail(category: str, message: str, target: str | None = None) -> None:
+        item = {"category": category, "message": message}
+        if target is not None:
+            item["target"] = target
+        failures.append(item)
+
+    try:
+        decoded = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        _fail(
+            "replay_cache_corrupt", _redact_strict_text(f"Failed to parse replay cache JSON: {exc}")
+        )
+        return {}, failures, _stats()
+    if not isinstance(decoded, dict):
+        _fail("replay_cache_invalid", "Replay cache root payload must be a JSON object.")
+        return {}, failures, _stats()
+
+    raw_tn = decoded.get("test_name")
+    if isinstance(raw_tn, str) and raw_tn.strip():
+        test_name = _redact_strict_text(raw_tn.strip())
+    raw_entries = decoded.get("entries")
+    if raw_entries is None and "extractions" not in decoded:
+        raw_entries = decoded
+    if raw_entries is not None and not isinstance(raw_entries, dict):
+        _fail("replay_cache_invalid", "Replay cache 'entries' must be a JSON object.")
+    elif isinstance(raw_entries, dict):
+        for key, raw_action in raw_entries.items():
+            entries_count += 1
+            safe_key = _redact_strict_text(str(key))
+            if not isinstance(raw_action, dict):
+                _fail(
+                    "replay_cache_entry_invalid",
+                    f"Cache entry {safe_key!r} is not a JSON object.",
+                    safe_key,
+                )
+                continue
+            try:
+                AgentAction.model_validate(raw_action)
+            except Exception as exc:
+                _fail(
+                    "replay_cache_entry_invalid",
+                    _redact_strict_text(f"Invalid cached action for key {str(key)!r}: {exc}"),
+                    safe_key,
+                )
+    raw_ext = decoded.get("extractions")
+    if raw_ext is not None:
+        if not isinstance(raw_ext, dict):
+            _fail("replay_cache_invalid", "Replay cache 'extractions' must be a JSON object.")
+        else:
+            extractions_count = len(raw_ext)
+    if not failures and entries_count == 0 and extractions_count == 0:
+        _fail(
+            "replay_cache_empty", "Replay cache contains 0 recorded action or extraction entries."
+        )
+    return decoded, failures, _stats()
 
 
 def _extract_pytest_failure_lines(stdout: str, stderr: str) -> list[dict[str, Any]]:

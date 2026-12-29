@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import weakref
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
@@ -21,6 +22,8 @@ from reinwright.harness.mcp.ssrf import (
     _validate_ws_url,
 )
 from reinwright.redaction import is_sensitive_header_name
+
+_GUARDED_CDP_PAGES: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 def _abort_route(route: Any, reason: str = "blockedbyclient") -> None:
@@ -63,8 +66,8 @@ def _strip_sensitive_headers(raw_hdrs: Any) -> dict[str, str]:
     }
 
 
-def _cap_put(cache: dict[Any, Any], key: Any, val: Any) -> None:
-    if len(cache) >= 256:
+def _cap_put(cache: dict[Any, Any], key: Any, val: Any, limit: int = 256) -> None:
+    if len(cache) >= limit:
         cache.pop(next(iter(cache)))
     cache[key] = val
 
@@ -105,51 +108,113 @@ def _inspect_redirect_chain(req: Any, cur_url: str) -> tuple[int, tuple[str, str
 def _attach_cdp_redirect_guard(
     context: Any, page: Any, blocked: list[str], allow_private: bool
 ) -> None:
-    """Guard Chromium redirect follow-ups via CDP ``Fetch`` (``ctx.route`` skips 3xx hops)."""
-    if (
-        context is None
-        or page is None
-        or not callable(fn := getattr(context, "new_cdp_session", None))
-    ):
+    """Guard all Chromium pages/popups via CDP ``Fetch``+``Network`` (``ctx.route`` skips 3xx)."""
+    if context is None or not callable(new_cdp := getattr(context, "new_cdp_session", None)):
         return
-    try:
-        cdp = fn(page)
-        if not (callable(getattr(cdp, "on", None)) and callable(getattr(cdp, "send", None))):
-            return
-        cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
-    except Exception:
-        return
-    chains: dict[str, tuple[int, tuple[str, str, int]]] = {}
+    redirect_chains: dict[str, tuple[int, tuple[str, str, int] | None]] = {}
+    initial_origins: dict[str, tuple[str, str, int]] = {}
+    local_ids: set[int] = set()
 
-    def _on_paused(evt: Any) -> None:
-        rid, req = str(evt.get("requestId") or ""), evt.get("request") or {}
-        url, prev_id = str(req.get("url") or ""), evt.get("redirectedRequestId")
-        prev = chains.get(prev_id) if prev_id else None
-        hop, origin0 = (prev[0] + 1, prev[1]) if prev else (0, _normalize_origin(url))
-        _cap_put(chains, rid, (hop, origin0))
-        kw: dict[str, Any] = {"requestId": rid}
-        if prev_id is not None:
-            try:
-                if hop > _MAX_REDIRECT_HOPS:
-                    raise ValueError(f"max redirects ({_MAX_REDIRECT_HOPS})")
-                _validate_http_url(url, allow_private_network=allow_private)
-            except ValueError as exc:
-                blocked.append(_redact_text(url))
-                _stderr_log(f"SSRF CDP blocked {_redact_text(url)}: {_redact_text(str(exc))}")
+    def _is_guarded(pg: Any) -> bool:
+        try:
+            return pg in _GUARDED_CDP_PAGES
+        except TypeError:
+            return id(pg) in local_ids
+
+    def _mark_guarded(pg: Any) -> None:
+        try:
+            _GUARDED_CDP_PAGES.add(pg)
+        except TypeError:
+            local_ids.add(id(pg))
+
+    def _attach_page(pg: Any) -> None:
+        if pg is None or _is_guarded(pg):
+            return
+        try:
+            cdp = new_cdp(pg)
+            if not (callable(getattr(cdp, "on", None)) and callable(getattr(cdp, "send", None))):
+                return
+        except Exception:
+            return
+
+        def _fail(rid: str, url: str, msg: str) -> None:
+            blocked.append(_redact_text(url))
+            _stderr_log(msg)
+            if rid:
                 with contextlib.suppress(Exception):
                     cdp.send(
                         "Fetch.failRequest", {"requestId": rid, "errorReason": "BlockedByClient"}
                     )
-                return
-            hdrs = req.get("headers")
-            if _normalize_origin(url) != origin0 and isinstance(hdrs, Mapping):
-                clean = _strip_sensitive_headers(hdrs)
-                if len(clean) != len(hdrs):
-                    kw["headers"] = [{"name": k, "value": v} for k, v in clean.items()]
-        with contextlib.suppress(Exception):
-            cdp.send("Fetch.continueRequest", kw)
 
-    cdp.on("Fetch.requestPaused", _on_paused)
+        def _on_paused(evt: Any) -> None:
+            rid, url = "", "<malformed>"
+            try:
+                rid = str(evt.get("requestId") or "")
+                req = evt.get("request") or {}
+                url = str(req.get("url") or "")
+                prev_id = evt.get("redirectedRequestId")
+                kw: dict[str, Any] = {"requestId": rid}
+                if prev_id:
+                    if (entry := redirect_chains.get(prev_id)) is not None:
+                        hop, origin0 = entry[0] + 1, entry[1]
+                    elif (init_o := initial_origins.get(prev_id)) is not None:
+                        hop, origin0 = 1, init_o
+                    else:
+                        hop, origin0 = 1, None
+                    _cap_put(redirect_chains, rid, (hop, origin0), 1024)
+                    if hop > _MAX_REDIRECT_HOPS:
+                        raise ValueError(f"max redirects ({_MAX_REDIRECT_HOPS})")
+                    _validate_http_url(url, allow_private_network=allow_private)
+                    hdrs = req.get("headers")
+                    if (origin0 is None or _normalize_origin(url) != origin0) and isinstance(
+                        hdrs, Mapping
+                    ):
+                        clean = _strip_sensitive_headers(hdrs)
+                        if len(clean) != len(hdrs):
+                            kw["headers"] = [{"name": k, "value": v} for k, v in clean.items()]
+                else:
+                    _cap_put(initial_origins, rid, _normalize_origin(url), 2048)
+                with contextlib.suppress(Exception):
+                    cdp.send("Fetch.continueRequest", kw)
+            except Exception as exc:
+                _fail(rid, url, f"SSRF CDP blocked {_redact_text(url)}: {_redact_text(str(exc))}")
+
+        def _on_net_resp(evt: Any) -> None:
+            if not isinstance(evt, Mapping):
+                return
+            resp = evt.get("response") or evt.get("redirectResponse")
+            if not isinstance(resp, Mapping):
+                return
+            raw_ip = resp.get("remoteIPAddress")
+            if not isinstance(raw_ip, str) or not raw_ip.strip():
+                return
+            ip = _parse_ip_address(raw_ip)
+            if ip is None or _is_blocked_ssrf_ip(ip, allow_private_network=allow_private):
+                url = str(resp.get("url") or "")
+                blocked.append(_redact_text(url))
+                _stderr_log(f"SSRF CDP peer blocked {_redact_text(raw_ip)} for {_redact_text(url)}")
+                with contextlib.suppress(Exception):
+                    cdp.send("Page.stopLoading")
+
+        # Register listeners BEFORE enabling domains so no paused request is ever missed.
+        cdp.on("Fetch.requestPaused", _on_paused)
+        cdp.on("Network.responseReceived", _on_net_resp)
+        cdp.on("Network.requestWillBeSent", _on_net_resp)
+        with contextlib.suppress(Exception):
+            cdp.send("Network.enable")
+        try:
+            cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+        except Exception:
+            return
+        _mark_guarded(pg)
+
+    existing = getattr(context, "pages", None)
+    for pg in list(existing) if isinstance(existing, (list, tuple)) else ():
+        _attach_page(pg)
+    _attach_page(page)
+    if callable(ctx_on := getattr(context, "on", None)):
+        with contextlib.suppress(Exception):
+            ctx_on("page", _attach_page)
 
 
 def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = False) -> list[str]:

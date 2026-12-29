@@ -558,3 +558,187 @@ def test_ssrf_redirect_normalized_url_hop_cap_and_cross_origin_header_stripping(
     assert r_arr.aborted is True
     assert r_arr.fulfilled is None
     assert len(blocked) >= 6
+
+
+class _FakeCDP:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, Any]] = []
+        self.handlers: dict[str, list[Any]] = {}
+        self.sent: list[tuple[str, dict[str, Any]]] = []
+
+    def on(self, event: str, handler: Any) -> None:
+        self.events.append(("on", event))
+        self.handlers.setdefault(event, []).append(handler)
+
+    def send(self, method: str, params: dict[str, Any] | None = None) -> None:
+        self.events.append(("send", method))
+        self.sent.append((method, dict(params or {})))
+
+    def emit(self, event: str, payload: Any) -> None:
+        for fn in list(self.handlers.get(event, ())):
+            fn(payload)
+
+
+class _FakeCDPPage:
+    def __init__(self, context: Any) -> None:
+        self.context = context
+
+
+class _FakeCDPContext:
+    def __init__(self) -> None:
+        self.pages: list[_FakeCDPPage] = []
+        self.listeners: dict[str, list[Any]] = {}
+        self.sessions: dict[int, _FakeCDP] = {}
+        self.routes: list[tuple[str, Any]] = []
+
+    def route(self, pattern: str, handler: Any) -> None:
+        self.routes.append((pattern, handler))
+
+    def on(self, event: str, handler: Any) -> None:
+        self.listeners.setdefault(event, []).append(handler)
+
+    def new_cdp_session(self, page: Any) -> _FakeCDP:
+        cdp = _FakeCDP()
+        self.sessions[id(page)] = cdp
+        return cdp
+
+    def add_page(self) -> _FakeCDPPage:
+        pg = _FakeCDPPage(self)
+        self.pages.append(pg)
+        for fn in list(self.listeners.get("page", ())):
+            fn(pg)
+        return pg
+
+
+def test_cdp_redirect_guard_order_fail_closed_popups_eviction_and_peer_ip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))
+        ],
+    )
+    ctx = _FakeCDPContext()
+    p1 = ctx.add_page()
+    p_existing = ctx.add_page()
+    driver = type("_Drv", (), {"context": ctx, "page": p1})()
+
+    blocked = _install_ssrf_route_guard(driver, allow_private_network=False)
+    # Repeated install must NOT stack duplicate Fetch.enable sessions on already-guarded pages
+    _install_ssrf_route_guard(driver, allow_private_network=False)
+    assert len(ctx.sessions) == 2
+    cdp = ctx.sessions[id(p1)]
+    assert id(p_existing) in ctx.sessions
+
+    # 1. cdp.on("Fetch.requestPaused") registered BEFORE cdp.send("Fetch.enable")
+    on_idx = next(i for i, (k, v) in enumerate(cdp.events) if k == "on" and v == "Fetch.requestPaused")
+    enable_idx = next(i for i, (k, v) in enumerate(cdp.events) if k == "send" and v == "Fetch.enable")
+    assert on_idx < enable_idx
+
+    # 1b. Malformed IPv6 URL must fail closed (Fetch.failRequest) without raising/hanging
+    cdp.emit("Fetch.requestPaused", {"requestId": "r-bad", "request": {"url": "http://[::1/"}})
+    assert cdp.sent[-1] == ("Fetch.failRequest", {"requestId": "r-bad", "errorReason": "BlockedByClient"})
+
+    # 2. Popup emitted via context.on("page") gets CDP guard automatically
+    popup = ctx.add_page()
+    assert id(popup) in ctx.sessions
+
+    # 3. 300 subresources between each hop must NOT evict redirect_chains or skip header strip
+    prev_id: str | None = None
+    sub_seq = 0
+    blocked_hop: int | None = None
+    for hop in range(15):
+        for _ in range(300):
+            sub_seq += 1
+            cdp.emit(
+                "Fetch.requestPaused",
+                {"requestId": f"sub-{sub_seq}", "request": {"url": f"https://cdn.example.com/{sub_seq}.js"}},
+            )
+        rid = f"hop-{hop}"
+        url = f"https://origin-{hop}.example.org/"
+        cdp.sent.clear()
+        cdp.emit(
+            "Fetch.requestPaused",
+            {
+                "requestId": rid,
+                "redirectedRequestId": prev_id,
+                "request": {
+                    "url": url,
+                    "headers": {
+                        "Host": "origin-0.example.org",
+                        "Authorization": "Bearer secret",
+                        "X-API-Key": "secret-k",
+                        "Accept": "text/html",
+                    },
+                },
+            },
+        )
+        method, params = cdp.sent[-1]
+        if hop <= 10:
+            assert method == "Fetch.continueRequest"
+            if hop > 0:
+                hdr_names = {h["name"].lower() for h in params.get("headers", [])}
+                assert "authorization" not in hdr_names
+                assert "x-api-key" not in hdr_names
+                assert "host" not in hdr_names
+                assert "accept" in hdr_names
+        else:
+            assert method == "Fetch.failRequest"
+            blocked_hop = hop
+            break
+        prev_id = rid
+    assert blocked_hop == 11
+
+    # 3b. Evicted initial_origins (> 2048 subresources) fails closed by stripping headers
+    cdp.emit(
+        "Fetch.requestPaused",
+        {"requestId": "evict-0", "request": {"url": "https://a.example.org/start"}},
+    )
+    for idx in range(2100):
+        cdp.emit(
+            "Fetch.requestPaused",
+            {"requestId": f"flood-{idx}", "request": {"url": f"https://cdn.example.com/a{idx}.js"}},
+        )
+    cdp.sent.clear()
+    cdp.emit(
+        "Fetch.requestPaused",
+        {
+            "requestId": "evict-1",
+            "redirectedRequestId": "evict-0",
+            "request": {
+                "url": "https://a.example.org/next",
+                "headers": {"Authorization": "Bearer tok", "Accept": "*/*"},
+            },
+        },
+    )
+    method, params = cdp.sent[-1]
+    assert method == "Fetch.continueRequest"
+    assert {h["name"].lower() for h in params.get("headers", [])} == {"accept"}
+
+    # 4. Network.responseReceived & requestWillBeSent(redirectResponse) block metadata peer IP
+    cdp.sent.clear()
+    cdp.emit(
+        "Network.responseReceived",
+        {"response": {"url": "https://rebind.example.org/", "remoteIPAddress": "169.254.169.254"}},
+    )
+    assert ("Page.stopLoading", {}) in cdp.sent
+    assert any("rebind.example.org" in u for u in blocked)
+
+    cdp.sent.clear()
+    cdp.emit(
+        "Network.requestWillBeSent",
+        {"redirectResponse": {"url": "https://hop-rebind.example.org/", "remoteIPAddress": "169.254.169.254"}},
+    )
+    assert ("Page.stopLoading", {}) in cdp.sent
+    assert any("hop-rebind.example.org" in u for u in blocked)
+
+    # Empty remoteIPAddress (e.g. route.fulfill/data URI) and public IP do NOT trigger stopLoading
+    cdp.sent.clear()
+    cdp.emit("Network.responseReceived", {"response": {"url": "https://ok.example.org/", "remoteIPAddress": ""}})
+    cdp.emit(
+        "Network.responseReceived",
+        {"response": {"url": "https://ok.example.org/", "remoteIPAddress": "93.184.216.34"}},
+    )
+    assert ("Page.stopLoading", {}) not in cdp.sent
