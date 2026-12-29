@@ -336,7 +336,10 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
             await self.goto(effect[1])
             return None
         if kind == "current_url":
-            return await self.current_url()
+            try:
+                return await self.current_url()
+            except Exception:
+                return ""
         if kind == "capture_screenshot":
             return await self._capture_action_screenshot(effect[1], effect[2], effect[3])
         if kind == "arm_dialog":

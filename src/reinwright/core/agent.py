@@ -62,7 +62,10 @@ class AIDriver(_BaseAIDriver):
         if kind == "snapshot":
             return self.driver.snapshot(**op[1]) if op[1] else self.driver.snapshot()
         if kind == "current_url":
-            return self.driver.current_url()
+            try:
+                return self.driver.current_url()
+            except Exception:
+                return ""
         if kind == "execute_action":
             _, action, marks, kwargs = op
             return (

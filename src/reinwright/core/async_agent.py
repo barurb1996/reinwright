@@ -66,7 +66,10 @@ class AsyncAIDriver(_BaseAIDriver):
                 self.driver.snapshot(**op[1]) if op[1] else self.driver.snapshot()
             )
         if kind == "current_url":
-            return await maybe_await(self.driver.current_url())
+            try:
+                return await maybe_await(self.driver.current_url())
+            except Exception:
+                return ""
         if kind == "execute_action":
             _, action, marks, kwargs = op
             res = (

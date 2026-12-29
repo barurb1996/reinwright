@@ -206,3 +206,108 @@ def test_sync_and_async_aidriver_cache_key_parity_across_record_and_replay(tmp_p
         assert a_read_rep.total == pytest.approx(142.75)
 
     asyncio.run(_run_async())
+
+
+def test_sync_and_async_agent_notify_goal_end_does_not_mask_max_steps_or_timeout_on_closed_page() -> (
+    None
+):
+    """AIDriver/AsyncAIDriver must keep original MaxStepsExceededError/GoalTimeoutError if current_url() raises."""
+    from reinwright.exceptions import GoalTimeoutError, MaxStepsExceededError
+    from reinwright.types import ActionOutcome, GoalResult
+
+    class _SyncClosedUrlDriver:
+        def __init__(self, *, close_after_step: bool) -> None:
+            self._closed = False
+            self._close_after_step = close_after_step
+
+        def snapshot(self, **_kw: Any) -> PageSnapshot:
+            return PageSnapshot(
+                url="https://shop.example.test/step1",
+                title="Step 1",
+                text_excerpt="Open",
+            )
+
+        def execute_action(self, _action: AgentAction, _marks: Any, **_kw: Any) -> ActionOutcome:
+            if self._close_after_step:
+                self._closed = True
+            return ActionOutcome(
+                success=True, url_after="https://shop.example.test/after-click", duration_ms=1.0
+            )
+
+        def current_url(self) -> str:
+            if self._closed:
+                raise RuntimeError("Page is closed")
+            return "https://shop.example.test/step1"
+
+    class _AsyncClosedUrlDriver(_SyncClosedUrlDriver):
+        async def snapshot(self, **_kw: Any) -> PageSnapshot:  # type: ignore[override]
+            return super().snapshot(**_kw)
+
+        async def execute_action(  # type: ignore[override]
+            self, _action: AgentAction, _marks: Any, **_kw: Any
+        ) -> ActionOutcome:
+            return super().execute_action(_action, _marks, **_kw)
+
+        async def current_url(self) -> str:  # type: ignore[override]
+            return super().current_url()
+
+    class _EndHook:
+        def __init__(self) -> None:
+            self.ended: list[GoalResult] = []
+
+        def on_goal_end(self, result: GoalResult) -> None:
+            self.ended.append(result)
+
+    # Sync MaxStepsExceededError (page closes on step 1 -> falls back to steps[-1].url_after)
+    sync_hook = _EndHook()
+    sync_ai = AIDriver(
+        _SyncClosedUrlDriver(close_after_step=True),  # type: ignore[arg-type]
+        MockProvider(actions=[AgentAction(action=ActionType.WAIT, reason="wait")]),
+        hooks=[sync_hook],
+    )
+    with pytest.raises(MaxStepsExceededError):
+        sync_ai.achieve("Reach checkout", max_steps=1)
+    assert len(sync_hook.ended) == 1
+    assert sync_hook.ended[0].final_url == "https://shop.example.test/after-click"
+
+    # Sync GoalTimeoutError (page already closed)
+    sync_to_drv = _SyncClosedUrlDriver(close_after_step=False)
+    sync_to_drv._closed = True
+    sync_to_hook = _EndHook()
+    sync_to_ai = AIDriver(
+        sync_to_drv,  # type: ignore[arg-type]
+        MockProvider(actions=[AgentAction(action=ActionType.WAIT, reason="wait")]),
+        hooks=[sync_to_hook],
+    )
+    with pytest.raises(GoalTimeoutError):
+        sync_to_ai.achieve("Reach checkout", timeout_s=0.0)
+    assert len(sync_to_hook.ended) == 1
+    assert sync_to_hook.ended[0].final_url == ""
+
+    async def _run_async() -> None:
+        async_hook = _EndHook()
+        async_ai = AsyncAIDriver(
+            _AsyncClosedUrlDriver(close_after_step=True),  # type: ignore[arg-type]
+            MockProvider(actions=[AgentAction(action=ActionType.WAIT, reason="wait")]),
+            hooks=[async_hook],
+        )
+        with pytest.raises(MaxStepsExceededError):
+            await async_ai.achieve("Reach checkout", max_steps=1)
+        assert len(async_hook.ended) == 1
+        assert async_hook.ended[0].final_url == "https://shop.example.test/after-click"
+
+        async_to_drv = _AsyncClosedUrlDriver(close_after_step=False)
+        async_to_drv._closed = True
+        async_to_hook = _EndHook()
+        async_to_ai = AsyncAIDriver(
+            async_to_drv,  # type: ignore[arg-type]
+            MockProvider(actions=[AgentAction(action=ActionType.WAIT, reason="wait")]),
+            hooks=[async_to_hook],
+        )
+        with pytest.raises(GoalTimeoutError):
+            await async_to_ai.achieve("Reach checkout", timeout_s=0.0)
+        assert len(async_to_hook.ended) == 1
+        assert async_to_hook.ended[0].final_url == ""
+
+    asyncio.run(_run_async())
+

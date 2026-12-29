@@ -530,3 +530,95 @@ class TestVisualDiffP0Hardening:
 
         assert baseline.read_bytes() == initial_png
         assert [p.name for p in baseline.parent.iterdir()] == ["home.png"]
+
+
+def test_sync_and_async_execute_action_degrade_gracefully_when_page_closes_mid_action() -> None:
+    """Strict current_url() stays fail-closed for oracles, while execute_action returns url_after=''."""
+    import asyncio
+
+    from reinwright.core.async_driver import AsyncPlaywrightDriver
+    from reinwright.core.driver import PlaywrightDriver
+    from reinwright.types import ActionType, AgentAction
+
+    class _ClosingMouse:
+        def __init__(self, page: Any, *, fail: bool) -> None:
+            self._page = page
+            self._fail = fail
+
+        def click(self, _x: float, _y: float, **_kw: Any) -> None:
+            self._page._closed = True
+            if self._fail:
+                raise RuntimeError("target crashed during click")
+
+    class _ClosingSyncPage:
+        def __init__(self, *, fail: bool) -> None:
+            self.url = "https://app.example.test/start"
+            self._closed = False
+            self.mouse = _ClosingMouse(self, fail=fail)
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            pass
+
+    class _ClosingAsyncMouse:
+        def __init__(self, page: Any, *, fail: bool) -> None:
+            self._page = page
+            self._fail = fail
+
+        async def click(self, _x: float, _y: float, **_kw: Any) -> None:
+            self._page._closed = True
+            if self._fail:
+                raise RuntimeError("async target crashed during click")
+
+    class _ClosingAsyncPage:
+        def __init__(self, *, fail: bool) -> None:
+            self.url = "https://app.example.test/start"
+            self._closed = False
+            self.mouse = _ClosingAsyncMouse(self, fail=fail)
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        async def wait_for_timeout(self, _ms: int) -> None:
+            pass
+
+    click_action = AgentAction(action=ActionType.CLICK, x=20.0, y=30.0, reason="click")
+
+    # Sync: failure + page closed mid-action -> ActionOutcome(success=False, url_after="")
+    sync_fail_page = _ClosingSyncPage(fail=True)
+    sync_fail_drv = PlaywrightDriver(sync_fail_page, include_screenshots=False)
+    sync_fail_out = sync_fail_drv.execute_action(click_action, [])
+    assert sync_fail_out.success is False
+    assert sync_fail_out.url_after == ""
+    assert "target crashed" in (sync_fail_out.error or "")
+    with pytest.raises(RuntimeError, match="Page is closed"):
+        sync_fail_drv.current_url()
+
+    # Sync: successful click closes tab -> ActionOutcome(success=True, url_after="")
+    sync_ok_drv = PlaywrightDriver(_ClosingSyncPage(fail=False), include_screenshots=False)
+    sync_ok_out = sync_ok_drv.execute_action(click_action, [])
+    assert sync_ok_out.success is True
+    assert sync_ok_out.url_after == ""
+
+    async def _run_async() -> None:
+        async_fail_drv = AsyncPlaywrightDriver(
+            _ClosingAsyncPage(fail=True), include_screenshots=False
+        )
+        async_fail_out = await async_fail_drv.execute_action(click_action, [])
+        assert async_fail_out.success is False
+        assert async_fail_out.url_after == ""
+        assert "async target crashed" in (async_fail_out.error or "")
+        with pytest.raises(RuntimeError, match="Page is closed"):
+            await async_fail_drv.current_url()
+
+        async_ok_drv = AsyncPlaywrightDriver(
+            _ClosingAsyncPage(fail=False), include_screenshots=False
+        )
+        async_ok_out = await async_ok_drv.execute_action(click_action, [])
+        assert async_ok_out.success is True
+        assert async_ok_out.url_after == ""
+
+    asyncio.run(_run_async())
+

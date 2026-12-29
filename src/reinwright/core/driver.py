@@ -211,7 +211,10 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
             self.goto(effect[1])
             return None
         if kind == "current_url":
-            return self.current_url()
+            try:
+                return self.current_url()
+            except Exception:
+                return ""
         if kind == "capture_screenshot":
             return self._capture_action_screenshot(effect[1], effect[2], effect[3])
         if kind == "arm_dialog":
