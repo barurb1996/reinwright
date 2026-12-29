@@ -1737,6 +1737,9 @@ class ReplayCacheStore:
         ctx_hash = _compute_context_hash(context=context, data=data)
         if ctx_hash is not None:
             meta["context_hash"] = ctx_hash
+        ctx_vals_hash = _compute_context_hash(context=context, data=data, include_data_values=True)
+        if ctx_vals_hash is not None:
+            meta["context_values_hash"] = ctx_vals_hash
         if marks is not None and action.mark_id is None:
             meta["page_fingerprints"] = [element_fingerprint(m) for m in marks[:60]]
         if secret_meta:
@@ -1751,19 +1754,17 @@ class ReplayCacheStore:
             entry_meta = dict(doc.get("entry_meta") or {})
 
             if replace_stale and goal is not None and url is not None and step_index is not None:
-                norm_goal = meta["goal"]
-                norm_path = meta["path"]
-                target_step = meta["step_index"]
-                target_ctx_hash = meta.get("context_hash")
+                norm_goal, norm_path, target_step = meta["goal"], meta["path"], meta["step_index"]
+                target_ctx_vals = meta.get("context_values_hash", meta.get("context_hash"))
                 stale_keys = [
-                    existing_key
-                    for existing_key, existing_meta in entry_meta.items()
-                    if existing_key != key
-                    and isinstance(existing_meta, Mapping)
-                    and existing_meta.get("goal") == norm_goal
-                    and existing_meta.get("path") == norm_path
-                    and existing_meta.get("step_index") == target_step
-                    and existing_meta.get("context_hash") == target_ctx_hash
+                    k
+                    for k, em in entry_meta.items()
+                    if k != key
+                    and isinstance(em, Mapping)
+                    and em.get("goal") == norm_goal
+                    and em.get("path") == norm_path
+                    and em.get("step_index") == target_step
+                    and em.get("context_values_hash", em.get("context_hash")) == target_ctx_vals
                 ]
                 for stale_key in stale_keys:
                     entries.pop(stale_key, None)
@@ -1812,6 +1813,7 @@ class ReplayCacheStore:
         norm_path = _normalize_url_path(url)
         target_step = int(step_index)
         ctx_hash = _compute_context_hash(context=context, data=data)
+        ctx_vals_hash = _compute_context_hash(context=context, data=data, include_data_values=True)
         max_delta = 2 if allow_step_shift else 0
 
         candidates: list[tuple[int, float, str, dict[str, Any]]] = []
@@ -1853,6 +1855,14 @@ class ReplayCacheStore:
                 continue
             if step_delta > 0 and (
                 cached_action.mark_id is None or cached_action.action == ActionType.DONE
+            ):
+                continue
+            if (
+                cached_action.action in (ActionType.FILL, ActionType.TYPE, ActionType.SELECT)
+                and (txt := (cached_action.text or ""))
+                and txt != REDACTED
+                and not (ENV_SECRET_REF_RE.match(txt) or DATA_SECRET_REF_RE.match(txt))
+                and meta.get("context_values_hash") not in (None, ctx_vals_hash)
             ):
                 continue
 

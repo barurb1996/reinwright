@@ -500,14 +500,17 @@ _EPHEMERAL_ID_PATTERNS: tuple[re.Pattern[str], ...] = (
 _SIMPLE_CSS_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _DOM_IFRAME_VISIBLE_JS = (
     "(el) => { if (!el || !el.getBoundingClientRect) return false;"
-    " const st = window.getComputedStyle(el);"
+    " let cur = el; for (let g = 0; cur && g < 16; g += 1) {"
+    " const st = window.getComputedStyle(cur);"
     " if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;"
-    " const r = el.getBoundingClientRect(), vw = window.innerWidth || 1280, vh = window.innerHeight || 720;"
+    " const root = cur.getRootNode ? cur.getRootNode() : document;"
+    " const r = cur.getBoundingClientRect(), vw = window.innerWidth || 1280, vh = window.innerHeight || 720;"
     " if (r.width < 2 || r.height < 2 || r.right <= 0 || r.left >= vw || r.bottom <= 0 || r.top >= vh) return false;"
-    " if (typeof document.elementsFromPoint !== 'function') return true;"
+    " if (root && typeof root.elementsFromPoint === 'function') {"
     " const cx = Math.min(vw - 1, Math.max(0, (Math.max(0, r.left) + Math.min(vw, r.right)) / 2));"
     " const cy = Math.min(vh - 1, Math.max(0, (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2));"
-    " const hit = document.elementsFromPoint(cx, cy)[0]; return !hit || hit === el || el.contains(hit); }"
+    " const hit = root.elementsFromPoint(cx, cy)[0]; if (hit && hit !== cur && !cur.contains(hit)) return false; }"
+    " cur = root && root.host ? root.host : null; } return true; }"
 )
 _DOM_IFRAME_INDEX_JS = (
     "(el) => { const found = []; const walk = (root) => {"
@@ -915,14 +918,13 @@ def _gen_extract_page_snapshot(
                     offset_x, offset_y, frame_visible = _box_overlaps_viewport(
                         fbox, viewport_width, viewport_height
                     )
-                if (
-                    frame_visible
-                    and check_iframe_occlusion
-                    and callable(getattr(page, "evaluate", None))
-                ):
-                    frame_visible = (
-                        yield ("call", page.evaluate, (_DOM_IFRAME_VISIBLE_JS, frame_el))
-                    ) is not False
+                if frame_visible and check_iframe_occlusion:
+                    owner = getattr(frame, "parent_frame", None) or page
+                    owner_eval = getattr(owner, "evaluate", None)
+                    if callable(owner_eval):
+                        frame_visible = (
+                            yield ("call", owner_eval, (_DOM_IFRAME_VISIBLE_JS, frame_el))
+                        ) is not False
 
         frame_eval_arg: dict[str, Any] = {
             "maxElements": frame_remaining if frame_visible else 0,

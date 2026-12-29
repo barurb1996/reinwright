@@ -282,3 +282,77 @@ def test_grounding_reserves_quota_for_visible_child_iframe_on_dense_page(
     assert len(iframe_marks) >= 30, (
         f"Expected >= 30 (25% of 120) marks from visible child iframe, got {len(iframe_marks)}"
     )
+
+
+@pytest.mark.browser
+def test_grounding_dense_page_shadow_and_nested_iframe_visibility(
+    browser_page: Page,
+) -> None:
+    """On a 130-element page, visible shadow-DOM-hosted and nested iframes are NOT misclassified as occluded."""
+    import html
+
+    main_btns = "".join(
+        f'<button id="d-{i:03d}" style="font-size:10px;height:20px;padding:1px 4px">M{i}</button>'
+        for i in range(1, 131)
+    )
+    shadow_btns = "".join(
+        f'<button id="sh-f-{i}" style="font-size:10px;height:22px">S{i}</button>'
+        for i in range(1, 16)
+    )
+    nested_btns = "".join(
+        f'<button id="ns-f-{i}" style="font-size:10px;height:22px">N{i}</button>'
+        for i in range(1, 16)
+    )
+    inner_srcdoc = f"<!doctype html><html><body style='margin:4px'>{nested_btns}</body></html>"
+    outer_srcdoc = (
+        "<!doctype html><html><body style='margin:4px'>"
+        f'<iframe name="inner-dense" style="width:560px;height:180px;border:1px solid #2563eb" '
+        f'srcdoc="{html.escape(inner_srcdoc, quote=True)}"></iframe>'
+        "</body></html>"
+    )
+    shadow_srcdoc = f"<!doctype html><html><body style='margin:4px'>{shadow_btns}</body></html>"
+    browser_page.set_content(
+        f"""<!doctype html><html><body style="margin:6px">
+          <div style="display:grid;grid-template-columns:repeat(13,1fr);gap:2px">{main_btns}</div>
+          <div style="display:flex;gap:12px;margin-top:8px">
+            <div id="shadow-iframe-host"></div>
+            <iframe name="outer-dense" style="width:590px;height:210px;border:1px solid #16a34a"
+              srcdoc="{html.escape(outer_srcdoc, quote=True)}"></iframe>
+          </div>
+          <script>
+            const r = document.getElementById('shadow-iframe-host').attachShadow({{mode:'open'}});
+            const f = document.createElement('iframe');
+            f.name = 'shadow-child';
+            f.style.cssText = 'width:590px;height:210px;border:1px solid #7c3aed';
+            f.srcdoc = {shadow_srcdoc!r};
+            r.appendChild(f);
+          </script>
+        </body></html>""",
+        wait_until="load",
+    )
+    browser_page.wait_for_function(
+        """() => {
+            const sh = document.getElementById('shadow-iframe-host').shadowRoot.querySelector('iframe');
+            const out = document.querySelector('iframe[name="outer-dense"]');
+            const inn = out && out.contentDocument && out.contentDocument.querySelector('iframe[name="inner-dense"]');
+            return Boolean(
+                sh && sh.contentDocument && sh.contentDocument.getElementById('sh-f-1') &&
+                inn && inn.contentDocument && inn.contentDocument.getElementById('ns-f-1')
+            );
+        }"""
+    )
+    snap = extract_page_snapshot(
+        browser_page,
+        annotate_som=False,
+        include_screenshot=False,
+        max_elements=120,
+        pierce_shadow_dom=True,
+        pierce_iframes=True,
+    )
+    assert len(snap.marks) == 120
+    shadow_iframe_marks = [m for m in snap.marks if "shadow-child" in m.frame_path]
+    nested_iframe_marks = [
+        m for m in snap.marks if len(m.frame_path) == 2 and "inner-dense" in m.frame_path
+    ]
+    assert len(shadow_iframe_marks) >= 1, "Visible shadow-DOM-hosted iframe was skipped"
+    assert len(nested_iframe_marks) >= 1, "Visible nested iframe was skipped"

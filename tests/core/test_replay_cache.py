@@ -393,3 +393,175 @@ class TestReplayCacheRealismClassE:
             )
             is None
         )
+
+    def test_replace_stale_preserves_sibling_parameterized_entries(self, tmp_path: Path) -> None:
+        store = ReplayCacheStore(tmp_path)
+        btn = ElementMark(
+            mark_id=1,
+            tag="button",
+            text="Save",
+            selector="#save-btn",
+            bbox=BoundingBox(x=10, y=10, width=80, height=30),
+        )
+        alice_data = {"user": "alice"}
+        bob_data = {"user": "bob"}
+        act_alice = AgentAction(action=ActionType.FILL, mark_id=1, text="alice", reason="Alice")
+        act_bob = AgentAction(action=ActionType.FILL, mark_id=1, text="bob", reason="Bob")
+        act_alice_v2 = AgentAction(
+            action=ActionType.FILL, mark_id=1, text="alice-healed", reason="Alice healed"
+        )
+        k_alice = store.compute_key(
+            goal="Save user", url="/profile", step_index=1, marks=[btn], data=alice_data
+        )
+        k_bob = store.compute_key(
+            goal="Save user", url="/profile", step_index=1, marks=[btn], data=bob_data
+        )
+        store.put_action(
+            "test_param_heal",
+            k_alice,
+            act_alice,
+            marks=[btn],
+            goal="Save user",
+            url="/profile",
+            step_index=1,
+            data=alice_data,
+            replace_stale=True,
+        )
+        store.put_action(
+            "test_param_heal",
+            k_bob,
+            act_bob,
+            marks=[btn],
+            goal="Save user",
+            url="/profile",
+            step_index=1,
+            data=bob_data,
+            replace_stale=True,
+        )
+        assert store.get_action("test_param_heal", k_alice) == act_alice
+        assert store.get_action("test_param_heal", k_bob) == act_bob
+
+        # Healing Alice with a new key evicts old Alice without touching Bob
+        store.put_action(
+            "test_param_heal",
+            "k_alice_healed",
+            act_alice_v2,
+            marks=[btn],
+            goal="Save user",
+            url="/profile",
+            step_index=1,
+            data=alice_data,
+            replace_stale=True,
+        )
+        assert store.get_action("test_param_heal", k_alice) is None
+        assert store.get_action("test_param_heal", "k_alice_healed") == act_alice_v2
+        assert store.get_action("test_param_heal", k_bob) == act_bob
+
+    def test_fuzzy_lookup_allows_click_across_data_values_but_blocks_literal_fill_cross_replay(
+        self, tmp_path: Path
+    ) -> None:
+        store = ReplayCacheStore(tmp_path)
+        submit = ElementMark(
+            mark_id=1,
+            tag="button",
+            text="Submit",
+            selector="#submit",
+            bbox=BoundingBox(x=10, y=10, width=80, height=30),
+        )
+        name_input = ElementMark(
+            mark_id=2,
+            tag="input",
+            name="User",
+            selector="#user",
+            bbox=BoundingBox(x=10, y=50, width=160, height=30),
+        )
+        alice_data = {"user": "alice"}
+        bob_data = {"user": "bob"}
+
+        k_click = store.compute_key(
+            goal="Submit form", url="/form", step_index=1, marks=[submit], data=alice_data
+        )
+        store.put_action(
+            "test_fuzzy_values",
+            k_click,
+            AgentAction(action=ActionType.CLICK, mark_id=1, reason="Submit"),
+            marks=[submit],
+            goal="Submit form",
+            url="/form",
+            step_index=1,
+            data=alice_data,
+        )
+        k_fill = store.compute_key(
+            goal="Fill form", url="/form", step_index=1, marks=[name_input], data=alice_data
+        )
+        store.put_action(
+            "test_fuzzy_values",
+            k_fill,
+            AgentAction(action=ActionType.FILL, mark_id=2, text="alice", reason="Literal fill"),
+            marks=[name_input],
+            goal="Fill form",
+            url="/form",
+            step_index=1,
+            data=alice_data,
+        )
+        k_param_fill = store.compute_key(
+            goal="Fill param", url="/form", step_index=1, marks=[name_input], data=alice_data
+        )
+        store.put_action(
+            "test_fuzzy_values",
+            k_param_fill,
+            AgentAction(
+                action=ActionType.FILL, mark_id=2, text="${DATA:user}", reason="Param fill"
+            ),
+            marks=[name_input],
+            goal="Fill param",
+            url="/form",
+            step_index=1,
+            data=alice_data,
+        )
+
+        # Volatile-value CLICK fuzzy-hits for bob
+        shifted_submit = submit.model_copy(update={"mark_id": 4})
+        hit_click = store.find_fuzzy_action(
+            "test_fuzzy_values",
+            goal="Submit form",
+            url="/form",
+            step_index=1,
+            marks=[shifted_submit],
+            data=bob_data,
+        )
+        assert hit_click is not None and hit_click.mark_id == 4
+
+        # Literal FILL("alice") must NOT cross-replay for bob, yet still hits for alice
+        shifted_input = name_input.model_copy(update={"mark_id": 5})
+        assert (
+            store.find_fuzzy_action(
+                "test_fuzzy_values",
+                goal="Fill form",
+                url="/form",
+                step_index=1,
+                marks=[shifted_input],
+                data=bob_data,
+            )
+            is None
+        )
+        hit_alice = store.find_fuzzy_action(
+            "test_fuzzy_values",
+            goal="Fill form",
+            url="/form",
+            step_index=1,
+            marks=[shifted_input],
+            data=alice_data,
+        )
+        assert hit_alice is not None and hit_alice.mark_id == 5 and hit_alice.text == "alice"
+
+        # Parameterized ${DATA:user} FILL still fuzzy-hits for bob
+        hit_param = store.find_fuzzy_action(
+            "test_fuzzy_values",
+            goal="Fill param",
+            url="/form",
+            step_index=1,
+            marks=[shifted_input],
+            data=bob_data,
+        )
+        assert hit_param is not None and hit_param.text == "${DATA:user}"

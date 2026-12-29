@@ -569,3 +569,30 @@ class TestProviderEdgeCasesAndTaskIsolation:
         await provider.aclose()
         assert res_a == (111, 11)
         assert res_b == (222, 22)
+
+    def test_clear_last_usage_clears_cross_thread_fallback(self) -> None:
+        import threading
+
+        from reinwright.core.providers.base import BaseHTTPProvider
+
+        provider = BaseHTTPProvider(
+            ProviderConfig(provider=ProviderName.OPENAI, api_key="sk-test-clear"),
+            api_key="sk-test-clear",
+            model="gpt-4o-mini",
+            base_url="https://example.test/v1",
+        )
+        try:
+            t_rec = threading.Thread(
+                target=lambda: provider._record_usage(prompt_tokens=15, completion_tokens=5)
+            )
+            t_rec.start()
+            t_rec.join()
+            assert provider.last_token_usage is not None
+            assert provider.last_token_usage.prompt_tokens == 15
+
+            t_clr = threading.Thread(target=provider._clear_last_usage)
+            t_clr.start()
+            t_clr.join()
+            assert provider.last_token_usage is None
+        finally:
+            provider.close()

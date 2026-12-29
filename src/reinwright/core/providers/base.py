@@ -14,6 +14,7 @@ import random
 import re
 import threading
 import time
+import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -219,6 +220,9 @@ _PROVIDER_TIMEOUT_BUDGET_S: contextvars.ContextVar[float | None] = contextvars.C
     "reinwright_provider_timeout_budget_s",
     default=None,
 )
+_PROVIDER_LAST_USAGE_CTX: contextvars.ContextVar[
+    dict[weakref.ref[Any], TokenUsage | None] | None
+] = contextvars.ContextVar("reinwright_provider_last_usage_map", default=None)
 
 
 @contextlib.contextmanager
@@ -937,10 +941,6 @@ class _ProviderCore:
         self._backoff_base_s = max(0.0, float(backoff_base_s))
         self._backoff_max_s = max(0.0, float(backoff_max_s))
         self._usage_lock = threading.Lock()
-        self._last_usage_unset: Any = object()
-        self._last_token_usage_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
-            f"reinwright_last_token_usage_{id(self)}", default=self._last_usage_unset
-        )
         self._last_token_usage_fallback: TokenUsage | None = None
         self._total_token_usage = TokenUsage(model=model, provider=self.provider_name)
 
@@ -952,11 +952,19 @@ class _ProviderCore:
     def model(self) -> str:
         return self._model
 
+    def _set_last_usage(self, usage: TokenUsage | None) -> None:
+        # CoW weakref-keyed map avoids per-instance ContextVar retention in long-lived contexts.
+        cur = _PROVIDER_LAST_USAGE_CTX.get()
+        nxt = {k: v for k, v in cur.items() if k() is not None} if cur else {}
+        nxt[weakref.ref(self)] = usage
+        _PROVIDER_LAST_USAGE_CTX.set(nxt)
+
     @property
     def last_token_usage(self) -> TokenUsage | None:
-        val = self._last_token_usage_var.get()
-        if val is not self._last_usage_unset:
-            return val
+        # Sync providers in asyncio.to_thread write a worker copy; fallback serves unset callers.
+        cur = _PROVIDER_LAST_USAGE_CTX.get()
+        if cur is not None and (ref := weakref.ref(self)) in cur:
+            return cur[ref]
         with self._usage_lock:
             return self._last_token_usage_fallback
 
@@ -966,7 +974,9 @@ class _ProviderCore:
             return self._total_token_usage
 
     def _clear_last_usage(self) -> None:
-        self._last_token_usage_var.set(None)
+        self._set_last_usage(None)
+        with self._usage_lock:
+            self._last_token_usage_fallback = None
 
     def _redact_error_text(self, text: str) -> str:
         """Redact both the configured API key and any inline secrets from error text."""
@@ -1029,7 +1039,7 @@ class _ProviderCore:
             cache_creation_tokens=cw,
             cache_read_tokens=cr,
         )
-        self._last_token_usage_var.set(usage)
+        self._set_last_usage(usage)
         with self._usage_lock:
             self._last_token_usage_fallback = usage
             prev = self._total_token_usage
