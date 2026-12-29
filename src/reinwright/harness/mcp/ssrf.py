@@ -11,7 +11,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse, urlsplit
+from urllib.parse import urlparse
 
 from reinwright.redaction import (
     REDACTED,
@@ -53,9 +53,17 @@ _VALUE_PYTEST_FLAGS = frozenset(
     | _ENUM_PYTEST_FLAGS.keys()
 )
 _BLOCKED_METADATA_HOSTS = frozenset(
-    {"metadata", "metadata.google.internal", "metadata.goog", "metadata.azure.com"}
-    | {"metadata.azure.internal", "metadata.aws.internal", "metadata.internal"}
-    | {"instance-data", "instance-data.ec2.internal"}
+    {
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.com",
+        "metadata.azure.internal",
+        "metadata.aws.internal",
+        "metadata.internal",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
 )
 # Unconditionally blocked even with allow_private_network=True
 _BLOCKED_IPV4_NETWORKS = tuple(
@@ -204,15 +212,6 @@ def _validate_clean_path_string(
     if _PATH_METACHARS_RE.search(cleaned):
         raise ValueError(f"{field_name} contains disallowed characters: {cleaned!r}")
     return cleaned
-
-
-def _validate_workspace_file(raw_path: str, *, field_name: str) -> Path:
-    resolved = _ensure_within_workspace(
-        _validate_clean_path_string(raw_path, field_name=field_name), field_name=field_name
-    )
-    if not resolved.is_file():
-        raise FileNotFoundError(f"{field_name} file does not exist: {resolved}")
-    return resolved
 
 
 def _validate_evidence_path(path: str) -> Path:
@@ -480,192 +479,11 @@ def _validate_ws_url(url: str, *, allow_private_network: bool = False) -> str:
     )
 
 
-def _abort_route(route: Any, reason: str = "blockedbyclient") -> None:
-    abort_fn = getattr(route, "abort", None)
-    if callable(abort_fn):
-        try:
-            abort_fn(reason)
-        except TypeError:
-            abort_fn()
-
-
-def _close_ws_route(ws_route: Any) -> None:
-    close_fn = getattr(ws_route, "close", None)
-    if callable(close_fn):
-        try:
-            close_fn(code=1008, reason="SSRF blocked")
-        except TypeError:
-            close_fn()
-        return
-    _abort_route(ws_route)
-
-
-def _extract_location_header(response: Any) -> str | None:
-    headers = getattr(response, "headers", None)
-    if isinstance(headers, Mapping):
-        for k, v in headers.items():
-            if str(k).lower() == "location" and isinstance(v, str) and v.strip():
-                return v.strip()
-    headers_array_fn = getattr(response, "headers_array", None)
-    if callable(headers_array_fn):
-        with contextlib.suppress(Exception):
-            for entry in headers_array_fn():
-                if isinstance(entry, Mapping) and str(entry.get("name", "")).lower() == "location":
-                    val = entry.get("value")
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
-    return None
-
-
 def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = False) -> list[str]:
     """Attach Playwright context-level HTTP and WebSocket route guards blocking SSRF targets."""
-    blocked_urls: list[str] = []
-    page = getattr(driver, "page", None) or getattr(driver, "_page", None)
-    context = (
-        getattr(driver, "context", None)
-        or getattr(driver, "_owned_context", None)
-        or getattr(driver, "_context", None)
-        or (getattr(page, "context", None) if page is not None else None)
-    )
+    from reinwright.harness.mcp._ssrf_route import _install_ssrf_route_guard as _impl
 
-    def _pick(attr: str) -> Any:
-        fn = getattr(context, attr, None)
-        return fn if callable(fn) else getattr(page, attr, None)
-
-    route_fn, ws_fn = _pick("route"), _pick("route_web_socket")
-    if not callable(route_fn) and not callable(ws_fn):
-        return blocked_urls
-
-    def _block(url: str, msg: str, route: Any, *, ws: bool = False) -> None:
-        blocked_urls.append(_redact_text(url))
-        _stderr_log(msg)
-        _close_ws_route(route) if ws else _abort_route(route)
-
-    def _check_peer(resp: Any, url: str, route: Any) -> bool:
-        fn = getattr(resp, "server_addr", None)
-        if not callable(fn):
-            return True
-        safe_url = _redact_text(url)
-        try:
-            addr = fn()
-        except Exception as exc:
-            _block(url, f"SSRF peer check failed for {safe_url}: {_redact_text(str(exc))}", route)
-            return False
-        raw_ip = (
-            addr.get("ipAddress") if isinstance(addr, Mapping) else getattr(addr, "ipAddress", None)
-        )
-        if not isinstance(raw_ip, str) or not raw_ip.strip():
-            _block(url, f"SSRF post-connect blocked missing peer IP for {safe_url}", route)
-            return False
-        peer_ip = _parse_ip_address(raw_ip)
-        if peer_ip is None or _is_blocked_ssrf_ip(
-            peer_ip, allow_private_network=allow_private_network
-        ):
-            _block(
-                url,
-                f"SSRF post-connect blocked peer IP {_redact_text(raw_ip)} for {safe_url}",
-                route,
-            )
-            return False
-        return True
-
-    def _valid_or_block(url: str, label: str, route: Any, *, ws: bool = False) -> bool:
-        try:
-            (_validate_ws_url if ws else _validate_http_url)(
-                url, allow_private_network=allow_private_network
-            )
-        except ValueError as exc:
-            _block(url, f"{label} {_redact_text(url)}: {_redact_text(str(exc))}", route, ws=ws)
-            return False
-        return True
-
-    def _guard_ws(ws_route: Any) -> None:
-        ws_url = str(getattr(ws_route, "url", "") or "")
-        if not _valid_or_block(ws_url, "SSRF WS blocked", ws_route, ws=True):
-            return
-        if callable(connect_fn := getattr(ws_route, "connect_to_server", None)):
-            connect_fn()
-
-    redirect_edges: dict[tuple[str, str], tuple[int, tuple[str, str], bool]] = {}
-
-    def _guard_route(route: Any, request: Any = None) -> None:
-        req = request if request is not None else getattr(route, "request", None)
-        req_url = str(getattr(req, "url", "") or "")
-        scheme = urlparse(req_url).scheme.lower()
-        if scheme in _HTTP_SCHEMES or (
-            not req_url.lower().startswith(("data:", "blob:", "about:"))
-            and _has_forbidden_url_chars(req_url)
-        ):
-            if not _valid_or_block(req_url, "SSRF blocked", route):
-                return
-        elif scheme and scheme not in {"data", "blob", "about"}:
-            _block(req_url, f"SSRF blocked non-HTTP scheme {_redact_text(req_url)}", route)
-            return
-        else:
-            if callable(getattr(route, "continue_", None)):
-                route.continue_()
-            return
-        fetch_fn, fulfill_fn = getattr(route, "fetch", None), getattr(route, "fulfill", None)
-        if callable(fetch_fn) and callable(fulfill_fn):
-            req_key = req_url.split("#", 1)[0]
-            rf = getattr(req, "redirected_from", None)
-            prev_key = str(getattr(rf, "url", "") or "").split("#", 1)[0] if rf is not None else ""
-            state = redirect_edges.pop((prev_key, req_key), None) if rf is not None else None
-            cur_origin = (urlsplit(req_url).scheme.lower(), urlsplit(req_url).netloc.lower())
-            hop, origin0, drop_body = state if state is not None else (0, cur_origin, False)
-            method = str(getattr(req, "method", "GET") or "GET").upper()
-            kw: dict[str, Any] = {"max_redirects": 0}
-            hdrs_raw = getattr(req, "headers", None)
-            if state is not None and cur_origin != origin0:
-                items = hdrs_raw.items() if isinstance(hdrs_raw, Mapping) else ()
-                kw["headers"] = {
-                    str(k): str(v)
-                    for k, v in items
-                    if str(k).lower() != "host" and not is_sensitive_header_name(str(k))
-                }
-            if drop_body and (method != "GET" or getattr(req, "post_data", None)):
-                kw["method"], kw["post_data"] = "GET", ""
-            try:
-                resp = fetch_fn(**kw)
-            except Exception as exc:
-                _stderr_log(
-                    f"SSRF fetch failed for {_redact_text(req_url)}: {_redact_text(str(exc))}"
-                )
-                _abort_route(route, "failed")
-                return
-            if not _check_peer(resp, req_url, route):
-                return
-            status = int(getattr(resp, "status", 0) or 0)
-            location = _extract_location_header(resp) if status in _REDIRECT_STATUSES else None
-            if location:
-                next_url = (
-                    location if _has_forbidden_url_chars(location) else urljoin(req_url, location)
-                )
-                if not _valid_or_block(next_url, "SSRF blocked redirect", route):
-                    return
-                if hop >= _MAX_REDIRECT_HOPS:
-                    _block(
-                        next_url,
-                        f"SSRF blocked too many redirects: {_redact_text(next_url)}",
-                        route,
-                    )
-                    return
-                if len(redirect_edges) >= 256:
-                    redirect_edges.pop(next(iter(redirect_edges)))
-                next_drop = (
-                    drop_body or status == 303 or (status in {301, 302} and method == "POST")
-                )
-                redirect_edges[(req_key, next_url.split("#", 1)[0])] = (hop + 1, origin0, next_drop)
-            fulfill_fn(response=resp)
-            return
-        if callable(getattr(route, "continue_", None)):
-            route.continue_()
-
-    if callable(route_fn):
-        route_fn("**/*", _guard_route)
-    if callable(ws_fn):
-        ws_fn("**/*", _guard_ws)
-    return blocked_urls
+    return _impl(driver, allow_private_network=allow_private_network)
 
 
 _FLAG_REGEX_RULES: dict[str, tuple[re.Pattern[str], str]] = {
@@ -742,27 +560,23 @@ def _validate_extra_args(
         if token in _STANDALONE_PYTEST_FLAGS:
             validated.append(token)
             idx += 1
-        elif "=" in token:
-            flag, val = token.split("=", 1)
-            if flag not in _VALUE_PYTEST_FLAGS:
-                raise ValueError(f"Disallowed pytest flag in extra_args: {flag!r}")
+        elif "=" in token or token in _VALUE_PYTEST_FLAGS:
+            if "=" in token:
+                flag, val = token.split("=", 1)
+                if flag not in _VALUE_PYTEST_FLAGS:
+                    raise ValueError(f"Disallowed pytest flag in extra_args: {flag!r}")
+                step = 1
+            else:
+                if idx + 1 >= len(items):
+                    raise ValueError(f"Pytest flag {token!r} is missing its value.")
+                if not isinstance(items[idx + 1], str):
+                    raise ValueError(f"Value for pytest flag {token!r} must be a string.")
+                flag, val, step = token, items[idx + 1], 2
             safe_val = _validate_flag_value(flag, val, allow_private_network=allow_private_network)
             validated.extend(
                 [flag, safe_val] if flag in {"-k", "-m", "-n"} else [f"{flag}={safe_val}"]
             )
-            idx += 1
-        elif token in _VALUE_PYTEST_FLAGS:
-            if idx + 1 >= len(items):
-                raise ValueError(f"Pytest flag {token!r} is missing its value.")
-            if not isinstance(items[idx + 1], str):
-                raise ValueError(f"Value for pytest flag {token!r} must be a string.")
-            safe_val = _validate_flag_value(
-                token, items[idx + 1], allow_private_network=allow_private_network
-            )
-            validated.extend(
-                [token, safe_val] if token in {"-k", "-m", "-n"} else [f"{token}={safe_val}"]
-            )
-            idx += 2
+            idx += step
         else:
             raise ValueError(f"Disallowed pytest argument in extra_args: {token!r}")
     return validated

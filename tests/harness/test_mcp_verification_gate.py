@@ -1323,6 +1323,49 @@ class TestVerifyUrlLiveChromium:
             httpd.shutdown()
             httpd.server_close()
 
+    def test_live_redirect_chain_exceeding_max_hops_aborts_on_chromium(self) -> None:
+        from reinwright.harness.mcp.ssrf import _install_ssrf_route_guard
+
+        seen_paths: list[str] = []
+
+        class _ChainHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen_paths.append(self.path)
+                if self.path.startswith("/chain/"):
+                    idx = int(self.path.rsplit("/", 1)[1])
+                    self.send_response(302)
+                    self.send_header("Location", f"/chain/{idx + 1}")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ChainHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            try:
+                driver = PlaywrightDriver.launch(
+                    headless=True, timeout_ms=10_000, include_screenshots=False
+                )
+            except Exception as exc:
+                pytest.skip(f"Playwright Chromium unavailable: {exc}")
+            try:
+                blocked = _install_ssrf_route_guard(driver, allow_private_network=True)
+                with pytest.raises(Exception, match="ERR_BLOCKED_BY_CLIENT|ERR_FAILED|blocked"):
+                    driver.goto(f"http://127.0.0.1:{port}/chain/0", wait_until="load")
+                assert any("/chain/11" in u for u in blocked), blocked
+                assert "/chain/11" not in seen_paths
+            finally:
+                driver.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 def test_mcp_allows_zero_trust_and_report_flags_and_stage5_exports() -> None:
     """Verify Stage 5 cross-cutting MCP flag allowlist and public lazy exports."""

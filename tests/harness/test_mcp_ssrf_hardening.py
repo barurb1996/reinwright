@@ -428,3 +428,133 @@ def test_ssrf_route_guard_fails_closed_when_server_addr_missing(
     assert route.abort_reason == "blockedbyclient"
     assert route.fulfilled is None
     assert len(blocked) == 1
+
+
+def test_ssrf_redirect_normalized_url_hop_cap_and_cross_origin_header_stripping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))],
+    )
+    page = FakePage()
+    driver = FakeDriverWrapper(page)
+    blocked = _install_ssrf_route_guard(driver, allow_private_network=False)
+    guard = page.routes[0][1]
+
+    # 1. Bare-origin & explicit :443 / uppercase host chains must hit _MAX_REDIRECT_HOPS=10
+    for fmt in (
+        lambda i: f"https://h{i + 1}.example.com",
+        lambda i: f"HTTPS://H{i + 1}.EXAMPLE.COM:443",
+    ):
+        prev_req: Any = None
+        aborted_at: int | None = None
+        for idx in range(12):
+            cur = f"https://h{idx}.example.com/"
+            nxt = fmt(idx)
+            route = _FetchableFakeRoute(
+                cur,
+                {cur: FakeResponse(status=302, headers={"Location": nxt})},
+                redirected_from=prev_req,
+            )
+            guard(route)
+            if route.aborted:
+                aborted_at = idx
+                break
+            prev_req = route.request
+        assert aborted_at == 10, f"expected abort at hop 10, got {aborted_at}"
+
+    # 2. Bare-origin cross-origin redirect strips Host + sensitive headers and drops POST body
+    hdrs = {
+        "Host": "origin-a.example.com",
+        "Authorization": "Bearer secret-tok",
+        "Cookie": "sid=abc",
+        "X-API-Key": "k-123",
+        "X-Auth-Token": "a-456",
+        "X-CSRF-Token": "c-789",
+        "Accept": "application/json",
+    }
+    r1 = _FetchableFakeRoute(
+        "https://origin-a.example.com/submit",
+        {
+            "https://origin-a.example.com/submit": FakeResponse(
+                status=302, headers={"Location": "https://origin-b.example.org"}
+            )
+        },
+        method="POST",
+    )
+    r1.request.headers = dict(hdrs)
+    guard(r1)
+    assert r1.aborted is False
+
+    r2 = _FetchableFakeRoute(
+        "https://origin-b.example.org/",
+        {"https://origin-b.example.org/": FakeResponse(status=200, body="ok")},
+        method="POST",
+        redirected_from=r1.request,
+    )
+    r2.request.headers = dict(hdrs)
+    guard(r2)
+    assert r2.aborted is False
+    hop2_kw = r2.fetch_calls[0]
+    assert hop2_kw["method"] == "GET"
+    assert hop2_kw["post_data"] == ""
+    hop2_hdrs = {k.lower(): v for k, v in hop2_kw["headers"].items()}
+    for secret_hdr in (
+        "host",
+        "authorization",
+        "cookie",
+        "x-api-key",
+        "x-auth-token",
+        "x-csrf-token",
+    ):
+        assert secret_hdr not in hop2_hdrs
+    assert hop2_hdrs["accept"] == "application/json"
+
+    # 3. Same-origin with uppercase host + default :443 stays same-origin (no header stripping)
+    s1 = _FetchableFakeRoute(
+        "https://origin-a.example.com/start",
+        {
+            "https://origin-a.example.com/start": FakeResponse(
+                status=302, headers={"Location": "HTTPS://ORIGIN-A.EXAMPLE.COM:443/step2"}
+            )
+        },
+    )
+    s1.request.headers = dict(hdrs)
+    guard(s1)
+    s2 = _FetchableFakeRoute(
+        "https://origin-a.example.com/step2",
+        {"https://origin-a.example.com/step2": FakeResponse(status=200, body="ok")},
+        redirected_from=s1.request,
+    )
+    s2.request.headers = dict(hdrs)
+    guard(s2)
+    assert "headers" not in s2.fetch_calls[0]
+
+    # 4. Control-character Location headers (leading/trailing tab/CR/LF or tab-only) fail closed
+    for bad_loc in ("\thttps://public.example.com/ok", "\t", "   \r\n", "https://public.example.com/\x0b"):
+        r_bad = _FetchableFakeRoute(
+            "https://public.example.com/redir",
+            {
+                "https://public.example.com/redir": FakeResponse(
+                    status=302, headers={"Location": bad_loc}
+                )
+            },
+        )
+        guard(r_bad)
+        assert r_bad.aborted is True, repr(bad_loc)
+        assert r_bad.fulfilled is None, repr(bad_loc)
+
+    class _ArrayHeaderResp(FakeResponse):
+        def headers_array(self) -> list[dict[str, str]]:
+            return [{"name": "Location", "value": "\thttps://public.example.com/ok"}]
+
+    r_arr = _FetchableFakeRoute(
+        "https://public.example.com/redir-arr",
+        {"https://public.example.com/redir-arr": _ArrayHeaderResp(status=302, headers={})},
+    )
+    guard(r_arr)
+    assert r_arr.aborted is True
+    assert r_arr.fulfilled is None
+    assert len(blocked) >= 6
