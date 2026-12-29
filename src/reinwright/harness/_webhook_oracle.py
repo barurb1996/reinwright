@@ -492,7 +492,8 @@ def expect_webhook(
 
     expected_method = method.upper() if method is not None else None
     method_prefix = f"{expected_method} " if expected_method else ""
-    label = name or f"webhook:{method_prefix}{path_pattern}"
+    safe_pattern = redact_inline_secrets(redact_url(path_pattern))
+    label = redact_inline_secrets(name) if name else f"webhook:{method_prefix}{safe_pattern}"
     route_matched = [
         call
         for call in calls
@@ -529,7 +530,7 @@ def expect_webhook(
     if len(valid_calls) < min_calls:
         errors.append(
             f"expected at least {min_calls} valid webhook call(s) matching "
-            f"{method_prefix}{path_pattern!r}, matched {len(valid_calls)} (route matches: {len(route_matched)})"
+            f"{method_prefix}{safe_pattern!r}, matched {len(valid_calls)} (route matches: {len(route_matched)})"
         )
         errors.extend(schema_errors)
         errors.extend(predicate_errors)
@@ -540,10 +541,10 @@ def expect_webhook(
 
     if max_calls is not None and len(valid_calls) > max_calls:
         errors.append(
-            f"expected at most {max_calls} valid webhook call(s) matching {method_prefix}{path_pattern!r}, matched {len(valid_calls)}"
+            f"expected at most {max_calls} valid webhook call(s) matching {method_prefix}{safe_pattern!r}, matched {len(valid_calls)}"
         )
 
-    expected_summary: dict[str, Any] = {"path_pattern": path_pattern, "min_calls": min_calls}
+    expected_summary: dict[str, Any] = {"path_pattern": safe_pattern, "min_calls": min_calls}
     if expected_method is not None:
         expected_summary["method"] = expected_method
     if max_calls is not None:
@@ -557,7 +558,7 @@ def expect_webhook(
         category="state",
         passed=passed,
         message=(
-            f"Matched {len(valid_calls)} webhook call(s) satisfying {method_prefix}{path_pattern!r}."
+            f"Matched {len(valid_calls)} webhook call(s) satisfying {method_prefix}{safe_pattern!r}."
             if passed
             else "; ".join(errors)
         ),

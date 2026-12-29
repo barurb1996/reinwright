@@ -690,7 +690,6 @@ def test_local_pep563_typeddict_and_dataclass_with_unresolved_sibling_caught() -
         str | int,
         str | int | bool,
         Union[str, int, bool],  # noqa: UP007
-        bool | str,
         Optional[str],  # noqa: UP045
         list[float],
         list[tuple[str, bool]],

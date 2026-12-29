@@ -19,13 +19,56 @@ from reinwright.exceptions import (
     ZeroTrustViolationError,
 )
 from reinwright.harness.evaluator import _format_exc_chain
-from reinwright.redaction import redact_inline_secrets
+from reinwright.redaction import (
+    redact_body,
+    redact_headers,
+    redact_inline_secrets,
+    redact_url,
+)
 from reinwright.types import (
     InvariantConfig,
     InvariantViolation,
     NetworkRecord,
     VerificationReport,
 )
+
+
+def _redact_network_record(record: NetworkRecord) -> NetworkRecord:
+    """Redact a NetworkRecord at ingestion while preserving its in-memory raw snapshot."""
+    updates = {
+        "url": redact_url(record.url),
+        "request_headers": redact_headers(record.request_headers),
+        "response_headers": redact_headers(record.response_headers),
+        "request_body": redact_body(record.request_body),
+        "response_body": redact_body(record.response_body),
+        "failure_text": None
+        if record.failure_text is None
+        else redact_inline_secrets(record.failure_text),
+        "graphql_operation": None
+        if record.graphql_operation is None
+        else redact_inline_secrets(record.graphql_operation),
+        "trace_id": None if record.trace_id is None else redact_inline_secrets(record.trace_id),
+    }
+    if not any(getattr(record, k) != v for k, v in updates.items()):
+        return record
+    raw_existing = getattr(record, "_raw_snapshot", None)
+    redacted = record.model_copy(update=updates)
+    if raw_existing:
+        redacted._raw_snapshot = dict(raw_existing)
+    else:
+        redacted.with_raw_snapshot(
+            url=record.url,
+            request_headers=dict(record.request_headers),
+            response_headers=dict(record.response_headers),
+            request_body=record.request_body,
+            response_body=record.response_body,
+            failure_text=record.failure_text,
+            has_request_body=True,
+            has_response_body=True,
+            has_failure_text=record.failed,
+        )
+    return redacted
+
 
 _LOCAL_STORAGE_JS = (
     "() => { const out = {}; try { for (let i = 0; i < window.localStorage.length; i++) "

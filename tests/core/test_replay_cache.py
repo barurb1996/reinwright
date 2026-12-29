@@ -565,3 +565,85 @@ class TestReplayCacheRealismClassE:
             data=bob_data,
         )
         assert hit_param is not None and hit_param.text == "${DATA:user}"
+
+    def test_fuzzy_lookup_blocks_cross_user_navigate_dialog_and_upload(
+        self, tmp_path: Path
+    ) -> None:
+        store = ReplayCacheStore(tmp_path)
+        upload_input = ElementMark(
+            mark_id=3,
+            tag="input",
+            input_type="file",
+            name="Report",
+            selector="#report",
+            bbox=BoundingBox(x=10, y=90, width=160, height=30),
+        )
+        alice_data = {"user": "alice"}
+        bob_data = {"user": "bob"}
+
+        cases = [
+            (
+                "Go to profile",
+                [],
+                AgentAction(
+                    action=ActionType.NAVIGATE,
+                    url="https://app.example.test/users/alice",
+                    reason="Alice profile",
+                ),
+            ),
+            (
+                "Confirm deletion",
+                [],
+                AgentAction(
+                    action=ActionType.HANDLE_DIALOG,
+                    dialog_action="accept",
+                    dialog_prompt_text="alice-confirm",
+                    reason="Alice prompt",
+                ),
+            ),
+            (
+                "Upload report",
+                [upload_input],
+                AgentAction(
+                    action=ActionType.UPLOAD_FILE,
+                    mark_id=3,
+                    file_paths=["/tmp/alice-report.csv"],
+                    reason="Alice file",
+                ),
+            ),
+        ]
+        for goal, marks, action in cases:
+            key = store.compute_key(
+                goal=goal, url="/form", step_index=1, marks=marks, data=alice_data
+            )
+            store.put_action(
+                "test_fuzzy_literals_a4",
+                key,
+                action,
+                marks=marks,
+                goal=goal,
+                url="/form",
+                step_index=1,
+                data=alice_data,
+            )
+            shifted_marks = [m.model_copy(update={"mark_id": m.mark_id + 4}) for m in marks]
+            assert (
+                store.find_fuzzy_action(
+                    "test_fuzzy_literals_a4",
+                    goal=goal,
+                    url="/form",
+                    step_index=1,
+                    marks=shifted_marks,
+                    data=bob_data,
+                )
+                is None
+            ), f"Cross-user fuzzy replay leaked for {action.action}"
+            hit_alice = store.find_fuzzy_action(
+                "test_fuzzy_literals_a4",
+                goal=goal,
+                url="/form",
+                step_index=1,
+                marks=shifted_marks,
+                data=alice_data,
+            )
+            assert hit_alice is not None and hit_alice.action == action.action

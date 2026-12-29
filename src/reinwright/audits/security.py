@@ -32,6 +32,7 @@ from reinwright.redaction import (
     is_plain_english_basic_word,
     mask_inline_secrets,
     mask_secret_match,
+    redact_inline_secrets,
 )
 from reinwright.types import NetworkRecord, SecurityFinding, SecurityReport, SecuritySeverity
 
@@ -670,6 +671,7 @@ def audit_security_headers(
 
     for header in REQUIRED_SECURITY_HEADERS:
         raw_val = lowered.get(header, "").strip()
+        safe_val = redact_inline_secrets(raw_val) if raw_val else ""
         present = bool(raw_val)
         weak_reason: str | None = None
         if present:
@@ -679,20 +681,20 @@ def audit_security_headers(
                 if m_age is None:
                     weak_reason = (
                         f"Weak {header} value (missing valid max-age >= {_HSTS_MIN_MAX_AGE}): "
-                        f"{raw_val}"
+                        f"{safe_val}"
                     )
                 elif int(m_age.group(1)) < _HSTS_MIN_MAX_AGE:
                     weak_reason = (
                         f"Weak {header} value (max-age={m_age.group(1)} must be >= "
-                        f"{_HSTS_MIN_MAX_AGE} seconds): {raw_val}"
+                        f"{_HSTS_MIN_MAX_AGE} seconds): {safe_val}"
                     )
             elif header == "x-content-type-options":
                 if val_lower != "nosniff":
-                    weak_reason = f"Weak {header} value (expected 'nosniff'): {raw_val}"
+                    weak_reason = f"Weak {header} value (expected 'nosniff'): {safe_val}"
             elif header == "content-security-policy":
                 csp_issues = _audit_csp_policy(raw_val)
                 if csp_issues:
-                    weak_reason = f"Weak {header} policy ({'; '.join(csp_issues)}): {raw_val}"
+                    weak_reason = f"Weak {header} policy ({'; '.join(csp_issues)}): {safe_val}"
             elif header == "x-frame-options":
                 if val_lower == "allowall":
                     weak_reason = (
@@ -701,14 +703,14 @@ def audit_security_headers(
                 elif val_lower.startswith("allow-from"):
                     weak_reason = (
                         f"Deprecated/unsafe {header} value ('ALLOW-FROM' is unsupported in modern "
-                        f"browsers; use DENY, SAMEORIGIN, or CSP frame-ancestors): {raw_val}"
+                        f"browsers; use DENY, SAMEORIGIN, or CSP frame-ancestors): {safe_val}"
                     )
                 elif val_lower not in {"deny", "sameorigin"}:
                     weak_reason = (
-                        f"Weak/invalid {header} value (expected 'DENY' or 'SAMEORIGIN'): {raw_val}"
+                        f"Weak/invalid {header} value (expected 'DENY' or 'SAMEORIGIN'): {safe_val}"
                     )
             elif header == "referrer-policy":
-                weak_reason = _audit_referrer_policy(raw_val)
+                weak_reason = _audit_referrer_policy(safe_val)
 
         if not present and header == "strict-transport-security" and _is_local_http_url(url):
             checked[header] = True
@@ -727,7 +729,7 @@ def audit_security_headers(
             prefix, msg, ev = (
                 ("missing", f"Missing required security header: {header}", f"missing:{header}")
                 if not present
-                else ("weak", weak_reason or "", f"weak:{header}={raw_val[:80]}")
+                else ("weak", weak_reason or "", f"weak:{header}={safe_val[:80]}")
             )
             findings.append(
                 SecurityFinding(

@@ -7,7 +7,13 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reinwright.redaction import mask_inline_secrets as _redact_inline_secrets
+from reinwright.redaction import (
+    REDACTED,
+    is_sensitive_key,
+)
+from reinwright.redaction import (
+    mask_inline_secrets as _redact_inline_secrets,
+)
 
 _REGEX_ONLY_TOKENS = (".*", ".+", "\\", "^", "$", "(", ")", "{", "}", "|", "+")
 
@@ -63,5 +69,12 @@ def _maybe_redact_value(value: Any, *, redact: bool) -> Any:
     if isinstance(value, tuple):
         return [_maybe_redact_value(item, redact=True) for item in value]
     if isinstance(value, Mapping):
-        return {k: _maybe_redact_value(v, redact=True) for k, v in value.items()}
+        return {
+            k: (
+                REDACTED
+                if (isinstance(k, str) and is_sensitive_key(k))
+                else _maybe_redact_value(v, redact=True)
+            )
+            for k, v in value.items()
+        }
     return value

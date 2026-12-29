@@ -17,27 +17,11 @@ from urllib.parse import unquote_plus, urlsplit, urlunsplit
 REDACTED = "[REDACTED]"
 
 SECRET_HEADER_NAMES: frozenset[str] = frozenset(
-    {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "api-key",
-        "apikey",
-        "x-auth-token",
-        "x-access-token",
-        "x-session-token",
-        "x-csrf-token",
-        "x-xsrf-token",
-        "x-goog-api-key",
-        "x-webhook-secret",
-        "x-hub-signature",
-        "x-hub-signature-256",
-        "stripe-signature",
-    }
+    {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api-key"}
+    | {"apikey", "x-auth-token", "x-access-token", "x-session-token", "x-csrf-token"}
+    | {"x-xsrf-token", "x-goog-api-key", "x-webhook-secret", "x-hub-signature"}
+    | {"x-hub-signature-256", "stripe-signature"}
 )
-
 SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
     "auth",
     "token",
@@ -52,36 +36,12 @@ SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
     "session",
     "private-key",
 )
-
 SENSITIVE_QUERY_EXACT: frozenset[str] = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "token",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "secret",
-        "client_secret",
-        "password",
-        "passwd",
-        "pwd",
-        "passcode",
-        "pin",
-        "cvc",
-        "cvv",
-        "key",
-        "auth",
-        "sig",
-        "signature",
-        "private_key",
-        "authorization",
-        "credential",
-        "session",
-        "session_id",
-    }
+    {"api_key", "apikey", "token", "access_token", "refresh_token", "id_token", "secret"}
+    | {"client_secret", "password", "passwd", "pwd", "passcode", "pin", "cvc", "cvv", "key"}
+    | {"auth", "sig", "signature", "private_key", "authorization", "credential"}
+    | {"session", "session_id"}
 )
-
 SENSITIVE_QUERY_SUBSTRINGS: tuple[str, ...] = (
     "api_key",
     "apikey",
@@ -95,7 +55,6 @@ SENSITIVE_QUERY_SUBSTRINGS: tuple[str, ...] = (
     "signature",
     "credential",
 )
-
 SENSITIVE_BODY_KEY_SUBSTRINGS: tuple[str, ...] = (
     "password",
     "passwd",
@@ -118,25 +77,10 @@ SENSITIVE_BODY_KEY_SUBSTRINGS: tuple[str, ...] = (
     "token",
     "authorization",
 )
-
 _SENSITIVE_KEY_EXACT_TOKENS: frozenset[str] = frozenset(
-    {
-        "password",
-        "passwd",
-        "pwd",
-        "passcode",
-        "pin",
-        "cvc",
-        "cvv",
-        "ssn",
-        "secret",
-        "apikey",
-        "token",
-        "tokens",
-        "authorization",
-    }
+    {"password", "passwd", "pwd", "passcode", "pin", "cvc", "cvv", "ssn", "secret"}
+    | {"apikey", "token", "tokens", "authorization"}
 )
-
 _SENSITIVE_KEY_LONG_SUBSTRINGS: tuple[str, ...] = (
     "password",
     "passwd",
@@ -148,56 +92,19 @@ _SENSITIVE_KEY_LONG_SUBSTRINGS: tuple[str, ...] = (
     "privatekey",
     "authorization",
 )
-
 NON_SENSITIVE_TOKEN_KEYS: frozenset[str] = frozenset(
-    {
-        "prompt_tokens",
-        "completion_tokens",
-        "total_tokens",
-        "cached_tokens",
-        "reasoning_tokens",
-        "cache_read_tokens",
-        "cache_creation_tokens",
-        "cache_read_input_tokens",
-        "cache_creation_input_tokens",
-        "max_tokens",
-        "max_completion_tokens",
-        "max_output_tokens",
-        "max_input_tokens",
-        "max_context_tokens",
-        "max_llm_tokens",
-        "context_tokens",
-        "audio_tokens",
-        "accepted_prediction_tokens",
-        "rejected_prediction_tokens",
-        "thoughts_tokens",
-        "billable_tokens",
-        "num_tokens",
-        "token_count",
-        "input_tokens",
-        "output_tokens",
-        "next_page_token",
-        "pagination_token",
-        "token_type",
-        "password_policy",
-        "has_password",
-    }
+    {"prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "reasoning_tokens"}
+    | {"cache_read_tokens", "cache_creation_tokens", "cache_read_input_tokens"}
+    | {"cache_creation_input_tokens", "max_tokens", "max_completion_tokens", "max_output_tokens"}
+    | {"max_input_tokens", "max_context_tokens", "max_llm_tokens", "context_tokens"}
+    | {"audio_tokens", "accepted_prediction_tokens", "rejected_prediction_tokens"}
+    | {"thoughts_tokens", "billable_tokens", "num_tokens", "token_count", "input_tokens"}
+    | {"output_tokens", "next_page_token", "pagination_token", "token_type"}
+    | {"password_policy", "has_password"}
 )
-
 PLACEHOLDER_SECRETS: frozenset[str] = frozenset(
-    {
-        "redacted",
-        "[redacted]",
-        "null",
-        "none",
-        "undefined",
-        "true",
-        "false",
-        "changeme",
-        "change_me",
-        "your_password",
-        "your-password",
-    }
+    {"redacted", "[redacted]", "null", "none", "undefined", "true", "false"}
+    | {"changeme", "change_me", "your_password", "your-password"}
 )
 
 # ---------------------------------------------------------------------------
@@ -262,10 +169,7 @@ QUERY_SECRET_SCAN_RE = re.compile(
     r"([^&\s#\"')>}]+)"
 )
 TEXT_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&#])("
-    r"[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|token|secret|password|passwd|passcode|private[_-]?key|signature|credential|pwd|pin|cvc|cvv)[A-Za-z0-9_.-]*"
-    r"|key|auth|sig|session(?:[_-]?id)?"
-    r")(=)(?!\[REDACTED\](?:[&#\s'\"<>)\]]|$))([^&#\s'\"<>)\]]+)"
+    r"(?i)([?&#])([A-Za-z0-9_.%-]+)(=)(?!\[REDACTED\](?:[&#\s'\"<>)\]]|$))([^&#\s'\"<>)\]]+)"
 )
 JSON_SECRET_KV_RE = re.compile(
     r"(?i)(([\"'])([A-Za-z0-9_.-]*"
@@ -312,6 +216,25 @@ _MULTIPART_PART_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+_PART_CT_RE = re.compile(r"^content-type:\s*([^\s;\r\n]+)", re.IGNORECASE | re.MULTILINE)
+_PART_FILENAME_RE = re.compile(
+    r"""\bfilename=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;\r\n]+))""", re.IGNORECASE
+)
+_BINARY_CT_RE = re.compile(
+    r"^(?:image|audio|video|font)/|^application/(?:pdf|octet-stream|zip|gzip)$", re.IGNORECASE
+)
+_TEXT_FILENAME_RE = re.compile(
+    r"(?:^|/)\.env(?:\.[^/]+)?$|\.(?:env|json|txt|csv|yml|yaml|toml|ini|cfg|conf|xml|key|pem|properties)$",
+    re.IGNORECASE,
+)
+_BLOB_SECRET_HINT_RE = re.compile(
+    r"(?i)(?:password|secret|token|api[_-]?key|bearer |basic |digest |private key|sk-|akia|asia|eyj|cookie:)"
+)
+COOKIE_HEADER_RE = re.compile(r"(?im)((?:^|(?<=[\s{,]))(?:set-)?cookie\s*:\s*)([^\r\n]+)")
+AUTH_DIGEST_RE = re.compile(
+    r"(?i)\b((?:proxy-)?authorization\s*:\s*digest\s+|"
+    r"digest\s+(?=username=|realm=|nonce=|uri=|response=|opaque=))([^\r\n]+)"
+)
 AWS_KEY_INLINE_RE = re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16,})(?![A-Za-z0-9])")
 INLINE_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
     STRIPE_KEY_RE,
@@ -346,9 +269,7 @@ def _is_auth_header_name(normalized: str) -> bool:
 
 
 def is_sensitive_header_name(
-    name: str,
-    *,
-    extra_secret_names: frozenset[str] | set[str] | None = None,
+    name: str, *, extra_secret_names: frozenset[str] | set[str] | None = None
 ) -> bool:
     """Return True if HTTP header *name* is known to carry credentials or tokens."""
     lower = name.strip().lower()
@@ -357,17 +278,12 @@ def is_sensitive_header_name(
     normalized = lower.replace("_", "-")
     if lower in SECRET_HEADER_NAMES or normalized in SECRET_HEADER_NAMES:
         return True
-    if extra_secret_names:
-        lowered_extra = {k.lower() for k in extra_secret_names}
-        if lower in lowered_extra or normalized in lowered_extra:
-            return True
-    for kw in SENSITIVE_HEADER_KEYWORDS:
-        if kw == "auth":
-            if _is_auth_header_name(normalized):
-                return True
-        elif kw in lower or kw in normalized:
-            return True
-    return False
+    if extra_secret_names and ({lower, normalized} & {k.lower() for k in extra_secret_names}):
+        return True
+    return any(
+        _is_auth_header_name(normalized) if kw == "auth" else (kw in lower or kw in normalized)
+        for kw in SENSITIVE_HEADER_KEYWORDS
+    )
 
 
 def _normalize_key(name: str) -> str:
@@ -411,34 +327,30 @@ def is_sensitive_key(name: str) -> bool:
 def is_sensitive_query_param(name: str) -> bool:
     """Return True if query parameter *name* is sensitive."""
     norm = _normalize_key(name)
-    if not norm or norm in NON_SENSITIVE_TOKEN_KEYS:
-        return False
-    if norm in SENSITIVE_QUERY_EXACT:
-        return True
-    if is_sensitive_key(name):
-        return True
-    return any(sub in norm for sub in SENSITIVE_QUERY_SUBSTRINGS if sub != "token")
+    return bool(
+        norm
+        and norm not in NON_SENSITIVE_TOKEN_KEYS
+        and (
+            norm in SENSITIVE_QUERY_EXACT
+            or is_sensitive_key(name)
+            or any(sub in norm for sub in SENSITIVE_QUERY_SUBSTRINGS if sub != "token")
+        )
+    )
 
 
 def is_placeholder_value(raw: str) -> bool:
     """Return True if *raw* looks like a non-secret placeholder (e.g. ``[REDACTED]``)."""
-    stripped = raw.strip()
-    if not stripped:
-        return True
-    lower = stripped.lower()
-    if lower in PLACEHOLDER_SECRETS:
-        return True
-    if set(stripped) <= {"*", ".", "-"}:
-        return True
-    if _MASKED_SECRET_OUTPUT_RE.match(stripped) is not None:
-        return True
-    if stripped == "-----BEGIN...[REDACTED]...PRIVATE KEY-----":
-        return True
-    if (stripped.startswith("${") and stripped.endswith("}")) or (
-        stripped.startswith("{{") and stripped.endswith("}}")
-    ):
-        return True
-    return bool(stripped.startswith("<") and stripped.endswith(">"))
+    s = raw.strip()
+    return (
+        not s
+        or s.lower() in PLACEHOLDER_SECRETS
+        or set(s) <= {"*", ".", "-"}
+        or _MASKED_SECRET_OUTPUT_RE.match(s) is not None
+        or s == "-----BEGIN...[REDACTED]...PRIVATE KEY-----"
+        or (s.startswith("${") and s.endswith("}"))
+        or (s.startswith("{{") and s.endswith("}}"))
+        or (s.startswith("<") and s.endswith(">"))
+    )
 
 
 def is_plain_english_basic_word(scheme: str, token: str) -> bool:
@@ -573,47 +485,33 @@ def _replace_url_userinfo_pair(match: re.Match[str]) -> str:
 
 
 def _replace_text_query_secret(
-    match: re.Match[str],
-    *,
-    masker: Callable[[str], str],
-    skip_placeholders: bool = False,
+    match: re.Match[str], *, masker: Callable[[str], str], skip_placeholders: bool = False
 ) -> str:
-    key_name = match.group(2)
-    val = match.group(4)
-    if not is_sensitive_query_param(key_name):
-        return match.group(0)
-    if skip_placeholders and is_placeholder_value(val):
+    key_name, val = match.group(2), match.group(4)
+    if not is_sensitive_query_param(unquote_plus(key_name)) or (
+        skip_placeholders and is_placeholder_value(val)
+    ):
         return match.group(0)
     return f"{match.group(1)}{key_name}{match.group(3)}{masker(val)}"
 
 
-def _replace_bearer_basic(
-    match: re.Match[str],
-    *,
-    masker: Callable[[str], str],
-) -> str:
-    scheme = match.group(1)
-    token = match.group(2)
+def _replace_bearer_basic(match: re.Match[str], *, masker: Callable[[str], str]) -> str:
+    scheme, token = match.group(1), match.group(2)
     if is_placeholder_value(token) or is_plain_english_basic_word(scheme, token):
         return match.group(0)
     return f"{scheme} {masker(token)}"
 
 
 def _replace_json_secret_kv(
-    match: re.Match[str],
-    *,
-    masker: Callable[[str], str],
-    skip_placeholders: bool = False,
+    match: re.Match[str], *, masker: Callable[[str], str], skip_placeholders: bool = False
 ) -> str:
-    key_name = match.group(3)
-    if not is_sensitive_key(key_name):
+    if not is_sensitive_key(match.group(3)):
         return match.group(0)
-    if match.group(4) is not None:
-        quote = match.group(4)
-        val = match.group(5)
-    else:
-        quote = match.group(6)
-        val = match.group(7)
+    quote, val = (
+        (match.group(4), match.group(5))
+        if match.group(4) is not None
+        else (match.group(6), match.group(7))
+    )
     if skip_placeholders and is_placeholder_value(val):
         return match.group(0)
     return f"{match.group(1)}{quote}{masker(val)}{quote}"
@@ -622,44 +520,48 @@ def _replace_json_secret_kv(
 _SHORT_UNQUOTED_SECRET_TOKENS: frozenset[str] = frozenset({"cvv", "cvc"})
 
 
-def _replace_inline_kv_secret(
-    match: re.Match[str],
-    *,
-    masker: Callable[[str], str],
-) -> str:
-    key_name = match.group(1)
-    sep = match.group(2)
-    if match.group(3) is not None:
-        quote: str | None = match.group(3)
-        val = match.group(4)
-    elif match.group(5) is not None:
-        quote = match.group(5)
-        val = match.group(6)
-    else:
-        quote = None
-        val = match.group(7)
-
+def _replace_inline_kv_secret(match: re.Match[str], *, masker: Callable[[str], str]) -> str:
+    key_name, sep = match.group(1), match.group(2)
+    quote, val = (
+        (match.group(3), match.group(4))
+        if match.group(3) is not None
+        else (
+            (match.group(5), match.group(6))
+            if match.group(5) is not None
+            else (None, match.group(7))
+        )
+    )
     if (
         not is_sensitive_key(key_name)
         or is_placeholder_value(val)
         or val.lower() in {"bearer", "basic", "token", "apikey"}
     ):
         return match.group(0)
-    if quote is None and len(val) < 4:
-        key_tokens = set(_normalize_key(key_name).split("_"))
-        if not (key_tokens & _SHORT_UNQUOTED_SECRET_TOKENS):
-            return match.group(0)
+    if (
+        quote is None
+        and len(val) < 4
+        and not (set(_normalize_key(key_name).split("_")) & _SHORT_UNQUOTED_SECRET_TOKENS)
+    ):
+        return match.group(0)
     masked = masker(val)
-    if quote is not None:
-        return f"{key_name}{sep}{quote}{masked}{quote}"
-    return f"{key_name}{sep}{masked}"
+    return (
+        f"{key_name}{sep}{quote}{masked}{quote}"
+        if quote is not None
+        else f"{key_name}{sep}{masked}"
+    )
+
+
+def _scrub_header_value(
+    match: re.Match[str], *, masker: Callable[[str], str], skip_placeholders: bool
+) -> str:
+    val = match.group(2)
+    if skip_placeholders and is_placeholder_value(val):
+        return match.group(0)
+    return f"{match.group(1)}{masker(val)}"
 
 
 def _scrub_inline_secrets(
-    text: str,
-    *,
-    masker: Callable[[str], str],
-    skip_placeholders: bool = False,
+    text: str, *, masker: Callable[[str], str], skip_placeholders: bool = False
 ) -> str:
     """Shared inline secret scrubbing engine backing both redaction and diagnostic masking."""
     if not text:
@@ -668,6 +570,12 @@ def _scrub_inline_secrets(
     out = PEM_HEADER_RE.sub(lambda m: masker(m.group(0)), out)
     out = URL_USERINFO_PAIR_RE.sub(_replace_url_userinfo_pair, out)
     out = URL_USERINFO_USER_RE.sub(rf"\1{REDACTED}@", out)
+    out = COOKIE_HEADER_RE.sub(
+        lambda m: _scrub_header_value(m, masker=masker, skip_placeholders=skip_placeholders), out
+    )
+    out = AUTH_DIGEST_RE.sub(
+        lambda m: _scrub_header_value(m, masker=masker, skip_placeholders=skip_placeholders), out
+    )
     out = TEXT_QUERY_SECRET_RE.sub(
         lambda m: _replace_text_query_secret(m, masker=masker, skip_placeholders=skip_placeholders),
         out,
@@ -679,8 +587,7 @@ def _scrub_inline_secrets(
         lambda m: _replace_json_secret_kv(m, masker=masker, skip_placeholders=skip_placeholders),
         out,
     )
-    out = INLINE_KV_SECRET_RE.sub(lambda m: _replace_inline_kv_secret(m, masker=masker), out)
-    return out
+    return INLINE_KV_SECRET_RE.sub(lambda m: _replace_inline_kv_secret(m, masker=masker), out)
 
 
 def redact_inline_secrets(text: str) -> str:
@@ -696,13 +603,35 @@ def mask_inline_secrets(snippet: str) -> str:
     return _scrub_inline_secrets(snippet, masker=mask_secret_match, skip_placeholders=True)
 
 
+def _looks_non_utf8_blob(part_body: str) -> bool:
+    try:
+        part_body.encode("latin-1").decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return True
+    except UnicodeEncodeError:
+        return False
+    return False
+
+
 def _scrub_multipart_part(header_block: str, field_name: str, part_body: str) -> str:
     """Scrub headers and value of one parsed `multipart/form-data` part."""
     safe_headers = redact_inline_secrets(header_block)
     if is_sensitive_key(field_name) or is_sensitive_field(field_name):
         return f"{safe_headers}{REDACTED}"
     if "filename=" in header_block.lower():
-        return f"{safe_headers}{part_body}"
+        ct_m = _PART_CT_RE.search(header_block)
+        ct = ct_m.group(1).lower() if ct_m else ""
+        fn_m = _PART_FILENAME_RE.search(header_block)
+        fname = (fn_m.group(1) or fn_m.group(2) or fn_m.group(3) or "").lower() if fn_m else ""
+        if ct.endswith(("/json", "+json")) or fname.endswith(".json"):
+            red = redact_body(part_body)
+            return f"{safe_headers}{red if isinstance(red, str) else json.dumps(red, ensure_ascii=False)}"
+        is_text = bool(_TEXT_FILENAME_RE.search(fname))
+        if not is_text and (
+            _BINARY_CT_RE.search(ct)
+            or (_looks_non_utf8_blob(part_body) and not _BLOB_SECRET_HINT_RE.search(part_body))
+        ):
+            return f"{safe_headers}{part_body}"
     return f"{safe_headers}{redact_inline_secrets(part_body)}"
 
 
@@ -781,27 +710,23 @@ def redact_body(body: Any) -> Any:
 
     if isinstance(body, Mapping):
         return {
-            key: REDACTED if (isinstance(key, str) and is_sensitive_key(key)) else redact_body(val)
-            for key, val in body.items()
+            k: REDACTED if (isinstance(k, str) and is_sensitive_key(k)) else redact_body(v)
+            for k, v in body.items()
         }
-
-    if isinstance(body, list):
-        return [
-            (item[0], REDACTED)
-            if (
-                isinstance(item, tuple)
-                and len(item) == 2
-                and isinstance(item[0], str)
-                and is_sensitive_key(item[0])
-            )
-            else redact_body(item)
-            for item in body
-        ]
-
     if isinstance(body, tuple):
         if len(body) == 2 and isinstance(body[0], str) and is_sensitive_key(body[0]):
             return (body[0], REDACTED)
-        return tuple(redact_body(item) for item in body)
+        return tuple(redact_body(i) for i in body)
+    if isinstance(body, list):
+        return [
+            (i[0], REDACTED)
+            if isinstance(i, tuple)
+            and len(i) == 2
+            and isinstance(i[0], str)
+            and is_sensitive_key(i[0])
+            else redact_body(i)
+            for i in body
+        ]
 
     if isinstance(body, (bytes, bytearray)):
         raw = bytes(body)

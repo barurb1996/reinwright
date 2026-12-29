@@ -32,8 +32,7 @@ from reinwright.types import (
 
 
 def _is_sensitive_input(step: StepRecord, metadata: dict[str, Any]) -> bool:
-    if metadata.get("mask_sensitive") is False:
-        return False
+    del metadata
     haystack = " ".join(
         part
         for part in (

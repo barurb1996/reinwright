@@ -228,7 +228,6 @@ def _sanitize_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
 def _sanitize_visual_diffs(
     diffs: Sequence[VisualDiffResult],
     *,
-    mask_sensitive: bool,
     compress_screenshots: bool | Literal["auto"],
     jpeg_quality: int,
     max_width: int,
@@ -244,33 +243,24 @@ def _sanitize_visual_diffs(
             )
             if comp != diff.diff_image_b64:
                 updates["diff_image_b64"] = comp
-        if mask_sensitive:
-            for attr in ("name", "baseline_path", "message"):
-                if (val := getattr(diff, attr)) and (red := _redact_inline_secrets(val)) != val:
-                    updates[attr] = red
+        for attr in ("name", "baseline_path", "message"):
+            if (val := getattr(diff, attr)) and (red := _redact_inline_secrets(val)) != val:
+                updates[attr] = red
         return (diff.model_copy(update=updates), True) if updates else (diff, False)
 
     return _sanitize_seq(diffs, _one)
 
 
-def _sanitize_network_records(
-    records: Sequence[Any], *, mask_sensitive: bool
-) -> tuple[list[Any], bool]:
+def _sanitize_network_records(records: Sequence[Any]) -> tuple[list[Any], bool]:
     spec: tuple[tuple[str, Callable[[Any], Any]], ...] = (
         ("request_headers", _redact_header_map),
         ("response_headers", _redact_header_map),
-        *(
-            (
-                ("url", _redact_url),
-                ("request_body", _redact_body),
-                ("response_body", _redact_body),
-                ("failure_text", _redact_inline_secrets),
-                ("graphql_operation", _redact_inline_secrets),
-                ("trace_id", _redact_inline_secrets),
-            )
-            if mask_sensitive
-            else ()
-        ),
+        ("url", _redact_url),
+        ("request_body", _redact_body),
+        ("response_body", _redact_body),
+        ("failure_text", _redact_inline_secrets),
+        ("graphql_operation", _redact_inline_secrets),
+        ("trace_id", _redact_inline_secrets),
     )
     return _sanitize_seq(records, lambda rec: _redact_fields(rec, spec))
 
@@ -278,7 +268,6 @@ def _sanitize_network_records(
 def _sanitize_steps(
     working: TestEvidence,
     *,
-    mask_sensitive: bool,
     keep_raw_screenshots: bool,
     externalize: bool,
     assets_path: Path | None,
@@ -296,54 +285,53 @@ def _sanitize_steps(
         action_updates: dict[str, Any] = {}
         outcome_updates: dict[str, Any] = {}
 
-        if mask_sensitive:
-            step_is_sensitive = _is_sensitive_field(
-                f"{step.outcome.target_description} {step.action.reason} {step.goal}"
+        step_is_sensitive = _is_sensitive_field(
+            f"{step.outcome.target_description} {step.action.reason} {step.goal}"
+        )
+        if step.action.text:
+            red_text = (
+                "[REDACTED]"
+                if (step.action.text != "[REDACTED]" and step_is_sensitive)
+                else _redact_inline_secrets(step.action.text)
             )
-            if step.action.text:
-                red_text = (
-                    "[REDACTED]"
-                    if (step.action.text != "[REDACTED]" and step_is_sensitive)
-                    else _redact_inline_secrets(step.action.text)
-                )
-                if red_text != step.action.text:
-                    action_updates["text"] = red_text
-            if step.action.dialog_prompt_text:
-                red_prompt = (
-                    "[REDACTED]"
-                    if (step.action.dialog_prompt_text != "[REDACTED]" and step_is_sensitive)
-                    else _redact_inline_secrets(step.action.dialog_prompt_text)
-                )
-                if red_prompt != step.action.dialog_prompt_text:
-                    action_updates["dialog_prompt_text"] = red_prompt
-            for attr, fn in (
-                ("key", _redact_inline_secrets),
-                ("url", _redact_url),
-                ("reason", _redact_inline_secrets),
-            ):
-                if (val := getattr(step.action, attr)) and (red := fn(val)) != val:
-                    action_updates[attr] = red
-            if step.action.file_paths:
-                red_paths = [
-                    _redact_url(fp) if "://" in fp else _redact_inline_secrets(fp)
-                    for fp in step.action.file_paths
-                ]
-                if red_paths != step.action.file_paths:
-                    action_updates["file_paths"] = red_paths
-            for attr, fn in (
-                ("url_before", _redact_url),
-                ("url_after", _redact_url),
-                ("goal", _redact_inline_secrets),
-            ):
-                if (val := getattr(step, attr)) and (red := fn(val)) != val:
-                    step_updates[attr] = red
-            for attr, fn in (
-                ("url_after", _redact_url),
-                ("error", _redact_inline_secrets),
-                ("target_description", _redact_inline_secrets),
-            ):
-                if (val := getattr(step.outcome, attr)) and (red := fn(val)) != val:
-                    outcome_updates[attr] = red
+            if red_text != step.action.text:
+                action_updates["text"] = red_text
+        if step.action.dialog_prompt_text:
+            red_prompt = (
+                "[REDACTED]"
+                if (step.action.dialog_prompt_text != "[REDACTED]" and step_is_sensitive)
+                else _redact_inline_secrets(step.action.dialog_prompt_text)
+            )
+            if red_prompt != step.action.dialog_prompt_text:
+                action_updates["dialog_prompt_text"] = red_prompt
+        for attr, fn in (
+            ("key", _redact_inline_secrets),
+            ("url", _redact_url),
+            ("reason", _redact_inline_secrets),
+        ):
+            if (val := getattr(step.action, attr)) and (red := fn(val)) != val:
+                action_updates[attr] = red
+        if step.action.file_paths:
+            red_paths = [
+                _redact_url(fp) if "://" in fp else _redact_inline_secrets(fp)
+                for fp in step.action.file_paths
+            ]
+            if red_paths != step.action.file_paths:
+                action_updates["file_paths"] = red_paths
+        for attr, fn in (
+            ("url_before", _redact_url),
+            ("url_after", _redact_url),
+            ("goal", _redact_inline_secrets),
+        ):
+            if (val := getattr(step, attr)) and (red := fn(val)) != val:
+                step_updates[attr] = red
+        for attr, fn in (
+            ("url_after", _redact_url),
+            ("error", _redact_inline_secrets),
+            ("target_description", _redact_inline_secrets),
+        ):
+            if (val := getattr(step.outcome, attr)) and (red := fn(val)) != val:
+                outcome_updates[attr] = red
 
         ann_b64, raw_b64, outcome_b64, shot_path = (
             step.annotated_screenshot_b64,
@@ -378,27 +366,20 @@ def _sanitize_steps(
                 ) is not None:
                     shot_path, ann_b64, raw_b64, outcome_b64 = rel, None, None, None
         else:
-            if ann_b64:
-                ann_b64 = _maybe_compress_b64(
-                    ann_b64,
-                    compress_screenshots=compress_screenshots,
-                    jpeg_quality=jpeg_quality,
-                    max_width=max_width,
+
+            def _comp(b: str | None) -> str | None:
+                return (
+                    _maybe_compress_b64(
+                        b,
+                        compress_screenshots=compress_screenshots,
+                        jpeg_quality=jpeg_quality,
+                        max_width=max_width,
+                    )
+                    if b
+                    else b
                 )
-            if raw_b64:
-                raw_b64 = _maybe_compress_b64(
-                    raw_b64,
-                    compress_screenshots=compress_screenshots,
-                    jpeg_quality=jpeg_quality,
-                    max_width=max_width,
-                )
-            if outcome_b64:
-                outcome_b64 = _maybe_compress_b64(
-                    outcome_b64,
-                    compress_screenshots=compress_screenshots,
-                    jpeg_quality=jpeg_quality,
-                    max_width=max_width,
-                )
+
+            ann_b64, raw_b64, outcome_b64 = _comp(ann_b64), _comp(raw_b64), _comp(outcome_b64)
 
         for attr, new_val in (
             ("annotated_screenshot_b64", ann_b64),
@@ -425,7 +406,6 @@ def _sanitize_steps(
 def _sanitize_verification(
     ver: VerificationReport,
     *,
-    mask_sensitive: bool,
     compress_screenshots: bool | Literal["auto"],
     jpeg_quality: int,
     max_width: int,
@@ -434,32 +414,29 @@ def _sanitize_verification(
     if ver.visual_diffs:
         vd, vd_ch = _sanitize_visual_diffs(
             ver.visual_diffs,
-            mask_sensitive=mask_sensitive,
             compress_screenshots=compress_screenshots,
             jpeg_quality=jpeg_quality,
             max_width=max_width,
         )
         if vd_ch:
             updates["visual_diffs"] = vd
-    if mask_sensitive:
-        inv_spec = (("message", _redact_inline_secrets), ("details", _redact_body))
-        for attr, sanitizer in (
-            (
-                "invariant_violations",
-                lambda xs: _sanitize_seq(xs, lambda iv: _redact_fields(iv, inv_spec)),
-            ),
-            ("network_results", _sanitize_assertion_results),
-            ("assertion_results", _sanitize_assertion_results),
-            ("a11y_reports", _sanitize_a11y_reports),
-            ("security_reports", _sanitize_security_reports),
-            ("auth_matrix_reports", _sanitize_auth_matrix_reports),
-            ("idempotency_reports", _sanitize_idempotency_reports),
-        ):
-            items = getattr(ver, attr)
-            if items:
-                red_items, ch = sanitizer(items)
-                if ch:
-                    updates[attr] = red_items
+    inv_spec = (("message", _redact_inline_secrets), ("details", _redact_body))
+    for attr, sanitizer in (
+        (
+            "invariant_violations",
+            lambda xs: _sanitize_seq(xs, lambda iv: _redact_fields(iv, inv_spec)),
+        ),
+        ("network_results", _sanitize_assertion_results),
+        ("assertion_results", _sanitize_assertion_results),
+        ("a11y_reports", _sanitize_a11y_reports),
+        ("security_reports", _sanitize_security_reports),
+        ("auth_matrix_reports", _sanitize_auth_matrix_reports),
+        ("idempotency_reports", _sanitize_idempotency_reports),
+    ):
+        if items := getattr(ver, attr):
+            red_items, ch = sanitizer(items)
+            if ch:
+                updates[attr] = red_items
     return (ver.model_copy(update=updates), True) if updates else (ver, False)
 
 
@@ -473,22 +450,20 @@ def _prepare_evidence_for_storage(
     max_width: int = _DEFAULT_MAX_WIDTH,
     screenshot_mode: Literal["all", "on-failure", "none", "off", "external"] = "all",
 ) -> TestEvidence:
-    """Redact sensitive data, deduplicate/externalize & compress screenshots before storage."""
+    """Unconditionally redact sensitive data and optimize screenshots before storage."""
     working = _apply_screenshot_mode(ev, screenshot_mode)
-    mask_sensitive = working.metadata.get("mask_sensitive") is not False
     keep_raw = working.metadata.get("keep_raw_screenshots") is True
     assets_path = Path(assets_dir) if assets_dir is not None else None
     externalize = screenshot_mode == "external" and assets_path is not None
     changed = working is not ev
     ev_updates: dict[str, Any] = {}
 
-    new_net, net_ch = _sanitize_network_records(working.network, mask_sensitive=mask_sensitive)
+    new_net, net_ch = _sanitize_network_records(working.network)
     if net_ch:
         changed, ev_updates["network"] = True, new_net
 
     new_steps, steps_ch = _sanitize_steps(
         working,
-        mask_sensitive=mask_sensitive,
         keep_raw_screenshots=keep_raw,
         externalize=externalize,
         assets_path=assets_path,
@@ -500,66 +475,64 @@ def _prepare_evidence_for_storage(
     if steps_ch:
         changed, ev_updates["steps"] = True, new_steps
 
-    if mask_sensitive:
-        for attr in ("goals", "console_errors", "page_errors"):
-            if (vals := getattr(working, attr)) and (
-                red := [_redact_inline_secrets(v) for v in vals]
-            ) != vals:
-                changed, ev_updates[attr] = True, red
-        ext_spec = (
-            ("url", _redact_url),
-            ("prompt", _redact_inline_secrets),
-            ("schema_name", _redact_inline_secrets),
-            ("raw_output", _redact_body),
-            ("validated_output", _redact_body),
-            ("error", _redact_inline_secrets),
-        )
-        exp_spec = (
-            ("description", _redact_inline_secrets),
-            ("url_pattern", lambda p: _redact_url(p) if "://" in p else _redact_inline_secrets(p)),
-        )
-        for attr, sanitizer in (
-            ("extractions", lambda xs: _sanitize_seq(xs, lambda e: _redact_fields(e, ext_spec))),
-            (
-                "web_vitals",
-                lambda xs: _sanitize_seq(xs, lambda v: _redact_fields(v, (("url", _redact_url),))),
-            ),
-            ("a11y_reports", _sanitize_a11y_reports),
-            ("security_reports", _sanitize_security_reports),
-            ("auth_matrix_reports", _sanitize_auth_matrix_reports),
-            ("idempotency_reports", _sanitize_idempotency_reports),
-            (
-                "network_expectations",
-                lambda xs: _sanitize_seq(xs, lambda x: _redact_fields(x, exp_spec)),
-            ),
-            (
-                "oracle_violations",
-                lambda xs: _sanitize_seq(
-                    xs,
-                    lambda o: _redact_fields(
-                        o,
-                        (
-                            ("prompt_excerpt", _redact_inline_secrets),
-                            ("suggestion", _redact_inline_secrets),
-                        ),
+    for attr in ("goals", "console_errors", "page_errors"):
+        if (vals := getattr(working, attr)) and (
+            red := [_redact_inline_secrets(v) for v in vals]
+        ) != vals:
+            changed, ev_updates[attr] = True, red
+    ext_spec = (
+        ("url", _redact_url),
+        ("prompt", _redact_inline_secrets),
+        ("schema_name", _redact_inline_secrets),
+        ("raw_output", _redact_body),
+        ("validated_output", _redact_body),
+        ("error", _redact_inline_secrets),
+    )
+    exp_spec = (
+        ("description", _redact_inline_secrets),
+        ("url_pattern", lambda p: _redact_url(p) if "://" in p else _redact_inline_secrets(p)),
+    )
+    for attr, sanitizer in (
+        ("extractions", lambda xs: _sanitize_seq(xs, lambda e: _redact_fields(e, ext_spec))),
+        (
+            "web_vitals",
+            lambda xs: _sanitize_seq(xs, lambda v: _redact_fields(v, (("url", _redact_url),))),
+        ),
+        ("a11y_reports", _sanitize_a11y_reports),
+        ("security_reports", _sanitize_security_reports),
+        ("auth_matrix_reports", _sanitize_auth_matrix_reports),
+        ("idempotency_reports", _sanitize_idempotency_reports),
+        (
+            "network_expectations",
+            lambda xs: _sanitize_seq(xs, lambda x: _redact_fields(x, exp_spec)),
+        ),
+        (
+            "oracle_violations",
+            lambda xs: _sanitize_seq(
+                xs,
+                lambda o: _redact_fields(
+                    o,
+                    (
+                        ("prompt_excerpt", _redact_inline_secrets),
+                        ("suggestion", _redact_inline_secrets),
                     ),
                 ),
             ),
-        ):
-            if items := getattr(working, attr):
-                red_items, ch = sanitizer(items)
-                if ch:
-                    changed, ev_updates[attr] = True, red_items
-        for attr in ("test_name", "error_message"):
-            if (val := getattr(working, attr)) and (red_val := _redact_inline_secrets(val)) != val:
-                changed, ev_updates[attr] = True, red_val
-        if (mapping := working.metadata) and (red_map := _sanitize_metadata(mapping)) != mapping:
-            changed, ev_updates["metadata"] = True, red_map
+        ),
+    ):
+        if items := getattr(working, attr):
+            red_items, ch = sanitizer(items)
+            if ch:
+                changed, ev_updates[attr] = True, red_items
+    for attr in ("test_name", "error_message"):
+        if (val := getattr(working, attr)) and (red_val := _redact_inline_secrets(val)) != val:
+            changed, ev_updates[attr] = True, red_val
+    if (mapping := working.metadata) and (red_map := _sanitize_metadata(mapping)) != mapping:
+        changed, ev_updates["metadata"] = True, red_map
 
     if working.visual_diffs:
         vd, vd_ch = _sanitize_visual_diffs(
             working.visual_diffs,
-            mask_sensitive=mask_sensitive,
             compress_screenshots=compress_screenshots,
             jpeg_quality=jpeg_quality,
             max_width=max_width,
@@ -570,7 +543,6 @@ def _prepare_evidence_for_storage(
     if working.verification is not None:
         new_ver, ver_ch = _sanitize_verification(
             working.verification,
-            mask_sensitive=mask_sensitive,
             compress_screenshots=compress_screenshots,
             jpeg_quality=jpeg_quality,
             max_width=max_width,

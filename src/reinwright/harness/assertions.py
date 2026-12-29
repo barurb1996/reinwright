@@ -26,9 +26,11 @@ from reinwright.harness._harness_helpers import (
     _matches_probe_url,
     _raise_for_failed_report,
     _record_probe_failure,
+    _redact_network_record,
 )
 from reinwright.harness.evaluator import ZeroTrustEvaluator
 from reinwright.protocols import BrowserDriver
+from reinwright.redaction import redact_body, redact_inline_secrets
 from reinwright.types import (
     A11yImpact,
     A11yReport,
@@ -954,12 +956,12 @@ class AssertionHarness:
     ) -> AssertionResult:
         """Record an explicit deterministic human assertion in the evidence trail."""
         result = AssertionResult(
-            name=name,
+            name=redact_inline_secrets(name),
             category=category,
             passed=bool(passed),
-            message=message,
-            expected=expected,
-            actual=actual,
+            message=redact_inline_secrets(message),
+            expected=redact_body(expected),
+            actual=redact_body(actual),
         )
         with self._lock:
             self._assertions.append(result)
@@ -1082,6 +1084,7 @@ class AssertionHarness:
 
     def record_network(self, record: NetworkRecord) -> None:
         """Record a captured HTTP request/response observed from browser or API client."""
+        record = _redact_network_record(record)
         with self._lock:
             if not record.is_negative_probe and self._matches_active_negative_probe_unlocked(
                 record
@@ -1091,13 +1094,15 @@ class AssertionHarness:
 
     def record_console_error(self, message: str) -> None:
         """Record a ``console.error`` message observed from the browser."""
+        safe = redact_inline_secrets(message)
         with self._lock:
-            self._console_errors.append(message)
+            self._console_errors.append(safe)
 
     def record_page_error(self, message: str) -> None:
         """Record an uncaught JavaScript exception observed from the browser."""
+        safe = redact_inline_secrets(message)
         with self._lock:
-            self._page_errors.append(message)
+            self._page_errors.append(safe)
 
     def record_oracle_violation(self, event: OracleGuardEvent) -> None:
         """Record a Zero-Trust AI Oracle Guard violation or warning event."""

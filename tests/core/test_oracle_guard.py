@@ -9,13 +9,14 @@ with zero network calls and `$0.00` LLM cost on blocked calls.
 from __future__ import annotations
 
 import enum
+import typing
 import warnings
 from collections.abc import Sequence
-from typing import Annotated, Any, Literal, Optional, Union
+from typing import Annotated, Any, Literal, NewType, Optional, Union
 
 import httpx
 import pytest
-from pydantic import BaseModel, RootModel
+from pydantic import BaseModel, Field, RootModel
 
 import reinwright.api.explorer as explorer_mod
 from reinwright.api.client import ReinwrightAPIClient
@@ -756,3 +757,154 @@ def test_strict_mode_blocks_enum_mapping_ref_and_stringified_literal_bypasses(
             mode="strict",
         )
     assert exc_info.value.matched_rule == expected_rule
+
+
+# ---------------------------------------------------------------------------
+# Slice A4: schema bypass hardening & prompt false-positive softening
+# ---------------------------------------------------------------------------
+
+
+VerdictAlias = typing.TypeAliasType("VerdictAlias", bool)
+VerdictNewType = NewType("VerdictNewType", bool)
+
+
+class OptionalVerdictEnumModel(BaseModel):
+    passed: VerdictEnum | None
+
+
+class StatusVerdictLiteralModel(BaseModel):
+    order_id: str
+    status: Literal["pass", "fail"]
+
+
+class OutcomeVerdictEnumModel(BaseModel):
+    order_id: str
+    outcome: VerdictEnum
+
+
+class FailedBoolModel(BaseModel):
+    failed: bool
+
+
+class IsCorrectBoolModel(BaseModel):
+    order_id: str
+    is_correct: bool
+
+
+class ResultsBoolListModel(BaseModel):
+    results: list[bool]
+
+
+class PatternVerdictModel(BaseModel):
+    order_id: str
+    result: str = Field(pattern=r"^(pass|fail)$")
+
+
+@pytest.mark.parametrize(
+    ("blocked_schema", "expected_rule"),
+    [
+        (VerdictAlias, "schema_bare_bool"),
+        (VerdictNewType, "schema_bare_bool"),
+        (OptionalVerdictEnumModel, "schema_verdict_field:passed"),
+        (OptionalVerdictEnumModel.model_json_schema(), "schema_verdict_field:passed"),
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "passed": {
+                        "oneOf": [{"$ref": "#/$defs/V"}, {"type": "null"}],
+                    }
+                },
+                "$defs": {"V": {"enum": ["pass", "fail"]}},
+            },
+            "schema_verdict_field:passed",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "passed": {
+                        "allOf": [{"$ref": "#/$defs/V"}, {"title": "Passed"}],
+                    }
+                },
+                "$defs": {"V": {"enum": ["pass", "fail"]}},
+            },
+            "schema_verdict_field:passed",
+        ),
+        (
+            {
+                "anyOf": [
+                    {"$ref": "#/$defs/V"},
+                    {"type": "null"},
+                ],
+                "$defs": {"V": {"enum": ["pass", "fail"]}},
+            },
+            "schema_bare_bool",
+        ),
+        (StatusVerdictLiteralModel, "schema_verdict_field:status"),
+        (OutcomeVerdictEnumModel, "schema_verdict_field:outcome"),
+        (FailedBoolModel, "schema_verdict_field:failed"),
+        (IsCorrectBoolModel, "schema_verdict_field:is_correct"),
+        (ResultsBoolListModel, "schema_verdict_field:results"),
+        (Literal["valid", "invalid"], "schema_bare_bool"),
+        (Literal["pass", "fail", "error"], "schema_bare_bool"),
+        (bool | str, "schema_bare_bool"),
+        (PatternVerdictModel, "schema_verdict_field:result"),
+        (PatternVerdictModel.model_json_schema(), "schema_verdict_field:result"),
+    ],
+)
+def test_a4_strict_mode_blocks_alias_newtype_union_ref_and_verdict_fields(
+    blocked_schema: Any,
+    expected_rule: str,
+) -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    with pytest.raises(AIOracleForbiddenError) as exc_info:
+        validate_no_ai_oracle(
+            "Read checkout outcome",
+            entrypoint="ai.read",
+            schema=blocked_schema,
+            mode="strict",
+        )
+    assert exc_info.value.matched_rule == expected_rule
+
+
+@pytest.mark.parametrize(
+    "ui_prompt",
+    [
+        "Ensure that the remember-me checkbox is checked and click Submit",
+        "Check if the sidebar is collapsed and expand it",
+        "Verify your shipping address on step 2 and click Continue",
+        "Enter the SMS code and verify the 2FA code 123456",
+    ],
+)
+def test_a4_strict_mode_allows_legitimate_ui_navigation_prompts(ui_prompt: str) -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert validate_no_ai_oracle(ui_prompt, mode="strict") is None
+        assert validate_no_ai_oracle(ui_prompt, mode="warn") is None
+    assert caught == []
+
+
+@pytest.mark.parametrize(
+    "oracle_prompt",
+    [
+        "Verify that checkout succeeded",
+        "Verify that the button is visible",
+        "Check whether the login test passed",
+        "Assert that the total is $10",
+        "Judge whether it passed",
+        "Return true or false",
+        "Verify the test status",
+        "Verify your shipping address is correct",
+        "Check if the sidebar is visible",
+        "Ensure that the total is $10 and click Submit",
+    ],
+)
+def test_a4_strict_mode_still_blocks_genuine_oracle_prompts(oracle_prompt: str) -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    with pytest.raises(AIOracleForbiddenError):
+        validate_no_ai_oracle(oracle_prompt, mode="strict")

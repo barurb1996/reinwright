@@ -334,7 +334,7 @@ def _gen_execute_action(
     *,
     capture_screenshot: bool | None = None,
     timeout_s: float | None = None,
-    redact_errors: bool = False,
+    redact_errors: bool = True,
 ) -> Generator[Any, Any, ActionOutcome]:
     """Execute a single proposed `AgentAction` via Sans-I/O effect dispatch."""
     start = time.perf_counter()

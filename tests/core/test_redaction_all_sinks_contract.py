@@ -683,3 +683,243 @@ def test_oracle_guard_redacts_prompt_excerpt_across_event_error_and_warning() ->
     assert caught
     _assert_no_canaries(warn_events[0].model_dump_json(), label="OracleGuardEvent warn")
     _assert_no_canaries(str(caught[0].message), label="OracleGuard warning")
+
+
+# ---------------------------------------------------------------------------
+# Slice A4: 6 residual all-sinks redaction leaks
+# ---------------------------------------------------------------------------
+
+
+def test_a4_sync_playwright_driver_redacts_execute_action_errors() -> None:
+    from reinwright.core.driver import PlaywrightDriver
+
+    class _BoomPage:
+        url = "https://app.example.test/"
+        viewport_size = {"width": 800, "height": 600}
+
+        def is_closed(self) -> bool:
+            return False
+
+        def goto(self, *_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError(f"Navigation failed for {CANARY_BLOB}")
+
+        def screenshot(self, **_kwargs: Any) -> bytes:
+            return b""
+
+    driver = PlaywrightDriver(_BoomPage(), include_screenshots=False)
+    outcome = driver.execute_action(
+        AgentAction(action=ActionType.NAVIGATE, url="https://app.example.test/next"),
+        [],
+    )
+    assert outcome.success is False
+    assert outcome.error is not None
+    _assert_no_canaries(outcome.error, label="sync PlaywrightDriver.execute_action error")
+
+
+def test_a4_unlabeled_password_input_masks_and_mask_sensitive_false_cannot_disable() -> None:
+    import tempfile
+    from pathlib import Path
+
+    from reinwright.core._driver_common import resolve_action_target
+    from reinwright.reporter._sanitize import _sanitize_evidence_for_disk
+    from reinwright.reporter.html_report import render_html_report
+    from reinwright.reporter.summary import save_evidence_jsonl
+
+    pw_secret = "Hunter2NotInLabel!"
+    mark = ElementMark(
+        mark_id=7,
+        tag="input",
+        input_type="password",
+        name="f2",
+        selector="input[name='f2']",
+        bbox=BoundingBox(x=10, y=10, width=100, height=30),
+    )
+    _, _, _, target_desc, err = resolve_action_target(
+        AgentAction(action=ActionType.FILL, mark_id=7, text=pw_secret),
+        [mark],
+    )
+    assert err is None
+    assert 'type="password"' in target_desc
+
+    ev = TestEvidence(
+        test_name=f"test_pw_api_key={CANARY_API_KEY}",
+        status=TestStatus.FAILED,
+        metadata={"mask_sensitive": False, "api_token": CANARY_OPENAI},
+        console_errors=[f"console {CANARY_BLOB}"],
+        steps=[
+            StepRecord(
+                step_index=1,
+                goal="Complete step 2",
+                url_before=f"https://app.example.test/?api_key={CANARY_API_KEY}",
+                action=AgentAction(action=ActionType.FILL, mark_id=7, text=pw_secret, reason="fill"),
+                outcome=ActionOutcome(success=True, target_description=target_desc),
+            )
+        ],
+    )
+    sanitized = _sanitize_evidence_for_disk(ev)
+    assert sanitized.steps[0].action.text == "[REDACTED]"
+    assert pw_secret not in sanitized.model_dump_json()
+    _assert_no_canaries(sanitized.model_dump_json(), label="_sanitize_evidence_for_disk")
+
+    html_out = render_html_report([ev])
+    assert pw_secret not in html_out
+    _assert_no_canaries(html_out, label="HTML report with mask_sensitive=False")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        jsonl_path = Path(tmp) / "ev.jsonl"
+        save_evidence_jsonl([ev], jsonl_path)
+        jsonl_text = jsonl_path.read_text(encoding="utf-8")
+    assert pw_secret not in jsonl_text
+    _assert_no_canaries(jsonl_text, label="JSONL report with mask_sensitive=False")
+
+
+def test_a4_multipart_text_json_env_and_cookie_digest_inline_redaction() -> None:
+    from reinwright.redaction import redact_body
+
+    env_payload = (
+        "--b99\r\n"
+        'Content-Disposition: form-data; name="envfile"; filename=".env"\r\n'
+        "Content-Type: text/plain\r\n\r\n"
+        f"API_KEY={CANARY_API_KEY}\nPIN=9876\nCVV=321\r\n"
+        "--b99\r\n"
+        'Content-Disposition: form-data; name="cfg"; filename="config.json"\r\n'
+        "Content-Type: application/json\r\n\r\n"
+        f'{{"password": "{CANARY_DB_PASS}", "pin": 9876, "cvv": 321}}\r\n'
+        "--b99--\r\n"
+    )
+    red_mp = redact_body(env_payload)
+    assert CANARY_API_KEY not in red_mp
+    assert CANARY_DB_PASS not in red_mp
+    assert "9876" not in red_mp
+    assert "321" not in red_mp
+
+    inline_hdrs = (
+        f"Cookie: sid={CANARY_SESSION_ID}; theme=dark\n"
+        f"Set-Cookie: auth={CANARY_JWT}; HttpOnly; Path=/\n"
+        f'Authorization: Digest username="admin", nonce="{CANARY_API_KEY}", response="deadbeef1234"'
+    )
+    red_inline = redact_inline_secrets(inline_hdrs)
+    for needle in (CANARY_SESSION_ID, CANARY_JWT, CANARY_API_KEY, "deadbeef1234"):
+        assert needle not in red_inline, f"{needle!r} leaked in: {red_inline!r}"
+
+
+def test_a4_residual_sinks_fingerprint_cache_frame_parser_graphql_percent_csp_webhook_notes() -> None:
+    from reinwright.audits.security import audit_security_headers
+    from reinwright.core.compiler import _format_frame_selector, _parse_action_dict
+    from reinwright.core.replay_cache import element_fingerprint, sanitize_test_name
+    from reinwright.harness._webhook_oracle import expect_webhook
+    from reinwright.harness.evaluator import _format_exc_chain
+    from reinwright.harness.invariants._common import _maybe_redact_value
+    from reinwright.harness.invariants.network import check_network_invariants
+
+    fp = element_fingerprint(
+        ElementMark(
+            mark_id=1,
+            tag="input",
+            name=f"field {CANARY_OPENAI}",
+            text=f"token={CANARY_API_KEY}",
+            placeholder=f"db={CANARY_DB_URI}",
+            aria_label=f"jwt={CANARY_JWT}",
+            selector=f'input[data-url="https://x.test/?api_key={CANARY_API_KEY}"]',
+            context=f"ctx https://x.test/?session_id={CANARY_SESSION_ID}",
+            bbox=BoundingBox(x=0, y=0, width=10, height=10),
+        )
+    )
+    _assert_no_canaries(json.dumps(fp), label="element_fingerprint")
+
+    cache_stem = sanitize_test_name(
+        f"test_login_{CANARY_OPENAI}_{CANARY_API_KEY}", include_hash=True
+    )
+    _assert_no_canaries(cache_stem, label="sanitize_test_name")
+
+    frame_sel = _format_frame_selector(f"https://admin:{CANARY_DB_PASS}@embed.example.com/")
+    assert frame_sel is not None
+    assert CANARY_DB_PASS not in frame_sel
+    assert "admin" not in frame_sel
+    assert "embed.example.com" in frame_sel
+
+    with pytest.raises(ValueError) as parse_exc:
+        _parse_action_dict({"action": "bogus", "reason": CANARY_BLOB})
+    _assert_no_canaries(str(parse_exc.value), label="_parse_action_dict error")
+
+    red_gql = _maybe_redact_value(
+        {"extensions": {"password": CANARY_DB_PASS, "pin": 9876}}, redact=True
+    )
+    assert CANARY_DB_PASS not in json.dumps(red_gql)
+    assert "9876" not in json.dumps(red_gql)
+
+    violations: list[InvariantViolation] = []
+    check_network_invariants(
+        invariants=InvariantConfig(no_5xx=True, no_secret_leaks=False),
+        network_records=[],
+        checked_network=[
+            NetworkRecord(
+                method="GET",
+                url=f"https://x.test/?%61pi_key={CANARY_API_KEY}",
+                status=500,
+            )
+        ],
+        network_rules=[],
+        steps=[],
+        current_url="",
+        redact_secrets=True,
+        violations=violations,
+    )
+    assert violations
+    _assert_no_canaries(violations[0].model_dump_json(), label="invariants/network percent-encoded")
+
+    _, hdr_findings = audit_security_headers(
+        {
+            "content-security-policy": (
+                f"default-src 'self' 'unsafe-inline'; report-uri https://x.test/?api_key={CANARY_API_KEY}"
+            )
+        },
+        url="https://x.test/",
+    )
+    csp_findings = [f for f in hdr_findings if "content-security-policy" in f.rule_id]
+    assert csp_findings
+    _assert_no_canaries(csp_findings[0].model_dump_json(), label="audit_security_headers CSP")
+
+    wh_res = expect_webhook([], f"/hook?api_key={CANARY_API_KEY}")
+    assert wh_res.passed is False
+    _assert_no_canaries(wh_res.model_dump_json(), label="expect_webhook path_pattern")
+
+    note_exc = RuntimeError("outer failure")
+    note_exc.add_note(f"secret note: {CANARY_BLOB}")
+    _assert_no_canaries(_format_exc_chain(note_exc), label="_format_exc_chain __notes__")
+
+
+def test_a4_assertion_harness_record_methods_redact_at_ingestion() -> None:
+    harness = AssertionHarness(test_name="ingestion_redaction")
+    harness.record_network(
+        NetworkRecord(
+            method="POST",
+            url=f"https://api.example.test/pay?api_key={CANARY_API_KEY}&%74oken={CANARY_OPENAI}",
+            status=200,
+            request_headers={"Referer": CANARY_HEADERS["Referer"]},
+            response_headers={"Set-Cookie": f"sid={CANARY_SESSION_ID}; HttpOnly"},
+            request_body={"password": CANARY_DB_PASS, "pin": 9876},
+            response_body={"jwt": CANARY_JWT},
+            failure_text=f"failed {CANARY_BLOB}",
+            graphql_operation=f"op?api_key={CANARY_API_KEY}",
+            trace_id=f"tr?session_id={CANARY_SESSION_ID}",
+        )
+    )
+    harness.record_console_error(f"console {CANARY_BLOB}")
+    harness.record_page_error(f"page {CANARY_BLOB}")
+    harness.record_assertion(
+        f"assert api_key={CANARY_API_KEY}",
+        False,
+        message=f"msg {CANARY_BLOB}",
+        expected={"password": CANARY_DB_PASS},
+        actual={"token": CANARY_OPENAI},
+    )
+
+    rec = harness.network_records[0]
+    _assert_no_canaries(rec.model_dump_json(), label="record_network ingested")
+    assert "9876" not in rec.model_dump_json()
+    # In-memory raw snapshot remains intact for deterministic contract verification
+    assert CANARY_API_KEY in rec.unredacted_record().url
+    _assert_no_canaries(json.dumps(harness._console_errors), label="record_console_error ingested")
+    _assert_no_canaries(json.dumps(harness._page_errors), label="record_page_error ingested")
+    _assert_no_canaries(harness._assertions[0].model_dump_json(), label="record_assertion ingested")

@@ -12,6 +12,7 @@ from reinwright.harness.invariants._common import (
     _maybe_redact_value,
     matches_pattern,
 )
+from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import (
     InvariantConfig,
     InvariantViolation,
@@ -152,6 +153,10 @@ def check_console_and_page_errors(
         )
 
 
+def _maybe_redact_url(url: str, *, redact: bool) -> str:
+    return redact_inline_secrets(redact_url(url)) if redact else url
+
+
 def _check_http_status_band(
     *,
     rule: str,
@@ -174,7 +179,7 @@ def _check_http_status_band(
     if not errors:
         return
     summary = ", ".join(
-        f"{rec.method} {_maybe_redact(rec.url, redact=redact_secrets)} -> {rec.status}"
+        f"{rec.method} {_maybe_redact_url(rec.url, redact=redact_secrets)} -> {rec.status}"
         for rec in errors[:3]
     )
     violations.append(
@@ -186,7 +191,7 @@ def _check_http_status_band(
                 "requests": [
                     {
                         "method": r.method,
-                        "url": _maybe_redact(r.url, redact=redact_secrets),
+                        "url": _maybe_redact_url(r.url, redact=redact_secrets),
                         "status": r.status,
                     }
                     for r in errors
@@ -245,7 +250,7 @@ def check_network_invariants(
         ]
         if len(failed_requests) > invariants.max_failed_requests:
             summary = ", ".join(
-                f"{rec.method} {_maybe_redact(rec.url, redact=redact_secrets)} "
+                f"{rec.method} {_maybe_redact_url(rec.url, redact=redact_secrets)} "
                 f"({_maybe_redact(rec.failure_text, redact=redact_secrets) if rec.failure_text else 'failed'})"
                 for rec in failed_requests[:3]
             )
@@ -262,7 +267,7 @@ def check_network_invariants(
                         "requests": [
                             {
                                 "method": r.method,
-                                "url": _maybe_redact(r.url, redact=redact_secrets),
+                                "url": _maybe_redact_url(r.url, redact=redact_secrets),
                                 "failure_text": (
                                     _maybe_redact(r.failure_text, redact=redact_secrets)
                                     if r.failure_text is not None
@@ -296,7 +301,9 @@ def check_network_invariants(
             ):
                 disallowed_urls.append(url)
         if disallowed_urls:
-            display_disallowed = [_maybe_redact(u, redact=redact_secrets) for u in disallowed_urls]
+            display_disallowed = [
+                _maybe_redact_url(u, redact=redact_secrets) for u in disallowed_urls
+            ]
             violations.append(
                 InvariantViolation(
                     rule="allowed_domains",
@@ -333,8 +340,8 @@ def check_network_invariants(
                     seen_hits.add((url, pattern))
                     forbidden_hits.append(
                         {
-                            "url": _maybe_redact(url, redact=redact_secrets),
-                            "pattern": _maybe_redact(pattern, redact=redact_secrets),
+                            "url": _maybe_redact_url(url, redact=redact_secrets),
+                            "pattern": _maybe_redact_url(pattern, redact=redact_secrets),
                         }
                     )
 
@@ -368,7 +375,7 @@ def check_graphql_invariants(
         if isinstance(rec.response_body, dict) and rec.response_body.get("errors"):
             gql_errors.append(
                 {
-                    "url": _maybe_redact(rec.url, redact=redact_secrets),
+                    "url": _maybe_redact_url(rec.url, redact=redact_secrets),
                     "operation": (
                         _maybe_redact(rec.graphql_operation, redact=redact_secrets)
                         if rec.graphql_operation is not None

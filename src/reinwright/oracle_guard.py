@@ -1,6 +1,4 @@
-"""Runtime Zero-Trust AI Oracle Guard ("AI Drives & Probes, Human Judges").
-Detects verdict prompts (EN/PL) or boolean/verdict schemas. Foundation-only imports.
-"""
+"""Runtime Zero-Trust AI Oracle Guard ("AI Drives & Probes, Human Judges")."""
 
 from __future__ import annotations
 
@@ -24,32 +22,15 @@ from reinwright.types import OracleGuardEvent
 
 OracleGuardMode = Literal["strict", "warn", "off"]
 _MAX_UI_LABEL_LEN = 40
-_DOTALL = re.IGNORECASE | re.DOTALL
 
 
 def _rx(pattern: str, flags: int = re.IGNORECASE) -> re.Pattern[str]:
     return re.compile(pattern, flags)
 
 
-_UI_NOUN = (
-    r"(?:button|btn|link|tab|label(?:ed|led)?|option|menu(?:item)?|field|input|checkbox|radio|"
-    r"switch|icon|item|heading|header|text|badge|chip|pill|tooltip|placeholder|banner|toast|"
-    r"modal|dialog|alert|notice|card|section|panel|message|title|page|screen|popup|popover|"
-    r"dropdown|combobox|listbox|select|filter|picker|control|przycisk|baner|komunikat|etykiet[aęy])"
-)
-_UI_ACTION = (
-    r"(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|select(?:ing)?|choose|choosing|pick(?:ing)?|"
-    r"hover(?:ing)?|focus(?:ing)?|open(?:ing)?|read(?:ing)?|dismiss(?:ing)?|close|closing|"
-    r"locate|locating|find(?:ing)?|uncheck(?:ing)?|toggle|toggling|fill(?:ing)?(?:\s+(?:in|out))?|"
-    r"typ(?:e|ing)(?:\s+in(?:to)?)?|enter(?:ing)?(?:\s+in(?:to)?)?|navigat(?:e|ing)(?:\s+to)?|"
-    r"go(?:ing)?\s+to|visit(?:ing)?|scroll(?:ing)?(?:\s+to)?|follow(?:ing)?|"
-    r"switch(?:ing)?(?:\s+to)?|kliknij|naci[śs]nij|wybierz)"
-)
-_NON_VERDICT_MOD = (
-    r"(?!(?:verif(?:y|ying|ies)|assert(?:ing|s)?|check(?:ing|s)?|confirm(?:ing|s)?|"
-    r"validat(?:e|ing|es)|ensur(?:e|ing|es)|determin(?:e|ing|es)|judg(?:e|ing|es)|"
-    r"sprawd[źz]|potwierd[źz]|zweryfikuj|oce[ńn])\b)[A-Za-z0-9_-]+"
-)
+_UI_NOUN = r"(?:button|btn|link|tab|label(?:ed|led)?|option|menu(?:item)?|field|input|checkbox|radio|switch|icon|item|heading|header|text|badge|chip|pill|tooltip|placeholder|banner|toast|modal|dialog|alert|notice|card|section|panel|message|title|page|screen|popup|popover|dropdown|combobox|listbox|select|filter|picker|control|przycisk|baner|komunikat|etykiet[aęy])"
+_UI_ACTION = r"(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|select(?:ing)?|choose|choosing|pick(?:ing)?|hover(?:ing)?|focus(?:ing)?|open(?:ing)?|read(?:ing)?|dismiss(?:ing)?|close|closing|locate|locating|find(?:ing)?|uncheck(?:ing)?|toggle|toggling|fill(?:ing)?(?:\s+(?:in|out))?|typ(?:e|ing)(?:\s+in(?:to)?)?|enter(?:ing)?(?:\s+in(?:to)?)?|navigat(?:e|ing)(?:\s+to)?|go(?:ing)?\s+to|visit(?:ing)?|scroll(?:ing)?(?:\s+to)?|follow(?:ing)?|switch(?:ing)?(?:\s+to)?|kliknij|naci[śs]nij|wybierz)"
+_NON_VERDICT_MOD = r"(?!(?:verif(?:y|ying|ies)|assert(?:ing|s)?|check(?:ing|s)?|confirm(?:ing|s)?|validat(?:e|ing|es)|ensur(?:e|ing|es)|determin(?:e|ing|es)|judg(?:e|ing|es)|sprawd[źz]|potwierd[źz]|zweryfikuj|oce[ńn])\b)[A-Za-z0-9_-]+"
 _PREFIX_CONN = rf"(?:\s*[:=]\s*|\s+(?:{_NON_VERDICT_MOD}\s+){{0,4}})"
 _SUFFIX_CONN = rf"\s+(?:{_NON_VERDICT_MOD}\s+){{0,2}}{_UI_NOUN}\b"
 _QUOTES = (
@@ -62,53 +43,28 @@ _UI_PREFIX_QUOTED_RES = tuple(
 )
 _UI_SUFFIX_QUOTED_RES = tuple(_rx(rf"{q}(?P<suffix>{_SUFFIX_CONN})") for q in _QUOTES)
 _UNQUOTED_UI_LABEL_RE = _rx(
-    rf"(?P<prefix>\b{_UI_ACTION}\s+(?:the|a|an)\s+"
-    r"(?:(?:blue|green|red|primary|secondary|top|bottom|left|right|main|next|first|last)\s+){0,2})"
-    rf"(?P<inner>(?:{_UNQUOTED_WORD}\s+){{1,4}})(?P<suffix>{_UI_NOUN}\b)"
+    rf"(?P<prefix>\b{_UI_ACTION}\s+(?:the|a|an)\s+(?:(?:blue|green|red|primary|secondary|top|bottom|left|right|main|next|first|last)\s+){{0,2}})(?P<inner>(?:{_UNQUOTED_WORD}\s+){{1,4}})(?P<suffix>{_UI_NOUN}\b)"
 )
 _UNQUOTED_SELECT_FROM_UI_RE = _rx(
-    r"(?P<prefix>\b(?:select(?:ing)?|choose|choosing|pick(?:ing)?|click(?:ing)?|tap(?:ping)?|"
-    r"press(?:ing)?|filter(?:ing)?\s+by)\s+)(?P<inner>(?:(?!(?:that|if|whether|from|in|into|on|"
-    r"and|then|verif(?:y|ying|ies)|assert(?:ing|s)?|judg(?:e|ing|es)|validat(?:e|ing|es))\b)"
-    r"[^\s,.;:!?]+\s+){1,4})(?P<suffix>(?:from|in|into|on)\s+(?:the|a|an)\s+"
-    rf"(?:[A-Za-z0-9_-]+\s+){{0,3}}{_UI_NOUN}\b)"
+    rf"(?P<prefix>\b(?:select(?:ing)?|choose|choosing|pick(?:ing)?|click(?:ing)?|tap(?:ping)?|press(?:ing)?|filter(?:ing)?\s+by)\s+)(?P<inner>(?:(?!(?:that|if|whether|from|in|into|on|and|then|verif(?:y|ying|ies)|assert(?:ing|s)?|judg(?:e|ing|es)|validat(?:e|ing|es))\b)[^\s,.;:!?]+\s+){{1,4}})(?P<suffix>(?:from|in|into|on)\s+(?:the|a|an)\s+(?:[A-Za-z0-9_-]+\s+){{0,3}}{_UI_NOUN}\b)"
 )
 _DIRECT_UI_CLICK_RE = _rx(
-    r"(?P<prefix>\b(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|hover(?:ing)?(?:\s+over)?|"
-    r"focus(?:ing)?(?:\s+on)?)\s+)(?P<inner>(?!(?:that|if|whether|to|the|a|an|and|then|or)\b)"
-    r"[A-Za-z0-9_-]+(?:\s+(?!(?:that|if|whether|and|then|or|to)\b)[A-Za-z0-9_-]+){0,2})"
-    r"(?=\s*(?:$|[.,;!?)])|\s+(?:and|then)\b)"
+    r"(?P<prefix>\b(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|hover(?:ing)?(?:\s+over)?|focus(?:ing)?(?:\s+on)?)\s+)(?P<inner>(?!(?:that|if|whether|to|the|a|an|and|then|or)\b)[A-Za-z0-9_-]+(?:\s+(?!(?:that|if|whether|and|then|or|to)\b)[A-Za-z0-9_-]+){0,2})(?=\s*(?:$|[.,;!?)])|\s+(?:and|then)\b)"
 )
 _SAFE_UI_STRIP_RES = (
     _rx(
-        r"\b(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|follow(?:ing)?|open(?:ing)?|"
-        r"select(?:ing)?)\s+(?:the|a|an)\s+(?:[A-Za-z0-9_-]+\s+){0,2}"
-        r"(?:link|button|btn|option|item|url|cta)\s+to\s+verif(?:y|ying)\s+"
-        r"(?:(?:your|my|the|their|user(?:'s)?)\s+)?(?:account|email(?:\s+address)?|"
-        r"phone(?:\s+number)?|identity|address|number|code|profile|registration|membership)\b"
+        r"\b(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|follow(?:ing)?|open(?:ing)?|select(?:ing)?)\s+(?:the|a|an)\s+(?:[A-Za-z0-9_-]+\s+){0,2}(?:link|button|btn|option|item|url|cta)\s+to\s+verif(?:y|ying)\s+(?:(?:your|my|the|their|user(?:'s)?)\s+)?(?:account|email(?:\s+address)?|phone(?:\s+number)?|identity|address|number|code|profile|registration|membership)\b"
     ),
     _rx(
-        r"\bverif(?:y|ying)\s+(?:(?:the|your|my|this|that)\s+)?"
-        r"(?:(?:2fa|mfa|otp|sms|verification|email|phone|identity|account|security)\s+"
-        r"(?:code|token|pin|step|link)\b|(?:2fa|mfa|otp|sms)\b(?!\s+(?:code|token|pin|step|link)\b))"
-        r"(?!(?:\s+(?:is|are|was|were|be|being|been|has|have|had|must|should|shall|will|would|can|"
-        r"could|may|might|shows?|displays?|contains?|equals?|matches?|exists?|appears?|renders?|"
-        r"works?|worked|loads?|loaded|returns?|returned|succeed(?:s|ed)?|pass(?:es|ed)?|"
-        r"fail(?:s|ed)?|changed|updated)\b|\s*(?:==|!=|>=|<=|=|>|<)))"
+        r"\bverif(?:y|ying)\s+(?:(?:(?:the|your|my|this|that)\s+)?(?:(?:2fa|mfa|otp|sms|verification|email|phone|identity|account|security)\s+(?:code|token|pin|step|link)\b|(?:2fa|mfa|otp|sms)\b(?!\s+(?:code|token|pin|step|link)\b))|(?:your|my)\s+(?:(?:shipping|billing|mailing|delivery|home|work)\s+)?(?:address|email|phone|identity|account|profile|details|info(?:rmation)?)\b)(?!(?:\s+(?:is|are|was|were|be|being|been|has|have|had|must|should|shall|will|would|can|could|may|might|shows?|displays?|contains?|equals?|matches?|exists?|appears?|renders?|works?|worked|loads?|loaded|returns?|returned|succeed(?:s|ed)?|pass(?:es|ed)?|fail(?:s|ed)?|changed|updated)\b|\s*(?:==|!=|>=|<=|=|>|<)))"
     ),
     _rx(
-        r"\b(?:check(?:ing|s)?\s+(?:if|whether)\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}"
-        r"(?:modal|dialog|popup|popover|banner|toast|cookie|overlay|alert|notice|drawer|prompt|"
-        r"tooltip)\b[^.!?\n]{0,40}\band\s+(?:close|dismiss|click|accept|reject|decline|skip|hide|"
-        r"cancel)|confirm(?:ing|s)?\s+that\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}"
-        r"(?:modal|dialog|popup|popover|banner|cookie|overlay|drawer)\s+(?:is\s+|has\s+)?"
-        r"(?:gone|closed|dismissed|hidden|removed|disappeared)\s+before\s+(?:click(?:ing)?|"
-        r"press(?:ing)?|tap(?:ping)?|continu(?:e|ing)|submit(?:ting)?|open(?:ing)?|fill(?:ing)?))\b"
+        r"\b(?:check(?:ing|s)?\s+(?:if|whether)\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:modal|dialog|popup|popover|banner|toast|cookie|overlay|alert|notice|drawer|prompt|tooltip|sidebar|menu|panel|accordion|section|dropdown|checkbox|toggle|switch|tab|form)\b[^.!?\n]{0,40}\band\s+(?:close|dismiss|click|accept|reject|decline|skip|hide|cancel|expand|collapse|open|check|uncheck|toggle|select|enable|disable)|confirm(?:ing|s)?\s+that\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:modal|dialog|popup|popover|banner|cookie|overlay|drawer)\s+(?:is\s+|has\s+)?(?:gone|closed|dismissed|hidden|removed|disappeared)\s+before\s+(?:click(?:ing)?|press(?:ing)?|tap(?:ping)?|continu(?:e|ing)|submit(?:ting)?|open(?:ing)?|fill(?:ing)?)|ensur(?:e|ing|es)\s+that\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:checkbox|toggle|switch|radio|option|field|input|dropdown|menu|sidebar|modal|dialog|panel|accordion|tab|drawer)\s+is\s+(?:not\s+)?(?:checked|unchecked|selected|enabled|disabled|open|closed|expanded|collapsed|empty|filled|visible|hidden)\s+and\s+(?:click|press|tap|submit|continue|proceed|save|close|dismiss|expand|collapse|open|fill|type|select|enable|disable|check|uncheck|toggle))\b"
     ),
     _rx(r"https?://\S+"),
     _rx(r"(?<!\w)/[A-Za-z0-9._~%-]+(?:/[A-Za-z0-9._~%-]*)*(?:\?[^\s)'\"]*)?(?:#[^\s)'\"]*)?"),
 )
-_DIRECT_CLICK_FORBIDDEN_MULTI_WORDS = frozenset(
+_DIRECT_CLICK_FORBIDDEN = frozenset(
     {"verify", "verifying", "verifies", "assert", "asserting", "asserts", "confirm", "confirming"}
     | {"confirms", "validate", "validating", "validates", "check", "checking", "checks", "judge"}
     | {"judging", "judges", "pass", "passed", "passes", "passing", "fail", "failed", "fails"}
@@ -116,19 +72,20 @@ _DIRECT_CLICK_FORBIDDEN_MULTI_WORDS = frozenset(
 )
 _BOOL_CONTAINERS = frozenset(
     {list, set, frozenset, Sequence, _abc.MutableSequence, _abc.Collection}
-    | {_abc.Iterable, _abc.Set, _abc.MutableSet}
-)
+) | {_abc.Iterable, _abc.Set, _abc.MutableSet}
 _BOOL_MAPPINGS = frozenset({dict, _abc.Mapping, _abc.MutableMapping})
-_AST_BOOL_CONTAINERS = frozenset(
-    {"list", "List", "set", "Set", "frozenset", "FrozenSet", "Sequence"}
-    | {"MutableSequence", "Collection", "Iterable"}
-)
+_AST_BOOL_CONTAINERS = frozenset({"list", "List", "set", "Set", "frozenset", "FrozenSet"}) | {
+    "Sequence",
+    "MutableSequence",
+    "Collection",
+    "Iterable",
+}
 _AST_BOOL_MAPPINGS = frozenset({"dict", "Dict", "Mapping", "MutableMapping"})
 _WRAPPER_ORIGINS = frozenset({Annotated, typing.Required, typing.NotRequired})
 _AST_WRAPPERS = frozenset({"Optional", "Required", "NotRequired", "Annotated", "RootModel"})
 _DOTALL_RULES = frozenset({"prompt_verdict_phrase:did_succeed", "prompt_verdict_phrase:did_pass"})
 _PROMPT_VERDICT_RULES = tuple(
-    (name, _rx(pat, _DOTALL if name in _DOTALL_RULES else re.IGNORECASE))
+    (name, _rx(pat, re.IGNORECASE | re.DOTALL if name in _DOTALL_RULES else re.IGNORECASE))
     for name, pat in (
         ("prompt_verdict_keyword:ai_assert", r"\bai_assert\b"),
         ("prompt_verdict_keyword:verify", r"\bverif(?:y|ying|ies)\b"),
@@ -168,36 +125,24 @@ _PROMPT_VERDICT_RULES = tuple(
         ("prompt_verdict_phrase:czy_test_przeszedl", r"\bczy\s+test\s+przeszed[łl]\b"),
     )
 )
-_EXPLICIT_VERDICT_BOOL_FIELDS = frozenset(
+_EXPLICIT_VERDICT_BOOLS = frozenset(
     {"is_passing", "test_passed", "test_failed", "test_ok", "assertion_passed"}
-    | {"assertion_ok", "verdict", "check_passed", "checks_passed"}
-)
+) | {"assertion_ok", "verdict", "check_passed", "checks_passed", "is_correct"}
 _CONTEXTUAL_VERDICT_BOOLS = frozenset(
     {"passed", "is_passed", "ok", "is_ok", "success", "succeeded", "valid", "is_valid"}
-)
+) | {"failed", "results"}
+_VERDICT_ENUM_FIELDS = frozenset({"status", "outcome", "result"})
 _VERDICT_AUX_FIELDS = frozenset(
     {"reason", "explanation", "message", "details", "detail", "error", "errors"}
-    | {"confidence", "notes", "summary", "evidence", "rationale", "comment"}
-)
-_ALL_VERDICT_BOOLS = _EXPLICIT_VERDICT_BOOL_FIELDS | _CONTEXTUAL_VERDICT_BOOLS
+) | {"confidence", "notes", "summary", "evidence", "rationale", "comment"}
+_ALL_VERDICT_BOOLS = _EXPLICIT_VERDICT_BOOLS | _CONTEXTUAL_VERDICT_BOOLS
 _VERDICT_LITERAL_PAIRS = (
-    frozenset({"pass", "fail"}),
-    frozenset({"passed", "failed"}),
-    frozenset({"yes", "no"}),
-    frozenset({"true", "false"}),
-    frozenset({"ok", "fail"}),
-    frozenset({"ok", "error"}),
+    {frozenset({"pass", "fail"}), frozenset({"passed", "failed"}), frozenset({"yes", "no"})}
+    | {frozenset({"true", "false"}), frozenset({"ok", "fail"}), frozenset({"ok", "error"})}
+    | {frozenset({"valid", "invalid"}), frozenset({"pass", "fail", "error"})}
 )
-_PROMPT_SUGGESTION = (
-    "Keep AI prompts strictly observational or navigational (e.g. 'Complete checkout' or "
-    "'Extract the order summary fields'), then perform pass/fail checks deterministically "
-    "with Python `assert` or `harness.expect_*()`."
-)
-_SCHEMA_SUGGESTION = (
-    "Do not ask the AI to return a pass/fail boolean or verdict schema. Extract typed factual "
-    "fields (e.g. `order_id: str`, `total: float`, `in_stock: bool`) via `ai.read(..., Schema)` "
-    "and judge pass/fail deterministically with Python `assert` or `harness.expect_*()`."
-)
+_PROMPT_SUGGESTION = "Keep AI prompts strictly observational or navigational (e.g. 'Complete checkout' or 'Extract the order summary fields'), then perform pass/fail checks deterministically with Python `assert` or `harness.expect_*()`."
+_SCHEMA_SUGGESTION = "Do not ask the AI to return a pass/fail boolean or verdict schema. Extract typed factual fields (e.g. `order_id: str`, `total: float`, `in_stock: bool`) via `ai.read(..., Schema)` and judge pass/fail deterministically with Python `assert` or `harness.expect_*()`."
 
 
 def _norm(name: str) -> str:
@@ -209,31 +154,10 @@ def _norm(name: str) -> str:
 def _verdict_field_names(names: Sequence[str]) -> frozenset[str]:
     if len(names) <= 1:
         return _ALL_VERDICT_BOOLS
-    non_v = [n for raw in names if (n := _norm(raw)) not in _ALL_VERDICT_BOOLS]
+    nv = (n for r in names if (n := _norm(r)) not in _ALL_VERDICT_BOOLS)
     return (
-        _ALL_VERDICT_BOOLS
-        if all(n in _VERDICT_AUX_FIELDS for n in non_v)
-        else _EXPLICIT_VERDICT_BOOL_FIELDS
+        _ALL_VERDICT_BOOLS if all(n in _VERDICT_AUX_FIELDS for n in nv) else _EXPLICIT_VERDICT_BOOLS
     )
-
-
-def _strip_short(tmpl: str) -> Callable[[re.Match[str]], str]:
-    def _repl(m: re.Match[str]) -> str:
-        return (
-            tmpl.format(**m.groupdict())
-            if len(m.group("inner").strip()) <= _MAX_UI_LABEL_LEN
-            else m.group(0)
-        )
-
-    return _repl
-
-
-def _strip_direct_click(m: re.Match[str]) -> str:
-    inner = m.group("inner").strip()
-    words = inner.lower().split()
-    too_long = len(inner) > _MAX_UI_LABEL_LEN
-    bad_multi = len(words) > 1 and any(w in _DIRECT_CLICK_FORBIDDEN_MULTI_WORDS for w in words)
-    return m.group(0) if (too_long or bad_multi) else m.group("prefix")
 
 
 def _match_prompt_verdict(text: str) -> str | None:
@@ -246,54 +170,45 @@ def _match_prompt_verdict(text: str) -> str | None:
         (_UNQUOTED_UI_LABEL_RE, "{prefix} {suffix}"),
         (_UNQUOTED_SELECT_FROM_UI_RE, "{prefix} {suffix}"),
     ):
-        cleaned = pat.sub(_strip_short(tmpl), cleaned)
+
+        def _repl(m: re.Match[str], t: str = tmpl) -> str:
+            return (
+                t.format(**m.groupdict())
+                if len(m.group("inner").strip()) <= _MAX_UI_LABEL_LEN
+                else m.group(0)
+            )
+
+        cleaned = pat.sub(_repl, cleaned)
     cleaned = _DIRECT_UI_CLICK_RE.sub(_strip_direct_click, cleaned)
     for pat in _SAFE_UI_STRIP_RES:
         cleaned = pat.sub(" ", cleaned)
     return next((rule for rule, pat in _PROMPT_VERDICT_RULES if pat.search(cleaned)), None)
 
 
-def _is_namedtuple_type(tp: Any) -> bool:
-    return (
-        isinstance(tp, type)
-        and issubclass(tp, tuple)
-        and isinstance(getattr(tp, "_fields", None), tuple)
-    )
-
-
-def _is_typeddict(tp: Any) -> bool:
-    return typing.is_typeddict(tp) or (
-        isinstance(tp, type)
-        and issubclass(tp, dict)
-        and isinstance(getattr(tp, "__required_keys__", None), frozenset)
-        and isinstance(getattr(tp, "__optional_keys__", None), frozenset)
-        and isinstance(getattr(tp, "__total__", None), bool)
-    )
-
-
 def _is_verdict_literal_values(values: Sequence[Any]) -> bool:
     nn = [v for v in values if v is not None]
-    if not nn:
-        return False
-    if all(isinstance(v, bool) for v in nn):
-        return True
+    return bool(nn) and (
+        all(isinstance(v, bool) for v in nn)
+        or (
+            all(isinstance(v, str) for v in nn)
+            and {v.strip().lower() for v in nn} in _VERDICT_LITERAL_PAIRS
+        )
+    )
+
+
+def _is_bool_str_pair(items: Sequence[Any], fn: Callable[[Any, str], bool]) -> bool:
     return (
-        all(isinstance(v, str) for v in nn)
-        and {v.strip().lower() for v in nn} in _VERDICT_LITERAL_PAIRS
+        len(items) == 2 and any(fn(x, "bool") for x in items) and any(fn(x, "str") for x in items)
     )
 
 
 def _is_pair_or_all_verdict(
-    items: Sequence[Any], match: Callable[[Any, str], bool], *, allow_ellipsis: bool = False
+    items: Sequence[Any], fn: Callable[[Any, str], bool], *, allow_ellipsis: bool = False
 ) -> bool:
-    non_ell = [x for x in items if not (allow_ellipsis and x is Ellipsis)]
-    if not non_ell:
-        return False
-    if all(match(x, "verdict") for x in non_ell):
-        return True
-    return len(non_ell) == len(items) == 2 and (
-        (match(non_ell[0], "str") and match(non_ell[1], "bool"))
-        or (match(non_ell[0], "bool") and match(non_ell[1], "str"))
+    ne = [x for x in items if not (allow_ellipsis and x is Ellipsis)]
+    return bool(ne) and (
+        all(fn(x, "verdict") for x in ne)
+        or (len(ne) == len(items) == 2 and _is_bool_str_pair(ne, fn))
     )
 
 
@@ -304,24 +219,47 @@ def _ast_subscript(node: ast.Subscript) -> tuple[str, list[ast.AST]]:
 
 
 def _ast_non_none_union(node: ast.AST) -> list[ast.AST] | None:
-    def _is_none(n: ast.AST) -> bool:
-        return (isinstance(n, ast.Constant) and n.value is None) or (
-            isinstance(n, ast.Name) and n.id == "None"
-        )
-
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         stack: list[ast.AST] = [node]
-        parts: list[ast.AST] = []
+        raw: list[ast.AST] = []
         while stack:
             cur = stack.pop()
             if isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.BitOr):
                 stack.extend((cur.right, cur.left))
-            elif not _is_none(cur):
-                parts.append(cur)
-        return parts
-    if isinstance(node, ast.Subscript) and (sub := _ast_subscript(node))[0] == "Union":
-        return [e for e in sub[1] if not _is_none(e)]
+            else:
+                raw.append(cur)
+    elif isinstance(node, ast.Subscript) and (sub := _ast_subscript(node))[0] == "Union":
+        raw = sub[1]
+    else:
+        return None
+    return [
+        e
+        for e in raw
+        if not (isinstance(e, ast.Constant) and e.value is None)
+        and not (isinstance(e, ast.Name) and e.id == "None")
+    ]
+
+
+def _unwrap_alias(tp: Any) -> Any | None:
+    tat = getattr(typing, "TypeAliasType", None)
+    if tat is not None and isinstance(tp, tat):
+        return tp.__value__
+    if callable(tp) and "__supertype__" in getattr(tp, "__dict__", ()):
+        return tp.__supertype__
     return None
+
+
+def _strip_direct_click(m: re.Match[str]) -> str:
+    inner = m.group("inner").strip()
+    words = inner.lower().split()
+    if len(inner) > _MAX_UI_LABEL_LEN or (len(words) > 1 and _DIRECT_CLICK_FORBIDDEN & set(words)):
+        return m.group(0)
+    return m.group("prefix")
+
+
+def _pattern_is_verdict(pat: str) -> bool:
+    s = re.sub(r"^\^(?:\(\?:|\()?|(?:\))?\$$", "", pat.strip())
+    return {p.strip().lower() for p in s.split("|") if p.strip()} in _VERDICT_LITERAL_PAIRS
 
 
 def _ast_matches(node: ast.AST, mode: str) -> bool:
@@ -331,8 +269,11 @@ def _ast_matches(node: ast.AST, mode: str) -> bool:
         mode == "top" and _ast_matches(node, "verdict")
     ):
         return True
-    if (parts := _ast_non_none_union(node)) is not None:
-        return bool(parts) and all(_ast_matches(p, mode) for p in parts)
+    if (ps := _ast_non_none_union(node)) is not None:
+        return bool(ps) and (
+            all(_ast_matches(p, mode) for p in ps)
+            or (mode == "top" and _is_bool_str_pair(ps, _ast_matches))
+        )
     if not isinstance(node, ast.Subscript):
         return False
     base, elts = _ast_subscript(node)
@@ -340,28 +281,31 @@ def _ast_matches(node: ast.AST, mode: str) -> bool:
         return bool(elts) and _ast_matches(elts[0], mode)
     if base == "Literal" and mode in ("bool", "verdict"):
         vals = [e.value for e in elts if isinstance(e, ast.Constant)]
-        ok = bool(vals) and len(vals) == len(elts)
-        return ok and (
+        return len(vals) == len(elts) > 0 and (
             all(isinstance(v, bool) for v in vals)
             if mode == "bool"
             else _is_verdict_literal_values(vals)
         )
     if mode == "verdict" and base in _AST_BOOL_MAPPINGS:
         return len(elts) == 2 and _ast_matches(elts[1], "verdict")
-    if mode == "top" and base in ("tuple", "Tuple"):
-        no_ell = [e for e in elts if not (isinstance(e, ast.Constant) and e.value is Ellipsis)]
-        return (
-            len(no_ell) == len(elts)
-            and _is_pair_or_all_verdict(no_ell, _ast_matches)
-            or (bool(no_ell) and all(_ast_matches(e, "verdict") for e in no_ell))
+    if mode != "top":
+        return False
+    if base in ("tuple", "Tuple"):
+        ne = [e for e in elts if not (isinstance(e, ast.Constant) and e.value is Ellipsis)]
+        return (len(ne) == len(elts) and _is_pair_or_all_verdict(ne, _ast_matches)) or (
+            bool(ne) and all(_ast_matches(e, "verdict") for e in ne)
         )
-    if mode == "top" and base in _AST_BOOL_CONTAINERS:
-        return bool(elts) and all(_ast_matches(e, "verdict") for e in elts)
-    return False
+    return (
+        base in _AST_BOOL_CONTAINERS
+        and bool(elts)
+        and all(_ast_matches(e, "verdict") for e in elts)
+    )
 
 
 def _type_matches(tp: Any, mode: str, visited: frozenset[int] = frozenset()) -> bool:
     tp = tp.__forward_arg__ if isinstance(tp, ForwardRef) else tp
+    if (uw := _unwrap_alias(tp)) is not None:
+        return False if id(tp) in visited else _type_matches(uw, mode, visited | {id(tp)})
     if (mode == "bool" and tp is bool) or (mode == "str" and tp is str):
         return True
     if isinstance(tp, str):
@@ -376,15 +320,17 @@ def _type_matches(tp: Any, mode: str, visited: frozenset[int] = frozenset()) -> 
     if mode == "verdict" and isinstance(tp, type) and issubclass(tp, enum.Enum):
         return _is_verdict_literal_values([m.value for m in tp])
     if isinstance(tp, type) and issubclass(tp, RootModel) and tp is not RootModel:
-        if id(tp) in visited or (rf := tp.model_fields.get("root")) is None:
-            return False
-        return _type_matches(rf.annotation, mode, visited | {id(tp)})
+        rf = None if id(tp) in visited else tp.model_fields.get("root")
+        return rf is not None and _type_matches(rf.annotation, mode, visited | {id(tp)})
     origin, args = get_origin(tp), get_args(tp)
     if origin in _WRAPPER_ORIGINS:
         return bool(args) and _type_matches(args[0], mode, visited)
     if origin in (Union, types.UnionType):
-        non_none = [a for a in args if a is not type(None)]
-        return bool(non_none) and all(_type_matches(a, mode, visited) for a in non_none)
+        nn = [a for a in args if a is not type(None)]
+        return bool(nn) and (
+            all(_type_matches(a, mode, visited) for a in nn)
+            or (mode == "top" and _is_bool_str_pair(nn, lambda x, m: _type_matches(x, m, visited)))
+        )
     if origin is Literal and mode in ("bool", "verdict"):
         return bool(args) and (
             all(isinstance(a, bool) for a in args)
@@ -393,19 +339,27 @@ def _type_matches(tp: Any, mode: str, visited: frozenset[int] = frozenset()) -> 
         )
     if mode == "verdict" and origin in _BOOL_MAPPINGS:
         return len(args) == 2 and _type_matches(args[1], "verdict", visited)
-    if mode == "top" and origin is tuple:
+    if mode != "top":
+        return False
+    if origin is tuple:
         return _is_pair_or_all_verdict(
             args, lambda x, m: _type_matches(x, m, visited), allow_ellipsis=True
         )
-    if mode == "top" and origin in _BOOL_CONTAINERS:
-        c_args = [a for a in args if a is not Ellipsis]
-        return bool(c_args) and all(_type_matches(a, "verdict", visited) for a in c_args)
-    return False
+    return (
+        origin in _BOOL_CONTAINERS
+        and bool(ca := [a for a in args if a is not Ellipsis])
+        and all(_type_matches(a, "verdict", visited) for a in ca)
+    )
+
+
+def _first(items: _abc.Iterable[Any], fn: Callable[[Any], str | None]) -> str | None:
+    return next((r for x in items if (r := fn(x)) is not None), None)
 
 
 def _meta_hit(text: Any, kind: str = "description") -> str | None:
-    rule = _match_prompt_verdict(text) if isinstance(text, str) else None
-    return f"schema_verdict_{kind}:{rule}" if rule is not None else None
+    if isinstance(text, str) and (r := _match_prompt_verdict(text)) is not None:
+        return f"schema_verdict_{kind}:{r}"
+    return None
 
 
 def _inspect_meta(obj: Any, visited: set[int]) -> str | None:
@@ -431,18 +385,12 @@ def _inspect_meta(obj: Any, visited: set[int]) -> str | None:
     return None
 
 
-def _first(items: _abc.Iterable[Any], fn: Callable[[Any], str | None]) -> str | None:
-    return next((r for x in items if (r := fn(x)) is not None), None)
-
-
 def _resolve_json_ref(ref: str, root: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    if ref == "#":
-        return root
-    if not ref.startswith("#/"):
-        return None
+    if ref == "#" or not ref.startswith("#/"):
+        return root if ref == "#" else None
     cur: Any = root
-    for raw_part in ref[2:].split("/"):
-        part = raw_part.replace("~1", "/").replace("~0", "~")
+    for raw in ref[2:].split("/"):
+        part = raw.replace("~1", "/").replace("~0", "~")
         if not isinstance(cur, Mapping) or part not in cur:
             return None
         cur = cur[part]
@@ -451,41 +399,75 @@ def _resolve_json_ref(ref: str, root: Mapping[str, Any]) -> Mapping[str, Any] | 
 
 def _json_is_scalar(sub: Mapping[str, Any], target: str) -> bool:
     rt = sub.get("type")
-    if rt == target:
+    if rt == target or (
+        isinstance(rt, list)
+        and bool(nn := [t for t in rt if t != "null"])
+        and all(t == target for t in nn)
+    ):
         return True
-    if isinstance(rt, list):
-        nn = [t for t in rt if t != "null"]
-        return bool(nn) and all(t == target for t in nn)
-    if target == "boolean":
-        if "const" in sub and isinstance(sub["const"], bool):
-            return True
-        re_list = sub.get("enum")
-        if isinstance(re_list, list) and re_list and all(isinstance(v, bool) for v in re_list):
-            return True
-    for key in ("anyOf", "oneOf"):
-        if isinstance((br := sub.get(key)), list):
-            nn_b = [b for b in br if isinstance(b, Mapping) and b.get("type") != "null"]
-            if nn_b and all(_json_is_scalar(b, target) for b in nn_b):
-                return True
-    return False
+    if target == "boolean" and (
+        isinstance(sub.get("const"), bool)
+        or (
+            isinstance((el := sub.get("enum")), list)
+            and el
+            and all(isinstance(v, bool) for v in el)
+        )
+    ):
+        return True
+    return any(
+        isinstance((br := sub.get(k)), list)
+        and bool(nn := [b for b in br if isinstance(b, Mapping) and b.get("type") != "null"])
+        and all(_json_is_scalar(b, target) for b in nn)
+        for k in ("anyOf", "oneOf")
+    )
 
 
 def _json_is_verdict(
     sub: Mapping[str, Any],
     root: Mapping[str, Any] | None = None,
     _seen: frozenset[int] = frozenset(),
+    *,
+    allow_top: bool = False,
 ) -> bool:
     if id(sub) in _seen:
         return False
+    seen = _seen | {id(sub)}
+    ref = sub.get("$ref")
+    if root is not None and isinstance(ref, str) and (t := _resolve_json_ref(ref, root)):
+        return _json_is_verdict(t, root, seen, allow_top=allow_top)
+    ev = sub.get("enum")
+    if _json_is_scalar(sub, "boolean") or (isinstance(ev, list) and _is_verdict_literal_values(ev)):
+        return True
+    rt, items = sub.get("type"), sub.get("items")
     if (
-        root is not None
-        and isinstance((ref := sub.get("$ref")), str)
-        and (t := _resolve_json_ref(ref, root)) is not None
+        allow_top
+        and isinstance(rt, list)
+        and {t for t in rt if t != "null"} == {"boolean", "string"}
     ):
-        return _json_is_verdict(t, root, _seen | {id(sub)})
-    return _json_is_scalar(sub, "boolean") or (
-        isinstance(sub.get("enum"), list) and _is_verdict_literal_values(sub["enum"])
-    )
+        return True
+    if allow_top and isinstance(items, Mapping) and _json_is_verdict(items, root, seen):
+        return True
+    for k in ("anyOf", "oneOf", "allOf"):
+        br = sub.get(k)
+        nn = (
+            [b for b in br if isinstance(b, Mapping) and b.get("type") != "null"]
+            if isinstance(br, list)
+            else []
+        )
+        if not nn:
+            continue
+        verdicts = [_json_is_verdict(b, root, seen, allow_top=allow_top) for b in nn]
+        if any(verdicts) if k == "allOf" else all(verdicts):
+            return True
+        if (
+            k != "allOf"
+            and allow_top
+            and _is_bool_str_pair(
+                nn, lambda b, m: _json_is_scalar(b, "boolean" if m == "bool" else "string")
+            )
+        ):
+            return True
+    return False
 
 
 def _inspect_json(
@@ -501,13 +483,14 @@ def _inspect_json(
     root = schema if root_schema is None else root_schema
     if found := _meta_hit(schema.get("description")) or _meta_hit(schema.get("title"), "title"):
         return found
+    ref = schema.get("$ref")
     if (
-        isinstance((ref := schema.get("$ref")), str)
-        and (target := _resolve_json_ref(ref, root)) is not None
-        and (found := _inspect_json(target, visited, is_top_level=is_top_level, root_schema=root))
+        isinstance(ref, str)
+        and (t := _resolve_json_ref(ref, root))
+        and (found := _inspect_json(t, visited, is_top_level=is_top_level, root_schema=root))
     ):
         return found
-    if is_top_level and _json_is_verdict(schema, root):
+    if is_top_level and _json_is_verdict(schema, root, allow_top=True):
         return "schema_bare_bool"
 
     def scan(s: Any, top: bool = False) -> str | None:
@@ -517,67 +500,85 @@ def _inspect_json(
             else None
         )
 
-    raw_props = schema.get("properties")
-    if isinstance(raw_props, Mapping):
-        v_names = _verdict_field_names([k for k in raw_props if isinstance(k, str)])
-        for name, prop in raw_props.items():
+    props = schema.get("properties")
+    if isinstance(props, Mapping):
+        v_names = _verdict_field_names([k for k in props if isinstance(k, str)])
+        for name, prop in props.items():
             if not isinstance(prop, Mapping):
                 continue
-            if isinstance(name, str) and _norm(name) in v_names and _json_is_verdict(prop, root):
+            n = _norm(name) if isinstance(name, str) else ""
+            pat = prop.get("pattern")
+            v_ok = _json_is_verdict(prop, root, allow_top=True)
+            e_ok = (isinstance(pat, str) and _pattern_is_verdict(pat)) or (
+                v_ok and not _json_is_scalar(prop, "boolean")
+            )
+            if (n in v_names and v_ok) or (n in _VERDICT_ENUM_FIELDS and e_ok):
                 return f"schema_verdict_field:{name}"
             if found := scan(prop):
                 return found
-    for list_key in ("prefixItems", "items"):
-        val = schema.get(list_key)
+    for lk in ("prefixItems", "items"):
+        val = schema.get(lk)
         if isinstance(val, list):
             if (
                 is_top_level
                 and all(isinstance(i, Mapping) for i in val)
                 and _is_pair_or_all_verdict(
                     val,
-                    lambda m, kind: (
+                    lambda m, k: (
                         _json_is_verdict(m, root)
-                        if kind == "verdict"
-                        else _json_is_scalar(m, "string" if kind == "str" else "boolean")
+                        if k == "verdict"
+                        else _json_is_scalar(m, "boolean" if k == "bool" else "string")
                     ),
                 )
             ):
                 return "schema_bare_bool"
             if found := _first(val, scan):
                 return found
-        elif list_key == "items" and isinstance(val, Mapping):
-            if is_top_level and _json_is_verdict(val, root):
-                return "schema_bare_bool"
-            if found := scan(val):
-                return found
-    if isinstance((add_props := schema.get("additionalProperties")), Mapping):
-        if is_top_level and not raw_props and _json_is_verdict(add_props, root):
-            return "schema_bare_bool"
-        if found := scan(add_props):
+    for sk, check_top in (
+        ("items", is_top_level),
+        ("additionalProperties", is_top_level and not props),
+    ):
+        val = schema.get(sk)
+        if isinstance(val, Mapping) and (
+            found := (
+                "schema_bare_bool" if check_top and _json_is_verdict(val, root) else scan(val)
+            )
+        ):
             return found
-    for key in ("anyOf", "oneOf", "allOf"):
-        if isinstance((br := schema.get(key)), list):
+    for k in ("anyOf", "oneOf", "allOf"):
+        br = schema.get(k)
+        if isinstance(br, list):
             nn = [b for b in br if isinstance(b, Mapping) and b.get("type") != "null"]
             only_one = is_top_level and len(nn) == 1
             for b in nn:
                 if found := scan(b, only_one):
                     return found
-    return _first(
-        (d for k in ("$defs", "definitions") if isinstance((d := schema.get(k)), Mapping)),
-        lambda d: _first(d.values(), scan),
-    )
+    defs = (d for k in ("$defs", "definitions") if isinstance((d := schema.get(k)), Mapping))
+    return _first(defs, lambda d: _first(d.values(), scan))
 
 
 def _alias_names(obj: Any) -> list[str]:
     if isinstance(obj, str) and obj:
         return [obj]
-    for attr in ("choices", "path"):
-        seq = getattr(obj, attr, None)
-        if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)):
-            if attr == "choices":
-                return [n for item in seq for n in _alias_names(item)]
-            return [item for item in seq if isinstance(item, str) and item]
+    if isinstance((choices := getattr(obj, "choices", None)), Sequence) and not isinstance(
+        choices, (str, bytes)
+    ):
+        return [n for i in choices for n in _alias_names(i)]
+    if isinstance((path := getattr(obj, "path", None)), Sequence) and not isinstance(
+        path, (str, bytes)
+    ):
+        return [i for i in path if isinstance(i, str) and i]
     return []
+
+
+def _field_hit(
+    name: str, ann: Any, v_names: frozenset[str], *, has_ann: bool = True, has_pat: bool = False
+) -> bool:
+    n = _norm(name)
+    if n in v_names and (not has_ann or _type_matches(ann, "top")):
+        return True
+    non_bool = has_ann and _type_matches(ann, "verdict") and not _type_matches(ann, "bool")
+    return n in (v_names | _VERDICT_ENUM_FIELDS) and (has_pat or non_bool)
 
 
 def _inspect_fields(
@@ -586,13 +587,13 @@ def _inspect_fields(
     *,
     has_ann: bool = True,
 ) -> str | None:
-    v_names = _verdict_field_names([name for name, _, _ in fields])
+    v_names = _verdict_field_names([n for n, _, _ in fields])
     for name, ann, meta in fields:
         if isinstance(meta, Mapping) and (
             found := _meta_hit(meta.get("description")) or _meta_hit(meta.get("title"), "title")
         ):
             return found
-        if _norm(name) in v_names and (not has_ann or _type_matches(ann, "verdict")):
+        if _field_hit(name, ann, v_names, has_ann=has_ann):
             return f"schema_verdict_field:{name}"
         if nested := _inspect_schema(ann, visited):
             return nested
@@ -621,38 +622,28 @@ def _inspect_model(tp: type[BaseModel], visited: set[int], *, is_top_level: bool
                 or _inspect_schema(rf.annotation, visited, is_top_level=is_top_level)
             )
         )
+    aliases = ("alias", "validation_alias", "serialization_alias")
     names_map = {
         fn: tuple(
-            dict.fromkeys(
-                [
-                    fn,
-                    *(
-                        n
-                        for a in ("alias", "validation_alias", "serialization_alias")
-                        for n in _alias_names(getattr(fi, a, None))
-                    ),
-                ]
-            )
+            dict.fromkeys([fn, *(n for a in aliases for n in _alias_names(getattr(fi, a, None)))])
         )
         for fn, fi in tp.model_fields.items()
     }
+    allowed_non_domain = _ALL_VERDICT_BOOLS | _VERDICT_AUX_FIELDS
     has_domain = len(names_map) > 1 and any(
-        all(_norm(c) not in (_ALL_VERDICT_BOOLS | _VERDICT_AUX_FIELDS) for c in cands)
-        for cands in names_map.values()
+        all(_norm(c) not in allowed_non_domain for c in cs) for cs in names_map.values()
     )
-    v_names = _EXPLICIT_VERDICT_BOOL_FIELDS if has_domain else _ALL_VERDICT_BOOLS
+    v_names = _EXPLICIT_VERDICT_BOOLS if has_domain else _ALL_VERDICT_BOOLS
     for fn, fi in tp.model_fields.items():
         if found := _inspect_meta(fi, visited):
             return found
-        if hit := next(
-            (
-                c
-                for c in names_map[fn]
-                if _norm(c) in v_names and _type_matches(fi.annotation, "verdict")
-            ),
-            None,
-        ):
-            return f"schema_verdict_field:{hit}"
+        hp = any(
+            isinstance((p := getattr(m, "pattern", None)), str) and _pattern_is_verdict(p)
+            for m in (getattr(fi, "metadata", ()) or ())
+        )
+        for cand in names_map[fn]:
+            if _field_hit(cand, fi.annotation, v_names, has_pat=hp):
+                return f"schema_verdict_field:{cand}"
         if nested := _inspect_schema(fi.annotation, visited):
             return nested
     return None
@@ -663,6 +654,11 @@ def _inspect_schema(tp: Any, visited: set[int], *, is_top_level: bool = False) -
         return None
     if isinstance(tp, Mapping):
         return _inspect_json(tp, visited, is_top_level=is_top_level)
+    if (uw := _unwrap_alias(tp)) is not None:
+        if id(tp) in visited:
+            return None
+        visited.add(id(tp))
+        return _inspect_schema(uw, visited, is_top_level=is_top_level)
     if is_top_level and _type_matches(tp, "top"):
         return "schema_bare_bool"
     if isinstance(tp, (str, ForwardRef)):
@@ -670,7 +666,18 @@ def _inspect_schema(tp: Any, visited: set[int], *, is_top_level: bool = False) -
     if isinstance(tp, type) and issubclass(tp, BaseModel):
         return _inspect_model(tp, visited, is_top_level=is_top_level)
     is_dc = dataclasses.is_dataclass(tp) and isinstance(tp, type)
-    if _is_typeddict(tp) or is_dc or _is_namedtuple_type(tp):
+    is_nt = (
+        isinstance(tp, type)
+        and issubclass(tp, tuple)
+        and isinstance(getattr(tp, "_fields", None), tuple)
+    )
+    is_td = typing.is_typeddict(tp) or (
+        isinstance(tp, type)
+        and issubclass(tp, dict)
+        and isinstance(getattr(tp, "__total__", None), bool)
+        and isinstance(getattr(tp, "__required_keys__", None), frozenset)
+    )
+    if is_td or is_dc or is_nt:
         if id(tp) in visited:
             return None
         visited.add(id(tp))
@@ -682,15 +689,12 @@ def _inspect_schema(tp: Any, visited: set[int], *, is_top_level: bool = False) -
                 if isinstance((raw := getattr(tp, "__annotations__", None)), Mapping)
                 else {}
             )
-        if is_dc:
-            return _inspect_fields(
-                [(f.name, hints.get(f.name, f.type), f.metadata) for f in dataclasses.fields(tp)],
-                visited,
-            )
-        names = tp._fields if _is_namedtuple_type(tp) else hints
-        return _inspect_fields(
-            [(n, hints.get(n), None) for n in names], visited, has_ann=bool(hints)
+        items = (
+            [(f.name, hints.get(f.name, f.type), f.metadata) for f in dataclasses.fields(tp)]
+            if is_dc
+            else [(n, hints.get(n), None) for n in (tp._fields if is_nt else hints)]
         )
+        return _inspect_fields(items, visited, has_ann=is_dc or bool(hints))
     origin, args = get_origin(tp), get_args(tp)
     if origin is None:
         return None
@@ -717,31 +721,30 @@ def validate_no_ai_oracle(
     """Validate that an AI prompt and optional extraction schema do not act as a test oracle."""
     if mode == "off":
         return None
-    safe_prompt = prompt if isinstance(prompt, str) else ""
-    rule = _match_prompt_verdict(safe_prompt)
-    suggestion = _PROMPT_SUGGESTION
+    safe = prompt if isinstance(prompt, str) else ""
+    rule, suggestion = _match_prompt_verdict(safe), _PROMPT_SUGGESTION
     if rule is None and schema is not None:
         rule = _inspect_schema(schema, visited=set(), is_top_level=True)
         suggestion = _SCHEMA_SUGGESTION
     if rule is None:
         return None
-    excerpt = " ".join(redact_inline_secrets(redact_url(safe_prompt)).split())
+    excerpt = " ".join(redact_inline_secrets(redact_url(safe)).split())
     excerpt = excerpt if len(excerpt) <= 120 else f"{excerpt[:117]}..."
-    event = OracleGuardEvent(
-        entrypoint=entrypoint,
-        matched_rule=rule,
-        prompt_excerpt=excerpt,
-        suggestion=suggestion,
-        mode="warn" if mode == "warn" else "strict",
-    )
+    kw: dict[str, Any] = {
+        "entrypoint": entrypoint,
+        "matched_rule": rule,
+        "prompt_excerpt": excerpt,
+        "suggestion": suggestion,
+    }
+    event = OracleGuardEvent(**kw, mode="warn" if mode == "warn" else "strict")
     if on_violation is not None:
         on_violation(event)
     if mode == "warn":
-        msg = f"Zero-Trust Oracle Guard warning on `{entrypoint}` (rule={rule})."
-        if excerpt:
-            msg += f" Prompt excerpt: {excerpt!r}."
-        warnings.warn(f"{msg} Suggestion: {suggestion}", UserWarning, stacklevel=3)
+        extra = f" Prompt excerpt: {excerpt!r}." if excerpt else ""
+        warnings.warn(
+            f"Zero-Trust Oracle Guard warning on `{entrypoint}` (rule={rule}).{extra} Suggestion: {suggestion}",
+            UserWarning,
+            stacklevel=3,
+        )
         return event
-    raise AIOracleForbiddenError(
-        entrypoint=entrypoint, matched_rule=rule, prompt_excerpt=excerpt, suggestion=suggestion
-    )
+    raise AIOracleForbiddenError(**kw)

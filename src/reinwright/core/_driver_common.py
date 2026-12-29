@@ -404,11 +404,12 @@ def resolve_action_target(
         for mark in marks:
             if mark.mark_id == action.mark_id:
                 label = mark.name or mark.text or mark.placeholder or mark.tag
+                type_attr = ' type="password"' if mark.input_type.lower() == "password" else ""
                 return (
                     mark,
                     mark.bbox.center_x,
                     mark.bbox.center_y,
-                    f"[{mark.mark_id}] <{mark.tag}> {label}".strip(),
+                    f"[{mark.mark_id}] <{mark.tag}{type_attr}> {label}".strip(),
                     None,
                 )
         if action.x is not None and action.y is not None:

@@ -56,13 +56,17 @@ class RegisteredNetworkRule:
 
 
 def _format_exc_chain(exc: BaseException) -> str:
-    """Format an exception and its causal chain with inline secrets redacted."""
+    """Format an exception and its causal chain (including __notes__) with inline secrets redacted."""
     parts: list[str] = []
     cur: BaseException | None = exc
     seen: set[int] = set()
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        parts.append(str(cur) if cur is exc else f"{type(cur).__name__}: {cur}")
+        head = str(cur) if cur is exc else f"{type(cur).__name__}: {cur}"
+        notes = getattr(cur, "__notes__", None)
+        if isinstance(notes, Sequence) and not isinstance(notes, (str, bytes)) and notes:
+            head = f"{head} [notes: {'; '.join(str(n) for n in notes)}]"
+        parts.append(head)
         cur = (
             cur.__cause__
             if cur.__cause__ is not None

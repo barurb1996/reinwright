@@ -127,6 +127,38 @@ _LOCK_LEGACY_PID_RE = re.compile(r"^(\d+):\d+:\d+$")
 
 ENV_SECRET_REF_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
 DATA_SECRET_REF_RE = re.compile(r"^\$\{DATA:([A-Za-z0-9_.-]+)\}$")
+_LITERAL_VALUE_ACTIONS: frozenset[ActionType] = frozenset(
+    {
+        ActionType.FILL,
+        ActionType.TYPE,
+        ActionType.SELECT,
+        ActionType.NAVIGATE,
+        ActionType.HANDLE_DIALOG,
+        ActionType.UPLOAD_FILE,
+    }
+)
+
+
+def _is_literal_value(value: str | None) -> bool:
+    return bool(
+        value
+        and value != REDACTED
+        and not (ENV_SECRET_REF_RE.match(value) or DATA_SECRET_REF_RE.match(value))
+    )
+
+
+def _action_has_literal_value(action: AgentAction) -> bool:
+    if action.action not in _LITERAL_VALUE_ACTIONS:
+        return False
+    if action.action == ActionType.NAVIGATE:
+        return _is_literal_value(action.url)
+    if action.action == ActionType.HANDLE_DIALOG:
+        return _is_literal_value(action.dialog_prompt_text)
+    if action.action == ActionType.UPLOAD_FILE:
+        return any(_is_literal_value(p) for p in (action.file_paths or ()))
+    return _is_literal_value(action.text)
+
+
 _EXTRA_SENSITIVE_FIELD_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"(?:otp|totp|mfa|2fa|passphrase|security[\s_-]?code|verification[\s_-]?code|"
@@ -614,7 +646,8 @@ def sanitize_test_name(test_name: str, *, include_hash: bool = False) -> str:
     suffix is appended so distinct test names can never collide on disk.
     """
     raw = test_name.strip() or "default"
-    cleaned = _SAFE_NAME_RE.sub("_", raw).strip("_.") or "default"
+    safe_raw = redact_inline_secrets(redact_url(raw))
+    cleaned = _SAFE_NAME_RE.sub("_", safe_raw).strip("_.") or "default"
     if include_hash or len(cleaned) > 120:
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
         cleaned = f"{cleaned[:100]}_{digest}"
@@ -1152,17 +1185,17 @@ def _sanitize_frame_path_segment(segment: str) -> str:
 
 
 def element_fingerprint(mark: ElementMark) -> dict[str, Any]:
-    """Build a deterministic attribute fingerprint for a web `ElementMark`."""
+    """Build a deterministic secret-redacted attribute fingerprint for a web `ElementMark`."""
     return {
-        "tag": mark.tag,
-        "role": mark.role,
-        "name": mark.name,
-        "text": mark.text,
-        "placeholder": mark.placeholder,
-        "aria_label": mark.aria_label,
-        "input_type": mark.input_type,
-        "selector": mark.selector,
-        "context": mark.context,
+        "tag": redact_inline_secrets(mark.tag),
+        "role": redact_inline_secrets(mark.role),
+        "name": redact_inline_secrets(mark.name),
+        "text": redact_inline_secrets(mark.text),
+        "placeholder": redact_inline_secrets(mark.placeholder),
+        "aria_label": redact_inline_secrets(mark.aria_label),
+        "input_type": redact_inline_secrets(mark.input_type),
+        "selector": redact_inline_secrets(mark.selector),
+        "context": redact_inline_secrets(mark.context),
         "frame_path": [_sanitize_frame_path_segment(seg) for seg in mark.frame_path],
     }
 
@@ -1577,9 +1610,8 @@ class ReplayCacheStore:
             return None
         return dict(raw_meta) if isinstance(raw_meta, dict) else None
 
-    def _read_document_for_write(self, test_name: str, primary: Path) -> dict[str, Any]:
+    def _read_document_for_write(self, primary: Path) -> dict[str, Any]:
         """Read the primary cache file fresh from disk before updating."""
-        del test_name
         return self._read_document(primary, use_cache=False)
 
     @staticmethod
@@ -1663,7 +1695,7 @@ class ReplayCacheStore:
 
         path = self.path_for(test_name)
         with self._file_lock(path):
-            doc = self._read_document_for_write(test_name, path)
+            doc = self._read_document_for_write(path)
             entries = dict(doc.get("entries") or {})
             entry_meta = dict(doc.get("entry_meta") or {})
 
@@ -1771,12 +1803,9 @@ class ReplayCacheStore:
                 cached_action.mark_id is None or cached_action.action == ActionType.DONE
             ):
                 continue
-            if (
-                cached_action.action in (ActionType.FILL, ActionType.TYPE, ActionType.SELECT)
-                and (txt := (cached_action.text or ""))
-                and txt != REDACTED
-                and not (ENV_SECRET_REF_RE.match(txt) or DATA_SECRET_REF_RE.match(txt))
-                and meta.get("context_values_hash") not in (None, ctx_vals_hash)
+            if _action_has_literal_value(cached_action) and meta.get("context_values_hash") not in (
+                None,
+                ctx_vals_hash,
             ):
                 continue
 
@@ -1879,7 +1908,7 @@ class ReplayCacheStore:
         """Atomically persist `(key -> recipe)` under `'extractions'` while preserving `'entries'`."""
         path = self.path_for(test_name)
         with self._file_lock(path):
-            doc = self._read_document_for_write(test_name, path)
+            doc = self._read_document_for_write(path)
             extractions = dict(doc.get("extractions") or {})
             extractions[key] = dict(recipe)
 

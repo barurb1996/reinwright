@@ -30,30 +30,15 @@ from reinwright.redaction import (
     REDACTED,
     is_sensitive_field,
     is_sensitive_key,
+    redact_body,
     redact_inline_secrets,
     redact_url,
 )
 from reinwright.types import ActionType, AgentAction, ElementMark, StepRecord, TestEvidence
 
 _SEMANTIC_ROLES: frozenset[str] = frozenset(
-    {
-        "button",
-        "link",
-        "textbox",
-        "checkbox",
-        "radio",
-        "combobox",
-        "listbox",
-        "option",
-        "menuitem",
-        "tab",
-        "switch",
-        "searchbox",
-        "spinbutton",
-        "slider",
-        "heading",
-        "img",
-    }
+    {"button", "link", "textbox", "checkbox", "radio", "combobox", "listbox", "option"}
+    | {"menuitem", "tab", "switch", "searchbox", "spinbutton", "slider", "heading", "img"}
 )
 
 _INPUT_VALUE_ROLES: frozenset[str] = frozenset(
@@ -664,7 +649,10 @@ def _format_frame_selector(raw_frame: str) -> str | None:
         return "iframe >> nth=0"
     if "://" in sel or sel.startswith(("/", "//")):
         parsed = urlsplit(sel)
-        src_part = parsed.path if parsed.path and parsed.path != "/" else parsed.netloc
+        raw_part = (
+            parsed.path if parsed.path and parsed.path != "/" else parsed.netloc.rsplit("@", 1)[-1]
+        )
+        src_part = redact_inline_secrets(raw_part)
         if not src_part:
             return "iframe >> nth=0"
         escaped_src = src_part.replace("\\", "\\\\").replace('"', '\\"')
@@ -1129,7 +1117,10 @@ def _parse_action_dict(raw_action: Mapping[str, Any]) -> tuple[str, AgentAction 
             parsed = AgentAction.model_validate(filtered)
             return parsed.action.value, parsed
         except ValidationError as exc:
-            raise ValueError(f"Invalid recorded action payload {raw_action!r}: {exc}") from exc
+            safe_raw = redact_body(dict(raw_action))
+            raise ValueError(
+                f"Invalid recorded action payload {safe_raw!r}: {redact_inline_secrets(str(exc))}"
+            ) from exc
 
 
 def _step_from_cache_entry(
