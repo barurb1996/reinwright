@@ -464,7 +464,7 @@ def build_mcp_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for ``python -m reinwright.harness.mcp_server``."""
+    """CLI entrypoint for ``python -m reinwright.harness.mcp``."""
     args = build_mcp_parser().parse_args(list(argv) if argv is not None else None)
     run_stdio_server(
         allow_private_network=bool(args.allow_private_network),

@@ -109,13 +109,15 @@ class TestLazyHarnessImports:
         eager = [mod for mod, is_loaded in loaded.items() if is_loaded]
         assert eager == [], f"Heavy pillar module(s) eagerly imported on subsystem access: {eager}"
 
-    def test_evaluator_backward_compat_lazy_reexports(self) -> None:
+    def test_evaluator_has_no_lazy_reexports(self) -> None:
         import reinwright.harness.evaluator as evaluator_mod
+        from reinwright.harness.invariants._common import _is_ignored, matches_pattern
 
-        assert callable(evaluator_mod.matches_pattern)
-        assert evaluator_mod.matches_pattern("https://example.com/api/orders", "/api/orders")
-        assert callable(evaluator_mod._is_ignored)
-        assert evaluator_mod._is_ignored("https://cdn.test/img.png", ["cdn.test"])
+        assert not hasattr(evaluator_mod, "_LAZY_REEXPORTS")
+        assert not hasattr(evaluator_mod, "__getattr__")
+        assert not hasattr(evaluator_mod, "matches_pattern")
+        assert matches_pattern("https://example.com/api/orders", "/api/orders")
+        assert _is_ignored("https://cdn.test/img.png", ["cdn.test"])
 
     def test_import_harness_package_and_plugin_stay_lazy(self) -> None:
         forbidden = [

@@ -126,10 +126,8 @@ def _finalize_trace_recording(
     """Stop active tracing, saving to ``traces/<sanitized>.zip`` when retained."""
     eff_node = request.node if request is not None else node
     eff_cfg = request.config if request is not None else config
-    stopper = _o._stash_get(
-        eff_node, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
-    )
-    _o._stash_set(eff_node, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper")
+    stopper = _o._stash_get(eff_node, _o._STASH_TRACE_STOPPER, None)
+    _o._stash_set(eff_node, _o._STASH_TRACE_STOPPER, None)
     if not callable(stopper):
         return None
     if trace_mode == "all" or (trace_mode == "on-failure" and test_failed):
@@ -178,14 +176,9 @@ def _wrap_async_call(
         try:
             res = await orig(*args, **kwargs)
             if not item.config.getoption("--reinwright-no-auto-verify") and not _o._stash_get(
-                item, _o._STASH_VERIFIED_IN_CALL, False, legacy_attr="_reinwright_verified_in_call"
+                item, _o._STASH_VERIFIED_IN_CALL, False
             ):
-                _o._stash_set(
-                    item,
-                    _o._STASH_VERIFIED_IN_CALL,
-                    True,
-                    legacy_attr="_reinwright_verified_in_call",
-                )
+                _o._stash_set(item, _o._STASH_VERIFIED_IN_CALL, True)
                 try:
                     if bound_async:
                         await async_arg.averify()
@@ -196,9 +189,7 @@ def _wrap_async_call(
                             await adrain()
                         active_harness.verify()
                 except ZeroTrustViolationError as exc:
-                    _o._stash_set(
-                        item, _o._STASH_CALL_ERROR, exc, legacy_attr="_reinwright_call_error"
-                    )
+                    _o._stash_set(item, _o._STASH_CALL_ERROR, exc)
                     raise
             return res
         except BaseException as exc:
@@ -212,12 +203,7 @@ def _wrap_async_call(
                     with contextlib.suppress(Exception):
                         saved = await astopper(abs_path)
                     if (out := _trace_saved_rel(rel, abs_path, saved)) is not None:
-                        _o._stash_set(
-                            item,
-                            _o._STASH_TRACE_REL_PATH,
-                            out,
-                            legacy_attr="_reinwright_trace_rel_path",
-                        )
+                        _o._stash_set(item, _o._STASH_TRACE_REL_PATH, out)
                 else:
                     with contextlib.suppress(Exception):
                         await astopper(None)
@@ -236,29 +222,18 @@ def _wire_dropin_tracing(
         )
     elif (
         trace_mode in ("on-failure", "all")
-        and _o._stash_get(
-            item, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
-        )
-        is None
+        and _o._stash_get(item, _o._STASH_TRACE_STOPPER, None) is None
         and (stopper := _start_page_tracing(page)) is not None
     ):
-        _o._stash_set(
-            item, _o._STASH_TRACE_STOPPER, stopper, legacy_attr="_reinwright_trace_stopper"
-        )
+        _o._stash_set(item, _o._STASH_TRACE_STOPPER, stopper)
 
 
 def _stop_sync_dropin_trace(
     item: pytest.Item, active_harness: Any, trace_mode: _o._TraceMode, *, failed: bool
 ) -> None:
     if (
-        _o._stash_get(
-            item, _o._STASH_TRACE_REL_PATH, None, legacy_attr="_reinwright_trace_rel_path"
-        )
-        is not None
-        or _o._stash_get(
-            item, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
-        )
-        is None
+        _o._stash_get(item, _o._STASH_TRACE_REL_PATH, None) is not None
+        or _o._stash_get(item, _o._STASH_TRACE_STOPPER, None) is None
     ):
         return
     last_rep = _o._stash_get(item, _o._STASH_TEARDOWN_REPORT, None) or active_harness._last_report
@@ -269,7 +244,7 @@ def _stop_sync_dropin_trace(
         node=item, config=item.config, trace_mode=trace_mode, test_failed=failed or zt_failed
     )
     if rel:
-        _o._stash_set(item, _o._STASH_TRACE_REL_PATH, rel, legacy_attr="_reinwright_trace_rel_path")
+        _o._stash_set(item, _o._STASH_TRACE_REL_PATH, rel)
 
 
 def _is_async_playwright_page(page: Any) -> bool:

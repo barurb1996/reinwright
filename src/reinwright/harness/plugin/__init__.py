@@ -60,11 +60,9 @@ from reinwright.harness.plugin.lifecycle import (
     pytest_terminal_summary,
 )
 from reinwright.harness.plugin.options import (
-    _EVIDENCES_KEY,
     _REINWRIGHT_CLI_OPTIONS,
     _REINWRIGHT_FIXTURE_NAMES,
     _REINWRIGHT_INI_OPTIONS,
-    _REPORT_PATHS_KEY,
     _STASH_CALL_ERROR,
     _STASH_DROPIN_MODE,
     _STASH_EVIDENCES,
@@ -112,12 +110,10 @@ from reinwright.harness.plugin.options import (
 )
 
 __all__ = [
-    "_EVIDENCES_KEY",
     "_PENDING_ASYNC_CLOSE_TASKS",
     "_REINWRIGHT_CLI_OPTIONS",
     "_REINWRIGHT_FIXTURE_NAMES",
     "_REINWRIGHT_INI_OPTIONS",
-    "_REPORT_PATHS_KEY",
     "_STASH_CALL_ERROR",
     "_STASH_DROPIN_MODE",
     "_STASH_EVIDENCES",

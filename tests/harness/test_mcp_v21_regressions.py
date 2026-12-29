@@ -11,9 +11,9 @@ from typing import Any
 
 import pytest
 
-from reinwright.harness import mcp_server
+from reinwright.core.driver import PlaywrightDriver
 from reinwright.harness.mcp.framing import CORE_TOOL_DEFINITIONS, TOOL_DEFINITIONS
-from reinwright.harness.mcp_server import verify_flow, verify_url
+from reinwright.harness.mcp.tools_verify import verify_flow, verify_url
 from reinwright.reporter.summary import save_evidence
 from reinwright.types import NetworkRecord, TestEvidence, TestStatus
 from tests.conftest import FakeBrowserDriver
@@ -84,7 +84,7 @@ class TestVerifyFlowStaleEvidencePurge:
                 stderr="ERROR collecting tests/test_broken.py\nSyntaxError: invalid syntax\n",
             )
 
-        monkeypatch.setattr(mcp_server.subprocess, "run", _collection_error_run)
+        monkeypatch.setattr(subprocess, "run", _collection_error_run)
 
         res = verify_flow("tests/test_broken.py", evidence_dir=str(ev_dir))
         assert res["exit_code"] == 2
@@ -112,7 +112,7 @@ class TestVerifyFlowStaleEvidencePurge:
             )
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="1 passed\n", stderr="")
 
-        monkeypatch.setattr(mcp_server.subprocess, "run", _fresh_run)
+        monkeypatch.setattr(subprocess, "run", _fresh_run)
 
         res = verify_flow("tests/test_fresh.py", evidence_dir=str(ev_dir))
         assert res["passed"] is True
@@ -138,7 +138,7 @@ class TestMCPAxeOnlyA11y:
             ],
         )
         monkeypatch.setattr(
-            mcp_server.PlaywrightDriver, "launch", staticmethod(lambda **_: _CleanDriver())
+            PlaywrightDriver, "launch", staticmethod(lambda **_: _CleanDriver())
         )
 
     def test_verify_url_returns_actionable_error_without_minimal_fallback(

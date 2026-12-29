@@ -228,7 +228,7 @@ def test_p0_redaction_tokens_apostrophe_inline_kv_url_header_and_mask_sync() -> 
 
 
 def test_p0_replay_cache_legacy_migration_and_heal_stale_cleanup(tmp_path: Any) -> None:
-    """First write migrates legacy unhashed cache file (no eclipse); replace_stale removes old step entry."""
+    """Legacy unhashed cache files are no longer migrated; replace_stale removes old step entry."""
     from reinwright.core.replay_cache import ReplayCacheStore, sanitize_test_name
     from reinwright.types import ActionType, AgentAction
 
@@ -248,7 +248,15 @@ def test_p0_replay_cache_legacy_migration_and_heal_stale_cleanup(tmp_path: Any) 
         encoding="utf-8",
     )
 
-    # First write to hashed path MUST migrate legacy entries + extractions
+    act_keep = AgentAction(action=ActionType.CLICK, mark_id=1, reason="Keep step 1")
+    store.put_action(
+        test_name,
+        "k_keep",
+        act_keep,
+        goal="Checkout",
+        url="https://app.test/cart",
+        step_index=1,
+    )
     act_new = AgentAction(action=ActionType.CLICK, mark_id=2, reason="Step 2")
     store.put_action(
         test_name,
@@ -258,9 +266,10 @@ def test_p0_replay_cache_legacy_migration_and_heal_stale_cleanup(tmp_path: Any) 
         url="https://app.test/cart",
         step_index=2,
     )
-    assert store.get_action(test_name, "k_legacy") == act_old
+    assert store.get_action(test_name, "k_legacy") is None
+    assert store.get_extraction(test_name, "ext_legacy") is None
+    assert store.get_action(test_name, "k_keep") == act_keep
     assert store.get_action(test_name, "k_new") == act_new
-    assert store.get_extraction(test_name, "ext_legacy") == {"version": 1, "fields": {}}
 
     # replace_stale=True replaces stale key for the same (goal, path, step_index, context_hash)
     act_healed = AgentAction(action=ActionType.CLICK, mark_id=9, reason="Healed step 2")
@@ -275,7 +284,7 @@ def test_p0_replay_cache_legacy_migration_and_heal_stale_cleanup(tmp_path: Any) 
     )
     assert store.get_action(test_name, "k_new") is None
     assert store.get_action(test_name, "k_healed") == act_healed
-    assert store.get_action(test_name, "k_legacy") == act_old
+    assert store.get_action(test_name, "k_keep") == act_keep
 
 
 def test_p0_agent_heal_recomputes_key_until_url_context_and_batch_drift(tmp_path: Any) -> None:

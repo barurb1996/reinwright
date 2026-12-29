@@ -21,7 +21,7 @@ from reinwright.exceptions import (
 from reinwright.harness.assertions import AssertionHarness
 from reinwright.harness.cli import main as cli_main
 from reinwright.harness.evaluator import ZeroTrustEvaluator
-from reinwright.harness.plugin import _EVIDENCES_KEY, pytest_configure, pytest_sessionfinish
+from reinwright.harness.plugin import _STASH_EVIDENCES, pytest_configure, pytest_sessionfinish
 from reinwright.types import (
     A11yImpact,
     ActionOutcome,
@@ -629,6 +629,7 @@ def test_plugin_xdist_worker_and_controller_merge_with_junit_sarif(
                 "--reinwright-sarif": str(sarif_out),
             }
             self.markers: list[str] = []
+            self.stash = pytest.Stash()
 
         def getoption(self, name: str) -> Any:
             return self._opts.get(name)
@@ -648,9 +649,9 @@ def test_plugin_xdist_worker_and_controller_merge_with_junit_sarif(
     # 2. Worker gw0 sessionfinish saves canonical evidence.gw0.json shard, not evidence.json
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
     worker_cfg = _FakeConfig()
-    setattr(
-        worker_cfg, _EVIDENCES_KEY, [TestEvidence(test_name="test_w0", status=TestStatus.PASSED)]
-    )
+    worker_cfg.stash[_STASH_EVIDENCES] = [
+        TestEvidence(test_name="test_w0", status=TestStatus.PASSED)
+    ]
     pytest_sessionfinish(SimpleNamespace(config=worker_cfg), 0)  # type: ignore[arg-type]
     assert (report_dir / "evidence.gw0.json").exists()
     assert not (workers_dir / "gw0.json").exists()

@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from reinwright.api.client import ReinwrightAPIClient, bearer_auth
 from reinwright.exceptions import InvariantViolationError, SecurityViolationError
 from reinwright.harness.assertions import AssertionHarness
-from reinwright.harness.mcp_server import inspect_failure
+from reinwright.harness.mcp.tools_diagnose import inspect_failure
 from reinwright.reporter.html_report import generate_html_report
 from reinwright.reporter.junit import generate_junit_report
 from reinwright.reporter.sarif import generate_sarif_report

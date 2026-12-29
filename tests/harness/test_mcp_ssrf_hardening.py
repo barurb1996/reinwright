@@ -7,12 +7,9 @@ from typing import Any
 
 import pytest
 
-from reinwright.harness.mcp_server import (
-    ReinwrightMCPServer,
-    _install_ssrf_route_guard,
-    _validate_http_url,
-    verify_url,
-)
+from reinwright.harness.mcp.server import ReinwrightMCPServer
+from reinwright.harness.mcp.ssrf import _install_ssrf_route_guard, _validate_http_url
+from reinwright.harness.mcp.tools_verify import verify_url
 from tests.fakes import FakeDriverWrapper, FakePage, FakeResponse, FakeRoute
 
 

@@ -10,9 +10,8 @@ from typing import Any
 
 import pytest
 
-from reinwright.harness import mcp_server
 from reinwright.harness.assertions import AssertionHarness
-from reinwright.harness.mcp_server import (
+from reinwright.harness.mcp.ssrf import (
     _ALLOWED_TRACE_MODES,
     _VALUE_PYTEST_FLAGS,
     _validate_evidence_path,
@@ -20,10 +19,9 @@ from reinwright.harness.mcp_server import (
     _validate_http_url,
     _validate_report_dir,
     _validate_target,
-    inspect_failure,
-    verify_flow,
-    verify_url,
 )
+from reinwright.harness.mcp.tools_diagnose import inspect_failure
+from reinwright.harness.mcp.tools_verify import verify_flow, verify_url
 from reinwright.reporter.summary import load_evidence, save_evidence
 from reinwright.types import (
     AuthMatrixFinding,
@@ -259,7 +257,7 @@ class TestMCPWorkspaceConfinement:
             )
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="1 passed\n", stderr="")
 
-        monkeypatch.setattr(mcp_server.subprocess, "run", _fake_run)
+        monkeypatch.setattr(subprocess, "run", _fake_run)
 
         result = verify_flow("tests/test_a.py", evidence_dir=".rw-out")
         assert captured["kwargs"]["cwd"] == str(sandbox.resolve())

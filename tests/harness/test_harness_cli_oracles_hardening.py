@@ -29,7 +29,7 @@ from reinwright.harness.dotenv import (
     parse_dotenv,
 )
 from reinwright.harness.evaluator import ZeroTrustEvaluator
-from reinwright.harness.mcp_server import (
+from reinwright.harness.mcp.server import (
     ReinwrightMCPServer,
     run_stdio_server,
 )
@@ -632,7 +632,8 @@ class TestPluginXdistAndMCPHardening:
             def getini(self, name: str) -> str:
                 return ""
 
-        node = SimpleNamespace(nodeid="test_device_ztp", _reinwright_post_evidence_cleanups=[])
+        node = SimpleNamespace(nodeid="test_device_ztp", stash=pytest.Stash())
+        node.stash[plugin._STASH_POST_EVIDENCE_CLEANUPS] = []
         req = SimpleNamespace(fixturenames=("zero_trust_page", "harness"), node=node, config=_FakeConfig())
         harness = AssertionHarness(test_name="test_device_ztp")
 
@@ -643,7 +644,7 @@ class TestPluginXdistAndMCPHardening:
         assert captured_context_kwargs["has_touch"] is True
         with pytest.raises(StopIteration):
             next(gen)
-        for fn in node._reinwright_post_evidence_cleanups:
+        for fn in node.stash[plugin._STASH_POST_EVIDENCE_CLEANUPS]:
             fn()
 
     def test_xdist_worker_passes_screenshot_mode_no_legacy_double_write_and_dedups_reruns(
@@ -681,6 +682,9 @@ class TestPluginXdistAndMCPHardening:
 
         # Worker saves shard with screenshot_mode="none" and without legacy workers/gw0.json
         class _WorkerCfg:
+            def __init__(self) -> None:
+                self.stash = pytest.Stash()
+
             def getoption(self, name: str) -> Any:
                 return {
                     "--reinwright-report-dir": str(report_dir),
@@ -692,7 +696,7 @@ class TestPluginXdistAndMCPHardening:
 
         monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
         wcfg = _WorkerCfg()
-        setattr(wcfg, plugin._EVIDENCES_KEY, [attempt1_fail])
+        wcfg.stash[plugin._STASH_EVIDENCES] = [attempt1_fail]
         plugin.pytest_sessionfinish(SimpleNamespace(config=wcfg), 0)  # type: ignore[arg-type]
 
         shard0 = report_dir / "evidence.gw0.json"

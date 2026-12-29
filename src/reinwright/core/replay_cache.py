@@ -1374,23 +1374,6 @@ def find_matching_mark(
     return best_mark
 
 
-def _legacy_mark_signature(mark: ElementMark) -> tuple[Any, ...]:
-    """Legacy v1 raw mark signature kept for backward-compatible key calculation."""
-    return (
-        mark.mark_id,
-        mark.tag,
-        mark.role,
-        mark.name,
-        mark.text,
-        mark.placeholder,
-        mark.aria_label,
-        mark.input_type,
-        mark.selector,
-        mark.in_shadow_dom,
-        tuple(mark.frame_path),
-    )
-
-
 def _mark_signature(mark: ElementMark) -> tuple[Any, ...]:
     """Stable v2 structural mark signature tolerant of dynamic badges, timestamps, and ephemeral IDs."""
     return (
@@ -1445,37 +1428,6 @@ class ReplayCacheStore:
         """Return the collision-resistant cache file path for `test_name`."""
         return self.cache_dir / f"{sanitize_test_name(test_name, include_hash=True)}.json"
 
-    def _legacy_path_for(self, test_name: str) -> Path:
-        """Return the legacy unhashed cache file path for backward-compatible reads."""
-        return self.cache_dir / f"{sanitize_test_name(test_name, include_hash=False)}.json"
-
-    def _compute_key_impl(
-        self,
-        sig_fn: Any,
-        *,
-        goal: str,
-        url: str,
-        step_index: int,
-        marks: Sequence[ElementMark],
-        context: str | None = None,
-        data: Mapping[str, Any] | None = None,
-    ) -> str:
-        canonical: dict[str, Any] = {
-            "goal": _normalize_goal(goal),
-            "path": _normalize_url_path(url),
-            "step_index": int(step_index),
-            "marks": sorted(sig_fn(m) for m in marks),
-        }
-        if (
-            ctx_hash := _compute_context_hash(context=context, data=data, include_data_values=True)
-        ) is not None:
-            canonical["context_hash"] = ctx_hash
-        return hashlib.sha256(
-            json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-                "utf-8"
-            )
-        ).hexdigest()
-
     def compute_key(
         self,
         *,
@@ -1487,36 +1439,21 @@ class ReplayCacheStore:
         data: Mapping[str, Any] | None = None,
     ) -> str:
         """Compute a deterministic SHA-256 cache key from goal, URL, step, marks, and inputs."""
-        return self._compute_key_impl(
-            _mark_signature,
-            goal=goal,
-            url=url,
-            step_index=step_index,
-            marks=marks,
-            context=context,
-            data=data,
-        )
-
-    def compute_legacy_key(
-        self,
-        *,
-        goal: str,
-        url: str,
-        step_index: int,
-        marks: Sequence[ElementMark],
-        context: str | None = None,
-        data: Mapping[str, Any] | None = None,
-    ) -> str:
-        """Compute a legacy v1 SHA-256 key (unnormalized mark strings) for backward compatibility."""
-        return self._compute_key_impl(
-            _legacy_mark_signature,
-            goal=goal,
-            url=url,
-            step_index=step_index,
-            marks=marks,
-            context=context,
-            data=data,
-        )
+        canonical: dict[str, Any] = {
+            "goal": _normalize_goal(goal),
+            "path": _normalize_url_path(url),
+            "step_index": int(step_index),
+            "marks": sorted(_mark_signature(m) for m in marks),
+        }
+        if (
+            ctx_hash := _compute_context_hash(context=context, data=data, include_data_values=True)
+        ) is not None:
+            canonical["context_hash"] = ctx_hash
+        return hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+                "utf-8"
+            )
+        ).hexdigest()
 
     def compute_extraction_key(
         self,
@@ -1564,16 +1501,9 @@ class ReplayCacheStore:
             and "extractions" not in decoded
             and "entry_meta" not in decoded
         ):
-            doc: dict[str, Any] = {
-                "version": 1,
-                "entries": dict(decoded),
-                "extractions": {},
-                "entry_meta": {},
-            }
-            if use_cache:
-                with self._mem_cache_lock:
-                    self._doc_cache[cache_key] = (stat_sig, doc)
-            return doc
+            raise ReplayCacheError(
+                f"Invalid replay cache structure in {path}: expected 'entries', 'extractions', or 'entry_meta'"
+            )
 
         doc = dict(decoded)
         for section in ("entries", "extractions", "entry_meta"):
@@ -1600,26 +1530,12 @@ class ReplayCacheStore:
         self._invalidate_mem_cache(path)
         return written
 
-    def _resolve_legacy_doc(
-        self, test_name: str, primary: Path, *, use_cache: bool
-    ) -> tuple[Path, dict[str, Any]] | None:
-        legacy = self._legacy_path_for(test_name)
-        if legacy != primary and legacy.exists():
-            doc = self._read_document(legacy, use_cache=use_cache)
-            if doc.get("test_name") in (None, test_name):
-                return legacy, doc
-        return None
-
     def _read_document_for_test(self, test_name: str) -> tuple[Path, dict[str, Any]] | None:
-        """Lock-free atomic read of a test's cache document with legacy filename fallback."""
+        """Lock-free atomic read of a test's cache document."""
         primary = self.path_for(test_name)
-        if not primary.parent.exists():
+        if not primary.exists():
             return None
-        return (
-            (primary, self._read_document(primary))
-            if primary.exists()
-            else self._resolve_legacy_doc(test_name, primary, use_cache=True)
-        )
+        return primary, self._read_document(primary)
 
     def get_action_with_meta(
         self, test_name: str, key: str
@@ -1662,11 +1578,9 @@ class ReplayCacheStore:
         return dict(raw_meta) if isinstance(raw_meta, dict) else None
 
     def _read_document_for_write(self, test_name: str, primary: Path) -> dict[str, Any]:
-        """Read the primary cache file fresh from disk, migrating legacy entries on first write."""
-        if primary.exists():
-            return self._read_document(primary, use_cache=False)
-        legacy = self._resolve_legacy_doc(test_name, primary, use_cache=False)
-        return legacy[1] if legacy is not None else self._read_document(primary, use_cache=False)
+        """Read the primary cache file fresh from disk before updating."""
+        del test_name
+        return self._read_document(primary, use_cache=False)
 
     @staticmethod
     def _resolve_action_fp(
@@ -1774,7 +1688,7 @@ class ReplayCacheStore:
             if meta:
                 entry_meta[key] = meta
 
-            doc["version"] = doc.get("version", 1)
+            doc["version"] = doc.get("version", 2)
             doc["test_name"] = test_name
             doc["entries"] = entries
             if entry_meta:
@@ -1969,7 +1883,7 @@ class ReplayCacheStore:
             extractions = dict(doc.get("extractions") or {})
             extractions[key] = dict(recipe)
 
-            doc["version"] = doc.get("version", 1)
+            doc["version"] = doc.get("version", 2)
             doc["test_name"] = test_name
             doc["entries"] = dict(doc.get("entries") or {})
             doc["extractions"] = extractions
@@ -1980,23 +1894,11 @@ class ReplayCacheStore:
     def invalidate(self, test_name: str) -> None:
         """Delete the replay cache file for `test_name` if it exists."""
         path = self.path_for(test_name)
-        legacy = self._legacy_path_for(test_name)
         self._invalidate_mem_cache(path)
-        self._invalidate_mem_cache(legacy)
         if not path.parent.exists():
             return
         with self._file_lock(path):
             path.unlink(missing_ok=True)
-        if legacy != path and legacy.exists():
-            with self._file_lock(legacy):
-                if legacy.exists():
-                    try:
-                        doc = self._read_document(legacy, use_cache=False)
-                    except ReplayCacheError:
-                        doc = {}
-                    stored_name = doc.get("test_name")
-                    if stored_name is None or stored_name == test_name:
-                        legacy.unlink(missing_ok=True)
 
 
 __all__ = [

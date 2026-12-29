@@ -12,14 +12,13 @@ from typing import Any
 
 import pytest
 
-from reinwright.harness import mcp_server
-from reinwright.harness.mcp_server import (
+from reinwright.harness.mcp import (
     ReinwrightMCPServer,
-    _install_ssrf_route_guard,
-    _validate_http_url,
     build_mcp_parser,
     verify_url,
 )
+from reinwright.harness.mcp import server as mcp_server_mod
+from reinwright.harness.mcp.ssrf import _install_ssrf_route_guard, _validate_http_url
 from reinwright.redaction import (
     is_sensitive_field,
     is_sensitive_key,
@@ -571,7 +570,7 @@ class TestReporterRedaction:
 
 
 # ---------------------------------------------------------------------------
-# 3. MCP Server Hardening (`src/reinwright/harness/mcp_server.py`)
+# 3. MCP Server Hardening (`src/reinwright/harness/mcp/`)
 # ---------------------------------------------------------------------------
 
 
@@ -675,8 +674,8 @@ class TestMCPServerHardening:
         def _fake_stdio(**kwargs: Any) -> None:
             captured.update(kwargs)
 
-        monkeypatch.setattr(mcp_server, "run_stdio_server", _fake_stdio)
-        rc = mcp_server.main(["--allow-private-network"])
+        monkeypatch.setattr(mcp_server_mod, "run_stdio_server", _fake_stdio)
+        rc = mcp_server_mod.main(["--allow-private-network"])
         assert rc == 0
         assert captured["allow_private_network"] is True
 
@@ -849,7 +848,7 @@ class TestCliMcpAllowPrivateNetworkFlag:
         def _fake_run_stdio_server(*, allow_private_network: bool = False, **kwargs: Any) -> None:
             recorded.append(allow_private_network)
 
-        monkeypatch.setattr(mcp_server, "run_stdio_server", _fake_run_stdio_server)
+        monkeypatch.setattr(mcp_server_mod, "run_stdio_server", _fake_run_stdio_server)
 
         assert cli_main(["mcp", "--no-dotenv"]) == 0
         assert cli_main(["mcp", "--no-dotenv", "--allow-private-network"]) == 0

@@ -21,11 +21,6 @@ _VALID_SCREENSHOT_MODES = ("all", "on-failure", "none", "external", "off")
 _VALID_TRACE_MODES = ("off", "on-failure", "all")
 _VALID_ORACLE_GUARD_MODES: tuple[str, ...] = ("strict", "warn", "off")
 
-# Legacy attribute names retained only as fallback for lightweight test doubles
-# that do not implement ``pytest.Config.stash`` / ``pytest.Item.stash``.
-_EVIDENCES_KEY = "_reinwright_evidences"
-_REPORT_PATHS_KEY = "_reinwright_report_paths"
-
 _STASH_EVIDENCES: pytest.StashKey[list[TestEvidence]] = pytest.StashKey()
 _STASH_REPORT_PATHS: pytest.StashKey[_ReportPaths | None] = pytest.StashKey()
 _STASH_SESSION_INITIALIZED: pytest.StashKey[bool] = pytest.StashKey()
@@ -114,40 +109,19 @@ _REINWRIGHT_FIXTURE_NAMES: frozenset[str] = frozenset(
 )
 
 
-def _stash_get(
-    obj: Any,
-    key: pytest.StashKey[_T],
-    default: _D,
-    *,
-    legacy_attr: str | None = None,
-) -> _T | _D:
-    """Read typed plugin state from pytest's ``Stash``, falling back only for fake test doubles."""
+def _stash_get(obj: Any, key: pytest.StashKey[_T], default: _D) -> _T | _D:
+    """Read typed plugin state from pytest's ``Stash``."""
     stash = getattr(obj, "stash", None)
-    if stash is not None:
-        if key in stash:
-            return cast(_T, stash[key])
-        if legacy_attr is not None and hasattr(obj, legacy_attr):
-            return cast(_T, getattr(obj, legacy_attr))
-        return default
-    if legacy_attr is not None:
-        return cast(_T | _D, getattr(obj, legacy_attr, default))
+    if stash is not None and key in stash:
+        return cast(_T, stash[key])
     return default
 
 
-def _stash_set(
-    obj: Any,
-    key: pytest.StashKey[_T],
-    value: _T,
-    *,
-    legacy_attr: str | None = None,
-) -> None:
-    """Write typed plugin state to pytest's ``Stash``, falling back only for fake test doubles."""
+def _stash_set(obj: Any, key: pytest.StashKey[_T], value: _T) -> None:
+    """Write typed plugin state to pytest's ``Stash``."""
     stash = getattr(obj, "stash", None)
     if stash is not None:
         stash[key] = value
-        return
-    if legacy_attr is not None:
-        setattr(obj, legacy_attr, value)
 
 
 def _get_ini_str(config: pytest.Config, name: str) -> str:

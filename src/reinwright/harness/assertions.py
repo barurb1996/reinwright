@@ -10,26 +10,25 @@ enforces Zero-Trust verification via lazily-instantiated subsystems.
 from __future__ import annotations
 
 import contextlib
-import fnmatch
 import threading
 import weakref
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlparse
 
 from reinwright.exceptions import (
-    AccessibilityViolationError,
-    InvariantViolationError,
-    NetworkContractError,
     ReinwrightError,
-    SecurityViolationError,
-    VisualRegressionError,
     ZeroTrustViolationError,
 )
-from reinwright.harness.evaluator import ZeroTrustEvaluator, _format_exc_chain
+from reinwright.harness._harness_helpers import (
+    _active_url_rules,
+    _format_failure_report,
+    _matches_probe_url,
+    _raise_for_failed_report,
+    _record_probe_failure,
+)
+from reinwright.harness.evaluator import ZeroTrustEvaluator
 from reinwright.protocols import BrowserDriver
-from reinwright.redaction import redact_inline_secrets
 from reinwright.types import (
     A11yImpact,
     A11yReport,
@@ -69,94 +68,6 @@ if TYPE_CHECKING:
     from reinwright.harness.upstream_mock import UpstreamChaosProfile, UpstreamMockServer
 
 _UNSET: Any = object()
-
-
-def _fwd(ns: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in ns.items() if k != "self"}
-
-
-def _record_probe_failure(
-    exc: Exception,
-    *,
-    source: str,
-    label: str,
-    active_rules: Sequence[str],
-    violations: list[InvariantViolation],
-) -> None:
-    err_text = _format_exc_chain(exc)
-    for rule in active_rules:
-        violations.append(
-            InvariantViolation(
-                rule=rule,
-                message=f"Failed to inspect {label} while {rule} is active: {type(exc).__name__}: {err_text}",
-                details={"source": source, "error_type": type(exc).__name__, "error": err_text},
-            )
-        )
-
-
-def _active_url_rules(inv: InvariantConfig) -> tuple[str, ...]:
-    return tuple(
-        r
-        for r, on in (
-            ("https_only", inv.https_only),
-            ("allowed_domains", inv.allowed_domains is not None),
-            ("forbidden_url_patterns", bool(inv.forbidden_url_patterns)),
-        )
-        if on
-    )
-
-
-def _has_active_page_invariants(inv: InvariantConfig, *, has_a11y_reports: bool) -> bool:
-    return any(
-        (
-            inv.https_only,
-            inv.secure_cookies,
-            inv.no_secret_leaks,
-            inv.no_graphql_errors,
-            inv.allowed_domains is not None,
-            inv.forbidden_url_patterns,
-            inv.no_a11y_violations and not has_a11y_reports,
-        )
-    )
-
-
-def _format_failure_report(test_name: str, report: VerificationReport) -> str:
-    safe_name = redact_inline_secrets(test_name)
-    lines = [
-        f"Zero-Trust verification failed for {safe_name!r} ({len(report.all_failures)} failure(s)):"
-    ]
-    lines.extend(f"  - {redact_inline_secrets(item)}" for item in report.all_failures)
-    return "\n".join(lines)
-
-
-def _matches_probe_url(record: NetworkRecord, pattern: str | None) -> bool:
-    """Return True when *record* matches a URL-scoped negative probe *pattern*."""
-    if pattern is None or pattern in ("", "*", "**", "**/*"):
-        return True
-    raw_url = record.unredacted_record().url
-    has_glob = "*" in pattern or "?" in pattern or ("[" in pattern and "]" in pattern)
-    norm_pat = pattern.split("?", 1)[0]
-    for candidate in (record.url, raw_url):
-        if not candidate:
-            continue
-        url_no_query = candidate.split("?", 1)[0]
-        path = urlparse(candidate).path
-        if has_glob:
-            if (
-                fnmatch.fnmatchcase(candidate, pattern)
-                or fnmatch.fnmatchcase(url_no_query, pattern)
-                or fnmatch.fnmatchcase(path, pattern)
-            ):
-                return True
-        else:
-            if (
-                candidate == pattern
-                or url_no_query == norm_pat
-                or path == norm_pat
-                or path.rstrip("/") == norm_pat.rstrip("/")
-            ):
-                return True
-    return False
 
 
 class AssertionHarness:
@@ -519,7 +430,23 @@ class AssertionHarness:
         description: str | None = None,
     ) -> AssertionHarness:
         """Register a deterministic HTTP network contract verified against real traffic."""
-        return self.net.expect_network(**_fwd(locals()))
+        return self.net.expect_network(
+            url_pattern=url_pattern,
+            method=method,
+            status=status,
+            status_range=status_range,
+            request_schema=request_schema,
+            response_schema=response_schema,
+            request_validator=request_validator,
+            response_validator=response_validator,
+            predicate=predicate,
+            min_calls=min_calls,
+            max_calls=max_calls,
+            min_count=min_count,
+            max_count=max_count,
+            max_duration_ms=max_duration_ms,
+            description=description,
+        )
 
     def mock_network(
         self,
@@ -534,7 +461,16 @@ class AssertionHarness:
         abort: bool = False,
     ) -> AssertionHarness:
         """Register a deterministic route mock or abort rule on the active driver."""
-        return self.net.mock_network(**_fwd(locals()))
+        return self.net.mock_network(
+            url_pattern=url_pattern,
+            method=method,
+            status=status,
+            headers=headers,
+            json_body=json_body,
+            body=body,
+            delay_ms=delay_ms,
+            abort=abort,
+        )
 
     def clear_network_mocks(self) -> AssertionHarness:
         """Clear all registered route mocks on the active driver if supported."""
@@ -695,7 +631,14 @@ class AssertionHarness:
         name: str | None = None,
         fail_fast: bool = False,
     ) -> AssertionResult:
-        return self.oracles.expect_url(**_fwd(locals()))
+        return self.oracles.expect_url(
+            pattern=pattern,
+            regex=regex,
+            exact=exact,
+            contains=contains,
+            name=name,
+            fail_fast=fail_fast,
+        )
 
     def require_url(
         self,
@@ -706,7 +649,9 @@ class AssertionHarness:
         contains: bool | None = None,
         name: str | None = None,
     ) -> AssertionResult:
-        return self.oracles.require_url(**_fwd(locals()))
+        return self.oracles.require_url(
+            pattern=pattern, regex=regex, exact=exact, contains=contains, name=name
+        )
 
     def expect_title(
         self,
@@ -717,22 +662,28 @@ class AssertionHarness:
         name: str | None = None,
         fail_fast: bool = False,
     ) -> AssertionResult:
-        return self.oracles.expect_title(**_fwd(locals()))
+        return self.oracles.expect_title(
+            expected=expected, exact=exact, contains=contains, name=name, fail_fast=fail_fast
+        )
 
     def expect_cookie(
         self, name: str, *, value: str | None = None, exists: bool = True, fail_fast: bool = False
     ) -> AssertionResult:
-        return self.oracles.expect_cookie(**_fwd(locals()))
+        return self.oracles.expect_cookie(
+            name=name, value=value, exists=exists, fail_fast=fail_fast
+        )
 
     def expect_local_storage(
         self, key: str, *, value: str | None = None, exists: bool = True, fail_fast: bool = False
     ) -> AssertionResult:
-        return self.oracles.expect_local_storage(**_fwd(locals()))
+        return self.oracles.expect_local_storage(
+            key=key, value=value, exists=exists, fail_fast=fail_fast
+        )
 
     def expect_text(
         self, text: str, *, present: bool = True, name: str | None = None, fail_fast: bool = False
     ) -> AssertionResult:
-        return self.oracles.expect_text(**_fwd(locals()))
+        return self.oracles.expect_text(text=text, present=present, name=name, fail_fast=fail_fast)
 
     def expect_sql_row(
         self,
@@ -750,7 +701,20 @@ class AssertionHarness:
         rollback_on_retry: bool | None = False,
         fail_fast: bool = False,
     ) -> AssertionResult:
-        return self.oracles.expect_sql_row(**_fwd(locals()))
+        return self.oracles.expect_sql_row(
+            connection_or_path=connection_or_path,
+            query=query,
+            params=params,
+            expected=expected,
+            min_rows=min_rows,
+            max_rows=max_rows,
+            predicate=predicate,
+            name=name,
+            timeout_s=timeout_s,
+            poll_interval_ms=poll_interval_ms,
+            rollback_on_retry=rollback_on_retry,
+            fail_fast=fail_fast,
+        )
 
     def capture_webhooks(
         self,
@@ -762,7 +726,14 @@ class AssertionHarness:
         max_body_bytes: int = 10 * 1024 * 1024,
         socket_timeout: float = 10.0,
     ) -> WebhookCaptureServer:
-        return self.oracles.capture_webhooks(**_fwd(locals()))
+        return self.oracles.capture_webhooks(
+            host=host,
+            port=port,
+            response_status=response_status,
+            response_body=response_body,
+            max_body_bytes=max_body_bytes,
+            socket_timeout=socket_timeout,
+        )
 
     def expect_webhook(
         self,
@@ -777,7 +748,17 @@ class AssertionHarness:
         name: str | None = None,
         fail_fast: bool = False,
     ) -> AssertionResult:
-        return self.oracles.expect_webhook(**_fwd(locals()))
+        return self.oracles.expect_webhook(
+            calls=calls,
+            path_pattern=path_pattern,
+            method=method,
+            schema=schema,
+            predicate=predicate,
+            min_calls=min_calls,
+            max_calls=max_calls,
+            name=name,
+            fail_fast=fail_fast,
+        )
 
     def mock_upstream(
         self,
@@ -795,7 +776,20 @@ class AssertionHarness:
         max_body_bytes: int = 10 * 1024 * 1024,
         socket_timeout: float = 10.0,
     ) -> UpstreamMockServer:
-        return self.chaos.mock_upstream(**_fwd(locals()))
+        return self.chaos.mock_upstream(
+            profile=profile,
+            seed=seed,
+            failure_rate=failure_rate,
+            delay_ms=delay_ms,
+            min_ms=min_ms,
+            max_ms=max_ms,
+            retry_after_s=retry_after_s,
+            status_code=status_code,
+            host=host,
+            port=port,
+            max_body_bytes=max_body_bytes,
+            socket_timeout=socket_timeout,
+        )
 
     def simulate_network(
         self,
@@ -812,7 +806,19 @@ class AssertionHarness:
         upload_kbps: float = 150.0,
         sleep_fn: Callable[[float], None] | None = None,
     ) -> NetworkChaosController:
-        return self.chaos.simulate_network(**_fwd(locals()))
+        return self.chaos.simulate_network(
+            profile=profile,
+            url_pattern=url_pattern,
+            seed=seed,
+            failure_rate=failure_rate,
+            status_code=status_code,
+            min_ms=min_ms,
+            max_ms=max_ms,
+            latency_ms=latency_ms,
+            download_kbps=download_kbps,
+            upload_kbps=upload_kbps,
+            sleep_fn=sleep_fn,
+        )
 
     def expect_idempotent(
         self,
@@ -830,7 +836,20 @@ class AssertionHarness:
         name: str | None = None,
         fail_fast: bool = False,
     ) -> IdempotencyReport:
-        return self.chaos.expect_idempotent(**_fwd(locals()))
+        return self.chaos.expect_idempotent(
+            client=client,
+            method=method,
+            path=path,
+            concurrency=concurrency,
+            json_body=json_body,
+            headers=headers,
+            idempotency_key=idempotency_key,
+            id_json_path=id_json_path,
+            state_check=state_check,
+            allowed_statuses=allowed_statuses,
+            name=name,
+            fail_fast=fail_fast,
+        )
 
     def expect_auth_matrix(
         self,
@@ -842,7 +861,14 @@ class AssertionHarness:
         name: str | None = None,
         fail_fast: bool = False,
     ) -> AuthMatrixReport:
-        return self.audits.expect_auth_matrix(**_fwd(locals()))
+        return self.audits.expect_auth_matrix(
+            client=client,
+            cases=cases,
+            roles=roles,
+            body_predicate=body_predicate,
+            name=name,
+            fail_fast=fail_fast,
+        )
 
     def expect_visual_match(
         self,
@@ -854,7 +880,14 @@ class AssertionHarness:
         update_baseline: bool | None = None,
         fail_fast: bool = False,
     ) -> VisualDiffResult:
-        return self.audits.expect_visual_match(**_fwd(locals()))
+        return self.audits.expect_visual_match(
+            name=name,
+            baseline_dir=baseline_dir,
+            threshold=threshold,
+            mask_regions=mask_regions,
+            update_baseline=update_baseline,
+            fail_fast=fail_fast,
+        )
 
     def collect_web_vitals(self) -> WebVitalsReport:
         return self.audits.collect_web_vitals()
@@ -870,7 +903,15 @@ class AssertionHarness:
         options: Mapping[str, Any] | None = None,
         include_frames: bool = True,
     ) -> A11yReport:
-        return self.audits.audit_a11y(**_fwd(locals()))
+        return self.audits.audit_a11y(
+            min_impact=min_impact,
+            engine=engine,
+            tags=tags,
+            rules=rules,
+            context=context,
+            options=options,
+            include_frames=include_frames,
+        )
 
     def audit_security(
         self,
@@ -887,7 +928,19 @@ class AssertionHarness:
         min_severity: SecuritySeverity | str = SecuritySeverity.MEDIUM,
         require_httponly_all: bool = False,
     ) -> SecurityReport:
-        return self.audits.audit_security(**_fwd(locals()))
+        return self.audits.audit_security(
+            fail_on=fail_on,
+            check_headers=check_headers,
+            check_cookies=check_cookies,
+            check_secrets=check_secrets,
+            check_storage=check_storage,
+            check_https=check_https,
+            trusted_origins=trusted_origins,
+            httponly_exempt_cookies=httponly_exempt_cookies,
+            auth_token_response_paths=auth_token_response_paths,
+            min_severity=min_severity,
+            require_httponly_all=require_httponly_all,
+        )
 
     # ------------------------------------------------------------------
     # Explicit human assertions
@@ -1223,68 +1276,7 @@ class AssertionHarness:
 
     def _verify_report(self, report: VerificationReport) -> VerificationReport:
         """Raise the appropriate typed Zero-Trust exception when *report* failed."""
-        if report.passed:
-            return report
-        message = _format_failure_report(self.test_name, report)
-        inv_viols = report.invariant_violations
-        f_net = [r for r in report.network_results if not r.passed]
-        f_asrt = [r for r in report.assertion_results if not r.passed]
-        f_vis = [v for v in report.visual_diffs if not v.passed]
-        f_a11y = [r for r in report.a11y_reports if not r.passed]
-        f_sec = [r for r in report.security_reports if not r.passed]
-        f_auth = [r for r in report.auth_matrix_reports if not r.passed]
-        f_idem = [r for r in report.idempotency_reports if not r.passed]
-        active = [
-            name
-            for name, on in (
-                ("invariants", bool(inv_viols)),
-                ("network", bool(f_net)),
-                ("assertions", bool(f_asrt)),
-                ("visual", bool(f_vis)),
-                ("a11y", bool(f_a11y)),
-                ("security", bool(f_sec or f_auth)),
-                ("idempotency", bool(f_idem)),
-            )
-            if on
-        ]
-        if active == ["invariants"]:
-            raise InvariantViolationError(message, violations=list(inv_viols), report=report)
-        if active == ["network"]:
-            raise NetworkContractError(message, failed_results=f_net, report=report)
-        if active == ["visual"]:
-            raise VisualRegressionError(message, diffs=f_vis, report=report)
-        if active == ["a11y"] or (
-            set(active) == {"invariants", "a11y"}
-            and all(v.rule == "no_a11y_violations" for v in inv_viols)
-        ):
-            raise AccessibilityViolationError(
-                message, violations=[v for r in f_a11y for v in r.violations], report=report
-            )
-        sec_rules = {"no_secret_leaks", "require_security_headers", "https_only", "secure_cookies"}
-        all_sec_asrt = bool(f_asrt) and all(a.category == "security" for a in f_asrt)
-        if (
-            set(active) <= {"security", "invariants", "assertions"}
-            and (f_sec or f_auth or all_sec_asrt)
-            and (not inv_viols or all(v.rule in sec_rules for v in inv_viols))
-            and (not f_asrt or all_sec_asrt)
-        ):
-            sec_findings: list[Any] = []
-            seen: set[tuple[str, str, str, str]] = set()
-            for finding in (
-                *(f for r in f_sec for f in r.findings),
-                *(f for r in f_auth for f in r.security_findings),
-            ):
-                key = (
-                    finding.rule_id,
-                    finding.location,
-                    finding.message,
-                    finding.redacted_evidence,
-                )
-                if key not in seen:
-                    seen.add(key)
-                    sec_findings.append(finding)
-            raise SecurityViolationError(message, findings=sec_findings, report=report)
-        raise ZeroTrustViolationError(message, report=report)
+        return _raise_for_failed_report(self.test_name, report)
 
     def verify(self) -> VerificationReport:
         """Enforce Zero-Trust verification and raise a typed violation error on failure."""

@@ -22,14 +22,12 @@ def _parse_mcp_transport(value: str) -> str:
             'Install it with: pip install "reinwright[mcp]"'
         )
     if value != "sdk":
-        raise argparse.ArgumentTypeError(
-            f"invalid transport {value!r}: only 'sdk' is supported in v3.0.0."
-        )
+        raise argparse.ArgumentTypeError(f"invalid transport {value!r}: only 'sdk' is supported.")
     return value
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
-    from reinwright.harness.mcp_server import run_stdio_server
+    from reinwright.harness.mcp.server import run_stdio_server
 
     run_stdio_server(
         allow_private_network=bool(getattr(args, "allow_private_network", False)),

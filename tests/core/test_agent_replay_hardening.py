@@ -309,7 +309,7 @@ class TestStage1ReplayCacheAndFileLock:
         assert store.get_action(name_a, "k1") == act_a
         assert store.get_action(name_b, "k1") == act_b
 
-        # Backward-compatible read of pre-existing legacy unhashed cache file
+        # Legacy unhashed cache filename fallback is removed in v4
         legacy_name = "legacy_test_case"
         legacy_path = tmp_path / f"{sanitize_test_name(legacy_name)}.json"
         legacy_path.write_text(
@@ -322,7 +322,7 @@ class TestStage1ReplayCacheAndFileLock:
             ),
             encoding="utf-8",
         )
-        assert store.get_action(legacy_name, "k_leg") == act_a
+        assert store.get_action(legacy_name, "k_leg") is None
 
 
 # ---------------------------------------------------------------------------

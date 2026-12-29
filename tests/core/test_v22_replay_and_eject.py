@@ -44,6 +44,7 @@ from reinwright.core.replay_cache import (
     normalize_selector_for_fingerprint,
     normalize_text_for_fingerprint,
 )
+from reinwright.exceptions import ReplayCacheError
 from reinwright.types import (
     ActionOutcome,
     ActionType,
@@ -249,10 +250,10 @@ class TestReplayCacheV2StructuralKeys:
             "saved <date> at <time> (<reltime>)"
         )
 
-    def test_legacy_v1_cache_file_remains_readable(self, tmp_path: Path) -> None:
+    def test_raw_v1_cache_without_envelope_is_rejected(self, tmp_path: Path) -> None:
         store = ReplayCacheStore(tmp_path)
         marks = [_mark(1, tag="button", name="Sign In", text="Sign In", selector="#signin")]
-        legacy_key = store.compute_legacy_key(
+        key = store.compute_key(
             goal="Sign in",
             url="https://app.example.com/login",
             step_index=1,
@@ -260,26 +261,22 @@ class TestReplayCacheV2StructuralKeys:
         )
         action = AgentAction(action=ActionType.CLICK, mark_id=1, reason="Click Sign In")
         store.put_action(
-            "legacy_flow",
-            legacy_key,
+            "v2_flow",
+            key,
             action,
             marks=marks,
             goal="Sign in",
             url="https://app.example.com/login",
             step_index=1,
         )
+        assert store.get_action("v2_flow", key) == action
+        assert not hasattr(store, "compute_legacy_key")
 
-        # Direct legacy key lookup works
-        assert store.get_action("legacy_flow", legacy_key) == action
-        # Fuzzy lookup with v2 store also resolves legacy entry seamlessly
-        fuzzy = store.find_fuzzy_action(
-            "legacy_flow",
-            goal="Sign in",
-            url="https://app.example.com/login",
-            step_index=1,
-            marks=marks,
-        )
-        assert fuzzy == action
+        # Raw v1 dict without `entries`/`extractions`/`entry_meta` envelope fails closed.
+        raw_v1 = store.path_for("raw_v1_flow")
+        raw_v1.write_text(json.dumps({key: action.model_dump(mode="json")}), encoding="utf-8")
+        with pytest.raises(ReplayCacheError, match="entries"):
+            store.get_action("raw_v1_flow", key)
 
 
 # ---------------------------------------------------------------------------

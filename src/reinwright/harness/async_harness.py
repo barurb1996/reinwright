@@ -23,14 +23,23 @@ from reinwright.exceptions import (
     VisualRegressionError,
     ZeroTrustViolationError,
 )
-from reinwright.harness.assertions import (
-    _UNSET,
-    AssertionHarness,
+from reinwright.harness._harness_helpers import (
+    _LOCAL_STORAGE_JS,
+    _SESSION_STORAGE_JS,
     _active_url_rules,
+    _check_selector_visible,
     _format_failure_report,
     _has_active_page_invariants,
+    _read_cookies,
+    _read_local_storage,
+    _read_page_text,
+    _read_page_title,
+    _read_page_url,
+    _read_session_storage,
+    _read_storage,
     _record_probe_failure,
 )
+from reinwright.harness.assertions import _UNSET, AssertionHarness
 from reinwright.harness.async_playwright_bridge import (
     AsyncPlaywrightZeroTrustBridge,
     attach_async_playwright_page,
@@ -76,17 +85,25 @@ if TYPE_CHECKING:
     from reinwright.harness.oracles import WebhookCall, WebhookCaptureServer
     from reinwright.harness.upstream_mock import AsyncUpstreamMockServer, UpstreamChaosProfile
 
-_LOCAL_STORAGE_JS = (
-    "() => { const out = {}; try { for (let i = 0; i < window.localStorage.length; i++) "
-    "{ const k = window.localStorage.key(i); if (k !== null) out[k] = window.localStorage.getItem(k) ?? ''; } } "
-    "catch (e) {} return out; }"
-)
-_SESSION_STORAGE_JS = _LOCAL_STORAGE_JS.replace("localStorage", "sessionStorage")
-_PAGE_TEXT_JS = "() => (document.body && document.body.innerText) ? document.body.innerText : ''"
-_SELECTOR_VISIBLE_JS = (
-    "(selector) => { const el = document.querySelector(selector); if (!el) return false; "
-    "const s = window.getComputedStyle(el); if (!s || s.display === 'none' || s.visibility === 'hidden') return false; "
-    "const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }"
+_SYNC_STATE_ATTRS: tuple[str, ...] = (
+    "_network_records",
+    "_console_errors",
+    "_page_errors",
+    "_assertions",
+    "_network_expectations",
+    "_network_rules",
+    "_token_usages",
+    "_a11y_reports",
+    "_security_reports",
+    "_auth_matrix_reports",
+    "_idempotency_reports",
+    "_oracle_violations",
+    "_web_vitals",
+    "_visual_diffs",
+    "_steps",
+    "_goals",
+    "_goal_results",
+    "_extractions",
 )
 
 
@@ -102,10 +119,6 @@ def _is_async_api_client(client: Any) -> bool:
     return inspect.iscoroutinefunction(req_fn) or (
         callable(client) and inspect.iscoroutinefunction(client)
     )
-
-
-def _fwd(ns: dict[str, Any], *drop: str) -> dict[str, Any]:
-    return {k: v for k, v in ns.items() if k != "self" and k not in drop}
 
 
 class AsyncAssertionHarness:
@@ -136,29 +149,7 @@ class AsyncAssertionHarness:
         s = self._sync
         with s._lock:
             return (
-                *(
-                    len(getattr(s, a))
-                    for a in (
-                        "_network_records",
-                        "_console_errors",
-                        "_page_errors",
-                        "_assertions",
-                        "_network_expectations",
-                        "_network_rules",
-                        "_token_usages",
-                        "_a11y_reports",
-                        "_security_reports",
-                        "_auth_matrix_reports",
-                        "_idempotency_reports",
-                        "_oracle_violations",
-                        "_web_vitals",
-                        "_visual_diffs",
-                        "_steps",
-                        "_goals",
-                        "_goal_results",
-                        "_extractions",
-                    )
-                ),
+                *(len(getattr(s, a)) for a in _SYNC_STATE_ATTRS),
                 tuple(s._ignore_http_urls),
                 tuple(s._ignore_console_patterns),
                 s.invariant_config.model_dump_json(),
@@ -364,9 +355,7 @@ class AsyncAssertionHarness:
             await self._aclose_observers()
         return False
 
-    # ------------------------------------------------------------------
-    # Audits, Web Vitals, Visual Match, Security & Fuzzing
-    # ------------------------------------------------------------------
+    # --- Audits, Web Vitals, Visual Match, Security & Fuzzing ---
 
     async def audit_a11y(
         self,
@@ -421,12 +410,12 @@ class AsyncAssertionHarness:
         await self._adrain_observers()
         url, cookies, ls, ss = "", [], {}, {}
         if (active_target := self._resolve_active_page_or_started_driver()) is not None:
-            url = await self._read_page_url(active_target)
-            cookies = await self._read_cookies(active_target) if check_cookies else []
+            url = await _read_page_url(active_target)
+            cookies = await _read_cookies(active_target) if check_cookies else []
             if check_storage:
                 ls, ss = (
-                    await self._read_local_storage(active_target),
-                    await self._read_session_storage(active_target),
+                    await _read_local_storage(active_target),
+                    await _read_session_storage(active_target),
                 )
         report, triggered = self._sync.audits._run_and_record_security(
             url=url,
@@ -469,7 +458,7 @@ class AsyncAssertionHarness:
         raw = await (asyncio.wait_for(coro, timeout=timeout_s) if timeout_s > 0.0 else coro)
         raw_dict = raw if isinstance(raw, dict) else {}
         report = parse_web_vitals(
-            raw_dict, url="" if raw_dict.get("url") else await self._read_page_url(target)
+            raw_dict, url="" if raw_dict.get("url") else await _read_page_url(target)
         )
         with self._sync._lock:
             self._sync._web_vitals.append(report)
@@ -580,14 +569,36 @@ class AsyncAssertionHarness:
         name: str | None = None,
         fail_fast: bool = False,
     ) -> IdempotencyReport:
-        kw = _fwd(locals(), "client", "method", "path", "name", "fail_fast")
         from reinwright.api.security_probes import arun_idempotency_probe, run_idempotency_probe
 
         with self._sync._negative_probe_scope(url_pattern=path, cross_thread=True):
             report = (
-                await arun_idempotency_probe(client, method, path, **kw)
+                await arun_idempotency_probe(
+                    client,
+                    method,
+                    path,
+                    concurrency=concurrency,
+                    json_body=json_body,
+                    headers=headers,
+                    idempotency_key=idempotency_key,
+                    id_json_path=id_json_path,
+                    state_check=state_check,
+                    allowed_statuses=allowed_statuses,
+                )
                 if _is_async_api_client(client)
-                else await asyncio.to_thread(run_idempotency_probe, client, method, path, **kw)
+                else await asyncio.to_thread(
+                    run_idempotency_probe,
+                    client,
+                    method,
+                    path,
+                    concurrency=concurrency,
+                    json_body=json_body,
+                    headers=headers,
+                    idempotency_key=idempotency_key,
+                    id_json_path=id_json_path,
+                    state_check=state_check,
+                    allowed_statuses=allowed_statuses,
+                )
             )
         self._sync.chaos._record_idempotency_report(
             report, method=method, path=path, concurrency=concurrency, name=name
@@ -615,10 +626,21 @@ class AsyncAssertionHarness:
         rollback_on_retry: bool | None = False,
         fail_fast: bool = False,
     ) -> AssertionResult:
-        kw = _fwd(locals(), "fail_fast")
         from reinwright.harness.oracles import SQLOracle
 
-        result = await SQLOracle.aexpect_row(**kw)
+        result = await SQLOracle.aexpect_row(
+            connection_or_path=connection_or_path,
+            query=query,
+            params=params,
+            expected=expected,
+            min_rows=min_rows,
+            max_rows=max_rows,
+            predicate=predicate,
+            name=name,
+            timeout_s=timeout_s,
+            poll_interval_ms=poll_interval_ms,
+            rollback_on_retry=rollback_on_retry,
+        )
         self._sync.record_assertion_result(result)
         if fail_fast and not result.passed:
             report = await self.aevaluate()
@@ -637,7 +659,14 @@ class AsyncAssertionHarness:
         max_body_bytes: int = 10 * 1024 * 1024,
         socket_timeout: float = 10.0,
     ) -> WebhookCaptureServer:
-        return self._sync.capture_webhooks(**_fwd(locals()))
+        return self._sync.capture_webhooks(
+            host=host,
+            port=port,
+            response_status=response_status,
+            response_body=response_body,
+            max_body_bytes=max_body_bytes,
+            socket_timeout=socket_timeout,
+        )
 
     def expect_webhook(
         self,
@@ -652,7 +681,17 @@ class AsyncAssertionHarness:
         name: str | None = None,
         fail_fast: bool = False,
     ) -> AssertionResult:
-        return self._sync.expect_webhook(**_fwd(locals()))
+        return self._sync.expect_webhook(
+            calls=calls,
+            path_pattern=path_pattern,
+            method=method,
+            schema=schema,
+            predicate=predicate,
+            min_calls=min_calls,
+            max_calls=max_calls,
+            name=name,
+            fail_fast=fail_fast,
+        )
 
     def mock_upstream(
         self,
@@ -670,10 +709,22 @@ class AsyncAssertionHarness:
         max_body_bytes: int = 10 * 1024 * 1024,
         socket_timeout: float = 10.0,
     ) -> AsyncUpstreamMockServer:
-        kw = _fwd(locals())
         from reinwright.harness.upstream_mock import AsyncUpstreamMockServer
 
-        return AsyncUpstreamMockServer(**kw)
+        return AsyncUpstreamMockServer(
+            profile=profile,
+            seed=seed,
+            failure_rate=failure_rate,
+            delay_ms=delay_ms,
+            min_ms=min_ms,
+            max_ms=max_ms,
+            retry_after_s=retry_after_s,
+            status_code=status_code,
+            host=host,
+            port=port,
+            max_body_bytes=max_body_bytes,
+            socket_timeout=socket_timeout,
+        )
 
     async def mock_network(
         self,
@@ -735,7 +786,6 @@ class AsyncAssertionHarness:
         upload_kbps: float = 150.0,
         sleep_fn: Callable[[float], Any] | None = None,
     ) -> AsyncNetworkChaosController:
-        cfg_kw = _fwd(locals(), "sleep_fn")
         from reinwright.core.chaos import ChaosConfig
 
         target = self._resolve_active_page() or self._async_driver
@@ -744,12 +794,24 @@ class AsyncAssertionHarness:
                 "AsyncAssertionHarness has no attached async page or driver; call attach_async_page(page) or attach_async_driver(driver) first."
             )
         return AsyncNetworkChaosController(
-            target, ChaosConfig(**cfg_kw), harness=self._sync, sleep_fn=sleep_fn
+            target,
+            ChaosConfig(
+                profile=profile,
+                url_pattern=url_pattern,
+                seed=seed,
+                failure_rate=failure_rate,
+                status_code=status_code,
+                min_ms=min_ms,
+                max_ms=max_ms,
+                latency_ms=latency_ms,
+                download_kbps=download_kbps,
+                upload_kbps=upload_kbps,
+            ),
+            harness=self._sync,
+            sleep_fn=sleep_fn,
         )
 
-    # ------------------------------------------------------------------
-    # Evaluation, Verification & Evidence
-    # ------------------------------------------------------------------
+    # --- Evaluation, Verification & Evidence ---
 
     async def _probe_async_state(
         self,
@@ -800,7 +862,7 @@ class AsyncAssertionHarness:
             )
         sec_rules = ("no_secret_leaks",) if inv.no_secret_leaks else ()
         current_url = await self._probe_async_state(
-            self._read_page_url(active_page),
+            _read_page_url(active_page),
             default="",
             source="page.url",
             label="URL",
@@ -808,7 +870,7 @@ class AsyncAssertionHarness:
             violations=pv,
         )
         cookies = await self._probe_async_state(
-            self._read_cookies(active_page),
+            _read_cookies(active_page),
             default=[],
             source="page.context.cookies",
             label="cookies",
@@ -816,7 +878,7 @@ class AsyncAssertionHarness:
             violations=pv,
         )
         ls = await self._probe_async_state(
-            self._read_local_storage(active_page),
+            _read_local_storage(active_page),
             default={},
             source="page.localStorage",
             label="localStorage",
@@ -824,7 +886,7 @@ class AsyncAssertionHarness:
             violations=pv,
         )
         ss = await self._probe_async_state(
-            self._read_session_storage(active_page),
+            _read_session_storage(active_page),
             default={},
             source="page.sessionStorage",
             label="sessionStorage",
@@ -877,9 +939,7 @@ class AsyncAssertionHarness:
             report=cached if report is None else report,
         )
 
-    # ------------------------------------------------------------------
-    # Attachment, configuration & HarnessHook forwarders
-    # ------------------------------------------------------------------
+    # --- Attachment, configuration & HarnessHook forwarders ---
 
     def attach_async_page(
         self,
@@ -964,7 +1024,35 @@ class AsyncAssertionHarness:
         ignore_aborted_requests: bool | None = None,
         ignore_failure_patterns: Sequence[str] | None = None,
     ) -> AsyncAssertionHarness:
-        self._sync.invariants(**_fwd(locals()))
+        self._sync.invariants(
+            no_console_errors=no_console_errors,
+            no_page_errors=no_page_errors,
+            no_5xx=no_5xx,
+            no_4xx=no_4xx,
+            no_http_errors=no_http_errors,
+            max_failed_requests=max_failed_requests,
+            allowed_domains=allowed_domains,
+            forbidden_url_patterns=forbidden_url_patterns,
+            max_step_duration_ms=max_step_duration_ms,
+            max_llm_cost_usd=max_llm_cost_usd,
+            max_llm_tokens=max_llm_tokens,
+            no_graphql_errors=no_graphql_errors,
+            max_lcp_ms=max_lcp_ms,
+            max_cls=max_cls,
+            max_ttfb_ms=max_ttfb_ms,
+            max_transfer_kb=max_transfer_kb,
+            no_a11y_violations=no_a11y_violations,
+            a11y_min_impact=a11y_min_impact,
+            require_security_headers=require_security_headers,
+            no_secret_leaks=no_secret_leaks,
+            https_only=https_only,
+            secure_cookies=secure_cookies,
+            ignore_http_urls=ignore_http_urls,
+            ignore_console_patterns=ignore_console_patterns,
+            merge_ignores=merge_ignores,
+            ignore_aborted_requests=ignore_aborted_requests,
+            ignore_failure_patterns=ignore_failure_patterns,
+        )
         return self
 
     def expect_network(
@@ -986,7 +1074,23 @@ class AsyncAssertionHarness:
         max_duration_ms: float | None = None,
         description: str | None = None,
     ) -> AsyncAssertionHarness:
-        self._sync.expect_network(**_fwd(locals()))
+        self._sync.expect_network(
+            url_pattern=url_pattern,
+            method=method,
+            status=status,
+            status_range=status_range,
+            request_schema=request_schema,
+            response_schema=response_schema,
+            request_validator=request_validator,
+            response_validator=response_validator,
+            predicate=predicate,
+            min_calls=min_calls,
+            max_calls=max_calls,
+            min_count=min_count,
+            max_count=max_count,
+            max_duration_ms=max_duration_ms,
+            description=description,
+        )
         return self
 
     def ensure_default_invariants(self, **kwargs: Any) -> None:
@@ -1057,9 +1161,7 @@ class AsyncAssertionHarness:
     ) -> AssertionResult:
         return self._sync.assert_that(name, condition, detail, expected=expected, actual=actual)
 
-    # ------------------------------------------------------------------
-    # Immediate runtime & API assertions
-    # ------------------------------------------------------------------
+    # --- Immediate runtime & API assertions ---
 
     def expect_no_5xx(self) -> AssertionResult:
         return self._sync.oracles._check_no_5xx()
@@ -1080,7 +1182,14 @@ class AsyncAssertionHarness:
         min_calls: int = 1,
         max_calls: int | None = None,
     ) -> AssertionResult:
-        return self._sync.oracles._check_network_called(**_fwd(locals()))
+        return self._sync.oracles._check_network_called(
+            url_pattern=url_pattern,
+            method=method,
+            status=status,
+            status_range=status_range,
+            min_calls=min_calls,
+            max_calls=max_calls,
+        )
 
     def expect_api(
         self,
@@ -1093,11 +1202,17 @@ class AsyncAssertionHarness:
         max_latency_ms: float | None = None,
         no_graphql_errors: bool = False,
     ) -> Any:
-        return self._sync.oracles._check_api(**_fwd(locals()))
+        return self._sync.oracles._check_api(
+            response=response,
+            status=status,
+            schema=schema,
+            json_path=json_path,
+            headers=headers,
+            max_latency_ms=max_latency_ms,
+            no_graphql_errors=no_graphql_errors,
+        )
 
-    # ------------------------------------------------------------------
-    # Native async DOM / page assertions (with deterministic polling)
-    # ------------------------------------------------------------------
+    # --- Native async DOM / page assertions (with deterministic polling) ---
 
     def _require_page(self) -> Any:
         if (target := self._resolve_active_page()) is not None:
@@ -1151,65 +1266,6 @@ class AsyncAssertionHarness:
             )
         return result
 
-    async def _read_page_url(self, page: Any) -> str:
-        if callable(fn := getattr(page, "current_url", None)):
-            return str(await maybe_await(fn()) or "")
-        raw = getattr(page, "url", "")
-        return str((await maybe_await(raw()) if callable(raw) else raw) or "")
-
-    async def _read_page_title(self, page: Any) -> str:
-        raw = getattr(page, "title", "")
-        return str((await maybe_await(raw()) if callable(raw) else raw) or "")
-
-    async def _read_page_text(self, page: Any) -> str:
-        for attr, args in (
-            ("evaluate", (_PAGE_TEXT_JS,)),
-            ("page_text", ()),
-            ("inner_text", ("body",)),
-            ("content", ()),
-        ):
-            if callable(fn := getattr(page, attr, None)):
-                with contextlib.suppress(Exception):
-                    if isinstance(text := await maybe_await(fn(*args)), str):
-                        return text
-        return ""
-
-    async def _check_selector_visible(self, page: Any, selector: str) -> bool:
-        if callable(locator_fn := getattr(page, "locator", None)):
-            with contextlib.suppress(Exception):
-                loc = locator_fn(selector)
-                if callable(vis_fn := getattr(getattr(loc, "first", loc), "is_visible", None)):
-                    return bool(await maybe_await(vis_fn()))
-        if callable(vis_fn := getattr(page, "is_visible", None)):
-            with contextlib.suppress(Exception):
-                return bool(await maybe_await(vis_fn(selector)))
-        if callable(eval_fn := getattr(page, "evaluate", None)):
-            with contextlib.suppress(Exception):
-                return bool(await maybe_await(eval_fn(_SELECTOR_VISIBLE_JS, selector)))
-        return False
-
-    async def _read_cookies(self, page: Any) -> list[dict[str, Any]]:
-        ctx = getattr(page, "context", None)
-        fn = (getattr(ctx, "cookies", None) if ctx is not None else None) or getattr(
-            page, "cookies", None
-        )
-        return [dict(c) for c in ((await maybe_await(fn())) or ())] if callable(fn) else []
-
-    async def _read_storage(self, page: Any, js: str, attr: str) -> dict[str, str]:
-        if callable(eval_fn := getattr(page, "evaluate", None)) and isinstance(
-            raw := await maybe_await(eval_fn(js)), Mapping
-        ):
-            return {str(k): str(v) for k, v in raw.items()}
-        obj = getattr(page, attr, None)
-        raw = await maybe_await(obj()) if callable(obj) else obj
-        return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, Mapping) else {}
-
-    async def _read_local_storage(self, page: Any) -> dict[str, str]:
-        return await self._read_storage(page, _LOCAL_STORAGE_JS, "local_storage")
-
-    async def _read_session_storage(self, page: Any) -> dict[str, str]:
-        return await self._read_storage(page, _SESSION_STORAGE_JS, "session_storage")
-
     async def expect_url(
         self,
         pattern: str,
@@ -1225,7 +1281,7 @@ class AsyncAssertionHarness:
         page = self._require_page()
 
         async def _check() -> tuple[bool, Any]:
-            actual = await self._read_page_url(page)
+            actual = await _read_page_url(page)
             res = _eval_match_verdict(
                 "url", pattern, actual, regex=regex, exact=exact, contains=contains, name=name
             )
@@ -1278,7 +1334,7 @@ class AsyncAssertionHarness:
         page = self._require_page()
 
         async def _check() -> tuple[bool, Any]:
-            actual = await self._read_page_title(page)
+            actual = await _read_page_title(page)
             res = _eval_match_verdict(
                 "title", expected, actual, exact=exact, contains=contains, name=name
             )
@@ -1308,7 +1364,7 @@ class AsyncAssertionHarness:
         page = self._require_page()
 
         async def _check() -> tuple[bool, Any]:
-            body = await self._read_page_text(page)
+            body = await _read_page_text(page)
             res = _eval_text_verdict(text, body, present=present, name=name)
             return res[0], (res, body)
 
@@ -1330,7 +1386,7 @@ class AsyncAssertionHarness:
         page = self._require_page()
 
         async def _check() -> tuple[bool, bool]:
-            vis = await self._check_selector_visible(page, selector)
+            vis = await _check_selector_visible(page, selector)
             return vis, vis
 
         passed, visible = await self._poll(_check, timeout_s=timeout_s)
@@ -1394,9 +1450,7 @@ class AsyncAssertionHarness:
         page = self._require_page()
 
         async def _read() -> tuple[bool, str | None]:
-            matched = next(
-                (c for c in await self._read_cookies(page) if c.get("name") == name), None
-            )
+            matched = next((c for c in await _read_cookies(page) if c.get("name") == name), None)
             return (matched is not None), (None if matched is None else matched.get("value"))
 
         return await self._aexpect_kv(
@@ -1423,7 +1477,7 @@ class AsyncAssertionHarness:
         page = self._require_page()
 
         async def _read() -> tuple[bool, str | None]:
-            storage = await self._read_storage(page, js, attr)
+            storage = await _read_storage(page, js, attr)
             return (key in storage), storage.get(key)
 
         return await self._aexpect_kv(

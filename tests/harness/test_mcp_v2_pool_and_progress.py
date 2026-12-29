@@ -14,7 +14,8 @@ from typing import Any
 
 import pytest
 
-from reinwright.harness import mcp, mcp_server
+from reinwright.harness import mcp
+from reinwright.harness.mcp import server as mcp_server_mod
 from reinwright.harness.mcp.browser_pool import MCPBrowserPool
 from reinwright.harness.mcp.framing import (
     CORE_TOOL_DEFINITIONS,
@@ -194,9 +195,6 @@ class TestMCPv3ToolPruning:
             "JSONRPC_INVALID_PARAMS",
         ):
             assert not hasattr(mcp, removed), f"{removed} should be removed from harness.mcp"
-            assert not hasattr(mcp_server, removed), (
-                f"{removed} should be removed from harness.mcp_server"
-            )
 
     def test_removed_legacy_tools_return_migration_error_in_process_and_via_sdk(self) -> None:
         pytest.importorskip("mcp", reason="optional mcp extra not installed")
@@ -282,8 +280,9 @@ class TestMCPv3ToolPruning:
         def _fake_run_stdio(**kwargs: Any) -> None:
             captured.update(kwargs)
 
-        monkeypatch.setattr(mcp_server, "run_stdio_server", _fake_run_stdio)
-        assert mcp_server.main(["--allow-private-network", "--transport", "sdk"]) == 0
+        with monkeypatch.context() as mp:
+            mp.setattr(mcp_server_mod, "run_stdio_server", _fake_run_stdio)
+            assert mcp_server_mod.main(["--allow-private-network", "--transport", "sdk"]) == 0
         assert captured == {"allow_private_network": True, "transport": "sdk"}
 
         # Verify run_mcp_sdk_stdio & serve_stdio dispatch cleanly via SDK
@@ -298,7 +297,7 @@ class TestMCPv3ToolPruning:
             async def __aexit__(self, *_args: Any) -> None:
                 pass
 
-        orig_build = mcp_server.build_mcp_sdk_server
+        orig_build = mcp_server_mod.build_mcp_sdk_server
 
         def _spy_build(srv: Any = None, **kw: Any) -> Any:
             seen_sdk.append(bool(srv.allow_private_network if srv is not None else kw.get("allow_private_network", False)))

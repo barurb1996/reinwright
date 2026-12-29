@@ -8,7 +8,7 @@ Reinwright v4.0.0 ships a focused **Model Context Protocol (MCP) Verification Ga
 
 ## Architecture (v4.0.0)
 
-Reinwright's MCP server lives under `src/reinwright/harness/mcp/` (with `src/reinwright/harness/mcp_server.py` preserved as a thin facade):
+Reinwright's MCP server lives under `src/reinwright/harness/mcp/` (`python -m reinwright.harness.mcp` / `reinwright mcp`):
 
 | Module | Responsibility |
 | :--- | :--- |

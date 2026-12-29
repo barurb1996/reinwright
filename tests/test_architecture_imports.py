@@ -1018,11 +1018,6 @@ _REQUIRED_HARNESS_PARITY_METHODS: frozenset[str] = frozenset(
     }
 )
 
-# Temporary v3.1 allowlist for pre-existing v3.0.0 sync/async parity drift.
-# Drained to empty in Task 5 of the v3.1 stabilization plan.
-_KNOWN_HARNESS_PARITY_DRIFT: frozenset[str] = frozenset()
-
-
 def test_src_loc_budget_and_file_size_ratchet() -> None:
     """Enforce a strict downward-only formatted LOC & AST-statement ratchet across `src/reinwright/`."""
     seen_files: set[str] = set()
@@ -1110,8 +1105,6 @@ def test_sync_async_harness_api_parity() -> None:
     assert isinstance(async_harness_inst.mock_upstream(), AsyncUpstreamMockServer)
 
     for method_name in sorted(_REQUIRED_HARNESS_PARITY_METHODS):
-        if method_name in _KNOWN_HARNESS_PARITY_DRIFT:
-            continue
         sync_fn = getattr(AssertionHarness, method_name, None)
         async_fn = getattr(AsyncAssertionHarness, method_name, None)
         assert sync_fn is not None, f"AssertionHarness missing {method_name!r}"
@@ -1386,3 +1379,19 @@ def test_no_blocking_calls_in_async_functions() -> None:
                     )
 
     assert not violations, "Blocking sync calls inside `async def`:\n" + "\n".join(violations)
+
+
+def test_no_locals_forwarding_in_harness() -> None:
+    """Forbid `locals()` calls anywhere under `src/reinwright/harness/`."""
+    harness_dir = SRC_ROOT / "harness"
+    violations: list[str] = []
+    for py_file in sorted(harness_dir.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "locals"
+            ):
+                violations.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}")
+    assert not violations, "Forbidden `locals()` call(s) in harness:\n" + "\n".join(violations)

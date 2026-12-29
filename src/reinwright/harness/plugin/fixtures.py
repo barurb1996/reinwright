@@ -281,24 +281,19 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
         update_visual_baselines=update_baselines,
     )
     node = request.node
-    init_stash: tuple[tuple[pytest.StashKey[Any], Any, str | None], ...] = (
-        (_o._STASH_TRACE_STOPPER, None, "_reinwright_trace_stopper"),
-        (_o._STASH_TRACE_REL_PATH, None, "_reinwright_trace_rel_path"),
-        (_o._STASH_TEARDOWN_REPORT, None, None),
-        (_o._STASH_PAGE_VIEWPORT, None, None),
-        (_o._STASH_HARNESS, active_harness, "_reinwright_harness"),
-        (_o._STASH_VERIFIED_IN_CALL, False, "_reinwright_verified_in_call"),
-        (_o._STASH_CALL_ERROR, None, "_reinwright_call_error"),
+    init_stash: tuple[tuple[pytest.StashKey[Any], Any], ...] = (
+        (_o._STASH_TRACE_STOPPER, None),
+        (_o._STASH_TRACE_REL_PATH, None),
+        (_o._STASH_TEARDOWN_REPORT, None),
+        (_o._STASH_PAGE_VIEWPORT, None),
+        (_o._STASH_HARNESS, active_harness),
+        (_o._STASH_VERIFIED_IN_CALL, False),
+        (_o._STASH_CALL_ERROR, None),
     )
-    for key, val, leg in init_stash:
-        _o._stash_set(node, key, val, legacy_attr=leg)
+    for key, val in init_stash:
+        _o._stash_set(node, key, val)
     post_cleanups: list[Callable[[], None]] = []
-    _o._stash_set(
-        node,
-        _o._STASH_POST_EVIDENCE_CLEANUPS,
-        post_cleanups,
-        legacy_attr="_reinwright_post_evidence_cleanups",
-    )
+    _o._stash_set(node, _o._STASH_POST_EVIDENCE_CLEANUPS, post_cleanups)
     if "reinwright_driver" in request.fixturenames or "ai" in request.fixturenames:
         driver: BrowserDriver = request.getfixturevalue("reinwright_driver")
         active_harness.attach_driver(driver)
@@ -312,12 +307,7 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
                 with contextlib.suppress(Exception):
                     started = bool(start_fn())
                 if started:
-                    _o._stash_set(
-                        node,
-                        _o._STASH_TRACE_STOPPER,
-                        stop_fn,
-                        legacy_attr="_reinwright_trace_stopper",
-                    )
+                    _o._stash_set(node, _o._STASH_TRACE_STOPPER, stop_fn)
     yield active_harness
     try:
         teardown_error = _finalize_item_evidence(
@@ -330,13 +320,9 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
         if teardown_error is not None:
             raise teardown_error
     finally:
-        stopper = _o._stash_get(
-            node, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
-        )
+        stopper = _o._stash_get(node, _o._STASH_TRACE_STOPPER, None)
         if callable(stopper):
-            _o._stash_set(
-                node, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
-            )
+            _o._stash_set(node, _o._STASH_TRACE_STOPPER, None)
             with contextlib.suppress(Exception):
                 stopper(None)
         for cleanup in reversed(post_cleanups):
@@ -412,20 +398,13 @@ def zero_trust_page(
             owned_page = context.new_page()
             page = owned_page
 
-        _o._stash_set(
-            request.node, _o._STASH_DROPIN_MODE, True, legacy_attr="_reinwright_dropin_mode"
-        )
+        _o._stash_set(request.node, _o._STASH_DROPIN_MODE, True)
         harness.attach(page)
         bridge = harness.playwright_bridge
         if trace_mode in ("on-failure", "all"):
             page_trace_stopper = _start_page_tracing(page)
             if page_trace_stopper is not None:
-                _o._stash_set(
-                    request.node,
-                    _o._STASH_TRACE_STOPPER,
-                    page_trace_stopper,
-                    legacy_attr="_reinwright_trace_stopper",
-                )
+                _o._stash_set(request.node, _o._STASH_TRACE_STOPPER, page_trace_stopper)
         yielded = True
         yield page
     finally:
@@ -456,32 +435,17 @@ def zero_trust_page(
                 test_failed=setup_failed or call_failed or zt_failed,
             )
             if rel_trace:
-                _o._stash_set(
-                    request.node,
-                    _o._STASH_TRACE_REL_PATH,
-                    rel_trace,
-                    legacy_attr="_reinwright_trace_rel_path",
-                )
+                _o._stash_set(request.node, _o._STASH_TRACE_REL_PATH, rel_trace)
         if owned_page is not None or context is not None or browser is not None or pw is not None:
             deferred = False
             if yielded:
-                post_cleanups = _o._stash_get(
-                    request.node,
-                    _o._STASH_POST_EVIDENCE_CLEANUPS,
-                    None,
-                    legacy_attr="_reinwright_post_evidence_cleanups",
-                )
+                post_cleanups = _o._stash_get(request.node, _o._STASH_POST_EVIDENCE_CLEANUPS, None)
                 if isinstance(post_cleanups, list):
                     post_cleanups.append(_close_standalone)
                     deferred = True
             if not deferred:
                 if page_trace_stopper is not None:
-                    _o._stash_set(
-                        request.node,
-                        _o._STASH_TRACE_STOPPER,
-                        None,
-                        legacy_attr="_reinwright_trace_stopper",
-                    )
+                    _o._stash_set(request.node, _o._STASH_TRACE_STOPPER, None)
                     with contextlib.suppress(Exception):
                         page_trace_stopper(None)
                 _close_standalone()

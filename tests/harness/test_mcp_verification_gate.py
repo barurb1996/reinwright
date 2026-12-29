@@ -32,8 +32,8 @@ from typing import Any
 
 import pytest
 
-from reinwright.harness import mcp_server
-from reinwright.harness.mcp_server import (
+from reinwright.core.driver import PlaywrightDriver
+from reinwright.harness.mcp import (
     ReinwrightMCPServer,
     build_mcp_parser,
     build_mcp_sdk_server,
@@ -45,6 +45,7 @@ from reinwright.harness.mcp_server import (
     verify_flow,
     verify_url,
 )
+from reinwright.harness.mcp import server as mcp_server_mod
 from reinwright.reporter.summary import save_evidence
 from reinwright.types import (
     A11yImpact,
@@ -539,7 +540,7 @@ class TestOfficialMcpSdkAndFallback:
             called.append("sdk")
             return 0
 
-        monkeypatch.setattr(mcp_server, "run_mcp_sdk_stdio", _fake_sdk_stdio)
+        monkeypatch.setattr(mcp_server_mod, "run_mcp_sdk_stdio", _fake_sdk_stdio)
 
         run_stdio_server()
         assert called == ["sdk"]
@@ -565,7 +566,7 @@ class TestVerifyUrlTool:
             lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))],
         )
         monkeypatch.setattr(
-            mcp_server.PlaywrightDriver, "launch", staticmethod(lambda **_: driver)
+            PlaywrightDriver, "launch", staticmethod(lambda **_: driver)
         )
 
         res = verify_url(
@@ -600,7 +601,7 @@ class TestVerifyUrlTool:
             lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))],
         )
         monkeypatch.setattr(
-            mcp_server.PlaywrightDriver, "launch", staticmethod(lambda **_: driver)
+            PlaywrightDriver, "launch", staticmethod(lambda **_: driver)
         )
 
         res = verify_url(
@@ -666,7 +667,7 @@ class TestVerifyUrlTool:
             lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))],
         )
         monkeypatch.setattr(
-            mcp_server.PlaywrightDriver, "launch", staticmethod(lambda **_: _Only404Driver())
+            PlaywrightDriver, "launch", staticmethod(lambda **_: _Only404Driver())
         )
 
         strict_res = verify_url("https://app.example.com/home", check_4xx=True)
@@ -694,7 +695,7 @@ class TestVerifyUrlTool:
             lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))],
         )
         monkeypatch.setattr(
-            mcp_server.PlaywrightDriver, "launch", staticmethod(lambda **_: _CleanVerifyDriver())
+            PlaywrightDriver, "launch", staticmethod(lambda **_: _CleanVerifyDriver())
         )
 
         res = verify_url("https://app.example.com/home")
@@ -805,7 +806,7 @@ class TestVerifyFlowTool:
                 stderr="",
             )
 
-        monkeypatch.setattr(mcp_server.subprocess, "run", _fake_run)
+        monkeypatch.setattr(subprocess, "run", _fake_run)
 
         result = verify_flow(
             target="tests/test_checkout.py::test_checkout_broken",
@@ -1160,7 +1161,7 @@ def test_mcp_allows_zero_trust_and_report_flags_and_stage5_exports() -> None:
     """Verify Stage 5 cross-cutting MCP flag allowlist and public lazy exports."""
     import reinwright
     from reinwright import api, core, harness
-    from reinwright.harness.mcp_server import _validate_extra_args
+    from reinwright.harness.mcp.ssrf import _validate_extra_args
 
     validated = _validate_extra_args(
         ["--reinwright-zero-trust", "--reinwright-report=.reinwright-report/out.html"]
@@ -1318,7 +1319,7 @@ class TestP0SdkAsyncAndToolFixes:
             lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))],
         )
         monkeypatch.setattr(
-            mcp_server.PlaywrightDriver, "launch", staticmethod(lambda **_: _CleanVerifyDriver())
+            PlaywrightDriver, "launch", staticmethod(lambda **_: _CleanVerifyDriver())
         )
 
         if failing_audit == "a11y":
@@ -1368,7 +1369,7 @@ class TestP0SdkAsyncAndToolFixes:
             lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))],
         )
         monkeypatch.setattr(
-            mcp_server.PlaywrightDriver, "launch", staticmethod(lambda **_: _NetFailOnlyDriver())
+            PlaywrightDriver, "launch", staticmethod(lambda **_: _NetFailOnlyDriver())
         )
 
         res = verify_url("https://app.example.com/home")
@@ -1392,7 +1393,7 @@ class TestP0SdkAsyncAndToolFixes:
                 args=cmd, returncode=2, stdout="ERROR collecting tests/broken.py\n", stderr=""
             )
 
-        monkeypatch.setattr(mcp_server.subprocess, "run", _collection_error_run)
+        monkeypatch.setattr(subprocess, "run", _collection_error_run)
         res = verify_flow(target="tests/broken.py", evidence_dir=".rw-stale")
         assert res["gate_status"] == "FAIL"
         assert res["evidence_path"] is None
@@ -1417,7 +1418,7 @@ class TestP0SdkAsyncAndToolFixes:
             save_evidence([ev1, ev2], ev_dir / "evidence.json")
             return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="2 failed\n", stderr="")
 
-        monkeypatch.setattr(mcp_server.subprocess, "run", _two_failures_run)
+        monkeypatch.setattr(subprocess, "run", _two_failures_run)
         res2 = verify_flow(target="tests/test_multi.py", evidence_dir=".rw-stale")
         reported_tests = {f.get("test_name") for f in res2["failures"]}
         assert "tests/test_multi.py::test_one" in reported_tests
@@ -1560,7 +1561,7 @@ class TestP0SdkAsyncAndToolFixes:
                 args=cmd, returncode=1, stdout="FAILED test_jsonl\n", stderr=""
             )
 
-        monkeypatch.setattr(mcp_server.subprocess, "run", _jsonl_run)
+        monkeypatch.setattr(subprocess, "run", _jsonl_run)
         result = verify_flow(target="tests/test_stream.py::test_jsonl", evidence_dir=".rw-jsonl-report")
         assert result["gate_status"] == "FAIL"
         assert result["evidence_path"] == str(ev_jsonl)

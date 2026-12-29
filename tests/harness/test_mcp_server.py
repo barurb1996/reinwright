@@ -14,12 +14,13 @@ from typing import Any
 
 import pytest
 
-from reinwright.harness import mcp_server
+from reinwright.core.driver import PlaywrightDriver
 from reinwright.harness.cli import _cmd_mcp, build_parser
 from reinwright.harness.cli import main as cli_main
-from reinwright.harness.mcp_server import (
+from reinwright.harness.mcp import (
     CORE_TOOL_DEFINITIONS,
     TOOL_DEFINITIONS,
+    MCPBrowserPool,
     ReinwrightMCPServer,
     _InvalidParamsError,
     _validate_tool_arguments,
@@ -33,6 +34,7 @@ from reinwright.harness.mcp_server import (
     verify_flow,
     verify_url,
 )
+from reinwright.harness.mcp import server as mcp_server_mod
 from reinwright.reporter.summary import save_evidence
 from reinwright.types import (
     A11yImpact,
@@ -380,7 +382,7 @@ class TestVerifyFlowToolValidation:
                 stderr="warning line\n",
             )
 
-        monkeypatch.setattr(mcp_server.subprocess, "run", _fake_run)
+        monkeypatch.setattr(subprocess, "run", _fake_run)
 
         result = verify_flow(
             target="tests/test_checkout.py::test_zero_trust_failure",
@@ -601,7 +603,7 @@ class TestVerifyUrlToolBasics:
                 (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))
             ],
         )
-        monkeypatch.setattr(mcp_server.PlaywrightDriver, "launch", staticmethod(_fake_launch))
+        monkeypatch.setattr(PlaywrightDriver, "launch", staticmethod(_fake_launch))
 
         result = verify_url(
             "https://app.example.com/dashboard",
@@ -642,7 +644,7 @@ class TestVerifyUrlToolBasics:
                 (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))
             ],
         )
-        monkeypatch.setattr(mcp_server.PlaywrightDriver, "launch", staticmethod(_broken_launch))
+        monkeypatch.setattr(PlaywrightDriver, "launch", staticmethod(_broken_launch))
 
         with pytest.raises(RuntimeError, match="Unable to launch Playwright Chromium"):
             verify_url("https://example.com")
@@ -659,7 +661,7 @@ class TestVerifyUrlToolBasics:
             def stop(self) -> None:
                 pass
 
-        pool = mcp_server.MCPBrowserPool(playwright_factory=_BrokenChromiumPW)
+        pool = MCPBrowserPool(playwright_factory=_BrokenChromiumPW)
         server = ReinwrightMCPServer(browser_pool=pool)
         try:
             resp = server.call_tool("verify_url", {"url": "https://example.com"})
@@ -749,7 +751,7 @@ class TestCLIMcpSubcommand:
             called["allow_private_network"] = allow_private_network
             called["transport"] = transport
 
-        monkeypatch.setattr(mcp_server, "run_stdio_server", _fake_stdio_server)
+        monkeypatch.setattr(mcp_server_mod, "run_stdio_server", _fake_stdio_server)
         rc = cli_main(["mcp"])
         assert rc == 0
         assert called["count"] == 1

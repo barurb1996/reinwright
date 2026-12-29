@@ -169,6 +169,99 @@ class TestPytestPlugin:
         )
         result.assert_outcomes(passed=1)
 
+    @pytest.mark.parametrize(
+        ("screenshot_mode", "call_failed", "expect_stripped"),
+        [
+            ("none", False, True),
+            ("none", True, True),
+            ("on-failure", False, True),
+            ("on-failure", True, False),
+        ],
+    )
+    def test_screenshot_mode_strip_when_trace_off(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        screenshot_mode: str,
+        call_failed: bool,
+        expect_stripped: bool,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from reinwright.harness import xdist_merge
+        from reinwright.harness.assertions import AssertionHarness
+        from reinwright.harness.plugin import options as _o
+        from reinwright.harness.plugin.lifecycle import _finalize_item_evidence
+        from reinwright.types import ActionOutcome, ActionType, AgentAction, StepRecord
+
+        captured: list[TestEvidence] = []
+
+        def _spy_flush(
+            report_dir: object,
+            evidence: TestEvidence,
+            *,
+            worker_id: str | None = None,
+            screenshot_mode: str = "all",
+        ) -> TestEvidence:
+            captured.append(evidence)
+            return evidence
+
+        monkeypatch.setattr(xdist_merge, "flush_test_evidence", _spy_flush)
+
+        opts = {
+            "--reinwright-screenshots": screenshot_mode,
+            "--reinwright-trace": "off",
+            "--reinwright-no-auto-verify": True,
+            "--reinwright-report-dir": str(tmp_path / "rep"),
+        }
+
+        class _Cfg:
+            def __init__(self) -> None:
+                self.stash = pytest.Stash()
+
+            def getoption(self, name: str) -> object:
+                return opts.get(name)
+
+            def getini(self, name: str) -> str:
+                return ""
+
+        class _Item:
+            def __init__(self, cfg: _Cfg) -> None:
+                self.config = cfg
+                self.nodeid = f"tests/test_shot.py::test_{screenshot_mode}_{call_failed}"
+                self.stash = pytest.Stash()
+
+        cfg = _Cfg()
+        item = _Item(cfg)
+        if call_failed:
+            item.stash[_o._STASH_REP_CALL] = SimpleNamespace(
+                failed=True, skipped=False, longreprtext="AssertionError: boom"
+            )
+        h = AssertionHarness(test_name=item.nodeid)
+        h.on_step_complete(
+            StepRecord(
+                step_index=1,
+                goal="click",
+                url_before="https://app.test/",
+                url_after="https://app.test/next",
+                action=AgentAction(action=ActionType.DONE, reason="ok"),
+                outcome=ActionOutcome(success=True, screenshot_b64="ZmFrZQ=="),
+                screenshot_b64="ZmFrZQ==",
+                annotated_screenshot_b64="ZmFrZQ==",
+            )
+        )
+
+        # Pass trace_mode=None to simulate callers without active tracing (--reinwright-trace=off).
+        _finalize_item_evidence(item, h, trace_mode=None)  # type: ignore[arg-type]
+        assert len(captured) == 1
+        ev = captured[0]
+        if expect_stripped:
+            assert ev.steps[0].screenshot_b64 is None
+            assert ev.steps[0].annotated_screenshot_b64 is None
+            assert ev.steps[0].outcome.screenshot_b64 is None
+        else:
+            assert ev.steps[0].screenshot_b64 == "ZmFrZQ=="
+
 
 class TestCLI:
     def test_cli_init_creates_starter_files_and_respects_existing(self, tmp_path: Path) -> None:

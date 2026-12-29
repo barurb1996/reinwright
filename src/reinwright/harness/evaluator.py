@@ -9,14 +9,10 @@ AI self-reported completion.
 
 from __future__ import annotations
 
-import importlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from reinwright.harness.invariants._common import matches_pattern as matches_pattern
+from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -44,49 +40,6 @@ from reinwright.types import (
     VisualDiffResult,
     WebVitalsReport,
 )
-
-# Backward-compatible lazy re-exports resolved via PEP 562 __getattr__ so
-# importing `reinwright.harness.evaluator` never eagerly loads `reinwright.audits.*`
-# or `reinwright.harness.invariants.*` (which transitively imports `audits.a11y`).
-_LAZY_REEXPORTS: dict[str, tuple[str, str]] = {
-    "audit_cookies": ("reinwright.audits.security", "audit_cookies"),
-    "run_security_audit": ("reinwright.audits.security", "run_security_audit"),
-    "_REGEX_ONLY_TOKENS": ("reinwright.harness.invariants._common", "_REGEX_ONLY_TOKENS"),
-    "_is_ignored": ("reinwright.harness.invariants._common", "_is_ignored"),
-    "_maybe_redact": ("reinwright.harness.invariants._common", "_maybe_redact"),
-    "_maybe_redact_value": ("reinwright.harness.invariants._common", "_maybe_redact_value"),
-    "_merge_patterns": ("reinwright.harness.invariants._common", "_merge_patterns"),
-    "matches_pattern": ("reinwright.harness.invariants._common", "matches_pattern"),
-    "_resolve_token_totals": ("reinwright.harness.invariants.llm_budget", "_resolve_token_totals"),
-    "_ABORTED_FAILURE_MARKERS": (
-        "reinwright.harness.invariants.network",
-        "_ABORTED_FAILURE_MARKERS",
-    ),
-    "_is_domain_allowed": ("reinwright.harness.invariants.network", "_is_domain_allowed"),
-    "_is_expected_error_status": (
-        "reinwright.harness.invariants.network",
-        "_is_expected_error_status",
-    ),
-    "_is_graphql_record": ("reinwright.harness.invariants.network", "_is_graphql_record"),
-    "_is_ignored_failed_request": (
-        "reinwright.harness.invariants.network",
-        "_is_ignored_failed_request",
-    ),
-    "_normalize_domain": ("reinwright.harness.invariants.network", "_normalize_domain"),
-    "_A11Y_IMPACT_ORDER": ("reinwright.harness.invariants.security_a11y", "_A11Y_IMPACT_ORDER"),
-    "_dedupe_findings": ("reinwright.harness.invariants.security_a11y", "_dedupe_findings"),
-}
-
-
-def __getattr__(name: str) -> Any:
-    spec = _LAZY_REEXPORTS.get(name)
-    if spec is not None:
-        mod_name, attr_name = spec
-        mod = importlib.import_module(mod_name)
-        val = getattr(mod, attr_name)
-        globals()[name] = val
-        return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(slots=True)
@@ -542,6 +495,5 @@ __all__ = [
     "ZeroTrustEvaluator",
     "_format_exc_chain",
     "_redact_inline_secrets",
-    "matches_pattern",
     "redact_inline_secrets",
 ]
