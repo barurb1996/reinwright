@@ -379,6 +379,7 @@ class TestOfficialMcpSdkAndFallback:
     def test_official_mcp_sdk_lists_all_tools_and_invokes_all_four_gate_tools(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("mcp", reason="optional mcp extra not installed")
         assert is_mcp_sdk_available() is True
         monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
         monkeypatch.setattr(
@@ -556,6 +557,7 @@ class TestVerifyUrlTool:
     def test_verify_url_clean_page_passes_at_zero_cost(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
         driver = _CleanVerifyDriver()
         monkeypatch.setattr(
             socket,
@@ -590,6 +592,7 @@ class TestVerifyUrlTool:
     def test_verify_url_buggy_page_fails_with_actionable_issues_and_redaction(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
         driver = _BuggyVerifyDriver()
         monkeypatch.setattr(
             socket,
@@ -644,6 +647,7 @@ class TestVerifyUrlTool:
     def test_verify_url_check_4xx_false_ignores_404_when_otherwise_clean(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
         class _Only404Driver(_CleanVerifyDriver):
             def goto(self, url: str, *, wait_until: str = "load") -> None:
                 super().goto(url, wait_until=wait_until)
@@ -722,6 +726,7 @@ class TestVerifyUrlTool:
     def test_verify_url_ssrf_protection_enforced_strictly(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
         # Cloud metadata always blocked even with allow_private_hosts=True
         for blocked in (
             "http://169.254.169.254/latest/meta-data/",
@@ -1204,6 +1209,7 @@ class TestP0SdkAsyncAndToolFixes:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Proves invoking verify_url via official mcp SDK inside asyncio.run() runs in a worker thread."""
+        pytest.importorskip("mcp", reason="optional mcp extra not installed")
         import anyio
         from mcp import ClientSession
         from mcp.shared.memory import create_client_server_memory_streams

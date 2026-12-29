@@ -1,9 +1,8 @@
-"""Self-contained FastAPI-compatible ASGI 3.0 orders service for offline Zero-Trust tests.
+"""Self-contained pure-stdlib ASGI 3.0 orders service for offline Zero-Trust tests.
 
-Builds a FastAPI app when ``fastapi`` is installed, or falls back seamlessly to a
-pure-stdlib ASGI 3.0 callable with identical routes and full lifespan handling so
-the starter runs 100% offline with only Reinwright's 2 core dependencies
-(``pydantic`` and ``httpx``).
+Implements the exact routes and full ASGI 3.0 lifespan handling needed by this
+starter with zero ``fastapi`` dependency so it runs 100% offline using only
+Reinwright's 2 core dependencies (``pydantic`` and ``httpx``).
 """
 
 from __future__ import annotations

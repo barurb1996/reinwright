@@ -1,6 +1,6 @@
-# Zero-Trust API, Contracts, Chaos & Backend State Oracles
+# Zero-Trust API, Chaos & Backend State Oracles
 
-Reinwright's API pillar runs with **zero Playwright and zero browser binaries** using only the 2 core dependencies (`pydantic`, `httpx`). Both `ReinwrightAPIClient` (sync) and `AsyncReinwrightAPIClient` (async) share a unified option model (`follow_redirects`, `openapi_validator`, `attach_observer`, `detach_observer`, and post-core `redactor`).
+Reinwright's API pillar runs with **zero Playwright and zero browser binaries** using only the 2 core dependencies (`pydantic`, `httpx`). Both `ReinwrightAPIClient` (sync) and `AsyncReinwrightAPIClient` (async) share a unified option model (`follow_redirects`, `attach_observer`, `detach_observer`, and post-core `redactor`) with strict **Pydantic v2** schema validation.
 
 ---
 
@@ -62,25 +62,25 @@ Test FastAPI, Starlette, Flask, Django, or raw ASGI/WSGI services in-process wit
 Verify multi-role access control (`anonymous`, `user_a`, `user_b`, `admin`) and emit `CRITICAL` SARIF 2.1.0 findings (`security/bola-idor-access-violation`) without persisting tokens:
 
 ```python
-from reinwright import AuthMatrixCase
+from reinwright.types import AuthMatrixCase
 from reinwright.api import bearer_auth
 
 # Sync: harness.expect_auth_matrix(...)
 # Async: await async_harness.expect_auth_matrix(...)
 await async_harness.expect_auth_matrix(
     api,
-    roles={
-        "anonymous": {},
-        "user_a": bearer_auth("tok-alice"),
-        "user_b": bearer_auth("tok-bob"),
-    },
-    cases=[
+    [
         AuthMatrixCase(
             method="GET",
             path="/orders/ord-100",
             expected_statuses={"anonymous": {401}, "user_a": {200}, "user_b": {403, 404}},
         )
     ],
+    roles={
+        "anonymous": {},
+        "user_a": bearer_auth("tok-alice"),
+        "user_b": bearer_auth("tok-bob"),
+    },
 )
 ```
 
@@ -101,28 +101,9 @@ await async_harness.expect_idempotent(
 )
 ```
 
-### 3. OpenAPI 3.0 / 3.1 Validation, Fuzzing & Traffic Schema Snapshots
+### 3. Strict Pydantic v2 Schema Validation
 
-Requires `pip install "reinwright[openapi]"` (`jsonschema` Draft 2020-12 + `pyyaml`):
-
-```python
-# Live conformance check on recorded traffic
-harness.expect_openapi_conformance("openapi.yaml")
-
-# Deterministic seeded negative & boundary fuzzing ($0.00, 0 LLM)
-# Sync: harness.fuzz_openapi(...)  |  Async: await async_harness.fuzz_openapi(...)
-await async_harness.fuzz_openapi(api, "openapi.yaml", seed=42, headers=bearer_auth("tok-alice"))
-
-# Commit traffic schema baselines (--reinwright-update-contracts) & block breaking drift
-harness.expect_schema_snapshot("contracts/orders_snapshot.json")
-```
-
-CLI contract gates:
-
-```bash
-reinwright verify-contract openapi.yaml --base-url https://api.example.com
-reinwright api-diff contracts/baseline.json .reinwright-report/evidence.json --fail-on-breaking
-```
+In `v4.0.0`, the separate `contracts/` OpenAPI pillar (`[openapi]`/`[contracts]` extras, `fuzz_openapi`, `expect_openapi_conformance`, `verify-contract`, `api-diff`) was removed in favor of deterministic **Pydantic v2** response & webhook validation (`expect_network`, `expect_api`, `expect_webhook`, `ai.read`).
 
 ---
 
@@ -171,5 +152,5 @@ async def test_upstream_chaos_and_webhooks(async_harness):
     ):
         up.route("POST", "/charges", status=200, json_body={"id": "chg_1"})
         # Drive your service pointed at up.url and wh.url...
-        wh.expect_webhook("/hooks/orders", method="POST", schema=OrderWebhook, timeout_s=2.0)
+        await wh.aexpect_webhook("/hooks/orders", method="POST", schema=OrderWebhook, timeout_s=2.0)
 ```

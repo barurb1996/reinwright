@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import inspect
 import re
@@ -12,13 +13,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from reinwright.harness.plugin.options import (
-    _STASH_TRACE_STOPPER,
-    _resolve_report_dir,
-    _stash_get,
-    _stash_set,
-    _TraceMode,
-)
+from reinwright.exceptions import ZeroTrustViolationError
+from reinwright.harness.plugin import options as _o
 from reinwright.types import TestEvidence
 
 if TYPE_CHECKING:
@@ -40,19 +36,29 @@ def _sanitize_trace_filename(nodeid: str) -> str:
     return f"{cleaned}_{digest}"
 
 
+def _get_tracing_pair(page: Any) -> tuple[Any, Any] | None:
+    tracing = getattr(getattr(page, "context", None), "tracing", None)
+    start_fn, stop_fn = getattr(tracing, "start", None), getattr(tracing, "stop", None)
+    return (start_fn, stop_fn) if callable(start_fn) and callable(stop_fn) else None
+
+
+def _mkdir_trace_out(output_path: Path | None) -> Path | None:
+    if output_path is None:
+        return None
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    return out
+
+
 def _start_page_tracing(page: Any) -> Callable[[Path | None], Path | None] | None:
     """Start Playwright tracing on *page*'s context and return an idempotent stopper."""
-    page_ctx = getattr(page, "context", None)
-    page_tracing = getattr(page_ctx, "tracing", None)
-    start_fn = getattr(page_tracing, "start", None)
-    stop_fn = getattr(page_tracing, "stop", None)
-    if not callable(start_fn) or not callable(stop_fn):
+    if (pair := _get_tracing_pair(page)) is None:
         return None
+    start_fn, stop_fn = pair
     try:
         start_fn(screenshots=True, snapshots=True, sources=False)
     except Exception:
         return None
-
     active = True
 
     def _stop(output_path: Path | None = None) -> Path | None:
@@ -60,57 +66,209 @@ def _start_page_tracing(page: Any) -> Callable[[Path | None], Path | None] | Non
         if not active:
             return None
         active = False
-        if output_path is not None:
-            out = Path(output_path)
-            try:
-                out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if (out := _mkdir_trace_out(output_path)) is not None:
                 stop_fn(path=str(out))
                 return out
-            except Exception:
-                return None
-        with contextlib.suppress(Exception):
             stop_fn()
+        except Exception:
+            pass
         return None
 
     return _stop
 
 
+async def _astart_page_tracing(page: Any) -> Callable[[Path | None], Any] | None:
+    """Start async Playwright tracing on *page*'s context and return an async stopper."""
+    if (pair := _get_tracing_pair(page)) is None:
+        return None
+    start_fn, stop_fn = pair
+    try:
+        await start_fn(screenshots=True, snapshots=True, sources=False)
+    except Exception:
+        return None
+    active = True
+
+    async def _astop(output_path: Path | None = None) -> Path | None:
+        nonlocal active
+        if not active:
+            return None
+        active = False
+        try:
+            if (out := _mkdir_trace_out(output_path)) is not None:
+                await stop_fn(path=str(out))
+                return out
+            await stop_fn()
+        except Exception:
+            pass
+        return None
+
+    return _astop
+
+
+def _trace_paths(node: Any, config: Any) -> tuple[str, Path]:
+    rel = f"traces/{_sanitize_trace_filename(node.nodeid)}.zip"
+    return rel, _o._resolve_report_dir(config) / rel
+
+
+def _trace_saved_rel(rel: str, abs_path: Path, saved: Any) -> str | None:
+    return rel if (abs_path.exists() or (saved is not None and Path(saved).exists())) else None
+
+
 def _finalize_trace_recording(
-    request: pytest.FixtureRequest,
+    request: pytest.FixtureRequest | None = None,
     *,
-    trace_mode: _TraceMode,
+    node: Any = None,
+    config: Any = None,
+    trace_mode: _o._TraceMode,
     test_failed: bool,
 ) -> str | None:
     """Stop active tracing, saving to ``traces/<sanitized>.zip`` when retained."""
-    stopper = _stash_get(
-        request.node,
-        _STASH_TRACE_STOPPER,
-        None,
-        legacy_attr="_reinwright_trace_stopper",
+    eff_node = request.node if request is not None else node
+    eff_cfg = request.config if request is not None else config
+    stopper = _o._stash_get(
+        eff_node, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
     )
-    _stash_set(
-        request.node,
-        _STASH_TRACE_STOPPER,
-        None,
-        legacy_attr="_reinwright_trace_stopper",
-    )
+    _o._stash_set(eff_node, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper")
     if not callable(stopper):
         return None
-
-    should_save = trace_mode == "all" or (trace_mode == "on-failure" and test_failed)
-    if should_save:
-        rel_trace = f"traces/{_sanitize_trace_filename(request.node.nodeid)}.zip"
-        abs_trace = _resolve_report_dir(request.config) / rel_trace
+    if trace_mode == "all" or (trace_mode == "on-failure" and test_failed):
+        rel, abs_path = _trace_paths(eff_node, eff_cfg)
         saved: Any = None
         with contextlib.suppress(Exception):
-            saved = stopper(abs_trace)
-        if abs_trace.exists() or (saved is not None and Path(saved).exists()):
-            return rel_trace
-        return None
-
+            saved = stopper(abs_path)
+        return _trace_saved_rel(rel, abs_path, saved)
     with contextlib.suppress(Exception):
         stopper(None)
     return None
+
+
+def _wrap_async_call(
+    item: pytest.Item,
+    active_harness: Any,
+    async_arg: Any = None,
+    *,
+    page: Any = None,
+    bridge: Any = None,
+    trace_mode: _o._TraceMode = "off",
+) -> None:
+    """Wrap an async test callable for call-phase verification and/or drop-in tracing."""
+    bound_async = (
+        async_arg is not None
+        and getattr(async_arg, "sync_harness", None) is active_harness
+        and callable(getattr(async_arg, "averify", None))
+    )
+    want_trace = (
+        page is not None and trace_mode in ("on-failure", "all") and _is_async_playwright_page(page)
+    )
+    orig = getattr(item, "obj", None)
+    if (
+        (not bound_async and not want_trace)
+        or orig is None
+        or getattr(orig, "_rw_averify_wrapped", False)
+        or not inspect.iscoroutinefunction(inspect.unwrap(orig))
+    ):
+        return
+
+    @functools.wraps(orig)
+    async def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        astopper = await _astart_page_tracing(page) if want_trace else None
+        failed = False
+        try:
+            res = await orig(*args, **kwargs)
+            if not item.config.getoption("--reinwright-no-auto-verify") and not _o._stash_get(
+                item, _o._STASH_VERIFIED_IN_CALL, False, legacy_attr="_reinwright_verified_in_call"
+            ):
+                _o._stash_set(
+                    item,
+                    _o._STASH_VERIFIED_IN_CALL,
+                    True,
+                    legacy_attr="_reinwright_verified_in_call",
+                )
+                try:
+                    if bound_async:
+                        await async_arg.averify()
+                    else:
+                        if bridge is not None and callable(
+                            adrain := getattr(bridge, "adrain", None)
+                        ):
+                            await adrain()
+                        active_harness.verify()
+                except ZeroTrustViolationError as exc:
+                    _o._stash_set(
+                        item, _o._STASH_CALL_ERROR, exc, legacy_attr="_reinwright_call_error"
+                    )
+                    raise
+            return res
+        except Exception:
+            failed = True
+            raise
+        finally:
+            if astopper is not None:
+                if trace_mode == "all" or (trace_mode == "on-failure" and failed):
+                    rel, abs_path = _trace_paths(item, item.config)
+                    saved: Any = None
+                    with contextlib.suppress(Exception):
+                        saved = await astopper(abs_path)
+                    if (out := _trace_saved_rel(rel, abs_path, saved)) is not None:
+                        _o._stash_set(
+                            item,
+                            _o._STASH_TRACE_REL_PATH,
+                            out,
+                            legacy_attr="_reinwright_trace_rel_path",
+                        )
+                else:
+                    with contextlib.suppress(Exception):
+                        await astopper(None)
+
+    _wrapped._rw_averify_wrapped = True  # type: ignore[attr-defined]
+    item.obj = _wrapped  # type: ignore[attr-defined]
+
+
+def _wire_dropin_tracing(
+    item: pytest.Item, active_harness: Any, async_arg: Any, page: Any, bridge: Any
+) -> None:
+    trace_mode = _o._resolve_trace_mode(item.config)
+    if _is_async_playwright_page(page):
+        _wrap_async_call(
+            item, active_harness, async_arg, page=page, bridge=bridge, trace_mode=trace_mode
+        )
+    elif (
+        trace_mode in ("on-failure", "all")
+        and _o._stash_get(
+            item, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
+        )
+        is None
+        and (stopper := _start_page_tracing(page)) is not None
+    ):
+        _o._stash_set(
+            item, _o._STASH_TRACE_STOPPER, stopper, legacy_attr="_reinwright_trace_stopper"
+        )
+
+
+def _stop_sync_dropin_trace(
+    item: pytest.Item, active_harness: Any, trace_mode: _o._TraceMode, *, failed: bool
+) -> None:
+    if (
+        _o._stash_get(
+            item, _o._STASH_TRACE_REL_PATH, None, legacy_attr="_reinwright_trace_rel_path"
+        )
+        is not None
+        or _o._stash_get(
+            item, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
+        )
+        is None
+    ):
+        return
+    last_rep = _o._stash_get(item, _o._STASH_TEARDOWN_REPORT, None) or active_harness._last_report
+    zt_failed = _o._stash_get(item, _o._STASH_TEARDOWN_ERROR, None) is not None or (
+        last_rep is not None and not last_rep.passed
+    )
+    rel = _finalize_trace_recording(
+        node=item, config=item.config, trace_mode=trace_mode, test_failed=failed or zt_failed
+    )
+    if rel:
+        _o._stash_set(item, _o._STASH_TRACE_REL_PATH, rel, legacy_attr="_reinwright_trace_rel_path")
 
 
 def _is_async_playwright_page(page: Any) -> bool:

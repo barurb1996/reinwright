@@ -17,7 +17,7 @@ Raw Output:
 ============================= test session starts =============================
 platform win32 -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
 cachedir: benchmarks\playwright_suite\.pytest_cache
-rootdir: \\wsl.localhost\Ubuntu\home\bartosz\reinwright
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 2 items
@@ -51,7 +51,7 @@ Raw Output:
 ============================= test session starts =============================
 platform win32 -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
 cachedir: benchmarks\reinwright_suite\.pytest_cache
-rootdir: \\wsl.localhost\Ubuntu\home\bartosz\reinwright
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0, reinwright-1.0.0
 collected 1 item
@@ -68,8 +68,8 @@ LLM Cost: 2006 tokens ($0.0000) | Cache hits: 17 | Healed: 0
 ------------------------------------------------------------------------
 [PASS] benchmarks/reinwright_suite/test_s1_checkout.py::test_s1_saucedemo_checkout  (steps=17, checks=5/5, net=16, invariants_broken=0, 6.95s)
 ------------------------------------------------------------------------
-Evidence JSON : \\wsl.localhost\Ubuntu\home\bartosz\reinwright\benchmarks\reports\reinwright\audit_spotcheck_replay\evidence.json
-HTML Report   : \\wsl.localhost\Ubuntu\home\bartosz\reinwright\benchmarks\reports\reinwright\audit_spotcheck_replay\report.html
+Evidence JSON : <repo>\benchmarks\reports\reinwright\audit_spotcheck_replay\evidence.json
+HTML Report   : <repo>\benchmarks\reports\reinwright\audit_spotcheck_replay\report.html
 ============================== 1 passed in 8.49s ==============================
 
 Independent Evidence Audit (audit_spotcheck_replay/evidence.json):
@@ -98,7 +98,7 @@ Raw Output:
 ============================= test session starts =============================
 platform win32 -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
 cachedir: benchmarks\reinwright_suite\.pytest_cache
-rootdir: \\wsl.localhost\Ubuntu\home\bartosz\reinwright
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0, reinwright-1.0.0
 collected 3 items / 1 deselected / 2 selected
@@ -140,7 +140,7 @@ Raw Output:
 ============================= test session starts =============================
 platform win32 -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
 cachedir: benchmarks\ai_suite\.pytest_cache
-rootdir: \\wsl.localhost\Ubuntu\home\bartosz\reinwright
+rootdir: <repo>
 configfile: pyproject.toml
 plugins: anyio-4.16.0
 collected 1 item
@@ -236,16 +236,16 @@ VERDICT: PASS (0 secret leaks).
    Output: 166 passed in 7.11s (100% PASS, 0 regressions)
 
 3. Git status & diff check:
-   Command: wsl -d Ubuntu bash -lc "cd /home/bartosz/reinwright && git status --short"
+   Command: wsl -d Ubuntu bash -lc "cd <repo> && git status --short"
    Output:
      ?? benchmarks/
      ?? docs/
      ?? uv.lock
-   Command: wsl -d Ubuntu bash -lc "cd /home/bartosz/reinwright && git diff --stat && ls -ld docs uv.lock"
+   Command: wsl -d Ubuntu bash -lc "cd <repo> && git diff --stat && ls -ld docs uv.lock"
    Output:
      (empty diff -- 0 modified tracked files!)
-     drwxr-xr-x 2 bartosz bartosz   4096 Dec 14 21:07 docs
-     -rw-r--r-- 1 bartosz bartosz 133857 Dec 14 23:52 uv.lock
+     drwxr-xr-x 2 <user> <group>   4096 Dec 14 21:07 docs
+     -rw-r--r-- 1 <user> <group> 133857 Dec 14 23:52 uv.lock
    Note: `docs/` and `uv.lock` are pre-existing untracked items from Dec 14 (before Wave 0).
          Zero tracked files modified; zero new files created outside `benchmarks/`.
 ================================================================================

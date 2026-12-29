@@ -25,10 +25,12 @@ _DOCTOR_ENV_VARS: tuple[str, ...] = (
 )
 
 _DOCTOR_PACKAGES: tuple[tuple[str, str, bool], ...] = (
-    ("playwright", "playwright", True),
     ("pydantic", "pydantic", True),
     ("httpx", "httpx", True),
-    ("pillow", "PIL", True),
+    ("playwright", "playwright", False),
+    ("pillow", "PIL", False),
+    ("axe-playwright-python", "axe_playwright_python", False),
+    ("mcp", "mcp", False),
     ("pytest", "pytest", False),
 )
 

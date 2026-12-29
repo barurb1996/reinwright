@@ -19,7 +19,6 @@ from typing import Any
 
 import httpx
 import pytest
-from PIL import Image
 
 from reinwright.core.providers.ollama import OllamaProvider
 from reinwright.exceptions import ProviderError
@@ -32,6 +31,8 @@ from reinwright.types import (
     ProviderName,
 )
 from tests.conftest import default_element_marks, make_png_bytes
+
+Image = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
 
 
 def _make_large_noisy_png(width: int = 1200, height: int = 800) -> bytes:

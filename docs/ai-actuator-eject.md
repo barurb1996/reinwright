@@ -65,9 +65,9 @@ reinwright eject .reinwright-cache/ --no-harness -o tests/test_pure_playwright.p
 reinwright eject .reinwright-cache/ --check
 ```
 
-### Measured `v3.0.0` `eject` Quality & Pass-Rate Benchmark (Deterministic Offline, `$0.00`)
+### Measured `v3.0.0` `eject` Synthetic Compiler Conformance (Mocked `Page`, `$0.00`)
 
-Executed locally via `python benchmarks/eject_quality/run_eject_benchmark.py` across 5 recorded ReplayCache v2 scenarios (`EQ1–EQ5`: secret-redacted login, card-scoped checkout, Shadow DOM + nested iframes + tabs, multi-step uploads/DnD, and mixed legacy fallback) compiled in **both sync and `--async` modes** (10 generated test modules, 80 steps). Full artifact: [`benchmarks/results/eject_quality_v3_0_0.json`](https://github.com/barurb1996/reinwright/blob/main/benchmarks/results/eject_quality_v3_0_0.json).
+Executed locally via `python benchmarks/eject_quality/run_eject_benchmark.py` across 5 recorded ReplayCache v2 scenarios (`EQ1–EQ5`) compiled in **both sync and `--async` modes** (10 generated test modules, 80 steps) and run against an offline **mocked/fake Playwright `Page`** (not live Chromium DOM). Full artifact: [`benchmarks/results/eject_quality_v3_0_0.json`](https://github.com/barurb1996/reinwright/blob/main/benchmarks/results/eject_quality_v3_0_0.json).
 
 | Quality Dimension | Measured Result (`v3.0.0`) |
 | :--- | :---: |

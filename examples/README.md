@@ -1,11 +1,11 @@
 # Reinwright Examples
 
-These examples showcase Reinwright v2.1.0's **"AI Drives & Probes, Human Judges"** Zero-Trust architecture across all 6 platform pillars:
+These examples showcase Reinwright v4.0.0's **"AI Drives & Probes, Human Judges"** Zero-Trust architecture across the 4 acyclic platform pillars (`core/`, `api/`, `audits/`, `reporter/`):
 
 - `ai.achieve(...)` drives the browser via Set-of-Mark vision + DOM grounding (zero CSS/XPath selectors).
 - `ai.read(..., schema)` extracts typed data validated strictly by Pydantic v2.
 - `api` (`ReinwrightAPIClient`) & `ai_api` (`AIAPIExplorer`) probe REST & GraphQL APIs without launching Playwright.
-- `harness` (`AssertionHarness`) deterministically enforces runtime invariants, OpenAPI/WebSocket contracts, Visual Diff, Web Vitals & Load SLA budgets, WCAG 2.1 A/AA Accessibility (`axe-core`), and Security/Secret-Leak guardrails.
+- `harness` (`AssertionHarness`) & `async_harness` (`AsyncAssertionHarness`) deterministically enforce runtime invariants, Visual Diff, Core Web Vitals (`reinwright.audits`), WCAG 2.1 A/AA Accessibility (`axe-core`), and Security/Secret-Leak guardrails.
 
 ## Included Examples
 
@@ -19,7 +19,7 @@ These examples showcase Reinwright v2.1.0's **"AI Drives & Probes, Human Judges"
 
 ## Prerequisites
 
-1. Install Reinwright (with `[all]` extras for Web/Playwright, `axe-core`, OpenAPI/YAML, and MCP) and Chromium:
+1. Install Reinwright (with `[all]` extras for Web/Playwright, `axe-core`, and MCP) and Chromium:
 
 ```bash
 uv pip install -e ".[dev,all]"
@@ -70,7 +70,7 @@ pytest examples/test_saucedemo.py --reinwright-cache=replay
 pytest examples/test_saucedemo.py --reinwright-provider=openai --reinwright-cache=heal
 ```
 
-### API & CI Outputs
+### CI Outputs & Mobile Web Emulation
 
 ```bash
 pytest examples/test_saucedemo.py \
@@ -81,19 +81,15 @@ pytest examples/test_saucedemo.py \
   --reinwright-no-screenshots \
   --reinwright-junit=.reinwright-report/junit.xml \
   --reinwright-sarif=.reinwright-report/results.sarif
-```
 
-### Mobile Web Emulation
-
-```bash
-# Mobile Web emulation in Playwright
+# Playwright mobile web device preset emulation
 pytest examples/test_saucedemo.py --reinwright-device="iPhone 15"
 ```
 
-## CLI Commands (v2.1.0)
+## CLI Commands (v4.0.0)
 
 ```bash
-# Scaffold starter UI, API, mobile, or full Zero-Trust tests
+# Scaffold starter UI, API, or full Zero-Trust tests
 reinwright init --template full
 
 # Render HTML5 v2, JUnit XML, and SARIF 2.1.0 from saved evidence JSON or xdist shard dirs
@@ -108,9 +104,9 @@ reinwright summary --evidence .reinwright-report/evidence.json --format markdown
 # Track multi-run flakiness, latency, Web Vitals, and LLM cost trends (+ CI gates)
 reinwright trends --history ci-history/ --format html -o .reinwright-report/trends.html --fail-on-flaky
 
-# Start the MCP Verification Gate server over stdio (requires reinwright[mcp])
+# Start the MCP Verification Gate server over stdio (requires reinwright[mcp]; 3 tools)
 reinwright mcp
 
-# Check Python, core deps, Chromium binary, .env, env vars, and mobile tools (values never printed)
+# Check Python, core deps (pydantic + httpx), optional extras, Chromium binary, and .env (values never printed)
 reinwright doctor [--no-dotenv]
 ```

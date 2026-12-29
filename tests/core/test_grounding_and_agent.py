@@ -13,7 +13,6 @@ from collections.abc import Sequence
 from typing import Any
 
 import pytest
-from PIL import Image
 from pydantic import BaseModel
 
 from reinwright.core.agent import AIDriver
@@ -36,6 +35,8 @@ from reinwright.types import (
     StepRecord,
 )
 from tests.conftest import FakeBrowserDriver, make_png_bytes
+
+Image = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
 
 
 class CheckoutSummary(BaseModel):

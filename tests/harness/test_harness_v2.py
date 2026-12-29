@@ -139,6 +139,7 @@ def test_mock_network_and_clear_mocks() -> None:
 
 
 def test_expect_visual_match_baseline_mask_and_regression(tmp_path: Path) -> None:
+    pytest.importorskip("PIL", reason="optional pillow dependency not installed")
     base_png = make_png_bytes(80, 60, color=(10, 20, 30))
     driver = FakeBrowserDriver(screenshot_png=base_png)
     harness = AssertionHarness(driver, test_name="test_visual_update", update_visual_baselines=True)
@@ -215,6 +216,7 @@ def test_web_vitals_invariants_and_load_sla_enforcement() -> None:
 
 
 def test_a11y_and_security_audits_and_invariants() -> None:
+    pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
     def _eval(script: str) -> Any:
         if "axe.run(" in script:
             return {
@@ -483,6 +485,7 @@ def test_llm_token_cost_and_graphql_invariants() -> None:
 def test_api_only_harness_never_starts_playwright_and_hybrid_works(
     pytester: pytest.Pytester,
 ) -> None:
+    pytest.importorskip("playwright", reason="optional web extra not installed")
     pytester.makeconftest(
         """
         import httpx

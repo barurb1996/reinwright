@@ -5,6 +5,24 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.0] - 2026-12-29
+
+### Focused 4-Pillar Reset, Drop-In Sync/Async Tracing, Security Hardening & Core-Only CI
+
+#### Breaking Changes
+- **Removed Native Mobile & Plugin Surface**: Removed `packages/reinwright-mobile/`, `src/reinwright/plugins.py`, mobile `ActionType`s, Appium `ElementMark` fields, `TestEvidence.extensions`, `InvariantConfig.plugin_options`, and `--reinwright-platform`. Playwright Mobile Web emulation (`DEVICE_PROFILES`, `--reinwright-device`) is preserved.
+- **Removed `contracts/` Pillar**: Removed `src/reinwright/contracts/`, `[openapi]`/`[contracts]` extras, `diff_api_contract` MCP tool (now **3 MCP tools**: `verify_url`, `verify_flow`, `inspect_failure`), and CLI `verify-contract`/`api-diff`. Pydantic v2 validation (`expect_network`, `expect_api`, `expect_webhook`, `ai.read`) is preserved.
+- **Removed `perf/` Load Tooling & Relocated `web_vitals`**: Removed `LoadRunner`, `SLAGate`, k6/Locust exporters, and CLI `export-load`/`load`. Moved `evaluate_web_vitals` and `WebVitalsSLAResult` to `reinwright.audits`.
+- **Removed Legacy Shims & Aliases**: Removed 150 `_COMPAT_LAZY_EXPORTS` from `reinwright.__init__` (`__all__` = 27 curated symbols), 12 deprecated `assert_*` aliases on `AsyncAssertionHarness`, `AgentConfig.enable_batching`, and `TestEvidence._drop_legacy_fields`.
+- **Unified Sync ↔ Async Harness Contract**: Shared `expect_*` methods default to `fail_fast=False` (deferred to `verify()`/`averify()`; `afinalize()` is a thin alias). `audit_security` defaults to `check_storage=False`, `min_severity=SecuritySeverity.MEDIUM`, `require_httponly_all=False`. `expect_auth_matrix(client, cases=None, *, roles, body_predicate=None, name=None, fail_fast=False)`. Async fixtures (`async_driver`, `async_ai`, `async_api_client`, `async_harness`) require native `pytest-asyncio`.
+
+#### Added & Fixed
+- **Drop-In Sync & Async Tracing (`harness/plugin/dropin.py`, `lifecycle.py`)**: Wired `pytest --reinwright-zero-trust --reinwright-trace=on-failure|all` for unmodified sync and async `page` fixtures, saving `.zip` traces on failure (or always for `all`) and linking `trace_path` in `evidence.jsonl` and `report.html`. Verified with real Chromium E2E tests (`tests/browser_e2e/test_dropin_zero_trust_trace_e2e.py`).
+- **Core-Only `reinwright doctor` (`harness/cli/cmd_doctor.py`)**: Marks only `pydantic` and `httpx` as required; reports `playwright`, `pillow`, `axe-playwright-python`, `mcp`, and `pytest` as optional extras so `reinwright doctor` exits `0` on core-only installs.
+- **All-Sinks Redaction, SSRF, Browser Pool & Fail-Closed Realism**: Closed residual secret redaction leaks, MCP WebSocket/post-connect/localhost SSRF & browser pool TOCTOU races, fail-closed `require_security_headers`, `invariants()` `_skip`/None clearing, SPA grounding/iframe/shadow/replay fixes, and moved `_sans_io.py` to Foundation.
+- **GitHub Action, Release Workflow & Full Core-Only CI**: Added `token: ${{ inputs.github-token }}` to `upload-sarif@v4` in `action/action.yml` (preserving Node 24 upgrades), added floating `v4` tag updates for stable `v4.*` releases in `.github/workflows/release.yml` (never pre-releases), and expanded CI's `core-only-install` job to run `pytest -m "not browser"` across the entire offline suite.
+- **Honest Benchmarks, Docs & Expanded Site Verifier**: Removed S10 `#api-benchmark` and `mobile` snippets from `site/`, fixed E2E replay to wall-clock `6.51s` vs `2.74s` (`1.54s in-test`), set `browser-use` `s3_heal: null`, disclosed S8 variance (`+1.5 ms ± 42.6 ms SD, N=9`), labeled `EQ1–EQ5` as synthetic compiler conformance on mocked `Page`, scrubbed personal paths, replaced `perf-and-sla.md` with `docs/web-vitals.md`, and expanded `scripts/verify_site_and_benchmarks.py` to validate all git-tracked `.md` links and zero leaked personal paths.
+
 ## [3.1.0] - 2026-12-27
 
 ### Stabilization, Security Hardening, Real Async Parity & Zero-Bloat CI Ratchet

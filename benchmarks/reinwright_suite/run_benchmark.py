@@ -658,66 +658,6 @@ def run_s4(n: int = 3) -> None:
         _record_and_print(rec)
 
 
-def run_s5(n: int = 3) -> None:
-    file_path = SUITE_DIR / "test_s5_api_contract_load.py"
-    loc = count_loc(file_path)
-    sel = count_explicit_selectors(file_path)
-
-    for run_idx in range(1, n + 1):
-        tag = f"s5_api_load_run{run_idx}"
-        rc, dur, run_dir, ev_path, html_path, junit_path, sarif_path = _run_pytest_case(
-            tag=tag,
-            node_target="benchmarks/reinwright_suite/test_s5_api_contract_load.py::test_s5_jsonplaceholder_api_contract_load",
-            cache_mode="off",
-            max_steps=10,
-            timeout_s=90,
-            cache_dir=None,
-            mutate_dom=False,
-        )
-        ev = load_evidence(ev_path)[0] if ev_path.exists() else None
-        load_res = ev.load_results[0] if ev and ev.load_results else None
-        contract_viols = ev.contract_violations if ev else []
-
-        outcome = "PASS" if rc == 0 else "FAIL"
-        gt = compute_ground_truth_match("S5", outcome)
-        notes = (
-            f"Browserless API + OpenAPI 3.0 conformance (0 violations) + Load SLA passed: "
-            f"reqs={load_res.total_requests if load_res else 0}, "
-            f"p50={load_res.p50_ms:.1f}ms, p95={load_res.p95_ms:.1f}ms, "
-            f"rps={load_res.rps:.1f}, err_rate={load_res.error_rate:.3f}."
-            if rc == 0 and load_res is not None
-            else f"S5 failed (rc={rc}): {(ev.error_message if ev else 'no evidence') or 'see log'}"
-        )
-        details: dict[str, Any] = {
-            "pytest_exit_code": rc,
-            "browser_launched": False,
-            "evidence_duration_ms": round(ev.duration_ms, 2) if ev else None,
-            "api_records_count": len(ev.network) if ev else 0,
-            "openapi_violations_count": len(contract_viols),
-            "load_result": load_res.model_dump(mode="json") if load_res else None,
-        }
-        rec = BenchmarkRunRecord(
-            contender="reinwright",
-            mode="standard",
-            scenario="S5",
-            run_idx=run_idx,
-            outcome=outcome,
-            ground_truth_match=gt,
-            duration_s=dur,
-            loc=loc,
-            selector_count=sel,
-            llm_calls=0,
-            prompt_tokens=0,
-            completion_tokens=0,
-            estimated_cost_usd=0.0,
-            artifacts=[_rel(html_path), _rel(ev_path), _rel(junit_path), _rel(sarif_path), _rel(run_dir / "pytest.log")],
-            notes=notes,
-            model="",
-            details=details,
-        )
-        _record_and_print(rec)
-
-
 def build_unified_reports() -> None:
     """Assemble combined top-level Reinwright HTML5 v2, JUnit XML, and SARIF 2.1.0 reports."""
     representative_tags = [
@@ -728,7 +668,6 @@ def build_unified_reports() -> None:
         ("s2c_run1", "S2c [js_error]"),
         ("s3_heal_run1", "S3 [heal]"),
         ("s4_audits_run1", "S4 [audits]"),
-        ("s5_api_load_run1", "S5 [api_contract_load]"),
     ]
     combined: list[TestEvidence] = []
     for tag, label in representative_tags:
@@ -806,7 +745,7 @@ def main() -> int:
 
     stages = [s.strip().lower() for s in args.only.split(",") if s.strip()]
     if "all" in stages:
-        stages = ["s1_record", "s1_replay", "s2", "s3", "s4", "s5", "reports"]
+        stages = ["s1_record", "s1_replay", "s2", "s3", "s4", "reports"]
 
     for stage in stages:
         if stage == "s1_record":
@@ -819,8 +758,6 @@ def main() -> int:
             run_s3_heal(n=args.n if args.n is not None else 2)
         elif stage == "s4":
             run_s4(n=args.n if args.n is not None else 3)
-        elif stage == "s5":
-            run_s5(n=args.n if args.n is not None else 3)
         elif stage == "reports":
             build_unified_reports()
         else:

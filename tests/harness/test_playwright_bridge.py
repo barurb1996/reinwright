@@ -279,6 +279,7 @@ class TestPlaywrightZeroTrustBridge:
         assert harness.expect_text("Items Ready").passed is True
 
     def test_full_pillars_and_html_junit_sarif_reports_at_zero_cost(self, tmp_path: Path) -> None:
+        pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
         page = _FakePlaywrightPage(
             url="https://app.example.com/checkout",
             title="Checkout — Demo",
@@ -369,6 +370,7 @@ class TestZeroTrustPageFixture:
         pytester: pytest.Pytester,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
         # Ensure zero API keys exist in the environment
         for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
             monkeypatch.delenv(key, raising=False)

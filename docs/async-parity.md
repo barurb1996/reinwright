@@ -1,6 +1,6 @@
-# True Async Parity (v3.1.0)
+# True Async Parity (v4.0.0)
 
-Reinwright ships **first-class native async parity** (introduced in v3.0.0, hardened in v3.1.0) across browser driving, LLM providers, AI actuation, Zero-Trust assertion harnesses, API security probes, OpenAPI fuzzing, and modern SQL state oracles — with zero blocking calls on the event loop.
+Reinwright ships **first-class native async parity** across browser driving, LLM providers, AI actuation, Zero-Trust assertion harnesses, API security probes, and modern SQL state oracles — with zero blocking calls on the event loop.
 
 ---
 
@@ -15,7 +15,6 @@ Reinwright ships **first-class native async parity** (introduced in v3.0.0, hard
 | **Assertion Harness** | `AssertionHarness` (`harness`) | `AsyncAssertionHarness` (`async_harness`) — unified `expect_*` + full audit/probe/oracle parity + `HarnessHook` |
 | **HTTP / ASGI Client** | `ReinwrightAPIClient` (`api`) | `AsyncReinwrightAPIClient` (`async_api_client`, SSE streaming, `from_asgi`) |
 | **API Security Probes** | `run_auth_matrix`, `run_idempotency_probe` | `arun_auth_matrix`, `arun_idempotency_probe` (`asyncio.gather` + `asyncio.Barrier`) |
-| **OpenAPI Fuzzer** | `run_openapi_fuzz` | `arun_openapi_fuzz` (`$0.00`, deterministic) |
 | **Bounded AI API Explorer** | `AIAPIExplorer` (`ai_api`) | `AsyncAIAPIExplorer` (`await explorer.explore(...)`, Oracle Guard enforced) |
 | **SQL State Oracle** | `SQLOracle.expect_row` / `expect_sql_row` | `SQLOracle.aexpect_row` / `aexpect_sql_row` (SQLAlchemy Async, `asyncpg`, `psycopg`, SQLite) |
 | **Pytest Fixtures** | `reinwright_driver`, `ai`, `harness`, `api` | `async_driver`, `async_ai`, `async_harness`, `async_api_client` |
@@ -99,13 +98,12 @@ In v3.0.0, `AsyncAssertionHarness` aligns with `AssertionHarness` using standard
   - `async_harness.expect_api(response, ...)`
 - **Full cross-pillar parity:**
   - `await async_harness.audit_a11y(...)`, `await async_harness.audit_security(...)`, `await async_harness.collect_web_vitals(...)`
-  - `await async_harness.expect_auth_matrix(...)`, `await async_harness.expect_idempotent(...)`, `await async_harness.fuzz_openapi(...)`
-  - `async_harness.expect_openapi_conformance(...)`, `async_harness.expect_schema_snapshot(...)`
+  - `await async_harness.expect_auth_matrix(...)`, `await async_harness.expect_idempotent(...)`
   - `await async_harness.expect_sql_row(...)`, `async_harness.capture_webhooks(...)`, `async_harness.mock_upstream(...)`, `async_harness.simulate_network(...)`
   - Full `HarnessHook` protocol (`on_goal_start`, `on_step_complete`, `on_goal_end`, `on_extraction`, `on_token_usage`, `record_oracle_violation`).
 
-!!! warning "Legacy `assert_*` Aliases Deprecated in v3.0.0"
-    Legacy `assert_url`, `assert_title`, `assert_text_visible`, `assert_selector_visible`, `assert_cookie`, `assert_local_storage`, `assert_session_storage`, `assert_no_5xx`, `assert_no_console_errors`, `assert_no_page_errors`, `assert_network_called`, and `assert_api` remain available as thin wrappers emitting `DeprecationWarning` (scheduled for removal in v4.0.0); `assert_url` and `assert_title` retain their legacy exact-match default for backward compatibility. `assert_that(...)` remains non-deprecated on both `AssertionHarness` and `AsyncAssertionHarness`. See [Migration Guide](migration.md).
+!!! note "Unified `fail_fast=False` & Removed `assert_*` Aliases in v4.0.0"
+    In `v4.0.0`, all shared `expect_*` methods default to `fail_fast=False` (deferred to `verify()` / `averify()`; `afinalize()` is a thin alias), and the 12 deprecated `assert_*` aliases on `AsyncAssertionHarness` were removed. `assert_that(...)` remains available on both `AssertionHarness` and `AsyncAssertionHarness`. See [Migration Guide](migration.md).
 
 ---
 
@@ -126,8 +124,8 @@ async def test_bounded_async_explore(fastapi_app, reinwright_provider, async_har
             allowed_paths=["/orders*"],
             max_requests=5,
         )
-        assert report.requests_made <= 5
-        await async_harness.afinalize()
+        assert report.requests_sent <= 5
+        await async_harness.averify()
 ```
 
 Like `AsyncAIDriver`, `AsyncAIAPIExplorer` runs `validate_no_ai_oracle` before every LLM call and supports both native async providers (`aextract` / `adecide_action`) and custom sync-only `LLMProvider`s via `asyncio.to_thread`.

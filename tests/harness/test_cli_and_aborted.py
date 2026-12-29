@@ -428,3 +428,35 @@ class TestRW10AbortedRequestsAndFailurePatterns:
         )
         with pytest.raises(ZeroTrustViolationError, match="max_failed_requests"):
             harness.verify()
+
+
+class TestDoctorCoreOnly:
+    def test_cmd_doctor_exits_zero_on_core_only_dependencies(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import importlib.util
+
+        from reinwright.harness.cli import main as cli_main
+
+        core_present = {"pydantic", "httpx"}
+        real_find_spec = importlib.util.find_spec
+
+        def _fake_find_spec(name: str, package: str | None = None):  # type: ignore[no-untyped-def]
+            root = name.split(".", 1)[0]
+            if root in {"playwright", "PIL", "axe_playwright_python", "mcp", "pytest"}:
+                return None
+            if root in core_present:
+                return real_find_spec(name, package)
+            return real_find_spec(name, package)
+
+        monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec)
+        rc = cli_main(["doctor", "--no-dotenv"])
+        out = capsys.readouterr().out
+        assert rc == 0, f"Expected doctor exit 0 on core-only install, got {rc}:\n{out}"
+        assert "pydantic" in out and "installed" in out
+        assert "httpx" in out
+        assert "playwright" in out and "optional" in out
+        assert "pillow" in out and "optional" in out
+        assert "axe-playwright-python" in out and "optional" in out
+        assert "mcp" in out and "optional" in out
+

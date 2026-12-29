@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate `site/` dashboard, `CODE_SNIPPETS`, benchmark JSON parity, and doc links.
+"""Validate `site/` dashboard, `CODE_SNIPPETS`, benchmark JSON parity, links, and path hygiene.
 
 Run locally or in `.github/workflows/pages.yml` before deploying GitHub Pages.
 """
@@ -10,6 +10,8 @@ import ast
 import inspect
 import json
 import re
+import statistics
+import subprocess
 import sys
 from pathlib import Path
 
@@ -24,19 +26,65 @@ from reinwright.harness.assertions import AssertionHarness  # noqa: E402
 SITE_DIR = REPO_ROOT / "site"
 BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
 
-_SITE_TO_RAW_API_ID: dict[str, str] = {
-    "reinwright_asgi": "reinwright_v150_asgi",
-    "reinwright_http": "reinwright_v150_http",
-    "schemathesis": "schemathesis",
-    "karate": "karate_dsl_1_5",
-    "restassured": "rest_assured_5_5",
-    "playwright_api": "playwright_api",
-    "pytest_httpx": "pytest_httpx",
-}
+_PERSONAL_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"C:\\Users\\barto", re.IGNORECASE),
+    re.compile(r"/home/bartosz\b"),
+    re.compile(r"/Users/bartosz\b"),
+    re.compile(r"wsl\.localhost\\Ubuntu\\home\\bartosz", re.IGNORECASE),
+    re.compile(r"\bbartosz\s+bartosz\b"),
+)
+
+
+def _git_tracked_files(*patterns: str) -> list[Path]:
+    cmd = ["git", "ls-files", "--", *patterns]
+    out = subprocess.check_output(cmd, cwd=REPO_ROOT, text=True)
+    return [REPO_ROOT / line for line in out.splitlines() if line.strip()]
+
+
+def _strip_fenced_code(markdown_text: str) -> str:
+    return re.sub(r"```.*?```", "", markdown_text, flags=re.DOTALL)
+
+
+def _validate_markdown_links(errors: list[str]) -> None:
+    md_files = _git_tracked_files("*.md")
+    for doc_path in md_files:
+        if not doc_path.is_file():
+            continue
+        text = _strip_fenced_code(doc_path.read_text(encoding="utf-8"))
+        for match in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
+            raw_target = match.group(1).strip()
+            if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            target = raw_target.split("#", 1)[0].strip()
+            if not target or target.startswith("<"):
+                continue
+            resolved = (doc_path.parent / target).resolve()
+            if not resolved.exists():
+                errors.append(
+                    f"Broken relative link in {doc_path.relative_to(REPO_ROOT)}: {raw_target!r}"
+                )
+
+
+def _validate_no_personal_paths(errors: list[str]) -> None:
+    self_path = Path(__file__).resolve()
+    for path in _git_tracked_files():
+        if path.resolve() == self_path or not path.is_file():
+            continue
+        if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".zip", ".ico", ".pdf"}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for pat in _PERSONAL_PATH_PATTERNS:
+            if pat.search(text):
+                errors.append(
+                    f"Leaked personal path matching {pat.pattern!r} in {path.relative_to(REPO_ROOT)}"
+                )
 
 
 def validate_all() -> list[str]:
-    """Run all `site/` and benchmark truth checks, returning a list of errors."""
+    """Run all `site/`, benchmark truth, link, and personal-path checks."""
     errors: list[str] = []
     ver = f"v{reinwright.__version__}"
 
@@ -46,9 +94,22 @@ def validate_all() -> list[str]:
     if f'<span class="version-pill">{ver}</span>' not in html:
         errors.append(f"site/index.html version-pill mismatch (expected {ver!r})")
     for stale in (
-        "Reinwright v2.3.0",
-        "In current <code>v2.0.0</code>",
-        "v2.0.0</code> core",
+        'id="api-benchmark"',
+        "#api-benchmark",
+        "v3.1.0",
+        "Reinwright v3.0.0",
+        "v2.3.0",
+        "v2.0.0",
+        "6 Acyclic Pillars",
+        "4 tools",
+        "reinwright-mobile",
+        "reinwright.plugins",
+        "openapi",
+        "contracts/",
+        "LoadRunner",
+        "SLAGate",
+        "k6",
+        "Locust",
         "hardened XML parsing",
         "stdlib fallback server",
         "crash/ANR invariants",
@@ -56,16 +117,29 @@ def validate_all() -> list[str]:
     ):
         if stale in html:
             errors.append(f"site/index.html contains stale/removed claim: {stale!r}")
+    if "42.6" not in html or "mocked" not in html.lower() or "6.51s" not in html:
+        errors.append("site/index.html missing S8 SD, mocked-Page, or 6.51s wall-clock disclosure")
 
     app_js = (SITE_DIR / "app.js").read_text(encoding="utf-8")
     for stale in (
-        "Reinwright v2.0.0",
+        "v3.1.0",
+        "v2.0.0",
         "stdlib JSON-RPC 2.0",
         "8 tools",
+        "4 tools",
+        "mobile:",
         "no_app_crashes=",
         "no_anr=",
         "harness.audit_mobile_a11y",
         "mask_mobile_bars=",
+        "harness.fuzz_openapi",
+        "harness.expect_schema_snapshot",
+        "harness.expect_openapi_conformance",
+        "harness.expect_ws_message",
+        "diff_api_contract",
+        "reinwright api-diff",
+        "renderApiChart",
+        "api_contenders",
     ):
         if stale in app_js:
             errors.append(f"site/app.js contains broken/stale token: {stale!r}")
@@ -76,6 +150,8 @@ def validate_all() -> list[str]:
     else:
         for entry in re.finditer(r"(\w+)\s*:\s*`((?:\\`|[^`])*)`", m.group(1), re.DOTALL):
             key, code = entry.group(1), entry.group(2).replace("\\`", "`")
+            if key == "mobile":
+                errors.append("site/app.js CODE_SNIPPETS must not contain removed 'mobile' snippet")
             if key == "cli":
                 continue
             try:
@@ -84,6 +160,12 @@ def validate_all() -> list[str]:
                 errors.append(f"site/app.js snippet {key!r} syntax error: {exc}")
                 continue
             for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "reinwright":
+                    for alias in node.names:
+                        if alias.name not in reinwright.__all__:
+                            errors.append(
+                                f"site/app.js snippet {key!r} imports {alias.name!r} not in reinwright.__all__"
+                            )
                 if (
                     isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Attribute)
@@ -114,6 +196,36 @@ def validate_all() -> list[str]:
             f"site/data/benchmarks.json current_release={site_data.get('current_release')!r} "
             f"!= {reinwright.__version__!r}"
         )
+    if site_data.get("version") != reinwright.__version__:
+        errors.append(
+            f"site/data/benchmarks.json version={site_data.get('version')!r} "
+            f"!= {reinwright.__version__!r}"
+        )
+    if "api_contenders" in site_data or "api_defects" in site_data:
+        errors.append("site/data/benchmarks.json must remove S10 api_contenders/api_defects")
+
+    rw_raw = json.loads((BENCHMARKS_DIR / "results" / "reinwright.json").read_text(encoding="utf-8"))
+    pw_raw = json.loads((BENCHMARKS_DIR / "results" / "playwright.json").read_text(encoding="utf-8"))
+    rw_replay_s = round(
+        statistics.mean(
+            r["duration_s"]
+            for r in rw_raw["runs"]
+            if r.get("scenario") == "S1" and r.get("mode") == "replay"
+        ),
+        2,
+    )
+    pw_s1_s = round(
+        statistics.mean(r["duration_s"] for r in pw_raw["runs"] if r.get("scenario") == "S1"),
+        2,
+    )
+    rw_site = next(c for c in site_data["e2e_contenders"] if "Reinwright" in c["name"])
+    pw_site = next(c for c in site_data["e2e_contenders"] if "Playwright" in c["name"])
+    if rw_site["s1_replay_s"] != rw_replay_s:
+        errors.append(
+            f"Reinwright s1_replay_s mismatch (must be wall-clock): site={rw_site['s1_replay_s']} vs raw={rw_replay_s}"
+        )
+    if pw_site["s1_replay_s"] != pw_s1_s:
+        errors.append(f"Playwright s1_replay_s mismatch: site={pw_site['s1_replay_s']} vs raw={pw_s1_s}")
 
     bu_raw = json.loads(
         (BENCHMARKS_DIR / "results" / "browser_use_v1_0_12.json").read_text(encoding="utf-8")
@@ -131,30 +243,8 @@ def validate_all() -> list[str]:
         errors.append(
             f"browser-use silent_fp mismatch: site={bu_site['silent_fp']} vs raw={round(100.0 * len(fp) / len(neg), 1)}"
         )
-
-    api_raw = json.loads(
-        (BENCHMARKS_DIR / "results" / "api_frameworks_h2h.json").read_text(encoding="utf-8")
-    )
-    raw_contenders = api_raw.get("contenders", {})
-    for contender in site_data["api_contenders"]:
-        raw_id = _SITE_TO_RAW_API_ID.get(contender["id"])
-        if raw_id and raw_id in raw_contenders:
-            raw_c = raw_contenders[raw_id]
-            if contender["loc_test"] != raw_c["loc_test"]:
-                errors.append(
-                    f"API contender {contender['id']} loc_test mismatch: "
-                    f"{contender['loc_test']} vs {raw_c['loc_test']}"
-                )
-            if contender["wall_ms"] != raw_c["clean_mean_wall_ms"]:
-                errors.append(
-                    f"API contender {contender['id']} wall_ms mismatch: "
-                    f"{contender['wall_ms']} vs {raw_c['clean_mean_wall_ms']}"
-                )
-            if contender["inner_ms"] != raw_c["clean_mean_inner_ms"]:
-                errors.append(
-                    f"API contender {contender['id']} inner_ms mismatch: "
-                    f"{contender['inner_ms']} vs {raw_c['clean_mean_inner_ms']}"
-                )
+    if bu_site["s3_heal"] is not None:
+        errors.append(f"browser-use s3_heal must be null (skipped), got {bu_site['s3_heal']!r}")
 
     eject_raw = json.loads(
         (BENCHMARKS_DIR / "results" / "eject_quality_v3_0_0.json").read_text(encoding="utf-8")
@@ -180,18 +270,8 @@ def validate_all() -> list[str]:
                 f"site={eject_site.get(key)!r} vs raw={eject_agg.get(key)!r}"
             )
 
-    for doc_path in (
-        REPO_ROOT / "README.md",
-        BENCHMARKS_DIR / "BENCHMARK_REPORT.md",
-    ):
-        text = doc_path.read_text(encoding="utf-8")
-        for match in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
-            target = match.group(1).strip().split("#", 1)[0]
-            if not target or target.startswith(("http://", "https://", "mailto:")):
-                continue
-            if not (doc_path.parent / target).resolve().exists():
-                errors.append(f"Broken relative link in {doc_path.relative_to(REPO_ROOT)}: {target!r}")
-
+    _validate_markdown_links(errors)
+    _validate_no_personal_paths(errors)
     return errors
 
 
@@ -201,7 +281,7 @@ def main() -> int:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    print(f"OK: site/ and benchmarks verified cleanly for Reinwright v{reinwright.__version__}")
+    print(f"OK: site/, benchmarks, links & path hygiene verified for Reinwright v{reinwright.__version__}")
     return 0
 
 

@@ -1271,10 +1271,12 @@ def test_sync_async_harness_api_parity() -> None:
             assert sh.expect_local_storage("k", value="right").passed is False
             assert sh.expect_sql_row(conn, "SELECT id FROM t", min_rows=1).passed is False
             assert sh.expect_webhook([WebhookCall(method="POST", path="/a")], "/b").passed is False
-            assert (
-                sh.expect_visual_match("vis", baseline_dir=baseline_dir, threshold=0.0).passed
-                is False
-            )
+            has_pil = importlib.util.find_spec("PIL") is not None
+            if has_pil:
+                assert (
+                    sh.expect_visual_match("vis", baseline_dir=baseline_dir, threshold=0.0).passed
+                    is False
+                )
             with ReinwrightAPIClient(
                 base_url="https://api.test", transport=httpx.MockTransport(_bad_handler)
             ) as sc:
@@ -1302,9 +1304,12 @@ def test_sync_async_harness_api_parity() -> None:
                     ah.expect_webhook([WebhookCall(method="POST", path="/a")], "/b").passed
                     is False
                 )
-                assert (
-                    await ah.expect_visual_match("vis", baseline_dir=baseline_dir, threshold=0.0)
-                ).passed is False
+                if has_pil:
+                    assert (
+                        await ah.expect_visual_match(
+                            "vis", baseline_dir=baseline_dir, threshold=0.0
+                        )
+                    ).passed is False
                 async with AsyncReinwrightAPIClient(
                     base_url="https://api.test", transport=httpx.MockTransport(_bad_handler)
                 ) as ac:
@@ -1324,10 +1329,11 @@ def test_sync_async_harness_api_parity() -> None:
                     await ah.expect_url("/missing", fail_fast=True)
                 with pytest.raises(ZeroTrustViolationError):
                     await ah.require_url("/missing")
-                with pytest.raises(VisualRegressionError):
-                    await ah.expect_visual_match(
-                        "vis", baseline_dir=baseline_dir, threshold=0.0, fail_fast=True
-                    )
+                if has_pil:
+                    with pytest.raises(VisualRegressionError):
+                        await ah.expect_visual_match(
+                            "vis", baseline_dir=baseline_dir, threshold=0.0, fail_fast=True
+                        )
                 with pytest.raises(ZeroTrustViolationError):
                     await ah.averify()
 

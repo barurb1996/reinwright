@@ -1,4 +1,34 @@
-# Migrating to Reinwright v3.1.0 (and Historical v3.0 / v2.x / v1.x Migrations)
+# Migrating to Reinwright v4.0.0 (and Historical v3.x / v2.x Migrations)
+
+---
+
+## Migrating from v3.x to v4.0.0
+
+Reinwright **`v4.0.0`** is a focused major release that trims non-core scope down to **4 acyclic pillars** (`core/`, `api/`, `audits/`, `reporter/`), removes legacy shims, unifies Sync ↔ Async harness semantics, and wires drop-in tracing for unmodified sync & async `page` fixtures.
+
+### Breaking Changes
+
+1. **Native mobile removed (Playwright Mobile Web kept):**
+   - Removed `packages/reinwright-mobile/`, `src/reinwright/plugins.py`, mobile `ActionType`s (`tap`, `long_press`, `swipe`, `pinch`, `press_back`, `hide_keyboard`, `deep_link`, `background_app`), Appium `ElementMark` fields, `TestEvidence.extensions`, `InvariantConfig.plugin_options`, and `--reinwright-platform`.
+   - **Kept:** Playwright Mobile Web emulation (`DEVICE_PROFILES`, `--reinwright-device="iPhone 15"`).
+2. **`contracts/` pillar removed (Pydantic v2 validation kept):**
+   - Removed `src/reinwright/contracts/`, `[openapi]` / `[contracts]` extras, `diff_api_contract` MCP tool (`reinwright mcp` now exposes **3 tools**: `verify_url`, `verify_flow`, `inspect_failure`), and CLI `verify-contract` / `api-diff`.
+   - **Kept:** Strict Pydantic v2 schema validation (`expect_network`, `expect_api`, `expect_webhook`, `ai.read`).
+3. **`perf/` load runner removed (`web_vitals` relocated):**
+   - Removed `src/reinwright/perf/` (load/k6/Locust tooling) and CLI `export-load` / `load`.
+   - **Relocated:** `web_vitals` (`evaluate_web_vitals`, `WebVitalsSLAResult`) moved to **`reinwright.audits`** (`reinwright.audits.web_vitals`). Use dedicated tools like k6 or Locust for sustained load testing.
+4. **Slim `__all__` and removed shims:**
+   - Removed 150 `_COMPAT_LAZY_EXPORTS` from `reinwright.__init__` (`__all__` has **27** curated symbols). Import specialized types/helpers from their canonical submodules (e.g. `from reinwright.types import AuthMatrixCase`, `from reinwright.core.providers.ollama import OllamaProvider`).
+   - Removed the 12 deprecated `assert_*` aliases on `AsyncAssertionHarness` (`expect_*` is canonical), `AgentConfig.enable_batching`, and `TestEvidence._drop_legacy_fields`.
+5. **Unified Sync ↔ Async Harness & Security Audit Defaults:**
+   - All shared `expect_*` methods on both `AssertionHarness` and `AsyncAssertionHarness` default to **`fail_fast=False`** (deferred to `verify()` / `averify()`; `afinalize()` is a thin alias).
+   - `audit_security(...)` defaults to `check_storage=False`, `min_severity=SecuritySeverity.MEDIUM`, `require_httponly_all=False`.
+   - `expect_auth_matrix(client, cases=None, *, roles, body_predicate=None, name=None, fail_fast=False)` accepts `cases` positionally or by keyword and requires `roles=...`.
+   - `require_security_headers=True` now fails closed when no HTTP responses were received.
+6. **Native `pytest-asyncio` required for async fixtures:**
+   - `async_driver`, `async_ai`, `async_api_client`, and `async_harness` require `pytest-asyncio` and an `async def test_*` function (providing call-phase Zero-Trust verification and zero leaked Chromium processes).
+7. **GitHub Action `@v4`:**
+   - Pin reusable action workflows to `uses: barurb1996/reinwright/action@v4` (floating major tag updated on stable `v4.*` releases only; never pre-releases).
 
 ---
 

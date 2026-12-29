@@ -305,30 +305,7 @@ jobs:
           PY
 
       - name: Run core-only test suite
-        run: |
-          pytest \
-            tests/test_architecture_imports.py \
-            tests/harness/test_lazy_subsystems.py \
-            tests/core/test_oracle_guard.py \
-            tests/core/test_foundation_types_and_protocols.py \
-            tests/api/test_api_testing.py \
-            tests/api/test_api_inprocess_and_security.py \
-            tests/api/test_api_security_redaction.py \
-            tests/api/test_asgi_and_explorer_hardening.py \
-            tests/api/test_async_probes_and_explorer.py \
-            tests/api/test_v21_api_regressions.py \
-            tests/audits/test_web_vitals.py \
-            tests/reporter/test_historical_trends.py \
-            tests/reporter/test_reporter_redaction_and_version.py \
-            tests/reporter/test_reporter_trends_hardening.py \
-            tests/reporter/test_reporter_v2.py \
-            tests/reporter/test_summary_load_evidence_regressions.py \
-            tests/harness/test_zero_trust_harness.py \
-            tests/harness/test_sql_oracle_modern.py \
-            tests/harness/test_cli_and_aborted.py \
-            tests/harness/test_pytest_plugin_and_cli.py \
-            tests/audits/test_audits_hardening.py \
-            -v
+        run: pytest -m "not browser" -q
 
   browser-integration:
     name: Browser Integration (Headless Chromium)

@@ -24,6 +24,7 @@ from tests.fakes import FakeDriverWrapper, FakePage
 
 
 def test_run_a11y_audit_supports_page_driver_list_and_fake_driver() -> None:
+    pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
     from reinwright.exceptions import ReinwrightError
 
     axe_payload = {

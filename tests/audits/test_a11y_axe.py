@@ -93,6 +93,7 @@ class TestNoSilentFalsePass:
         self,
         bad_target: Any,
     ) -> None:
+        pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
         with pytest.raises(ReinwrightError, match="evaluate"):
             run_a11y_audit(bad_target)
 
@@ -442,6 +443,7 @@ class TestAxeResultMappingAndSarif:
 
 @pytest.fixture(scope="module")
 def _axe_browser() -> Generator[Any, None, None]:
+    pytest.importorskip("playwright", reason="optional web extra not installed")
     from playwright.sync_api import sync_playwright
 
     pw = sync_playwright().start()

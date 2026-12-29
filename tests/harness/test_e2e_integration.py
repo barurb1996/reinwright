@@ -183,6 +183,8 @@ def _build_api_transport() -> httpx.MockTransport:
 
 def test_full_cross_pillar_e2e_offline(tmp_path: Path) -> None:
     """Exercise all 6 Reinwright v1.0.0 pillars + Reporting v2 completely offline."""
+    pytest.importorskip("PIL", reason="optional pillow dependency not installed")
+    pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
     bearer_secret = "rw-bearer-secret-token-e2e-9999"
     leaked_api_key = "sk-proj-E2ELEAKEDSECRET1234567890"
     xss_probe = "<script>alert('xss-e2e')</script>"

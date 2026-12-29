@@ -3,9 +3,7 @@
 Loads credentials without ever printing or logging secret values. Search order:
 1. Already-set process environment variables (`os.environ`).
 2. Local workspace `.env` (resolved from current repo root).
-3. Main WSL workspace `.env` (`\\\\wsl.localhost\\Ubuntu\\home\\bartosz\\reinwright\\.env`)
-   so isolated `workspace="share"` workers find the user's `.env` automatically.
-4. Windows User / Machine environment variables via PowerShell (when on Windows).
+3. Windows User / Machine environment variables via PowerShell (when on Windows).
 
 Handles UTF-8 BOM (`utf-8-sig`), optional `export ` prefixes, and quoted values.
 """
@@ -20,8 +18,6 @@ from pathlib import Path
 
 MAIN_REPO_DOTENV_PATHS: tuple[Path, ...] = (
     Path(__file__).resolve().parent.parent.parent / ".env",
-    Path(r"\\wsl.localhost\Ubuntu\home\bartosz\reinwright\.env"),
-    Path("/home/bartosz/reinwright/.env"),
 )
 
 DEFAULT_ENV_KEYS: tuple[str, ...] = (

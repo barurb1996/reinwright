@@ -1,6 +1,6 @@
 # 30-Second Quickstart & Installation Matrix
 
-Reinwright v3.1.0 keeps a **2-dependency core** (`pydantic`, `httpx`) with **lazy optional extras** so browserless API suites never install or launch Playwright or browser binaries.
+Reinwright v4.0.0 keeps a **2-dependency core** (`pydantic`, `httpx`) with **lazy optional extras** so browserless API suites never install or launch Playwright or browser binaries.
 
 ---
 
@@ -39,13 +39,11 @@ Reinwright v3.1.0 keeps a **2-dependency core** (`pydantic`, `httpx`) with **laz
 
 | Extra | Packages Added | Capabilities Unlocked |
 | :--- | :--- | :--- |
-| *(core)* | `pydantic>=2.7`, `httpx>=0.27` | Sync & async API clients, in-process ASGI/WSGI, auth matrix, idempotency race probe, `SQLOracle` (SQLite/DB-API/SQLAlchemy/`asyncpg`/`psycopg` via duck-typing), webhooks, upstream chaos, smoke-SLA `LoadRunner`, k6/Locust export, streaming `evidence.jsonl`, HTML5/JUnit/SARIF, Trends |
-| `reinwright[web]` | `playwright`, `pillow`, `axe-playwright-python` | Sync & async Playwright drivers, `--reinwright-zero-trust`, Visual Diff, `axe-core` WCAG A11y, `reinwright eject` execution |
+| *(core)* | `pydantic>=2.7`, `httpx>=0.27` | Sync & async API clients, in-process ASGI/WSGI, Pydantic v2 validation, auth matrix, idempotency race probe, `SQLOracle` (duck-typed), webhooks, upstream chaos, streaming `evidence.jsonl`, HTML5/JUnit/SARIF, Trends |
+| `reinwright[web]` | `playwright`, `pillow`, `axe-playwright-python` | Sync & async Playwright drivers, `--reinwright-zero-trust` drop-in tracing, Visual Diff, `axe-core` WCAG A11y, Web Vitals, `reinwright eject` execution |
 | `reinwright[a11y]` | `axe-playwright-python` | Standalone `axe-core` WCAG 2.0/2.1/2.2 accessibility audits (`90+` rules) |
-| `reinwright[openapi]` / `reinwright[contracts]` | `jsonschema`, `pyyaml` | JSON Schema Draft 2020-12 OpenAPI 3.0/3.1 validation, YAML spec loading, sync & async OpenAPI fuzzing |
-| `reinwright[mcp]` | `mcp>=1.0.0` | Official Python MCP SDK stdio server (`reinwright mcp`) with 4 Verification Gate tools |
-| `reinwright[all]` | All 6 optional packages above | Complete 6-pillar platform |
-| `reinwright-mobile` *(separate pkg)* | `reinwright` plugin | Native Android & iOS via Appium 2 W3C (`reinwright.plugins` entry point) |
+| `reinwright[mcp]` | `mcp>=1.0.0` | Official Python MCP SDK stdio server (`reinwright mcp`) with 3 Verification Gate tools |
+| `reinwright[all]` | All 4 optional packages above | Complete 4-pillar platform |
 
 ---
 
@@ -57,7 +55,7 @@ Reinwright v3.1.0 keeps a **2-dependency core** (`pydantic`, `httpx`) with **laz
 pytest --reinwright-zero-trust --reinwright-trace=on-failure
 ```
 
-Automatically attaches `no_5xx`, `no_page_errors`, and `no_console_errors` to existing sync or async Playwright `page` fixtures and writes `.reinwright-report/report.html`. See [Drop-In Playwright](drop-in-playwright.md).
+Automatically attaches `no_5xx`, `no_page_errors`, `no_console_errors`, and failure `.zip` traces to existing sync or async Playwright `page` fixtures and writes `.reinwright-report/report.html`. See [Drop-In Playwright](drop-in-playwright.md).
 
 ### 2. Async In-Process FastAPI / ASGI Zero-Trust (`$0.00`, 0 Browsers)
 
@@ -89,20 +87,12 @@ export OPENAI_API_KEY="sk-..."            # default provider: openai (gpt-4o-min
 # Or: REINWRIGHT_PROVIDER=ollama OLLAMA_HOST="http://localhost:11434"
 ```
 
-!!! tip "Automatic `.env` Loading"
-    Both `pytest` and `reinwright` automatically load a local `.env` file using Python stdlib only (real process environment variables always win). Disable with `--reinwright-no-dotenv` / `--no-dotenv` or `REINWRIGHT_NO_DOTENV=1`.
-
 ```bash
 reinwright init --template full
 reinwright doctor
 
-# 1. Record locally once
 pytest --reinwright-cache=record
-
-# 2. Replay in CI at $0.00 LLM cost
 pytest --reinwright-cache=replay --reinwright-sarif=.reinwright-report/results.sarif
-
-# 3. Optional zero-lock-in eject to standalone Playwright Python
 reinwright eject .reinwright-cache/ -o tests/test_ejected.py
 ```
 

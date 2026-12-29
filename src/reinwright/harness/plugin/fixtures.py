@@ -16,36 +16,12 @@ try:
 except ImportError:  # pragma: no cover - exercised in core-only CI
     pytest_asyncio = None  # type: ignore[assignment]
 
+from reinwright.harness.plugin import options as _o
 from reinwright.harness.plugin.dropin import _finalize_trace_recording, _start_page_tracing
 from reinwright.harness.plugin.lifecycle import (
     _ensure_reinwright_session_initialized,
     _finalize_item_evidence,
     _item_phase_flags,
-)
-from reinwright.harness.plugin.options import (
-    _STASH_CALL_ERROR,
-    _STASH_DROPIN_MODE,
-    _STASH_HARNESS,
-    _STASH_PAGE_VIEWPORT,
-    _STASH_POST_EVIDENCE_CLEANUPS,
-    _STASH_TEARDOWN_REPORT,
-    _STASH_TRACE_REL_PATH,
-    _STASH_TRACE_STOPPER,
-    _STASH_VERIFIED_IN_CALL,
-    _resolve_api_base_url,
-    _resolve_browser,
-    _resolve_cache_dir,
-    _resolve_cache_mode,
-    _resolve_device,
-    _resolve_max_steps,
-    _resolve_model,
-    _resolve_oracle_guard_mode,
-    _resolve_provider_name,
-    _resolve_screenshot_setting,
-    _resolve_timeout,
-    _resolve_trace_mode,
-    _stash_get,
-    _stash_set,
 )
 from reinwright.types import AgentConfig, CacheMode, ProviderConfig
 
@@ -156,8 +132,8 @@ def reinwright_provider_config(request: pytest.FixtureRequest) -> ProviderConfig
     cfg = request.config
     _ensure_reinwright_session_initialized(cfg)
     return ProviderConfig(
-        provider=_resolve_provider_name(cfg),
-        model=_resolve_model(cfg),
+        provider=_o._resolve_provider_name(cfg),
+        model=_o._resolve_model(cfg),
         api_key=cfg.getoption("--reinwright-api-key"),
         base_url=cfg.getoption("--reinwright-base-url"),
     )
@@ -168,20 +144,20 @@ def reinwright_agent_config(request: pytest.FixtureRequest) -> AgentConfig:
     """Resolve :class:`AgentConfig` guardrails from CLI flags and pytest ini."""
     cfg = request.config
     _ensure_reinwright_session_initialized(cfg)
-    screenshot_mode, screenshot_explicit = _resolve_screenshot_setting(cfg)
+    screenshot_mode, screenshot_explicit = _o._resolve_screenshot_setting(cfg)
     include_screenshots = screenshot_mode not in ("none", "off") and not bool(
         cfg.getoption("--reinwright-no-screenshots")
     )
     turbo_replay = not (screenshot_explicit and screenshot_mode == "all")
     return AgentConfig(
-        max_steps=_resolve_max_steps(cfg),
-        timeout_s=_resolve_timeout(cfg),
-        cache_mode=_resolve_cache_mode(cfg),
-        cache_dir=_resolve_cache_dir(cfg),
+        max_steps=_o._resolve_max_steps(cfg),
+        timeout_s=_o._resolve_timeout(cfg),
+        cache_mode=_o._resolve_cache_mode(cfg),
+        cache_dir=_o._resolve_cache_dir(cfg),
         include_screenshots=include_screenshots,
         screenshot_mode=screenshot_mode,
         turbo_replay=turbo_replay,
-        oracle_guard_mode=_resolve_oracle_guard_mode(cfg),
+        oracle_guard_mode=_o._resolve_oracle_guard_mode(cfg),
     )
 
 
@@ -239,9 +215,9 @@ def reinwright_wsgi_app() -> Any:
 
 def _driver_launch_kwargs(request: pytest.FixtureRequest, cfg: AgentConfig) -> dict[str, Any]:
     return {
-        "browser_type": _resolve_browser(request.config),
+        "browser_type": _o._resolve_browser(request.config),
         "headless": not bool(request.config.getoption("--reinwright-headed")),
-        "device": _resolve_device(request.config),
+        "device": _o._resolve_device(request.config),
         "annotate_som": cfg.annotate_som,
         "max_elements": cfg.max_dom_elements,
         "include_screenshots": cfg.include_screenshots,
@@ -298,7 +274,7 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
     from reinwright.harness.assertions import AssertionHarness
 
     update_baselines = bool(request.config.getoption("--reinwright-update-baselines"))
-    trace_mode = _resolve_trace_mode(request.config)
+    trace_mode = _o._resolve_trace_mode(request.config)
     active_harness = AssertionHarness(
         driver=None,
         test_name=request.node.nodeid,
@@ -306,20 +282,20 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
     )
     node = request.node
     init_stash: tuple[tuple[pytest.StashKey[Any], Any, str | None], ...] = (
-        (_STASH_TRACE_STOPPER, None, "_reinwright_trace_stopper"),
-        (_STASH_TRACE_REL_PATH, None, "_reinwright_trace_rel_path"),
-        (_STASH_TEARDOWN_REPORT, None, None),
-        (_STASH_PAGE_VIEWPORT, None, None),
-        (_STASH_HARNESS, active_harness, "_reinwright_harness"),
-        (_STASH_VERIFIED_IN_CALL, False, "_reinwright_verified_in_call"),
-        (_STASH_CALL_ERROR, None, "_reinwright_call_error"),
+        (_o._STASH_TRACE_STOPPER, None, "_reinwright_trace_stopper"),
+        (_o._STASH_TRACE_REL_PATH, None, "_reinwright_trace_rel_path"),
+        (_o._STASH_TEARDOWN_REPORT, None, None),
+        (_o._STASH_PAGE_VIEWPORT, None, None),
+        (_o._STASH_HARNESS, active_harness, "_reinwright_harness"),
+        (_o._STASH_VERIFIED_IN_CALL, False, "_reinwright_verified_in_call"),
+        (_o._STASH_CALL_ERROR, None, "_reinwright_call_error"),
     )
     for key, val, leg in init_stash:
-        _stash_set(node, key, val, legacy_attr=leg)
+        _o._stash_set(node, key, val, legacy_attr=leg)
     post_cleanups: list[Callable[[], None]] = []
-    _stash_set(
+    _o._stash_set(
         node,
-        _STASH_POST_EVIDENCE_CLEANUPS,
+        _o._STASH_POST_EVIDENCE_CLEANUPS,
         post_cleanups,
         legacy_attr="_reinwright_post_evidence_cleanups",
     )
@@ -336,8 +312,11 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
                 with contextlib.suppress(Exception):
                     started = bool(start_fn())
                 if started:
-                    _stash_set(
-                        node, _STASH_TRACE_STOPPER, stop_fn, legacy_attr="_reinwright_trace_stopper"
+                    _o._stash_set(
+                        node,
+                        _o._STASH_TRACE_STOPPER,
+                        stop_fn,
+                        legacy_attr="_reinwright_trace_stopper",
                     )
     yield active_harness
     try:
@@ -351,11 +330,13 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
         if teardown_error is not None:
             raise teardown_error
     finally:
-        stopper = _stash_get(
-            node, _STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
+        stopper = _o._stash_get(
+            node, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
         )
         if callable(stopper):
-            _stash_set(node, _STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper")
+            _o._stash_set(
+                node, _o._STASH_TRACE_STOPPER, None, legacy_attr="_reinwright_trace_stopper"
+            )
             with contextlib.suppress(Exception):
                 stopper(None)
         for cleanup in reversed(post_cleanups):
@@ -375,7 +356,7 @@ def zero_trust_page(
     owned_page: Any = None
     bridge: Any = None
     yielded = False
-    trace_mode = _resolve_trace_mode(request.config)
+    trace_mode = _o._resolve_trace_mode(request.config)
     page_trace_stopper: Callable[[Path | None], Path | None] | None = None
 
     def _close_standalone() -> None:
@@ -416,9 +397,9 @@ def zero_trust_page(
                     'Install it with: pip install "reinwright[web]"'
                 ) from exc
 
-            browser_name = _resolve_browser(request.config)
+            browser_name = _o._resolve_browser(request.config)
             headed = bool(request.config.getoption("--reinwright-headed"))
-            device = _resolve_device(request.config)
+            device = _o._resolve_device(request.config)
             context_kwargs: dict[str, Any] = {}
             if device:
                 from reinwright.core.driver import build_device_context_options
@@ -431,15 +412,17 @@ def zero_trust_page(
             owned_page = context.new_page()
             page = owned_page
 
-        _stash_set(request.node, _STASH_DROPIN_MODE, True, legacy_attr="_reinwright_dropin_mode")
+        _o._stash_set(
+            request.node, _o._STASH_DROPIN_MODE, True, legacy_attr="_reinwright_dropin_mode"
+        )
         harness.attach(page)
         bridge = harness.playwright_bridge
         if trace_mode in ("on-failure", "all"):
             page_trace_stopper = _start_page_tracing(page)
             if page_trace_stopper is not None:
-                _stash_set(
+                _o._stash_set(
                     request.node,
-                    _STASH_TRACE_STOPPER,
+                    _o._STASH_TRACE_STOPPER,
                     page_trace_stopper,
                     legacy_attr="_reinwright_trace_stopper",
                 )
@@ -465,7 +448,7 @@ def zero_trust_page(
             ):
                 with contextlib.suppress(Exception):
                     evaluated = harness.evaluate()
-                    _stash_set(request.node, _STASH_TEARDOWN_REPORT, evaluated)
+                    _o._stash_set(request.node, _o._STASH_TEARDOWN_REPORT, evaluated)
                     zt_failed = not evaluated.passed
             rel_trace = _finalize_trace_recording(
                 request,
@@ -473,18 +456,18 @@ def zero_trust_page(
                 test_failed=setup_failed or call_failed or zt_failed,
             )
             if rel_trace:
-                _stash_set(
+                _o._stash_set(
                     request.node,
-                    _STASH_TRACE_REL_PATH,
+                    _o._STASH_TRACE_REL_PATH,
                     rel_trace,
                     legacy_attr="_reinwright_trace_rel_path",
                 )
         if owned_page is not None or context is not None or browser is not None or pw is not None:
             deferred = False
             if yielded:
-                post_cleanups = _stash_get(
+                post_cleanups = _o._stash_get(
                     request.node,
-                    _STASH_POST_EVIDENCE_CLEANUPS,
+                    _o._STASH_POST_EVIDENCE_CLEANUPS,
                     None,
                     legacy_attr="_reinwright_post_evidence_cleanups",
                 )
@@ -493,9 +476,9 @@ def zero_trust_page(
                     deferred = True
             if not deferred:
                 if page_trace_stopper is not None:
-                    _stash_set(
+                    _o._stash_set(
                         request.node,
-                        _STASH_TRACE_STOPPER,
+                        _o._STASH_TRACE_STOPPER,
                         None,
                         legacy_attr="_reinwright_trace_stopper",
                     )
@@ -575,7 +558,7 @@ def api(
 
     client: ReinwrightAPIClient = _build_api_client(
         ReinwrightAPIClient,
-        base_url=_resolve_api_base_url(request.config),
+        base_url=_o._resolve_api_base_url(request.config),
         transport=reinwright_api_transport,
         asgi_app=reinwright_asgi_app,
         wsgi_app=reinwright_wsgi_app,
@@ -620,7 +603,7 @@ if pytest_asyncio is not None:
 
         client: AsyncReinwrightAPIClient = _build_api_client(
             AsyncReinwrightAPIClient,
-            base_url=_resolve_api_base_url(request.config),
+            base_url=_o._resolve_api_base_url(request.config),
             transport=reinwright_async_api_transport,
             asgi_app=reinwright_asgi_app,
             wsgi_app=None,
@@ -712,6 +695,6 @@ def ai_api(
     return AIAPIExplorer(
         api,
         reinwright_provider,
-        oracle_guard_mode=_resolve_oracle_guard_mode(request.config),
+        oracle_guard_mode=_o._resolve_oracle_guard_mode(request.config),
         on_oracle_event=harness.record_oracle_violation,
     )

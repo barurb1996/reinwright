@@ -20,6 +20,8 @@ from typing import Any
 
 import httpx
 import pytest
+
+pytest.importorskip("PIL", reason="optional pillow dependency not installed")
 from PIL import Image, ImageDraw
 
 from reinwright.core import grounding as grounding_mod

@@ -29,7 +29,7 @@ Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_S
 
           - name: Run Reinwright Zero-Trust Suite
             id: reinwright
-            uses: barurb1996/reinwright/action@v3
+            uses: barurb1996/reinwright/action@v4
             with:
               target: tests/
               extras: web
@@ -59,10 +59,10 @@ Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_S
           - uses: actions/checkout@v7
 
           - name: Run Browserless API Zero-Trust Suite
-            uses: barurb1996/reinwright/action@v3
+            uses: barurb1996/reinwright/action@v4
             with:
               target: tests/api/
-              extras: openapi
+              extras: ""
               install-playwright: "false"
               zero-trust: "false"
     ```
@@ -77,8 +77,8 @@ Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_S
 | :--- | :--- | :--- |
 | `target` | `tests` | Pytest target path or nodeid. |
 | `python-version` | `3.12` | Python version configured via `actions/setup-python@v7`. |
-| `extras` | `web` | Comma-separated extras (`web`, `a11y`, `openapi`, `mcp`, `all`, or empty for 2-dep core). |
-| `reinwright-version` | `""` | Optional PEP 440 version constraint for Reinwright (e.g. `==3.1.0` or `>=3.0.0,<4.0.0`). Empty installs latest. |
+| `extras` | `web` | Comma-separated extras (`web`, `a11y`, `mcp`, `all`, or empty for 2-dep core). |
+| `reinwright-version` | `""` | Optional PEP 440 version constraint for Reinwright (e.g. `==4.0.0` or `>=4.0.0,<5.0.0`). Empty installs latest. |
 | `install-command` | `""` | Optional shell command run before pytest to install your project and test dependencies (e.g. `pip install -e .`). |
 | `install-playwright` | `auto` | Run `playwright install --with-deps chromium`: `auto` (installs when `extras` includes `web`/`a11y`/`all`), `true`, or `false`. |
 | `zero-trust` | `true` | Pass `--reinwright-zero-trust` to auto-attach invariants to Playwright `page` fixtures. |

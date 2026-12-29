@@ -561,8 +561,8 @@ class TestGitHubActionsWorkflowTemplate:
         assert "pytest -n auto" in raw_text
         assert "reinwright summary" in raw_text
         assert "GITHUB_STEP_SUMMARY" in raw_text
-        assert "actions/github-script@v7" in raw_text
-        assert "github/codeql-action/upload-sarif@v3" in raw_text
+        assert "actions/github-script@v9" in raw_text
+        assert "github/codeql-action/upload-sarif@v4" in raw_text
         assert "ANTHROPIC_API_KEY" in raw_text
         assert "reinwright:heal" in raw_text
 

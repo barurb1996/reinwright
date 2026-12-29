@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+pytest.importorskip("PIL", reason="optional pillow dependency not installed")
 from PIL import Image, ImageDraw
 
 from reinwright.core._driver_security import _default_upload_roots

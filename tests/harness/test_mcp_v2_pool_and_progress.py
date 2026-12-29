@@ -199,6 +199,7 @@ class TestMCPv3ToolPruning:
             )
 
     def test_removed_legacy_tools_return_migration_error_in_process_and_via_sdk(self) -> None:
+        pytest.importorskip("mcp", reason="optional mcp extra not installed")
         expected_replacements = {
             "probe_url_zero_trust": "verify_url",
             "run_zero_trust_tests": "verify_flow",
@@ -266,6 +267,7 @@ class TestMCPv3ToolPruning:
     def test_parser_and_stdio_runners_use_sdk_only_without_legacy_flags(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("mcp", reason="optional mcp extra not installed")
         parser = build_mcp_parser()
         assert parser.parse_args([]).transport == "sdk"
         assert parser.parse_args(["--transport", "sdk"]).transport == "sdk"
@@ -690,6 +692,7 @@ class TestVerifyFlowProgressNotifications:
     def test_official_mcp_sdk_forwards_progress_notifications(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("mcp", reason="optional mcp extra not installed")
         monkeypatch.setenv("REINWRIGHT_MCP_ROOT", str(tmp_path))
         cache_dir = tmp_path / ".reinwright-cache"
         cache_dir.mkdir()

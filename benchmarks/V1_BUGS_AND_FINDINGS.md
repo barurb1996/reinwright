@@ -18,7 +18,7 @@
 | **v1.1.0 (Minor)** | **P2** | `RW-08` | Precyzja groundingu S3, brak batchingu akcji (18 vs 11 wywołań LLM) oraz brak opcji fail-fast dla `expect_url` | `core/agent.py`, `core/grounding.py`, `harness/assertions.py` | **FIXED & VERIFIED** — dodano Form Action Batching (`18 -> 8` LLM calls w S1!), `until_url`, fail-fast `harness.require_url()` oraz dokończono grounding off-screen w `RW-11` -> live S3 `2/2 PASS` (`100%`) |
 | **v1.1.0 (Minor)** | **P2** | `RW-09` | Brak flagi CLI `--reinwright-cache-dir` (cache zawsze w CWD `.reinwright-cache/`) | `harness/plugin.py` | **FIXED & VERIFIED** — natywna flaga `--reinwright-cache-dir` + env `REINWRIGHT_CACHE_DIR` + ini; w `benchmarks/reinwright_suite/conftest.py` usunięto ręczne nadpisanie `reinwright_agent_config` + testy w `tests/test_cli_and_aborted.py` |
 | **v1.1.0 (Minor)** | **P3** | `RW-10` | `max_failed_requests=0` zgłasza fałszywe naruszenia dla anulowanych zasobów statycznych (`net::ERR_ABORTED`) przy nawigacji | `types.py`, `harness/evaluator.py` | **FIXED & VERIFIED** — `ignore_aborted_requests=True` (domyślnie) + `ignore_failure_patterns` + testy w `tests/test_cli_and_aborted.py` |
-| **v1.2.1 -> v1.4.0** | **P2** | `RW-11` | Nowe znalezisko Wave 3: w S3 na zmutowanym DOM (a) `extractPrice()` doklejał tekst `"Put in basket"` z `.v2_pricebar` do linku `<a>` oraz (b) właściwy `<button>` spada poniżej viewportu (`y=1066 > 720`) bez sygnału off-screen CTA | `core/grounding.py`, `core/providers/base.py`, `types.py` | **FIXED & VERIFIED** — `extractPrice()` pomija kontenery z CTA + dodano `PageSnapshot.offscreen_summary` oraz regułę natychmiastowego scrollowania w `ACTION_SYSTEM_PROMPT`; live Wave 4 S3 `heal`: **`2/2 PASS` (`100%` Self-Healing, `18/18` kroków, `14` LLM, `$0.06729`/run, `34,13s` wall / `29,10s` ev.)**, dowody: [s3_heal_run1/evidence.json](reports/reinwright/runs/s3_heal_run1/evidence.json), [s3_heal_run2/evidence.json](reports/reinwright/runs/s3_heal_run2/evidence.json) |
+| **v1.2.1 -> v1.4.0** | **P2** | `RW-11` | Nowe znalezisko Wave 3: w S3 na zmutowanym DOM (a) `extractPrice()` doklejał tekst `"Put in basket"` z `.v2_pricebar` do linku `<a>` oraz (b) właściwy `<button>` spada poniżej viewportu (`y=1066 > 720`) bez sygnału off-screen CTA | `core/grounding.py`, `core/providers/base.py`, `types.py` | **FIXED & VERIFIED** — `extractPrice()` pomija kontenery z CTA + dodano `PageSnapshot.offscreen_summary` oraz regułę natychmiastowego scrollowania w `ACTION_SYSTEM_PROMPT`; live Wave 4 S3 `heal`: **`2/2 PASS` (`100%` Self-Healing, `18/18` kroków, `14` LLM, `$0.06729`/run, `34,13s` wall / `29,10s` ev.)**, dowody: `reports/reinwright/runs/s3_heal_run1/evidence.json`, `reports/reinwright/runs/s3_heal_run2/evidence.json` *(gitignored local artifacts)* |
 
 ---
 
@@ -30,8 +30,8 @@
   - `src/reinwright/core/providers/base.py:113` (`_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", ...)` dopasowuje wyłącznie gdy **cała** odpowiedź jest jednym blokiem fence, więc dowolny wstęp tekstowy przed ```` ```json ```` omija regex; fallback `{...}` w liniach `134-141` zawodzi, gdy w preambule lub XML `<function_calls>` pojawiają się znaki `{`/`}` lub nawiasy).
   - `src/reinwright/core/agent.py:341-355` (`decide_action()` nie ma ponowienia przy `ProviderError`, a `self._emit_token_usage()` w linii `355` nigdy się nie wykonuje po wyjątku — realnie zużyte tokeny nie trafiają do `evidence.json`).
 - **Dowód reprodukcji:**
-  - [friction_s2a_anthropic_xml/pytest.log](reports/reinwright/friction_s2a_anthropic_xml/pytest.log) — `ProviderError: Provider 'anthropic' returned non-JSON output: "I'll help you complete this task step by step... <function_calls>..."`.
-  - [friction_s1_select_loop_run1/pytest.log](reports/reinwright/friction_s1_select_loop_run1/pytest.log) — `ProviderError` na preambule tekstowej przed ```` ```json ```` po 16 krokach.
+  - `reports/reinwright/friction_s2a_anthropic_xml/pytest.log` *(gitignored local artifact)* — `ProviderError: Provider 'anthropic' returned non-JSON output: "I'll help you complete this task step by step... <function_calls>..."`.
+  - `reports/reinwright/friction_s1_select_loop_run1/pytest.log` *(gitignored local artifact)* — `ProviderError` na preambule tekstowej przed ```` ```json ```` po 16 krokach.
 - **Wpływ obserwowany w benchmarku:** Bez obejścia w postaci jawnego `context=_AI_CONTEXT` w każdym teście E2E, `claude-haiku-4-5-20251001` losowo wysypywał przebiegi i tracił rozliczenie zużytych tokenów.
 - **Proponowana poprawka:**
   1. W `AnthropicProvider._messages_request()` dodać wymuszony schemat `tools` + `tool_choice={"type": "tool", "name": "reinwright_action"}` (oraz analogicznie dla `extract()`), co gwarantuje poprawny JSON na poziomie API Anthropic.
@@ -50,7 +50,7 @@
     ```
   - Brak parametru `wait_until` zarówno w `PlaywrightDriver.goto()`, jak i w `AIDriver.goto()`.
 - **Dowód reprodukcji:**
-  - [friction_s2c_domcontentloaded/pytest.log](reports/reinwright/friction_s2c_domcontentloaded/pytest.log) — `test_s2c_javascript_error` zakończył się wynikiem **`1 passed in 1.78s`** (`invariants_broken=0`), ponieważ test zakończył się zanim wykonał się handler `<body onload="javascriptError()">`!
+  - `reports/reinwright/friction_s2c_domcontentloaded/pytest.log` *(gitignored local artifact)* — `test_s2c_javascript_error` zakończył się wynikiem **`1 passed in 1.78s`** (`invariants_broken=0`), ponieważ test zakończył się zanim wykonał się handler `<body onload="javascriptError()">`!
 - **Wpływ obserwowany w benchmarku:** W scenariuszu S2c (mającym demonstrować Zero-Trust!) domyślne `ai.goto()` wyprodukowało **Cichy Fałszywy Pozytyw**. Wymagało to jawnego obejścia `ai.driver.page.wait_for_load_state("load")` w `test_s2_zero_trust.py:77`.
 - **Proponowana poprawka:**
   1. Zmienić domyślne `wait_until="load"` w `PlaywrightDriver.goto()` (spójnie z domyślnym zachowaniem Playwrighta) **lub** wyeksponować parametr `wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] = "load"` w `AIDriver.goto()` i `PlaywrightDriver.goto()`.
@@ -97,7 +97,7 @@
 - **Zweryfikowana lokalizacja w kodzie:**
   - `src/reinwright/core/grounding.py:191-194` — dla `tag === 'select'` zbierana jest tylko bieżąca wartość (`selected.text`), bez strukturalnej listy dostępnych opcji (`[{value, text, selected}]`).
   - `src/reinwright/core/providers/base.py:94-100` — `ACTION_SYSTEM_PROMPT` nie instruuje modelu, aby dla `<select>` zawsze używał `action="select"` zamiast `click`.
-- **Dowód reprodukcji:** [friction_s1_select_loop_run1/pytest.log](reports/reinwright/friction_s1_select_loop_run1/pytest.log) — model 13 razy z rzędu klikał element `<select>` (mark 3), ponieważ natywny popup `<select>` w headless Chromium jest niewidoczny na zrzutach ekranu i w DOM.
+- **Dowód reprodukcji:** `reports/reinwright/friction_s1_select_loop_run1/pytest.log` *(gitignored local artifact)* — model 13 razy z rzędu klikał element `<select>` (mark 3), ponieważ natywny popup `<select>` w headless Chromium jest niewidoczny na zrzutach ekranu i w DOM.
 - **Proponowana poprawka:**
   1. W `grounding.py` dołączyć pole `options: list[dict[str, str | bool]]` dla elementów `<select>` i wypisać je w `format_marks_for_prompt()`.
   2. Dodać jawną regułę w `ACTION_SYSTEM_PROMPT`: *„For `<select>` dropdowns, NEVER use `click` to open them; always use `action: 'select'` with `mark_id` and `text` set to an option's label or value.”*
@@ -109,7 +109,7 @@
 - **Zweryfikowana lokalizacja w kodzie:**
   - `src/reinwright/core/agent.py:464-476` zapisuje dla każdego kroku **dwa** pełne nieskompresowane obrazy PNG base64 (`screenshot_b64` + `annotated_screenshot_b64`).
   - `src/reinwright/reporter/html_report.py` wkleja wszystkie obrazy bezpośrednio jako `data:image/png;base64,...`.
-- **Dowód reprodukcji:** Zunifikowany raport 8 testów w [report.html](reports/reinwright/report.html) zajmuje **30 388 980 B (`28,98 MiB`)**, a [evidence.json](reports/reinwright/evidence.json) **22 192 005 B (`21,16 MiB`)**. Przy zestawie 100 testów raport przekroczyłby ~350 MB i blokował przeglądarki oraz limity artefaktów CI.
+- **Dowód reprodukcji:** Zunifikowany raport 8 testów w `reports/reinwright/report.html` zajmuje **30 388 980 B (`28,98 MiB`)**, a `reports/reinwright/evidence.json` **22 192 005 B (`21,16 MiB`)** *(gitignored local artifacts)*. Przy zestawie 100 testów raport przekroczyłby ~350 MB i blokował przeglądarki oraz limity artefaktów CI.
 - **Proponowana poprawka:**
   1. Konwertować osadzane zrzuty ekranu do **JPEG (quality 70–75) lub WebP** oraz opcjonalnie skalować szerokość (np. `max_width=960`), co zmniejsza rozmiar o **75–90%** bez utraty czytelności.
   2. Nie duplikować surowego i adnotowanego zrzutu w `evidence.json`, gdy nakładka SVG jest i tak renderowana w HTML.
@@ -121,7 +121,7 @@
 - **Zweryfikowana lokalizacja w kodzie:**
   - `src/reinwright/core/agent.py:341-484` — pętla wykonuje ściśle 1 akcję na 1 zapytanie LLM (w S1: 17 wywołań `achieve` vs 9 w Pure-AI z batchingiem 1–4 akcji na tej samej stronie).
   - `src/reinwright/harness/assertions.py` — `harness.expect_url()` jest wyłącznie miękką (odroczoną) asercją.
-- **Dowód reprodukcji:** [runs/s3_heal_run1/pytest.log](reports/reinwright/runs/s3_heal_run1/pytest.log) — w S3 Reinwright uleczył 15/15 kroków na zmutowanym DOM, lecz omyłkowo kliknął link karty produktu zamiast `Put in basket`, następnie przestrzelił `checkout-step-two.html` do `checkout-complete.html`, a mimo niespełnionego `harness.expect_url("checkout-step-two.html")` test wykonał jeszcze niepotrzebne wywołanie `ai.read()` przed `SensorValidationError`.
+- **Dowód reprodukcji:** `reports/reinwright/runs/s3_heal_run1/pytest.log` *(gitignored local artifact)* — w S3 Reinwright uleczył 15/15 kroków na zmutowanym DOM, lecz omyłkowo kliknął link karty produktu zamiast `Put in basket`, następnie przestrzelił `checkout-step-two.html` do `checkout-complete.html`, a mimo niespełnionego `harness.expect_url("checkout-step-two.html")` test wykonał jeszcze niepotrzebne wywołanie `ai.read()` przed `SensorValidationError`.
 - **Proponowana poprawka:**
   1. W `grounding.py` poprawić rozróżnianie kontenerów/kart od przycisków CTA (wyraźniejsze etykiety tagów/ról + kontekst rodzica dla powtarzających się przycisków w listach kart).
   2. Rozważyć opcjonalny **action batching** dla formularzy na tej samej stronie (np. `fill` + `fill` + `click` w 1 turze LLM — potencjalne -30–40% kosztu i czasu cold/heal).

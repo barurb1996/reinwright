@@ -1,6 +1,6 @@
 # Reinwright GitHub Action
 
-Reusable composite GitHub Action for running **Reinwright v3.1.0** Zero-Trust tests in CI with automatic HTML5 Evidence Reports, `$GITHUB_STEP_SUMMARY`, deduplicated Pull Request comments, and **SARIF 2.1.0** GitHub Code Scanning uploads.
+Reusable composite GitHub Action for running **Reinwright v4.0.0** Zero-Trust tests in CI with automatic HTML5 Evidence Reports, `$GITHUB_STEP_SUMMARY`, deduplicated Pull Request comments, and **SARIF 2.1.0** GitHub Code Scanning uploads.
 
 ## Quick Usage
 
@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Run Reinwright Zero-Trust Suite
-        uses: barurb1996/reinwright/action@v3
+        uses: barurb1996/reinwright/action@v4
         with:
           target: tests/
           extras: web
@@ -37,10 +37,10 @@ jobs:
 
 ```yaml
       - name: Run Zero-Trust API Suite
-        uses: barurb1996/reinwright/action@v3
+        uses: barurb1996/reinwright/action@v4
         with:
           target: tests/api/
-          extras: openapi
+          extras: ""
           install-playwright: "false"
           zero-trust: "false"
 ```
@@ -51,8 +51,8 @@ jobs:
 | :--- | :--- | :--- |
 | `target` | `tests` | Pytest target path or nodeid. |
 | `python-version` | `3.12` | Python version passed to `actions/setup-python@v7`. |
-| `extras` | `web` | Reinwright extras (`web`, `a11y`, `openapi`, `mcp`, `all`, or empty for 2-dep core). |
-| `reinwright-version` | `""` | Optional PEP 440 version constraint for Reinwright (e.g. `==3.1.0` or `>=3.0.0,<4.0.0`). Empty installs latest. |
+| `extras` | `web` | Reinwright extras (`web`, `a11y`, `mcp`, `all`, or empty for 2-dep core). |
+| `reinwright-version` | `""` | Optional PEP 440 version constraint for Reinwright (e.g. `==4.0.0` or `>=4.0.0,<5.0.0`). Empty installs latest. |
 | `install-command` | `""` | Optional shell command run before pytest to install your project and test dependencies (e.g. `pip install -e .`). |
 | `install-playwright` | `auto` | Install Chromium with OS dependencies (`playwright install --with-deps chromium`): `auto` (installs when `extras` includes `web`/`a11y`/`all`), `true`, or `false`. |
 | `zero-trust` | `true` | Pass `--reinwright-zero-trust` to auto-attach runtime invariants to Playwright `page` fixtures. |
@@ -60,7 +60,7 @@ jobs:
 | `report-dir` | `.reinwright-report` | Directory for evidence, HTML5 report, SARIF, and Markdown summary. |
 | `pytest-args` | `""` | Additional pytest flags (safely parsed with Python `shlex.split`). |
 | `comment-pr` | `true` | Post or update a single PR comment tagged with `<!-- reinwright-zero-trust-summary -->`. |
-| `upload-sarif` | `true` | Upload `results.sarif` via `github/codeql-action/upload-sarif@v4`. |
+| `upload-sarif` | `true` | Upload `results.sarif` via `github/codeql-action/upload-sarif@v4` (authenticated with `token: ${{ inputs.github-token }}`). |
 | `fail-on-error` | `true` | Fail the step if pytest or Zero-Trust invariants fail. |
 | `github-token` | `${{ github.token }}` | Token for PR comments and SARIF upload. |
 

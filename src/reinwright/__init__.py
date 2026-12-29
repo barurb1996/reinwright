@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     from reinwright.reporter.junit import JUnitXMLSink as JUnitXMLSink
     from reinwright.reporter.sarif import SARIFSink as SARIFSink
 
-__version__ = "3.1.0"
+__version__ = "4.0.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AIDriver": ("reinwright.core.agent", "AIDriver"),

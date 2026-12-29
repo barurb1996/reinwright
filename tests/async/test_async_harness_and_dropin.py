@@ -18,6 +18,8 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import BaseModel
+
+pytest.importorskip("starlette", reason="optional starlette dependency not installed")
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, StreamingResponse

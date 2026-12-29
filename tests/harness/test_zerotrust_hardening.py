@@ -117,6 +117,7 @@ def _recv_http_response(sock: socket.socket) -> bytes:
 
 class TestFailClosedEvaluate:
     def test_audit_a11y_exception_records_violation_when_no_a11y_active(self) -> None:
+        pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
         driver = _FailingProbeDriver(fail_a11y=RuntimeError("browser crashed during a11y"))
         harness = AssertionHarness(driver, test_name="fail_closed_a11y")  # type: ignore[arg-type]
         harness.invariants(no_a11y_violations=True)

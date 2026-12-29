@@ -7,6 +7,7 @@ and `httpx.MockTransport`.
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import os
 import struct
@@ -15,6 +16,9 @@ from collections.abc import Callable, Sequence
 from typing import Any, NoReturn
 
 import pytest
+
+if importlib.util.find_spec("playwright") is None:
+    collect_ignore = ["browser_e2e"]
 
 from reinwright.types import (
     ActionOutcome,

@@ -573,7 +573,7 @@ class TestPluginXdistAndMCPHardening:
             config = _Cfg()
 
         # Ensure sync_playwright is never called
-        import playwright.sync_api as pw_sync
+        pw_sync = pytest.importorskip("playwright.sync_api", reason="optional web extra not installed")
 
         def _fail_launch() -> Any:
             raise AssertionError("sync_playwright() must not be called when driver is active")
@@ -617,7 +617,7 @@ class TestPluginXdistAndMCPHardening:
             def start(self) -> _FakePW:
                 return _FakePW()
 
-        import playwright.sync_api as pw_sync
+        pw_sync = pytest.importorskip("playwright.sync_api", reason="optional web extra not installed")
 
         monkeypatch.setattr(pw_sync, "sync_playwright", lambda: _FakePWManager())
 

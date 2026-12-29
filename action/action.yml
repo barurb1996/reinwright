@@ -16,11 +16,11 @@ inputs:
     required: false
     default: "3.12"
   extras:
-    description: "Comma-separated Reinwright optional extras to install (e.g. web, all, openapi, a11y, mcp, or empty for 2-dep core)."
+    description: "Comma-separated Reinwright optional extras to install (e.g. web, all, a11y, mcp, or empty for 2-dep core)."
     required: false
     default: "web"
   reinwright-version:
-    description: "Optional version constraint for Reinwright (e.g. '==3.1.0' or '>=3.0.0,<4.0.0'). Empty installs latest."
+    description: "Optional version constraint for Reinwright (e.g. '==4.0.0' or '>=4.0.0,<5.0.0'). Empty installs latest."
     required: false
     default: ""
   install-command:
@@ -115,7 +115,7 @@ runs:
             if not re.fullmatch(r"[A-Za-z0-9_,\s-]+", extras):
                 raise SystemExit(
                     f"Invalid Reinwright extras specification: {extras!r}. "
-                    "Only comma-separated extra names (e.g. 'web', 'web,openapi,mcp', 'all', 'none') are allowed."
+                    "Only comma-separated extra names (e.g. 'web', 'web,a11y,mcp', 'all', 'none') are allowed."
                 )
             extra_parts = [part.strip() for part in extras.split(",") if part.strip()]
             cleaned_extras = ",".join(extra_parts)
@@ -355,6 +355,7 @@ runs:
         steps.generate-reports.outputs.sarif-exists == 'true'
       uses: github/codeql-action/upload-sarif@v4
       with:
+        token: ${{ inputs.github-token }}
         sarif_file: ${{ steps.generate-reports.outputs.sarif-path }}
         category: reinwright-zero-trust
 

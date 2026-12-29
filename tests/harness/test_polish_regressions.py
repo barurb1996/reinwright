@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from PIL import Image
 
 from reinwright.core.compiler import _extract_test_id_attr, _unescape_css_ident
 from reinwright.exceptions import AIOracleForbiddenError
@@ -29,6 +28,8 @@ from reinwright.types import (
     TestEvidence,
     TestStatus,
 )
+
+Image = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
 
 
 def _blank_png(width: int, height: int) -> bytes:

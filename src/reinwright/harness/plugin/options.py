@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
 import pytest
@@ -160,212 +161,160 @@ def _get_ini_str(config: pytest.Config, name: str) -> str:
 def pytest_addoption(parser: pytest.Parser) -> None:
     """Register Reinwright CLI flags and pytest ini options."""
     group = parser.getgroup("reinwright", "Reinwright Zero-Trust AI E2E testing")
-
-    flag_specs: tuple[tuple[str, dict[str, Any]], ...] = (
-        (
-            "--reinwright-provider",
-            {
-                "action": "store",
-                "default": None,
-                "help": "LLM provider: openai, anthropic, gemini, ollama, mock (env: REINWRIGHT_PROVIDER, default: openai).",
-            },
-        ),
-        (
-            "--reinwright-model",
-            {
-                "action": "store",
-                "default": None,
-                "help": "LLM model override (env: REINWRIGHT_MODEL).",
-            },
-        ),
-        (
-            "--reinwright-api-key",
-            {
-                "action": "store",
-                "default": None,
-                "help": "Explicit API key override for the selected LLM provider.",
-            },
-        ),
-        (
-            "--reinwright-base-url",
-            {
-                "action": "store",
-                "default": None,
-                "help": "Custom REST base URL for the selected LLM provider.",
-            },
-        ),
-        (
-            "--reinwright-api-base-url",
-            {
-                "action": "store",
-                "default": None,
-                "help": "Base URL for the `api` (ReinwrightAPIClient) fixture (env: REINWRIGHT_API_BASE_URL).",
-            },
-        ),
-        (
-            "--reinwright-browser",
-            {
-                "action": "store",
-                "default": None,
-                "choices": ["chromium", "firefox", "webkit"],
-                "help": "Playwright browser engine (default: chromium).",
-            },
-        ),
-        (
-            "--reinwright-headed",
-            {
-                "action": "store_true",
-                "default": False,
-                "help": "Run Playwright browser in headed (visible) mode.",
-            },
-        ),
-        (
-            "--reinwright-max-steps",
-            {
-                "action": "store",
-                "type": int,
-                "default": None,
-                "help": "Maximum AI driving steps per ai.achieve() goal (default: 15).",
-            },
-        ),
-        (
-            "--reinwright-timeout",
-            {
-                "action": "store",
-                "type": float,
-                "default": None,
-                "help": "Wall-clock timeout in seconds per ai.achieve() goal (default: 90.0).",
-            },
-        ),
-        (
-            "--reinwright-cache",
-            {
-                "action": "store",
-                "default": None,
-                "choices": ["off", "record", "replay", "heal"],
-                "help": "Replay cache mode for ai.achieve(): off, record, replay, heal (env: REINWRIGHT_CACHE).",
-            },
-        ),
-        (
-            "--reinwright-cache-dir",
-            {
-                "action": "store",
-                "default": None,
-                "help": "Directory for AI replay cache files (env: REINWRIGHT_CACHE_DIR, default: .reinwright-cache).",
-            },
-        ),
-        (
-            "--reinwright-update-baselines",
-            {
-                "action": "store_true",
-                "default": False,
-                "help": "Update visual regression baseline screenshots instead of failing on diff/missing.",
-            },
-        ),
-        (
-            "--reinwright-screenshots",
-            {
-                "action": "store",
-                "default": None,
-                "choices": ["all", "on-failure", "none", "external", "off"],
-                "help": "Screenshot retention mode: all, on-failure, none, external, off (env: REINWRIGHT_SCREENSHOTS, default: all).",
-            },
-        ),
-        (
-            "--reinwright-no-screenshots",
-            {
-                "action": "store_true",
-                "default": False,
-                "help": "Disable screenshot capture in AgentConfig (DOM-only grounding mode).",
-            },
-        ),
-        (
-            "--reinwright-trace",
-            {
-                "action": "store",
-                "default": None,
-                "choices": ["off", "on-failure", "all"],
-                "help": "Playwright trace recording mode: off, on-failure, all (env: REINWRIGHT_TRACE, default: off).",
-            },
-        ),
-        (
-            "--reinwright-report-dir",
-            {
-                "action": "store",
-                "default": None,
-                "help": "Directory for evidence.json and standalone HTML report (default: .reinwright-report).",
-            },
-        ),
-        (
-            "--reinwright-report",
-            {
-                "action": "store",
-                "default": None,
-                "help": "Optional output path for standalone HTML report (e.g. report.html); complements --reinwright-report-dir.",
-            },
-        ),
-        (
-            "--reinwright-zero-trust",
-            {
-                "action": "store_true",
-                "default": False,
-                "help": "Automatically attach Zero-Trust runtime invariants (no 5xx, no console.error, no pageerror) to any test using the standard `page` fixture without modifying test code (env: REINWRIGHT_ZERO_TRUST=1).",
-            },
-        ),
-        (
-            "--reinwright-junit",
-            {
-                "action": "store",
-                "default": None,
-                "help": "Optional output path for JUnit XML test report.",
-            },
-        ),
-        (
-            "--reinwright-sarif",
-            {
-                "action": "store",
-                "default": None,
-                "help": "Optional output path for SARIF 2.1.0 report.",
-            },
-        ),
-        (
-            "--reinwright-no-auto-verify",
-            {
-                "action": "store_true",
-                "default": False,
-                "help": "Disable automatic Zero-Trust verification at test completion.",
-            },
-        ),
-        (
-            "--reinwright-oracle-guard",
-            {
-                "action": "store",
-                "default": None,
-                "choices": ("strict", "warn", "off"),
-                "help": "Zero-Trust AI Oracle Guard mode: strict, warn, off (env: REINWRIGHT_ORACLE_GUARD, default: strict).",
-            },
-        ),
-        (
-            "--reinwright-device",
-            {
-                "action": "store",
-                "default": None,
-                "help": "Device preset for Playwright mobile web emulation (e.g. 'iPhone 15', 'Pixel 8'; env: REINWRIGHT_DEVICE).",
-            },
-        ),
-        (
-            "--reinwright-no-dotenv",
-            {
-                "action": "store_true",
-                "default": False,
-                "help": "Disable automatic loading of local .env file (env: REINWRIGHT_NO_DOTENV=1).",
-            },
-        ),
+    add = group.addoption
+    add(
+        "--reinwright-provider",
+        action="store",
+        default=None,
+        help="LLM provider: openai, anthropic, gemini, ollama, mock (env: REINWRIGHT_PROVIDER, default: openai).",
     )
-    for flag, kwargs in flag_specs:
-        group.addoption(flag, **kwargs)
+    add(
+        "--reinwright-model",
+        action="store",
+        default=None,
+        help="LLM model override (env: REINWRIGHT_MODEL).",
+    )
+    add(
+        "--reinwright-api-key",
+        action="store",
+        default=None,
+        help="Explicit API key override for the selected LLM provider.",
+    )
+    add(
+        "--reinwright-base-url",
+        action="store",
+        default=None,
+        help="Custom REST base URL for the selected LLM provider.",
+    )
+    add(
+        "--reinwright-api-base-url",
+        action="store",
+        default=None,
+        help="Base URL for the `api` (ReinwrightAPIClient) fixture (env: REINWRIGHT_API_BASE_URL).",
+    )
+    add(
+        "--reinwright-browser",
+        action="store",
+        default=None,
+        choices=["chromium", "firefox", "webkit"],
+        help="Playwright browser engine (default: chromium).",
+    )
+    add(
+        "--reinwright-headed",
+        action="store_true",
+        default=False,
+        help="Run Playwright browser in headed (visible) mode.",
+    )
+    add(
+        "--reinwright-max-steps",
+        action="store",
+        type=int,
+        default=None,
+        help="Maximum AI driving steps per ai.achieve() goal (default: 15).",
+    )
+    add(
+        "--reinwright-timeout",
+        action="store",
+        type=float,
+        default=None,
+        help="Wall-clock timeout in seconds per ai.achieve() goal (default: 90.0).",
+    )
+    add(
+        "--reinwright-cache",
+        action="store",
+        default=None,
+        choices=["off", "record", "replay", "heal"],
+        help="Replay cache mode for ai.achieve(): off, record, replay, heal (env: REINWRIGHT_CACHE).",
+    )
+    add(
+        "--reinwright-cache-dir",
+        action="store",
+        default=None,
+        help="Directory for AI replay cache files (env: REINWRIGHT_CACHE_DIR, default: .reinwright-cache).",
+    )
+    add(
+        "--reinwright-update-baselines",
+        action="store_true",
+        default=False,
+        help="Update visual regression baseline screenshots instead of failing on diff/missing.",
+    )
+    add(
+        "--reinwright-screenshots",
+        action="store",
+        default=None,
+        choices=["all", "on-failure", "none", "external", "off"],
+        help="Screenshot retention mode: all, on-failure, none, external, off (env: REINWRIGHT_SCREENSHOTS, default: all).",
+    )
+    add(
+        "--reinwright-no-screenshots",
+        action="store_true",
+        default=False,
+        help="Disable screenshot capture in AgentConfig (DOM-only grounding mode).",
+    )
+    add(
+        "--reinwright-trace",
+        action="store",
+        default=None,
+        choices=["off", "on-failure", "all"],
+        help="Playwright trace recording mode: off, on-failure, all (env: REINWRIGHT_TRACE, default: off).",
+    )
+    add(
+        "--reinwright-report-dir",
+        action="store",
+        default=None,
+        help="Directory for evidence.json and standalone HTML report (default: .reinwright-report).",
+    )
+    add(
+        "--reinwright-report",
+        action="store",
+        default=None,
+        help="Optional output path for standalone HTML report (e.g. report.html); complements --reinwright-report-dir.",
+    )
+    add(
+        "--reinwright-zero-trust",
+        action="store_true",
+        default=False,
+        help="Automatically attach Zero-Trust runtime invariants (no 5xx, no console.error, no pageerror) to any test using the standard `page` fixture without modifying test code (env: REINWRIGHT_ZERO_TRUST=1).",
+    )
+    add(
+        "--reinwright-junit",
+        action="store",
+        default=None,
+        help="Optional output path for JUnit XML test report.",
+    )
+    add(
+        "--reinwright-sarif",
+        action="store",
+        default=None,
+        help="Optional output path for SARIF 2.1.0 report.",
+    )
+    add(
+        "--reinwright-no-auto-verify",
+        action="store_true",
+        default=False,
+        help="Disable automatic Zero-Trust verification at test completion.",
+    )
+    add(
+        "--reinwright-oracle-guard",
+        action="store",
+        default=None,
+        choices=("strict", "warn", "off"),
+        help="Zero-Trust AI Oracle Guard mode: strict, warn, off (env: REINWRIGHT_ORACLE_GUARD, default: strict).",
+    )
+    add(
+        "--reinwright-device",
+        action="store",
+        default=None,
+        help="Device preset for Playwright mobile web emulation (e.g. 'iPhone 15', 'Pixel 8'; env: REINWRIGHT_DEVICE).",
+    )
+    add(
+        "--reinwright-no-dotenv",
+        action="store_true",
+        default=False,
+        help="Disable automatic loading of local .env file (env: REINWRIGHT_NO_DOTENV=1).",
+    )
 
-    ini_specs: tuple[tuple[str, str], ...] = (
+    for ini_name, ini_help in (
         (
             "reinwright_provider",
             "Default Reinwright LLM provider (openai, anthropic, gemini, ollama, mock).",
@@ -391,168 +340,121 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "reinwright_zero_trust",
             "Enable automatic Zero-Trust drop-in monitoring for all `page` fixture tests.",
         ),
-    )
-    for ini_name, ini_help in ini_specs:
+    ):
         parser.addini(ini_name, ini_help, default="")
 
 
-def _resolve_provider_name(config: pytest.Config) -> ProviderName:
-    raw = (
-        config.getoption("--reinwright-provider")
-        or os.environ.get("REINWRIGHT_PROVIDER")
-        or _get_ini_str(config, "reinwright_provider")
-        or ProviderName.OPENAI.value
+def _resolve_str_opt(config: pytest.Config, name: str, *, use_env: bool = True) -> str | None:
+    """Resolve CLI > env > ini string option (skipping blank/whitespace values)."""
+    dashed = name.replace("_", "-")
+    sources = (
+        config.getoption(f"--reinwright-{dashed}"),
+        os.environ.get(f"REINWRIGHT_{name.upper()}") if use_env else None,
+        _get_ini_str(config, f"reinwright_{name}"),
     )
-    return ProviderName(str(raw).strip().lower())
+    for candidate in sources:
+        if candidate is not None and (cleaned := str(candidate).strip()):
+            return cleaned
+    return None
+
+
+def _resolve_enum_opt(
+    config: pytest.Config, name: str, valid: tuple[str, ...], default: str, label: str
+) -> tuple[str, bool]:
+    raw = _resolve_str_opt(config, name)
+    if raw is None:
+        return default, False
+    normalized = raw.lower()
+    if normalized not in valid:
+        raise ValueError(
+            f"Invalid Reinwright {label} {raw!r}; expected one of: {', '.join(valid)}."
+        )
+    return normalized, True
+
+
+def _resolve_provider_name(config: pytest.Config) -> ProviderName:
+    return ProviderName((_resolve_str_opt(config, "provider") or ProviderName.OPENAI.value).lower())
 
 
 def _resolve_model(config: pytest.Config) -> str | None:
-    raw = (
-        config.getoption("--reinwright-model")
-        or os.environ.get("REINWRIGHT_MODEL")
-        or _get_ini_str(config, "reinwright_model")
-    )
-    return str(raw).strip() if raw else None
+    return _resolve_str_opt(config, "model")
 
 
 def _resolve_api_base_url(config: pytest.Config) -> str:
-    raw = (
-        config.getoption("--reinwright-api-base-url")
-        or os.environ.get("REINWRIGHT_API_BASE_URL")
-        or _get_ini_str(config, "reinwright_api_base_url")
-    )
-    return str(raw).strip() if raw else ""
+    return _resolve_str_opt(config, "api_base_url") or ""
 
 
 def _resolve_browser(config: pytest.Config) -> str:
-    raw = (
-        config.getoption("--reinwright-browser")
-        or _get_ini_str(config, "reinwright_browser")
-        or "chromium"
-    )
-    return str(raw).strip().lower()
+    return (_resolve_str_opt(config, "browser", use_env=False) or "chromium").lower()
 
 
 def _resolve_max_steps(config: pytest.Config) -> int:
     cli_val = config.getoption("--reinwright-max-steps")
-    if cli_val is not None:
-        return int(cli_val)
-    ini_val = _get_ini_str(config, "reinwright_max_steps")
-    return int(ini_val) if ini_val else 15
+    return (
+        int(cli_val)
+        if cli_val is not None
+        else int(_get_ini_str(config, "reinwright_max_steps") or 15)
+    )
 
 
 def _resolve_timeout(config: pytest.Config) -> float:
     cli_val = config.getoption("--reinwright-timeout")
-    if cli_val is not None:
-        return float(cli_val)
-    ini_val = _get_ini_str(config, "reinwright_timeout")
-    return float(ini_val) if ini_val else 90.0
+    return (
+        float(cli_val)
+        if cli_val is not None
+        else float(_get_ini_str(config, "reinwright_timeout") or 90.0)
+    )
 
 
 def _resolve_cache_mode(config: pytest.Config) -> CacheMode:
-    raw = (
-        config.getoption("--reinwright-cache")
-        or os.environ.get("REINWRIGHT_CACHE")
-        or _get_ini_str(config, "reinwright_cache")
-        or CacheMode.OFF.value
-    )
-    return CacheMode(str(raw).strip().lower())
+    return CacheMode((_resolve_str_opt(config, "cache") or CacheMode.OFF.value).lower())
 
 
 def _resolve_cache_dir(config: pytest.Config) -> str:
-    for candidate in (
-        config.getoption("--reinwright-cache-dir"),
-        os.environ.get("REINWRIGHT_CACHE_DIR"),
-        _get_ini_str(config, "reinwright_cache_dir"),
-    ):
-        if candidate is not None:
-            cleaned = str(candidate).strip()
-            if cleaned:
-                return cleaned
-    return ".reinwright-cache"
+    return _resolve_str_opt(config, "cache_dir") or ".reinwright-cache"
 
 
 def _resolve_screenshot_setting(config: pytest.Config) -> tuple[_ScreenshotMode, bool]:
     """Resolve screenshot mode and whether it was explicitly configured."""
     if config.getoption("--reinwright-no-screenshots"):
         return "off", True
-    raw: str | None = None
-    for candidate in (
-        config.getoption("--reinwright-screenshots"),
-        os.environ.get("REINWRIGHT_SCREENSHOTS"),
-        _get_ini_str(config, "reinwright_screenshots"),
-    ):
-        if candidate is not None:
-            cleaned = str(candidate).strip()
-            if cleaned:
-                raw = cleaned
-                break
-    if raw is None:
-        return "all", False
-    normalized = raw.lower()
-    if normalized not in _VALID_SCREENSHOT_MODES:
-        raise ValueError(
-            f"Invalid Reinwright screenshot mode {raw!r}; "
-            "expected one of: all, on-failure, none, external, off."
-        )
-    return normalized, True  # type: ignore[return-value]
+    return _resolve_enum_opt(
+        config, "screenshots", _VALID_SCREENSHOT_MODES, "all", "screenshot mode"
+    )  # type: ignore[return-value]
 
 
 def _resolve_screenshot_mode(config: pytest.Config) -> _ScreenshotMode:
-    mode, _ = _resolve_screenshot_setting(config)
-    return mode
+    return _resolve_screenshot_setting(config)[0]
 
 
 def _resolve_trace_mode(config: pytest.Config) -> _TraceMode:
     """Resolve Playwright trace mode: CLI > env > ini > 'off'."""
-    raw: str | None = None
-    for candidate in (
-        config.getoption("--reinwright-trace"),
-        os.environ.get("REINWRIGHT_TRACE"),
-        _get_ini_str(config, "reinwright_trace"),
-    ):
-        if candidate is not None:
-            cleaned = str(candidate).strip()
-            if cleaned:
-                raw = cleaned
-                break
-    if raw is None:
-        return "off"
-    normalized = raw.lower()
-    if normalized not in _VALID_TRACE_MODES:
-        raise ValueError(
-            f"Invalid Reinwright trace mode {raw!r}; expected one of: off, on-failure, all."
-        )
-    return normalized  # type: ignore[return-value]
+    return _resolve_enum_opt(config, "trace", _VALID_TRACE_MODES, "off", "trace mode")[0]  # type: ignore[return-value]
 
 
-def _resolve_report_html_path(config: pytest.Config) -> Any:
-    from pathlib import Path
-
+def _resolve_path_opt(config: pytest.Config, flag: str, ini: str | None = None) -> Path | None:
     try:
-        raw = config.getoption("--reinwright-report")
+        raw = config.getoption(flag)
     except (ValueError, KeyError, AttributeError):
-        return None
-    if isinstance(raw, (str, Path)):
-        cleaned = str(raw).strip()
-        if cleaned:
-            return Path(cleaned)
+        raw = None
+    if not raw and ini:
+        raw = _get_ini_str(config, ini)
+    if isinstance(raw, (str, Path)) and (cleaned := str(raw).strip()):
+        return Path(cleaned)
     return None
 
 
-def _resolve_report_dir(config: pytest.Config) -> Any:
-    from pathlib import Path
+def _resolve_report_html_path(config: pytest.Config) -> Any:
+    return _resolve_path_opt(config, "--reinwright-report")
 
-    raw = config.getoption("--reinwright-report-dir") or _get_ini_str(
-        config, "reinwright_report_dir"
-    )
-    if isinstance(raw, (str, Path)) and str(raw).strip():
-        return Path(str(raw))
-    report_opt = _resolve_report_html_path(config)
-    if report_opt is not None:
-        if report_opt.suffix.lower() in {".html", ".htm"}:
-            return report_opt.parent
-        return report_opt
+
+def _resolve_report_dir(config: pytest.Config) -> Any:
+    if (
+        path := _resolve_path_opt(config, "--reinwright-report-dir", "reinwright_report_dir")
+    ) is not None:
+        return path
+    if (report_opt := _resolve_report_html_path(config)) is not None:
+        return report_opt.parent if report_opt.suffix.lower() in {".html", ".htm"} else report_opt
     return Path(".reinwright-report")
 
 
@@ -563,59 +465,27 @@ def _resolve_zero_trust_enabled(config: pytest.Config) -> bool:
             return True
     except (ValueError, KeyError, AttributeError):
         pass
-    env_raw = os.environ.get("REINWRIGHT_ZERO_TRUST", "").strip().lower()
-    if env_raw in {"1", "true", "yes", "on"}:
+    truthy = {"1", "true", "yes", "on"}
+    if os.environ.get("REINWRIGHT_ZERO_TRUST", "").strip().lower() in truthy:
         return True
-    ini_raw = _get_ini_str(config, "reinwright_zero_trust").lower()
-    return ini_raw in {"1", "true", "yes", "on"}
+    return _get_ini_str(config, "reinwright_zero_trust").lower() in truthy
 
 
 def _resolve_junit_path(config: pytest.Config) -> Any:
-    from pathlib import Path
-
-    raw = config.getoption("--reinwright-junit") or _get_ini_str(config, "reinwright_junit")
-    return Path(str(raw)) if raw else None
+    return _resolve_path_opt(config, "--reinwright-junit", "reinwright_junit")
 
 
 def _resolve_sarif_path(config: pytest.Config) -> Any:
-    from pathlib import Path
-
-    raw = config.getoption("--reinwright-sarif") or _get_ini_str(config, "reinwright_sarif")
-    return Path(str(raw)) if raw else None
+    return _resolve_path_opt(config, "--reinwright-sarif", "reinwright_sarif")
 
 
 def _resolve_oracle_guard_mode(config: pytest.Config) -> OracleGuardMode:
     """Resolve Zero-Trust Oracle Guard mode: CLI > env > ini > 'strict'."""
-    raw: str | None = None
-    for candidate in (
-        config.getoption("--reinwright-oracle-guard"),
-        os.environ.get("REINWRIGHT_ORACLE_GUARD"),
-        _get_ini_str(config, "reinwright_oracle_guard"),
-    ):
-        if candidate is not None:
-            cleaned = str(candidate).strip()
-            if cleaned:
-                raw = cleaned
-                break
-    if raw is None:
-        return "strict"
-    normalized = raw.lower()
-    if normalized not in _VALID_ORACLE_GUARD_MODES:
-        raise ValueError(
-            f"Invalid Reinwright oracle guard mode {raw!r}; expected one of: strict, warn, off."
-        )
-    return normalized  # type: ignore[return-value]
+    return _resolve_enum_opt(
+        config, "oracle_guard", _VALID_ORACLE_GUARD_MODES, "strict", "oracle guard mode"
+    )[0]  # type: ignore[return-value]
 
 
 def _resolve_device(config: pytest.Config) -> str | None:
     """Resolve device profile/name: CLI > env > ini > None."""
-    for candidate in (
-        config.getoption("--reinwright-device"),
-        os.environ.get("REINWRIGHT_DEVICE"),
-        _get_ini_str(config, "reinwright_device"),
-    ):
-        if candidate is not None:
-            cleaned = str(candidate).strip()
-            if cleaned:
-                return cleaned
-    return None
+    return _resolve_str_opt(config, "device")

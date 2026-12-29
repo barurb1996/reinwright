@@ -34,15 +34,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v5
 
       - name: Install dependencies and Playwright Chromium
         run: |
@@ -72,7 +72,7 @@ jobs:
 
       - name: Post or update Pull Request summary comment
         if: always() && github.event_name == 'pull_request' && hashFiles('.reinwright-report/summary.md') != ''
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const fs = require("fs");
@@ -107,14 +107,15 @@ jobs:
 
       - name: Upload SARIF 2.1.0 to GitHub Code Scanning
         if: always() && hashFiles('.reinwright-report/results.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
+          token: ${{ github.token }}
           sarif_file: .reinwright-report/results.sarif
           category: reinwright-zero-trust
 
       - name: Upload HTML Evidence Report & JUnit XML artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: reinwright-replay-report-${{ github.run_id }}
           if-no-files-found: ignore
@@ -142,18 +143,18 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref_name }}
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v5
 
       - name: Install dependencies and Playwright Chromium
         run: |
@@ -217,7 +218,7 @@ jobs:
 
       - name: Post Self-Heal summary comment on Pull Request
         if: always() && github.event_name == 'pull_request' && hashFiles('.reinwright-report/summary.md') != ''
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const fs = require("fs");
@@ -252,7 +253,7 @@ jobs:
 
       - name: Upload Self-Heal report artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: reinwright-heal-report-${{ github.run_id }}
           if-no-files-found: ignore

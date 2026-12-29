@@ -16,6 +16,8 @@ from typing import Any, Literal
 
 import httpx
 import pytest
+
+pytest.importorskip("PIL", reason="optional pillow dependency not installed")
 from PIL import Image, ImageDraw
 
 from reinwright.core.providers import (

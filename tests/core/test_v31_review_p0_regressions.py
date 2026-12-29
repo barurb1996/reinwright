@@ -429,10 +429,12 @@ async def test_async_harness_snapshot_key_invalidates_on_late_rules_and_tokens()
 async def test_lifecycle_dropin_async_page_without_async_harness_fails_closed_on_pending_body_tasks() -> None:
     """--reinwright-zero-trust on async page without async_harness must not pass silently while body tasks are pending."""
     from reinwright.harness.plugin.lifecycle import (
-        _STASH_HARNESS,
-        _STASH_ZERO_TRUST_AUTO_BRIDGE,
         _attach_zero_trust_page_bridge,
         pytest_runtest_call,
+    )
+    from reinwright.harness.plugin.options import (
+        _STASH_HARNESS,
+        _STASH_ZERO_TRUST_AUTO_BRIDGE,
     )
 
     class _FakeAsyncPage:

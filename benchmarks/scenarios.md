@@ -57,12 +57,12 @@ reinwright eject .reinwright-cache/ --async -o /tmp/test_s1_ejected_async.py --c
 | Check | Result | Details |
 | :--- | :--- | :--- |
 | **Reinwright Version** | `1.0.0` | Verified via `reinwright doctor` |
-| **Python (Windows `uv`)** | `3.12.13` | `uv 0.11.28` (`C:\Users\barto\.local\bin\uv.exe`) |
+| **Python (Windows `uv`)** | `3.12.13` | `uv 0.11.28` (`%USERPROFILE%\.local\bin\uv.exe`) |
 | **Core & Optional Packages** | All installed | `playwright 1.66.0`, `pydantic 2.14.4`, `httpx 0.29.0`, `pillow 13.0.0`, `pytest 9.2.0`, `pyyaml 6.0.5` |
-| **Playwright Chromium** | Installed | Chrome for Testing `160.0.8195.19` (`chromium-1259`) + Headless Shell in `C:\Users\barto\AppData\Local\ms-playwright\` |
+| **Playwright Chromium** | Installed | Chrome for Testing `160.0.8195.19` (`chromium-1259`) + Headless Shell in `%LOCALAPPDATA%\ms-playwright\` |
 | **WSL Ubuntu Status** | **Not usable for Playwright** | `.venv/bin` is incomplete and Ubuntu lacks `libatomic.so.1` (crashes Playwright's bundled Node driver) |
-| **UNC Venv Gotcha** | **Avoid UNC venvs for Playwright** | Placing a Windows venv directly on `\\wsl.localhost\...` causes Node.js v26 to fail with `EISDIR: lstat 'UNC'`. Using `uv run --no-project --with-editable . ...` keeps Playwright's `node.exe` in local NTFS `C:\Users\barto\AppData\Local\uv\cache\...` while loading Reinwright editably from the repo. |
-| **LLM Credentials** | `ANTHROPIC_API_KEY` set | Located in `\\wsl.localhost\Ubuntu\home\bartosz\reinwright\.env` (UTF-8 with BOM `0xEF 0xBB 0xBF`). Load via `benchmarks.common.load_benchmark_env()` which handles BOM and `workspace="share"` lookup automatically. **Never print or log secret values.** |
+| **UNC Venv Gotcha** | **Avoid UNC venvs for Playwright** | Placing a Windows venv directly on `\\wsl.localhost\...` causes Node.js v26 to fail with `EISDIR: lstat 'UNC'`. Using `uv run --no-project --with-editable . ...` keeps Playwright's `node.exe` in local NTFS `%LOCALAPPDATA%\uv\cache\...` while loading Reinwright editably from the repo. |
+| **LLM Credentials** | `ANTHROPIC_API_KEY` set | Located in `<repo>/.env` (UTF-8 with BOM `0xEF 0xBB 0xBF`). Load via `benchmarks.common.load_benchmark_env()` which handles BOM automatically. **Never print or log secret values.** |
 
 ### 2.2 Selected LLM Model & Pricing
 

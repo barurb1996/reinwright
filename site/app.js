@@ -1,6 +1,7 @@
 const CODE_SNIPPETS = {
-  backend: `from reinwright import AssertionHarness, AuthMatrixCase, ReinwrightAPIClient
+  backend: `from reinwright import AssertionHarness, ReinwrightAPIClient
 from reinwright.api.client import bearer_auth
+from reinwright.types import AuthMatrixCase
 
 def test_orders_zero_trust_backend(harness: AssertionHarness, tmp_path):
     harness.invariants(no_5xx=True, no_secret_leaks=True)
@@ -17,28 +18,47 @@ def test_orders_zero_trust_backend(harness: AssertionHarness, tmp_path):
             # 1. OWASP API #1 BOLA / IDOR Matrix -> emits SARIF CRITICAL
             harness.expect_auth_matrix(
                 api,
+                [
+                    AuthMatrixCase(
+                        method="GET",
+                        path="/orders/ord-100",
+                        expected_statuses={"anonymous": {401}, "user_a": {200}, "user_b": {403, 404}},
+                    )
+                ],
                 roles={
                     "anonymous": {},
                     "user_a": bearer_auth("tok-alice"),
                     "user_b": bearer_auth("tok-bob"),
                 },
-                cases=[AuthMatrixCase(method="GET", path="/orders/ord-100",
-                                      expected_statuses={"anonymous": {401}, "user_a": {200}, "user_b": {403, 404}})],
             )
             # 2. 5-Way Synchronized Concurrency / Idempotency Race Probe
-            harness.expect_idempotent(api, "POST", "/payments", concurrency=5,
-                                      json_body={"amount_cents": 4900}, idempotency_key="idem-1")
+            harness.expect_idempotent(
+                api,
+                "POST",
+                "/payments",
+                concurrency=5,
+                json_body={"amount_cents": 4900},
+                idempotency_key="idem-1",
+            )
             # 3. Eventual Consistency SQLite Polling Oracle
-            resp = api.post("/orders", json={"item": "pro", "amount_cents": 4900, "currency": "USD"},
-                            headers=bearer_auth("tok-alice")).expect_status(201)
-            harness.expect_sql_row(tmp_path / "app.db", "SELECT status FROM orders WHERE id = ?",
-                                   (resp.body["id"],), expected={"status": "paid"}, timeout_s=2.0)`,
+            resp = api.post(
+                "/orders",
+                json={"item": "pro", "amount_cents": 4900, "currency": "USD"},
+                headers=bearer_auth("tok-alice"),
+            ).expect_status(201)
+            harness.expect_sql_row(
+                tmp_path / "app.db",
+                "SELECT status FROM orders WHERE id = ?",
+                (resp.body["id"],),
+                expected={"status": "paid"},
+                timeout_s=2.0,
+            )`,
 
   dropin: `# Zero-config drop-in on any existing pytest-playwright test (sync or async):
-#   pytest --reinwright-zero-trust
+#   pytest --reinwright-zero-trust --reinwright-trace=on-failure
 
 def test_existing_playwright_with_zero_trust(page, harness):
-    """Drop-in 1-line Zero-Trust guard on existing Playwright tests ($0.00, +1.5 ms overhead)."""
+    """Drop-in 1-line Zero-Trust guard ($0.00, +1.5 ms ± 42.6 ms SD in S8, N=9)."""
     harness.attach(page).invariants(
         no_5xx=True,
         no_page_errors=True,
@@ -59,7 +79,7 @@ class CheckoutTotals(BaseModel):
     total: float
 
 def test_self_healing_checkout(ai, harness):
-    """0 CSS/XPath selectors · Record once ($0.0367) -> Replay in CI at $0.0000 in 1.54s."""
+    """0 CSS/XPath selectors · Record once ($0.0367) -> Replay at $0.0000 (6.51s wall / 1.54s in-test)."""
     harness.invariants(no_5xx=True, no_page_errors=True, no_console_errors=True)
 
     ai.achieve("Log in as standard_user, sort cheapest first, add 2 cheapest items to cart")
@@ -70,7 +90,8 @@ def test_self_healing_checkout(ai, harness):
     assert round(totals.subtotal + totals.tax, 2) == totals.total
     # AI Oracle Guard (strict by default) rejects LLM-as-Judge prompts like "verify checkout worked"!`,
 
-  ollama: `from reinwright import OllamaProvider, ProviderConfig, ProviderName
+  ollama: `from reinwright import ProviderConfig, ProviderName
+from reinwright.core.providers.ollama import OllamaProvider
 
 provider = OllamaProvider(
     ProviderConfig(
@@ -81,11 +102,10 @@ provider = OllamaProvider(
         compress_vision_jpeg="auto",    # Auto-JPEG > 16 KB screenshots
     )
 )
-# Grammar-constrained JSON Schema in /api/chat "format" (auto-fallback to "json" on HTTP 400)
-# Full multi-action form batching via provider.decide_actions(...)`,
+# Grammar-constrained JSON Schema in /api/chat "format" (auto-fallback to "json" on HTTP 400)`,
 
-  cli: `# 1. Zero-config drop-in on any existing Playwright suite (sync or async)
-pytest --reinwright-zero-trust
+  cli: `# 1. Zero-config drop-in on any existing Playwright suite (sync or async) with traces on failure
+pytest --reinwright-zero-trust --reinwright-trace=on-failure
 
 # 2. Eject recorded replay caches into standalone Playwright tests (sync or --async, --no-harness)
 reinwright eject .reinwright-cache/ -o tests/test_ejected.py --check
@@ -105,24 +125,9 @@ async function init() {
   const res = await fetch("data/benchmarks.json");
   const data = await res.json();
 
-  document.getElementById("env-caption").textContent = data.environment;
-  renderDefectCards(data.api_defects);
-  renderApiChart(data.api_contenders, "bugs");
-  renderApiTable(data.api_contenders, data.api_defects);
-  renderWhenToPick(data.api_contenders, data.current_release || data.version);
   renderE2EChart(data.e2e_contenders, "gt");
   renderCode("backend");
 
-  // API chart metric tabs
-  document.querySelectorAll("[data-api-metric]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("[data-api-metric]").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      renderApiChart(data.api_contenders, btn.dataset.apiMetric);
-    });
-  });
-
-  // E2E chart metric tabs
   document.querySelectorAll("[data-e2e-metric]").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll("[data-e2e-metric]").forEach((b) => b.classList.remove("active"));
@@ -131,7 +136,6 @@ async function init() {
     });
   });
 
-  // Code tabs
   document.querySelectorAll("[data-code-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll("[data-code-tab]").forEach((b) => b.classList.remove("active"));
@@ -140,7 +144,6 @@ async function init() {
     });
   });
 
-  // Copy buttons
   document.getElementById("copy-install").addEventListener("click", (e) => {
     const cmd = document.querySelector(".install-box code")?.textContent?.trim() || 'uv add --dev "reinwright[all]"';
     copyText(cmd, e.currentTarget);
@@ -156,142 +159,6 @@ function copyText(text, btn) {
     btn.textContent = "Copied!";
     setTimeout(() => { btn.textContent = orig; }, 1400);
   });
-}
-
-function renderDefectCards(defects) {
-  const el = document.getElementById("defect-cards");
-  el.innerHTML = defects
-    .map(
-      (d) => `
-      <div class="defect-card">
-        <h4>${escapeHtml(d.title)}</h4>
-        <p>${escapeHtml(d.detail)}</p>
-      </div>`
-    )
-    .join("");
-}
-
-function renderApiChart(contenders, metric) {
-  const el = document.getElementById("api-chart");
-  let rows = contenders.map((c) => {
-    let val = 0;
-    let label = "";
-    let maxVal = 1;
-    let barClass = c.highlight ? "rw" : "mid";
-
-    if (metric === "bugs") {
-      if (c.suite_scope === "happy_path" || c.bugs_caught === null || c.bugs_caught === undefined) {
-        val = 0;
-        maxVal = 5;
-        label = "N/A (happy-path)";
-        barClass = "muted";
-      } else {
-        val = c.bugs_caught;
-        maxVal = 5;
-        label = `${c.bugs_caught} / 5 built-in`;
-        barClass = c.highlight ? "rw" : "warn";
-      }
-    } else if (metric === "wall") {
-      val = c.wall_ms;
-      maxVal = Math.max(...contenders.map((x) => x.wall_ms));
-      label = `${c.wall_ms.toFixed(0)} ms`;
-      barClass = c.highlight ? "rw" : c.wall_ms > 3000 ? "warn" : "mid";
-    } else if (metric === "inner") {
-      val = c.inner_ms;
-      maxVal = Math.max(...contenders.map((x) => x.inner_ms));
-      label = `${c.inner_ms.toFixed(1)} ms`;
-      barClass = c.highlight ? "rw" : c.inner_ms > 1500 ? "warn" : "mid";
-    } else if (metric === "footprint") {
-      val = c.footprint_num;
-      maxVal = Math.max(...contenders.map((x) => x.footprint_num));
-      label = `${c.footprint_num} ${c.id === "karate" || c.id === "restassured" ? "JARs" : "pkgs"}`;
-      barClass = c.highlight ? "rw" : c.footprint_num >= 23 ? "warn" : "mid";
-    }
-
-    const pct = maxVal > 0 ? Math.max(val > 0 ? 4 : 0, (val / maxVal) * 100) : 0;
-    return { name: c.short, highlight: c.highlight, pct, label, barClass };
-  });
-
-  el.innerHTML = rows
-    .map(
-      (r) => `
-      <div class="chart-row">
-        <div class="chart-name ${r.highlight ? "highlight" : ""}">${escapeHtml(r.name)}</div>
-        <div class="bar-track">
-          <div class="bar-fill ${r.barClass}" style="width: ${r.pct.toFixed(1)}%"></div>
-        </div>
-        <div class="chart-val">${escapeHtml(r.label)}</div>
-      </div>`
-    )
-    .join("");
-}
-
-function renderApiTable(contenders, defects) {
-  const thead = document.getElementById("api-table-head");
-  const tbody = document.getElementById("api-table-body");
-
-  thead.innerHTML = `
-    <tr>
-      <th>Framework</th>
-      <th>Runtime / Footprint</th>
-      <th>Clean Wall / Inner</th>
-      ${defects.map((d) => `<th>${escapeHtml(d.short)}</th>`).join("")}
-      <th>Out-of-the-Box Gates</th>
-      <th>Suite Scope</th>
-    </tr>`;
-
-  const neutralBadgeStyle =
-    "background:rgba(148,163,184,0.14);color:var(--text-muted);border:1px solid var(--border)";
-
-  tbody.innerHTML = contenders
-    .map((c) => {
-      const isHappyPath = c.suite_scope === "happy_path" || c.bugs_caught === null || c.bugs_caught === undefined;
-      const gatesBadge = isHappyPath
-        ? `<span class="badge" style="${neutralBadgeStyle}">${escapeHtml(c.gates_status || "N/A (not tested in happy-path suite)")}</span>`
-        : c.bugs_caught === 5
-          ? `<span class="badge badge-pass">${escapeHtml(c.gates_status || "5/5 built-in")}</span>`
-          : `<span class="badge badge-warn">${escapeHtml(c.gates_status || `${c.bugs_caught}/5 built-in`)}</span>`;
-      const scopeBadge = isHappyPath
-        ? `<span class="badge" style="${neutralBadgeStyle}">${escapeHtml(c.scope_label || "Happy-path baseline")}</span>`
-        : c.bugs_caught === 5
-          ? `<span class="badge badge-pass">${escapeHtml(c.scope_label || "Zero-Trust (all 5 gates)")}</span>`
-          : `<span class="badge badge-warn">${escapeHtml(c.scope_label || "Partial built-in")}</span>`;
-
-      return `
-        <tr class="${c.highlight ? "highlight-row" : ""}">
-          <td><strong>${escapeHtml(c.name)}</strong></td>
-          <td>${escapeHtml(c.footprint_label)}</td>
-          <td style="font-family:var(--mono)">${c.wall_ms.toFixed(0)} ms <span style="color:var(--text-muted)">/ ${c.inner_ms.toFixed(0)} ms</span></td>
-          ${defects
-            .map((d) => {
-              const v = c.defects[d.id];
-              if (v === true) {
-                return '<td style="text-align:center" title="Caught out-of-the-box">✅</td>';
-              }
-              const tip = v === null ? "Not tested in happy-path baseline suite" : "Requires custom code / external tool";
-              return `<td style="text-align:center;color:var(--text-muted)" title="${tip}">—</td>`;
-            })
-            .join("")}
-          <td>${gatesBadge}</td>
-          <td>${scopeBadge}</td>
-        </tr>`;
-    })
-    .join("");
-}
-
-function renderWhenToPick(contenders, currentRelease) {
-  const el = document.getElementById("pick-cards");
-  const ver = currentRelease ? `v${currentRelease}` : "v3.1.0";
-  const unique = contenders.filter((c) => c.id !== "reinwright_http");
-  el.innerHTML = unique
-    .map(
-      (c) => `
-      <div class="card ${c.highlight ? "featured" : ""}">
-        <h3>${escapeHtml(c.highlight ? `Reinwright ${ver} (ASGI + Live HTTP; S10 measured on v1.5.0)` : c.name)}</h3>
-        <p>${escapeHtml(c.best_for)}</p>
-      </div>`
-    )
-    .join("");
 }
 
 function renderE2EChart(contenders, metric) {
@@ -315,7 +182,8 @@ function renderE2EChart(contenders, metric) {
     } else if (metric === "replay") {
       val = c.s1_replay_s;
       maxVal = Math.max(...contenders.map((x) => x.s1_replay_s));
-      label = `${c.s1_replay_s.toFixed(2)}s ($${c.s1_replay_usd.toFixed(4)})`;
+      const innerNote = c.s1_replay_inner_s ? ` (${c.s1_replay_inner_s.toFixed(2)}s in-test)` : "";
+      label = `${c.s1_replay_s.toFixed(2)}s wall${innerNote} ($${c.s1_replay_usd.toFixed(4)})`;
       barClass = c.highlight ? "rw" : val > 10 ? "warn" : "mid";
     } else if (metric === "pkgs") {
       val = c.core_pkgs;

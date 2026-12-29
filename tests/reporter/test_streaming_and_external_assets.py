@@ -11,6 +11,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("PIL", reason="optional pillow dependency not installed")
 from PIL import Image, ImageDraw
 
 import reinwright.reporter as reporter_pkg

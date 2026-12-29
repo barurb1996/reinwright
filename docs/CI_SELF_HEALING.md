@@ -52,7 +52,7 @@ During parallel `--reinwright-cache=record` or `--reinwright-cache=heal` runs, `
 
 ## 3. Reusable GitHub Action, PR Summaries & SARIF 2.1.0
 
-For turnkey CI integration (running pytest with `--reinwright-zero-trust`, writing `$GITHUB_STEP_SUMMARY`, posting a deduplicated PR comment, and uploading SARIF 2.1.0 to GitHub Code Scanning), use the [Reusable Reinwright GitHub Action](github-action.md) (`barurb1996/reinwright/action@v3`).
+For turnkey CI integration (running pytest with `--reinwright-zero-trust`, writing `$GITHUB_STEP_SUMMARY`, posting a deduplicated PR comment, and uploading SARIF 2.1.0 to GitHub Code Scanning), use the [Reusable Reinwright GitHub Action](github-action.md) (`barurb1996/reinwright/action@v4`).
 
 Or invoke `reinwright summary` directly:
 

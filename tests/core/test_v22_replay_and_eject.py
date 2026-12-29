@@ -900,6 +900,7 @@ class TestCompilerV22Polish:
         ) in res.code
 
     def test_compile_switch_tab_sync_async_and_executable(self) -> None:
+        pytest.importorskip("playwright", reason="optional web extra not installed")
         steps = [
             StepRecord(
                 step_index=1,

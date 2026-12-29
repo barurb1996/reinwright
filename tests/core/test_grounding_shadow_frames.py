@@ -6,7 +6,6 @@ import base64
 import io
 
 import pytest
-from PIL import Image
 
 from reinwright.core.grounding import compress_vision_screenshot_b64, extract_page_snapshot
 from reinwright.core.providers.base import (
@@ -20,6 +19,8 @@ from reinwright.core.providers.base import (
 )
 from reinwright.types import PageSnapshot
 from tests.conftest import skip_or_fail_if_browser_required
+
+Image = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
 
 
 def _make_solid_png_b64(

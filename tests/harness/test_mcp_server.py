@@ -502,6 +502,7 @@ class TestVerifyUrlToolBasics:
     def test_verify_url_mocked_driver_full_telemetry_and_redaction(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
         class _ProbeFakeDriver(FakeBrowserDriver):
             def __init__(self) -> None:
                 super().__init__(

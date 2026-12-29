@@ -113,6 +113,7 @@ async def test_async_expect_url_and_title_default_substring_and_deprecated_asser
 @pytest.mark.asyncio
 async def test_async_harness_mock_network_clear_and_visual_match(tmp_path: Path) -> None:
     """AsyncAssertionHarness must support mock_network, clear_network_mocks, expect_visual_match, and build_evidence(report=)."""
+    pytest.importorskip("PIL", reason="optional pillow dependency not installed")
     driver = _StubAsyncDriver(png=_PNG_BLUE)
     harness = AsyncAssertionHarness(test_name="test_mock_and_visual")
     harness.attach_async_driver(driver)
