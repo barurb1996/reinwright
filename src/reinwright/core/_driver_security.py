@@ -153,6 +153,14 @@ def build_device_context_options(
     return options
 
 
+def _context_kwargs_for_profile(
+    profile: DeviceProfile | None, viewport: dict[str, int] | None = None
+) -> dict[str, Any]:
+    if profile is not None:
+        return build_device_context_options(profile, viewport=viewport)
+    return {"viewport": viewport or {"width": 1280, "height": 720}}
+
+
 _SELECT_BY_POINT_JS = """([x, y, desired]) => {
   const deepestElementFromPoint = (px, py) => {
     let root = document;
@@ -265,6 +273,7 @@ _LOCAL_STORAGE_JS = """() => {
   } catch (e) {}
   return out;
 }"""
+_SESSION_STORAGE_JS = _LOCAL_STORAGE_JS.replace("localStorage", "sessionStorage")
 
 _PAGE_TEXT_JS = "() => (document.body && document.body.innerText) ? document.body.innerText : ''"
 

@@ -440,3 +440,19 @@ def test_run_security_audit_httponly_scoped_to_auth_cookies_by_default() -> None
     )
     assert strict_rep.passed is False
     assert {f.location for f in strict_rep.findings} == {f"cookie:{c['name']}" for c in cookies}
+
+
+def test_run_security_audit_fails_closed_when_zero_responses_for_check_headers() -> None:
+    rep = run_security_audit(
+        url="https://app.example.test/",
+        network_records=[],
+        check_headers=True,
+        check_cookies=False,
+        check_secrets=False,
+    )
+    assert rep.passed is False
+    assert any(
+        f.rule_id == "missing-telemetry-security-headers" and f.severity == SecuritySeverity.HIGH
+        for f in rep.findings
+    )
+

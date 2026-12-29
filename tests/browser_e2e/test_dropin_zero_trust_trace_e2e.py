@@ -359,3 +359,67 @@ def test_async_preattached_bridge_preserves_dropin_trace_on_failure(
     assert trace_rel and (report_dir / trace_rel).resolve() == zips[0].resolve()
     html = (report_dir / "report.html").read_text(encoding="utf-8")
     assert trace_rel in html
+
+
+def test_async_dropin_page_and_sync_harness_active_page_invariants_fail_closed(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    dropin_server: str,
+) -> None:
+    """Async (page, harness) under --reinwright-zero-trust with https_only/no_secret_leaks MUST fail closed."""
+    _configure_pw_env(monkeypatch)
+    pytester.makeconftest(
+        """
+        import pytest_asyncio
+        from playwright.async_api import async_playwright
+
+        @pytest_asyncio.fixture
+        async def page():
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=True)
+                context = await browser.new_context()
+                pg = await context.new_page()
+                try:
+                    yield pg
+                finally:
+                    await context.close()
+                    await browser.close()
+        """
+    )
+    pytester.makepyfile(
+        test_async_page_and_sync_harness=f"""
+        import pytest
+
+        pytestmark = pytest.mark.asyncio
+
+        async def test_https_only_fails_closed(page, harness):
+            harness.invariants(https_only=True)
+            await page.goto("{dropin_server}/ok")
+
+        async def test_secret_leak_in_session_storage_fails_closed(page, harness):
+            harness.invariants(no_secret_leaks=True)
+            await page.goto("{dropin_server}/ok")
+            await page.evaluate("() => window.sessionStorage.setItem('tok', 'AKIAIOSFODNN7EXAMPLE')")
+        """
+    )
+    report_dir = pytester.path / "report-async-page-harness"
+    result = pytester.runpytest(
+        "--reinwright-zero-trust",
+        f"--reinwright-report-dir={report_dir}",
+        "-v",
+    )
+    result.assert_outcomes(failed=2)
+    records = _load_jsonl_records(report_dir)
+    by_name = {r["test_name"].split("::")[-1]: r for r in records}
+    https_rules = {
+        v["rule"] for v in by_name["test_https_only_fails_closed"]["verification"]["invariant_violations"]
+    }
+    leak_rules = {
+        v["rule"]
+        for v in by_name["test_secret_leak_in_session_storage_fails_closed"]["verification"][
+            "invariant_violations"
+        ]
+    }
+    assert "https_only" in https_rules
+    assert "no_secret_leaks" in leak_rules
+

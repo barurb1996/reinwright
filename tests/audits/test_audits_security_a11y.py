@@ -330,8 +330,12 @@ def test_run_security_audit_clean_and_leaked_secrets_never_appear_unmasked() -> 
 def test_run_security_audit_defaults_no_attribute_error() -> None:
     report = run_security_audit(url="https://example.com")
     assert report.url == "https://example.com"
-    assert report.passed is True
-    assert report.findings == []
+    assert report.passed is False
+    assert [f.rule_id for f in report.findings] == ["missing-telemetry-security-headers"]
+
+    no_hdr_report = run_security_audit(url="https://example.com", check_headers=False)
+    assert no_hdr_report.passed is True
+    assert no_hdr_report.findings == []
 
 
 def test_secrets_in_http_urls_never_leak_into_findings_or_report() -> None:

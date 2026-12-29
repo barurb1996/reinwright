@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import inspect
 import json
 import time
@@ -146,6 +145,7 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
             redactor=redactor,
             on_record=on_record,
             on_assertion=on_assertion,
+            use_contextvar_probe_depth=True,
         )
         merged_headers = {**(headers or {}), **(auth_headers or {})}
         self._asgi_app = asgi_app
@@ -460,9 +460,9 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
                         await streaming.aclose()
                     is_http_err = isinstance(stream_exc, httpx.HTTPError)
                     failure_text = str(stream_exc) if is_http_err else None
-                    record = NetworkRecord(
+                    record = self._make_api_record(
                         method=upper_method,
-                        url=self._redact_url_value(raw_url),
+                        raw_url=raw_url,
                         status=response.status_code,
                         resource_type=(
                             "eventsource"
@@ -470,27 +470,14 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
                             in response.headers.get("content-type", "").lower()
                             else "fetch"
                         ),
-                        request_headers=self._redact_headers_value(raw_req_headers),
-                        response_headers=self._redact_headers_value(raw_resp_headers),
-                        request_body=self._redact_body_value(req_body),
-                        response_body=None,
+                        raw_req_headers=raw_req_headers,
+                        raw_resp_headers=raw_resp_headers,
+                        req_body=req_body,
                         failed=is_http_err,
-                        failure_text=self._redact_text_value(failure_text)
-                        if failure_text is not None
-                        else None,
-                        duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
-                        source="api",
-                        is_negative_probe=self._negative_probe_depth > 0,
-                        started_offset_ms=started_offset_ms,
-                    ).with_raw_snapshot(
-                        url=raw_url,
-                        request_headers=raw_req_headers,
-                        response_headers=raw_resp_headers,
-                        request_body=copy.deepcopy(req_body) if req_body is not None else None,
-                        response_body=None,
                         failure_text=failure_text,
-                        has_request_body=True,
-                        has_response_body=True,
+                        duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
+                        started_offset_ms=started_offset_ms,
+                        is_negative_probe=self._negative_probe_depth > 0,
                         has_failure_text=is_http_err,
                     )
                     streaming.record = record

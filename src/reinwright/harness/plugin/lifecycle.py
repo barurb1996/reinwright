@@ -16,6 +16,7 @@ from reinwright.harness.plugin.dropin import (
     _attach_zero_trust_page_bridge,
     _extract_failure_message,
     _extract_skip_reason,
+    _fail_async_teardown_unverified,
     _finalize_trace_recording,
     _read_viewport_size,
     _stop_sync_dropin_trace,
@@ -439,24 +440,11 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, Any, None]:
                     break
         if needs_async_browser_eval:
             active_harness.verify()
-            from reinwright.types import InvariantViolation
-
-            violation = InvariantViolation(
-                rule="async_teardown_unverified",
-                message=(
-                    "Async browser-state invariants are active, but `await async_harness.averify()` "
-                    "(or `async with async_harness:`) was not executed after the final state change."
-                ),
+            _fail_async_teardown_unverified(
+                active_harness,
+                "Async browser-state invariants are active, but `await async_harness.averify()` "
+                "(or `async with async_harness:`) was not executed after the final state change.",
             )
-            report = active_harness.evaluate()
-            updated = report.model_copy(
-                update={
-                    "passed": False,
-                    "invariant_violations": [*report.invariant_violations, violation],
-                }
-            )
-            active_harness._last_report = updated
-            active_harness._verify_report(updated)
         else:
             active_harness.verify()
     except ZeroTrustViolationError as exc:

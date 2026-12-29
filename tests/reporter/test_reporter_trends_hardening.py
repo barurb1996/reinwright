@@ -749,6 +749,23 @@ class TestTrendsHardening:
         assert report.tests[0].statuses == ["failed", "passed", "passed", "passed"]
         assert report.tests[0].is_flaky is False
 
+    def test_discover_deduplicates_colocated_evidence_json_and_jsonl(self, tmp_path: Path) -> None:
+        from reinwright.reporter.summary import save_evidence_jsonl
+
+        run_dir = tmp_path / "run_both"
+        t0 = datetime(2026, 12, 5, 10, 0, 0, tzinfo=UTC)
+        ev = TestEvidence(test_name="test_once", status=TestStatus.PASSED, started_at=t0)
+        save_evidence([ev], run_dir / "evidence.json")
+        jsonl_path = save_evidence_jsonl([ev], run_dir / "evidence.jsonl")
+
+        discovered = discover_evidence_files([run_dir])
+        assert [p.resolve() for p in discovered] == [jsonl_path.resolve()]
+
+        trends = compute_trends([run_dir])
+        assert trends.run_count == 1
+        assert trends.runs[0].total_tests == 1
+
+
     def test_zero_baseline_cost_floor_avoids_false_100_percent_spike(
         self, tmp_path: Path
     ) -> None:

@@ -468,3 +468,143 @@ async def test_async_mock_upstream_and_aexpect_webhook_non_blocking() -> None:
             await asyncio.gather(hb, sender)
         assert res.passed is True
         assert ticks >= 3
+
+
+@pytest.mark.parametrize("trace_mode", ["on-failure", "all"])
+def test_async_driver_fixture_respects_reinwright_trace_flag(
+    pytester: pytest.Pytester,
+    trace_mode: str,
+) -> None:
+    """async_driver fixture must start/stop tracing and record trace_path for on-failure|all."""
+    pytester.makepyfile(
+        test_async_driver_trace="""
+        import json
+        from pathlib import Path
+        import pytest
+        from reinwright.core.async_driver import AsyncPlaywrightDriver
+
+        events = []
+
+        async def _fake_start(self):
+            self._page = object()
+            self._started = True
+            events.append("start")
+            return self
+
+        async def _fake_start_tracing(self, **_kw):
+            self._tracing_active = True
+            events.append("start_tracing")
+            return True
+
+        async def _fake_stop_tracing(self, output_path=None):
+            self._tracing_active = False
+            events.append(("stop_tracing", str(output_path) if output_path else None))
+            if output_path is not None:
+                p = Path(output_path)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"PK\\x03\\x04fake")
+                return p
+            return None
+
+        @pytest.mark.asyncio
+        async def test_pass_trace(monkeypatch, async_driver, async_harness):
+            monkeypatch.setattr(AsyncPlaywrightDriver, "start", _fake_start)
+            monkeypatch.setattr(AsyncPlaywrightDriver, "start_tracing", _fake_start_tracing)
+            monkeypatch.setattr(AsyncPlaywrightDriver, "stop_tracing", _fake_stop_tracing)
+            await async_driver.start()
+            assert "start_tracing" in events
+
+        @pytest.mark.asyncio
+        async def test_fail_trace(monkeypatch, async_driver, async_harness):
+            monkeypatch.setattr(AsyncPlaywrightDriver, "start", _fake_start)
+            monkeypatch.setattr(AsyncPlaywrightDriver, "start_tracing", _fake_start_tracing)
+            monkeypatch.setattr(AsyncPlaywrightDriver, "stop_tracing", _fake_stop_tracing)
+            await async_driver.start()
+            assert False, "intentional failure"
+        """
+    )
+    report_dir = pytester.path / f"rpt-{trace_mode}"
+    result = pytester.runpytest(
+        "-o",
+        "asyncio_default_fixture_loop_scope=function",
+        f"--reinwright-trace={trace_mode}",
+        f"--reinwright-report-dir={report_dir}",
+        "-v",
+    )
+    result.assert_outcomes(passed=1, failed=1)
+    zips = sorted((report_dir / "traces").glob("*.zip")) if (report_dir / "traces").is_dir() else []
+    expected_count = 2 if trace_mode == "all" else 1
+    assert len(zips) == expected_count, f"trace_mode={trace_mode}: expected {expected_count} zips, got {zips}"
+    import json
+
+    records = [
+        json.loads(line)
+        for line in (report_dir / "evidence.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_name = {r["test_name"].split("::")[-1]: r for r in records}
+    assert by_name["test_fail_trace"]["metadata"].get("trace_path")
+    if trace_mode == "all":
+        assert by_name["test_pass_trace"]["metadata"].get("trace_path")
+    else:
+        assert not by_name["test_pass_trace"]["metadata"].get("trace_path")
+
+
+def test_async_bridge_emits_fallback_record_on_handler_exception() -> None:
+    """_handle_response and _handle_request_failed must emit minimal fallback records instead of dropping 5xx/failures."""
+    page = _FakeAsyncPage("https://app.example.test/")
+    harness = AsyncAssertionHarness(test_name="bridge_fallback")
+    bridge = AsyncPlaywrightZeroTrustBridge(page, harness)
+
+    class _ExplodingHeadersResponse:
+        url = "https://app.example.test/api/boom"
+        status = 502
+        request = _FakeAsyncRequest("https://app.example.test/api/boom", method="POST")
+
+        @property
+        def headers(self) -> Any:
+            raise RuntimeError("headers exploded")
+
+    class _ExplodingHeadersFailedRequest:
+        url = "https://app.example.test/api/netfail"
+        method = "GET"
+        resource_type = "fetch"
+        failure = "net::ERR_CONNECTION_RESET"
+        post_data = None
+
+        @property
+        def headers(self) -> Any:
+            raise RuntimeError("req headers exploded")
+
+    try:
+        # Force build_response_network_record / build_failed_network_record failure path by raising inside _safe_raw_headers?
+        # Note _safe_raw_headers catches; instead poison `request.method` property to break build_* AFTER status/url read
+        bad_resp = _ExplodingHeadersResponse()
+        bad_req = _ExplodingHeadersFailedRequest()
+
+        from unittest.mock import patch
+
+        with (
+            patch(
+                "reinwright.core._driver_observers.build_response_network_record",
+                side_effect=RuntimeError("record builder boom"),
+            ),
+            patch(
+                "reinwright.core._driver_observers.build_failed_network_record",
+                side_effect=RuntimeError("failed builder boom"),
+            ),
+        ):
+            bridge._handle_response(bad_resp)
+            bridge._handle_request_failed(bad_req)
+
+        assert len(harness.network_records) == 2
+        r_resp, r_fail = harness.network_records
+        assert r_resp.status == 502
+        assert r_resp.url.endswith("/api/boom")
+        assert r_fail.failed is True
+        assert r_fail.url.endswith("/api/netfail")
+        assert "ERR_CONNECTION_RESET" in (r_fail.failure_text or "")
+    finally:
+        bridge.detach()
+
+

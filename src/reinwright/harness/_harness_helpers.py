@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import inspect
 from collections.abc import Mapping, Sequence
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from reinwright._sans_io import maybe_await
 from reinwright.exceptions import (
@@ -38,6 +39,30 @@ _SELECTOR_VISIBLE_JS = (
     "const s = window.getComputedStyle(el); if (!s || s.display === 'none' || s.visibility === 'hidden') return false; "
     "const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }"
 )
+
+
+def _ensure_page_open(page: Any) -> None:
+    is_closed = getattr(page, "is_closed", None)
+    if callable(is_closed) and not inspect.iscoroutinefunction(is_closed) and is_closed() is True:
+        raise RuntimeError("Page is closed")
+
+
+def _normalize_storage_dict(result: Any) -> dict[str, str]:
+    return {str(k): str(v) for k, v in result.items()} if isinstance(result, Mapping) else {}
+
+
+def _auth_matrix_probe_patterns(client: Any, cases: Sequence[Any]) -> tuple[str, ...]:
+    """Return concrete URL/path probe patterns for ``expect_auth_matrix`` (never wildcard ``None``)."""
+    base_url = str(getattr(client, "base_url", "") or "").strip()
+    patterns: list[str] = []
+    for case in cases:
+        raw_path = str(getattr(case, "path", "") or "").strip()
+        if not raw_path or raw_path in ("*", "**", "**/*"):
+            continue
+        pat = urljoin(base_url, raw_path) if base_url else raw_path
+        if pat not in patterns:
+            patterns.append(pat)
+    return tuple(patterns)
 
 
 def _record_probe_failure(
@@ -185,6 +210,7 @@ def _raise_for_failed_report(test_name: str, report: VerificationReport) -> Veri
 
 
 async def _read_page_url(page: Any) -> str:
+    _ensure_page_open(page)
     if callable(fn := getattr(page, "current_url", None)):
         return str(await maybe_await(fn()) or "")
     raw = getattr(page, "url", "")
@@ -226,6 +252,7 @@ async def _check_selector_visible(page: Any, selector: str) -> bool:
 
 
 async def _read_cookies(page: Any) -> list[dict[str, Any]]:
+    _ensure_page_open(page)
     ctx = getattr(page, "context", None)
     fn = (getattr(ctx, "cookies", None) if ctx is not None else None) or getattr(
         page, "cookies", None
@@ -234,13 +261,14 @@ async def _read_cookies(page: Any) -> list[dict[str, Any]]:
 
 
 async def _read_storage(page: Any, js: str, attr: str) -> dict[str, str]:
+    _ensure_page_open(page)
     if callable(eval_fn := getattr(page, "evaluate", None)) and isinstance(
         raw := await maybe_await(eval_fn(js)), Mapping
     ):
-        return {str(k): str(v) for k, v in raw.items()}
+        return _normalize_storage_dict(raw)
     obj = getattr(page, attr, None)
     raw = await maybe_await(obj()) if callable(obj) else obj
-    return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, Mapping) else {}
+    return _normalize_storage_dict(raw)
 
 
 async def _read_local_storage(page: Any) -> dict[str, str]:

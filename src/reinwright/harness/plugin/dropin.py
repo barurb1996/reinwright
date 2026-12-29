@@ -115,6 +115,10 @@ def _trace_saved_rel(rel: str, abs_path: Path, saved: Any) -> str | None:
     return rel if (abs_path.exists() or (saved is not None and Path(saved).exists())) else None
 
 
+def _should_keep_trace(trace_mode: _o._TraceMode, failed: bool) -> bool:
+    return trace_mode == "all" or (trace_mode == "on-failure" and failed)
+
+
 def _finalize_trace_recording(
     request: pytest.FixtureRequest | None = None,
     *,
@@ -124,21 +128,76 @@ def _finalize_trace_recording(
     test_failed: bool,
 ) -> str | None:
     """Stop active tracing, saving to ``traces/<sanitized>.zip`` when retained."""
-    eff_node = request.node if request is not None else node
-    eff_cfg = request.config if request is not None else config
+    eff_node, eff_cfg = (request.node, request.config) if request is not None else (node, config)
     stopper = _o._stash_get(eff_node, _o._STASH_TRACE_STOPPER, None)
     _o._stash_set(eff_node, _o._STASH_TRACE_STOPPER, None)
     if not callable(stopper):
         return None
-    if trace_mode == "all" or (trace_mode == "on-failure" and test_failed):
-        rel, abs_path = _trace_paths(eff_node, eff_cfg)
-        saved: Any = None
+    if not _should_keep_trace(trace_mode, test_failed):
         with contextlib.suppress(Exception):
-            saved = stopper(abs_path)
-        return _trace_saved_rel(rel, abs_path, saved)
+            stopper(None)
+        return None
+    rel, abs_path = _trace_paths(eff_node, eff_cfg)
+    saved: Any = None
     with contextlib.suppress(Exception):
-        stopper(None)
+        saved = stopper(abs_path)
+    return _trace_saved_rel(rel, abs_path, saved)
+
+
+def _fail_async_teardown_unverified(active_harness: Any, message: str) -> None:
+    from reinwright.types import InvariantViolation
+
+    report = active_harness.evaluate()
+    updated = report.model_copy(
+        update={
+            "passed": False,
+            "invariant_violations": [
+                *report.invariant_violations,
+                InvariantViolation(rule="async_teardown_unverified", message=message),
+            ],
+        }
+    )
+    active_harness._last_report = updated
+    active_harness._verify_report(updated)
+
+
+async def _save_or_discard_async_trace(
+    node: Any, config: Any, astopper: Any, trace_mode: _o._TraceMode, *, failed: bool
+) -> str | None:
+    if not _should_keep_trace(trace_mode, failed):
+        with contextlib.suppress(Exception):
+            await astopper(None)
+        return None
+    rel, abs_path = _trace_paths(node, config)
+    saved: Any = None
+    with contextlib.suppress(Exception):
+        saved = await astopper(abs_path)
+    if (out := _trace_saved_rel(rel, abs_path, saved)) is not None:
+        _o._stash_set(node, _o._STASH_TRACE_REL_PATH, out)
+        return out
     return None
+
+
+async def _verify_async_dropin_bridge(active_harness: Any, bridge: Any, page: Any) -> None:
+    from reinwright.harness._harness_helpers import _has_active_page_invariants
+
+    await bridge.adrain()
+    with active_harness._lock:
+        has_a11y = bool(active_harness._a11y_reports)
+    if not _has_active_page_invariants(active_harness.invariant_config, has_a11y_reports=has_a11y):
+        active_harness.verify()
+        return
+    if (target_page := getattr(bridge, "page", None) or page) is not None:
+        from reinwright.harness.async_harness import AsyncAssertionHarness
+
+        temp_ah = AsyncAssertionHarness(sync_harness=active_harness)
+        temp_ah._page, temp_ah._async_bridge = target_page, bridge
+        await temp_ah.averify()
+        return
+    _fail_async_teardown_unverified(
+        active_harness,
+        "Async browser-state invariants are active, but no async page is attached to verify them.",
+    )
 
 
 def _wrap_async_call(
@@ -157,12 +216,20 @@ def _wrap_async_call(
         and callable(getattr(async_arg, "averify", None))
     )
     has_async_bridge = bridge is not None and callable(getattr(bridge, "adrain", None))
+    driver_trace_stopper = getattr(
+        getattr(async_arg, "_async_driver", None), "_rw_trace_stopper", None
+    )
     want_trace = (
         page is not None and trace_mode in ("on-failure", "all") and _is_async_playwright_page(page)
     )
     orig = getattr(item, "obj", None)
     if (
-        (not bound_async and not want_trace and not has_async_bridge)
+        (
+            not bound_async
+            and not want_trace
+            and not has_async_bridge
+            and not callable(driver_trace_stopper)
+        )
         or orig is None
         or getattr(orig, "_rw_averify_wrapped", False)
         or not inspect.iscoroutinefunction(inspect.unwrap(orig))
@@ -182,11 +249,9 @@ def _wrap_async_call(
                 try:
                     if bound_async:
                         await async_arg.averify()
+                    elif has_async_bridge:
+                        await _verify_async_dropin_bridge(active_harness, bridge, page)
                     else:
-                        if bridge is not None and callable(
-                            adrain := getattr(bridge, "adrain", None)
-                        ):
-                            await adrain()
                         active_harness.verify()
                 except ZeroTrustViolationError as exc:
                     _o._stash_set(item, _o._STASH_CALL_ERROR, exc)
@@ -197,16 +262,17 @@ def _wrap_async_call(
             raise
         finally:
             if astopper is not None:
-                if trace_mode == "all" or (trace_mode == "on-failure" and failed):
-                    rel, abs_path = _trace_paths(item, item.config)
-                    saved: Any = None
-                    with contextlib.suppress(Exception):
-                        saved = await astopper(abs_path)
-                    if (out := _trace_saved_rel(rel, abs_path, saved)) is not None:
-                        _o._stash_set(item, _o._STASH_TRACE_REL_PATH, out)
-                else:
-                    with contextlib.suppress(Exception):
-                        await astopper(None)
+                await _save_or_discard_async_trace(
+                    item, item.config, astopper, trace_mode, failed=failed
+                )
+            cur_stopper = (
+                driver_trace_stopper
+                if callable(driver_trace_stopper)
+                else getattr(getattr(async_arg, "_async_driver", None), "_rw_trace_stopper", None)
+            )
+            if callable(cur_stopper):
+                with contextlib.suppress(Exception):
+                    await cur_stopper(failed=failed)
 
     _wrapped._rw_averify_wrapped = True  # type: ignore[attr-defined]
     item.obj = _wrapped  # type: ignore[attr-defined]

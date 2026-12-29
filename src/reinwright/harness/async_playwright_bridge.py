@@ -8,25 +8,69 @@ zero browser ownership (never launches or closes the caller's page/browser).
 from __future__ import annotations
 
 import contextlib
+import logging
 import time
 import weakref
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from reinwright.core._driver_common import (
-    _extract_request_body,
     _pop_weak_entry,
     _record_weak_entry,
     _remove_event_listener,
-    _safe_raw_headers,
     _should_capture_body,
-    build_failed_network_record,
-    build_response_network_record,
     extract_console_error_text,
 )
-from reinwright.core._driver_observers import _AsyncBodyTaskQueue
+from reinwright.core._driver_observers import (
+    _AsyncBodyTaskQueue,
+    _build_observed_failed_record,
+    _build_observed_response_record,
+)
 from reinwright.core._driver_security import MAX_RESPONSE_BODY_BYTES
-from reinwright.redaction import redact_inline_secrets
+from reinwright.redaction import redact_inline_secrets, redact_url
+from reinwright.types import NetworkRecord
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _safe_attr(obj: Any, name: str, default: Any = None) -> Any:
+    try:
+        return getattr(obj, name, default)
+    except Exception:
+        return default
+
+
+def _fallback_network_record(
+    primary: Any,
+    exc: Exception,
+    *,
+    request: Any = None,
+    is_failure: bool = False,
+) -> NetworkRecord:
+    req = request if request is not None else _safe_attr(primary, "request")
+    raw_url = str(_safe_attr(primary, "url", "") or _safe_attr(req, "url", "") or "")
+    status_val: int | None = None
+    if not is_failure:
+        raw_status = _safe_attr(primary, "status")
+        with contextlib.suppress(TypeError, ValueError):
+            if raw_status is not None:
+                status_val = int(raw_status)
+    failure = _safe_attr(primary, "failure") if is_failure else None
+    fail_text = (
+        str(failure)
+        if failure
+        else f"bridge_{'request_failed' if is_failure else 'response'}_error: {type(exc).__name__}"
+    )
+    return NetworkRecord(
+        method=str(_safe_attr(req, "method", "GET") or "GET").upper(),
+        url=redact_url(raw_url) if raw_url else "<unknown>",
+        status=status_val,
+        resource_type=str(_safe_attr(req, "resource_type", "") or ""),
+        failed=is_failure or status_val is None,
+        failure_text=redact_inline_secrets(fail_text),
+        source="browser",
+    )
+
 
 if TYPE_CHECKING:
     from reinwright.harness.assertions import AssertionHarness
@@ -178,35 +222,22 @@ class AsyncPlaywrightZeroTrustBridge:
     def _handle_response(self, response: Any) -> None:
         try:
             request = getattr(response, "request", None)
-            now = time.perf_counter()
-            start = _pop_weak_entry(
-                request, self._request_start_times, self._request_start_times_fallback
-            )
-            duration_ms = (now - start) * 1000.0 if start is not None else 0.0
-            started_offset_ms = max(
-                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
-            )
-            raw_url = str(getattr(response, "url", "") or getattr(request, "url", "") or "")
-            status = int(getattr(response, "status", 200))
-            raw_req_headers = _safe_raw_headers(request)
-            raw_resp_headers = _safe_raw_headers(response)
-            content_type = raw_resp_headers.get("content-type", "").lower()
-            req_body = _extract_request_body(
-                request, raw_req_headers, max_bytes=self._max_response_body_bytes
-            )
-            record = build_response_network_record(
+            record, status, content_type, raw_resp_headers = _build_observed_response_record(
+                response,
                 request=request,
-                raw_url=raw_url,
-                status=status,
-                raw_req_headers=raw_req_headers,
-                raw_resp_headers=raw_resp_headers,
-                req_body=req_body,
-                response_body=None,
-                duration_ms=duration_ms,
-                started_offset_ms=started_offset_ms,
+                start=_pop_weak_entry(
+                    request, self._request_start_times, self._request_start_times_fallback
+                ),
+                session_start=self._session_start,
+                max_bytes=self._max_response_body_bytes,
                 redact=True,
             )
-        except Exception:
+        except Exception as exc:
+            _LOGGER.debug(
+                "AsyncPlaywrightZeroTrustBridge emitting fallback record on response error: %s",
+                exc,
+            )
+            self._harness.record_network(_fallback_network_record(response, exc))
             return
 
         if _should_capture_body(
@@ -219,32 +250,23 @@ class AsyncPlaywrightZeroTrustBridge:
 
     def _handle_request_failed(self, request: Any) -> None:
         try:
-            now = time.perf_counter()
-            start = _pop_weak_entry(
-                request, self._request_start_times, self._request_start_times_fallback
-            )
-            duration_ms = (now - start) * 1000.0 if start is not None else 0.0
-            started_offset_ms = max(
-                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
-            )
-            failure = getattr(request, "failure", None)
-            raw_failure_text = str(failure) if failure else "request failed"
-            raw_url = str(getattr(request, "url", "") or "")
-            raw_req_headers = _safe_raw_headers(request)
-            req_body = _extract_request_body(
-                request, raw_req_headers, max_bytes=self._max_response_body_bytes
-            )
-            record = build_failed_network_record(
-                request=request,
-                raw_url=raw_url,
-                raw_req_headers=raw_req_headers,
-                req_body=req_body,
-                raw_failure_text=raw_failure_text,
-                duration_ms=duration_ms,
-                started_offset_ms=started_offset_ms,
+            record = _build_observed_failed_record(
+                request,
+                start=_pop_weak_entry(
+                    request, self._request_start_times, self._request_start_times_fallback
+                ),
+                session_start=self._session_start,
+                max_bytes=self._max_response_body_bytes,
                 redact=True,
             )
-        except Exception:
+        except Exception as exc:
+            _LOGGER.debug(
+                "AsyncPlaywrightZeroTrustBridge emitting fallback record on requestfailed error: %s",
+                exc,
+            )
+            self._harness.record_network(
+                _fallback_network_record(request, exc, request=request, is_failure=True)
+            )
             return
         self._harness.record_network(record)
 

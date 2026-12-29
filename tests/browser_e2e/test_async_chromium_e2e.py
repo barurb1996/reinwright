@@ -321,3 +321,72 @@ async def test_sync_record_dom_recipe_replayed_in_async_aidriver_zero_llm_calls(
             assert len(replay_provider.extract_calls) == 0
         finally:
             await browser.close()
+
+
+async def test_real_chromium_session_storage_leak_and_closed_page_fail_closed(
+    async_demo_server: str,
+) -> None:
+    """Review Focus #2 on REAL Chromium: sync sessionStorage leak + closed-page fail-closed (sync & async)."""
+    import asyncio
+
+    from playwright.async_api import async_playwright
+    from playwright.sync_api import sync_playwright
+
+    from reinwright.core.driver import PlaywrightDriver
+    from reinwright.harness.assertions import AssertionHarness
+
+    secret = "AKIAIOSFODNN7EXAMPLE"
+
+    def _run_sync_checks() -> None:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                driver = PlaywrightDriver(page, include_screenshots=False)
+                harness = AssertionHarness(driver, test_name="rf2_sync_real_chromium")
+                harness.invariants(https_only=True, secure_cookies=True, no_secret_leaks=True)
+                driver.goto(async_demo_server)
+                page.evaluate("val => window.sessionStorage.setItem('aws_key', val)", secret)
+                assert driver.session_storage()["aws_key"] == secret
+                with pytest.raises(ZeroTrustViolationError) as leak_exc:
+                    harness.verify()
+                assert any(
+                    v.rule == "no_secret_leaks" for v in leak_exc.value.report.invariant_violations
+                )
+
+                # Clear secret, then close page -> verify() MUST fail closed (never passed=True)
+                page.evaluate("() => window.sessionStorage.clear()")
+                page.close()
+                with pytest.raises(ZeroTrustViolationError) as closed_exc:
+                    harness.verify()
+                assert closed_exc.value.report.passed is False
+                assert closed_exc.value.report.invariant_violations
+            finally:
+                browser.close()
+
+    await asyncio.to_thread(_run_sync_checks)
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            adriver = AsyncPlaywrightDriver(page, include_screenshots=False)
+            aharness = AsyncAssertionHarness(test_name="rf2_async_real_chromium")
+            aharness.attach_async_driver(adriver)
+            aharness.invariants(https_only=True, secure_cookies=True, no_secret_leaks=True)
+            await adriver.goto(async_demo_server)
+            await page.evaluate("val => window.sessionStorage.setItem('aws_key', val)", secret)
+            assert (await adriver.session_storage())["aws_key"] == secret
+
+            # Sync verify()/evaluate()/finalize() MUST raise RuntimeError naming averify()/aevaluate()
+            with pytest.raises(RuntimeError, match="averify"):
+                aharness.verify()
+
+            await page.close()
+            with pytest.raises(ZeroTrustViolationError) as aclosed_exc:
+                await aharness.averify()
+            assert aclosed_exc.value.report.passed is False
+            assert aclosed_exc.value.report.invariant_violations
+        finally:
+            await browser.close()
+

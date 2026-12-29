@@ -17,7 +17,11 @@ except ImportError:  # pragma: no cover - exercised in core-only CI
     pytest_asyncio = None  # type: ignore[assignment]
 
 from reinwright.harness.plugin import options as _o
-from reinwright.harness.plugin.dropin import _finalize_trace_recording, _start_page_tracing
+from reinwright.harness.plugin.dropin import (
+    _finalize_trace_recording,
+    _save_or_discard_async_trace,
+    _start_page_tracing,
+)
 from reinwright.harness.plugin.lifecycle import (
     _ensure_reinwright_session_initialized,
     _finalize_item_evidence,
@@ -281,7 +285,7 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
         update_visual_baselines=update_baselines,
     )
     node = request.node
-    init_stash: tuple[tuple[pytest.StashKey[Any], Any], ...] = (
+    init_stash: tuple[tuple[Any, Any], ...] = (
         (_o._STASH_TRACE_STOPPER, None),
         (_o._STASH_TRACE_REL_PATH, None),
         (_o._STASH_TEARDOWN_REPORT, None),
@@ -303,11 +307,9 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
                 getattr(driver, "stop_tracing", None),
             )
             if callable(start_fn) and callable(stop_fn):
-                started = False
                 with contextlib.suppress(Exception):
-                    started = bool(start_fn())
-                if started:
-                    _o._stash_set(node, _o._STASH_TRACE_STOPPER, stop_fn)
+                    if start_fn():
+                        _o._stash_set(node, _o._STASH_TRACE_STOPPER, stop_fn)
     yield active_harness
     try:
         teardown_error = _finalize_item_evidence(
@@ -320,11 +322,9 @@ def harness(request: pytest.FixtureRequest) -> Generator[AssertionHarness, None,
         if teardown_error is not None:
             raise teardown_error
     finally:
-        stopper = _o._stash_get(node, _o._STASH_TRACE_STOPPER, None)
-        if callable(stopper):
-            _o._stash_set(node, _o._STASH_TRACE_STOPPER, None)
-            with contextlib.suppress(Exception):
-                stopper(None)
+        _finalize_trace_recording(
+            node=node, config=request.config, trace_mode="off", test_failed=False
+        )
         for cleanup in reversed(post_cleanups):
             with contextlib.suppress(Exception):
                 cleanup()
@@ -351,9 +351,7 @@ def zero_trust_page(
             if resource is not None:
                 with contextlib.suppress(Exception):
                     resource.close()
-        owned_page = None
-        context = None
-        browser = None
+        owned_page = context = browser = None
         if pw is not None:
             with contextlib.suppress(Exception):
                 pw.stop()
@@ -386,11 +384,9 @@ def zero_trust_page(
             browser_name = _o._resolve_browser(request.config)
             headed = bool(request.config.getoption("--reinwright-headed"))
             device = _o._resolve_device(request.config)
-            context_kwargs: dict[str, Any] = {}
-            if device:
-                from reinwright.core.driver import build_device_context_options
+            from reinwright.core.driver import build_device_context_options
 
-                context_kwargs = build_device_context_options(device)
+            context_kwargs = build_device_context_options(device) if device else {}
             pw = sync_playwright().start()
             launcher = getattr(pw, browser_name)
             browser = launcher.launch(headless=not headed)
@@ -481,32 +477,14 @@ def _build_api_client(
     wsgi_app: Any,
     harness: AssertionHarness,
 ) -> Any:
+    hooks = {"on_record": harness.record_network, "on_assertion": harness.record_assertion_result}
     if transport is not None:
-        return client_cls(
-            base_url=base_url,
-            transport=transport,
-            on_record=harness.record_network,
-            on_assertion=harness.record_assertion_result,
-        )
+        return client_cls(base_url=base_url, transport=transport, **hooks)
     if asgi_app is not None:
-        return client_cls.from_asgi(
-            asgi_app,
-            base_url=base_url or "http://testserver",
-            on_record=harness.record_network,
-            on_assertion=harness.record_assertion_result,
-        )
+        return client_cls.from_asgi(asgi_app, base_url=base_url or "http://testserver", **hooks)
     if wsgi_app is not None:
-        return client_cls.from_wsgi(
-            wsgi_app,
-            base_url=base_url or "http://testserver",
-            on_record=harness.record_network,
-            on_assertion=harness.record_assertion_result,
-        )
-    return client_cls(
-        base_url=base_url,
-        on_record=harness.record_network,
-        on_assertion=harness.record_assertion_result,
-    )
+        return client_cls.from_wsgi(wsgi_app, base_url=base_url or "http://testserver", **hooks)
+    return client_cls(base_url=base_url, **hooks)
 
 
 @pytest.fixture
@@ -595,9 +573,48 @@ if pytest_asyncio is not None:
             driver._allowed_upload_dirs = tuple(
                 Path(d) for d in reinwright_agent_config.allowed_upload_dirs
             )
+        trace_mode = _o._resolve_trace_mode(request.config)
+        trace_stopped = False
+        starting = False
+
+        async def _stop_driver_trace(*, failed: bool = False) -> str | None:
+            nonlocal trace_stopped
+            if trace_stopped or not driver._tracing_active:
+                return _o._stash_get(request.node, _o._STASH_TRACE_REL_PATH, None)
+            trace_stopped = True
+            return await _save_or_discard_async_trace(
+                request.node, request.config, driver.stop_tracing, trace_mode, failed=failed
+            )
+
+        if trace_mode in ("on-failure", "all"):
+            driver._rw_trace_stopper = _stop_driver_trace  # type: ignore[attr-defined]
+
+            async def _traced_start(*args: Any, **kwargs: Any) -> Any:
+                nonlocal starting
+                res = await type(driver).start(driver, *args, **kwargs)
+                if not starting and not driver._tracing_active:
+                    starting = True
+                    try:
+                        with contextlib.suppress(Exception):
+                            await driver.start_tracing()
+                    finally:
+                        starting = False
+                return res
+
+            driver.start = _traced_start  # type: ignore[method-assign]
         try:
             yield driver
         finally:
+            if trace_mode in ("on-failure", "all") and not trace_stopped:
+                s_fail, _, c_fail, _, _, _, _, _ = _item_phase_flags(request.node)
+                active_h = _o._stash_get(request.node, _o._STASH_HARNESS, None)
+                last_rep = _o._stash_get(request.node, _o._STASH_TEARDOWN_REPORT, None) or (
+                    active_h._last_report if active_h is not None else None
+                )
+                zt_fail = _o._stash_get(request.node, _o._STASH_CALL_ERROR, None) is not None or (
+                    last_rep is not None and not last_rep.passed
+                )
+                await _stop_driver_trace(failed=s_fail or c_fail or zt_fail)
             if not driver.closed:
                 await driver.aclose()
 

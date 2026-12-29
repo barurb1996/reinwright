@@ -140,45 +140,42 @@ class AssertionHarness:
     # Lazily-instantiated subsystems
     # ------------------------------------------------------------------
 
+    def _get_subsystem(self, attr: str, module_name: str, cls_name: str) -> Any:
+        with self._lock:
+            if (inst := getattr(self, attr)) is None:
+                import importlib
+
+                inst = getattr(importlib.import_module(module_name), cls_name)(self)
+                setattr(self, attr, inst)
+            return inst
+
     @property
     def net(self) -> NetworkSubsystem:
         """Return the lazily-instantiated :class:`NetworkSubsystem`."""
-        with self._lock:
-            if self._net_subsystem is None:
-                from reinwright.harness.subsystems.network import NetworkSubsystem
-
-                self._net_subsystem = NetworkSubsystem(self)
-            return self._net_subsystem
+        return self._get_subsystem(
+            "_net_subsystem", "reinwright.harness.subsystems.network", "NetworkSubsystem"
+        )
 
     @property
     def audits(self) -> AuditsSubsystem:
         """Return the lazily-instantiated :class:`AuditsSubsystem`."""
-        with self._lock:
-            if self._audits_subsystem is None:
-                from reinwright.harness.subsystems.audits import AuditsSubsystem
-
-                self._audits_subsystem = AuditsSubsystem(self)
-            return self._audits_subsystem
+        return self._get_subsystem(
+            "_audits_subsystem", "reinwright.harness.subsystems.audits", "AuditsSubsystem"
+        )
 
     @property
     def oracles(self) -> OraclesSubsystem:
         """Return the lazily-instantiated :class:`OraclesSubsystem`."""
-        with self._lock:
-            if self._oracles_subsystem is None:
-                from reinwright.harness.subsystems.oracles import OraclesSubsystem
-
-                self._oracles_subsystem = OraclesSubsystem(self)
-            return self._oracles_subsystem
+        return self._get_subsystem(
+            "_oracles_subsystem", "reinwright.harness.subsystems.oracles", "OraclesSubsystem"
+        )
 
     @property
     def chaos(self) -> ChaosSubsystem:
         """Return the lazily-instantiated :class:`ChaosSubsystem`."""
-        with self._lock:
-            if self._chaos_subsystem is None:
-                from reinwright.harness.subsystems.chaos import ChaosSubsystem
-
-                self._chaos_subsystem = ChaosSubsystem(self)
-            return self._chaos_subsystem
+        return self._get_subsystem(
+            "_chaos_subsystem", "reinwright.harness.subsystems.chaos", "ChaosSubsystem"
+        )
 
     # ------------------------------------------------------------------
     # Driver & Playwright bridge integration
@@ -920,7 +917,7 @@ class AssertionHarness:
         check_headers: bool = True,
         check_cookies: bool = True,
         check_secrets: bool = True,
-        check_storage: bool = False,
+        check_storage: bool = True,
         check_https: bool = False,
         trusted_origins: Sequence[str] | None = None,
         httponly_exempt_cookies: Collection[str] | None = None,

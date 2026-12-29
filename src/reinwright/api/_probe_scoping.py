@@ -124,7 +124,43 @@ def validate_sync_predicates(source: Any, *, name: str) -> None:
             validate_sync_predicates(val, name=name)
 
 
+def _merge_headers(
+    base: Mapping[str, str] | None, override: Mapping[str, str] | None
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    lower_to_key: dict[str, str] = {}
+    for mapping in (base or {}, override or {}):
+        for key, value in mapping.items():
+            lower = key.lower()
+            if lower in lower_to_key:
+                del merged[lower_to_key[lower]]
+            merged[key], lower_to_key[lower] = value, lower
+    return merged
+
+
+def _count_positional_params(fn: Any) -> tuple[int, bool] | None:
+    import inspect
+
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    positional_count = 0
+    has_var_positional = False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            has_var_positional = True
+        elif param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional_count += 1
+    return positional_count, has_var_positional
+
+
 __all__ = [
+    "_count_positional_params",
+    "_merge_headers",
     "scoped_async_client_headers",
     "scoped_client_headers",
     "validate_sync_predicates",

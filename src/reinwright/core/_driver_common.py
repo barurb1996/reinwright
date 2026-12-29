@@ -192,9 +192,122 @@ def _build_mock_route_fulfillment(
     return resp_headers, body_str, resp_body, _redact_headers(resp_headers)
 
 
+def _ensure_page_open(page: Any) -> None:
+    """Raise ``RuntimeError`` when *page* exposes a sync ``is_closed()`` returning ``True``."""
+    is_closed = getattr(page, "is_closed", None)
+    if callable(is_closed) and not inspect.iscoroutinefunction(is_closed) and is_closed() is True:
+        raise RuntimeError("Page is closed")
+
+
+def _normalize_storage_dict(result: Any) -> dict[str, str]:
+    return {str(k): str(v) for k, v in result.items()} if isinstance(result, Mapping) else {}
+
+
+def _build_mock_route_record(
+    config: MockRouteConfig,
+    *,
+    req: Any,
+    req_method: str,
+    desired_method: str | None,
+    session_start: float,
+    now: float,
+    max_bytes: int,
+    raw_resp_headers: dict[str, str] | None = None,
+    resp_body: Any = None,
+) -> NetworkRecord:
+    req_url = str(getattr(req, "url", "") or config.url_pattern)
+    raw_req_headers = _safe_raw_headers(req)
+    req_body = _extract_request_body(req, raw_req_headers, max_bytes=max_bytes)
+    resource_type = str(getattr(req, "resource_type", "") or "xhr")
+    started_offset_ms = max(0.0, (now - session_start) * 1000.0)
+    eff_method = req_method or desired_method or "GET"
+    if config.abort:
+        return build_failed_network_record(
+            request=req,
+            raw_url=req_url,
+            raw_req_headers=raw_req_headers,
+            req_body=req_body,
+            raw_failure_text="Aborted by mock_route",
+            duration_ms=float(config.delay_ms),
+            started_offset_ms=started_offset_ms,
+            source="mock",
+            method_override=eff_method,
+            resource_type_override=resource_type,
+            redact=True,
+        )
+    return build_response_network_record(
+        request=req,
+        raw_url=req_url,
+        status=config.status,
+        raw_req_headers=raw_req_headers,
+        raw_resp_headers=raw_resp_headers or {},
+        req_body=req_body,
+        response_body=resp_body,
+        duration_ms=float(config.delay_ms),
+        started_offset_ms=started_offset_ms,
+        source="mock",
+        redact=True,
+    ).model_copy(update={"method": eff_method, "resource_type": resource_type})
+
+
 # ---------------------------------------------------------------------------
 # Shared Playwright NetworkRecord / WebSocket / Console builders
 # ---------------------------------------------------------------------------
+
+
+def _make_network_record(
+    *,
+    method: str,
+    raw_url: str,
+    status: int | None,
+    resource_type: str,
+    raw_req_headers: Mapping[str, str],
+    raw_resp_headers: Mapping[str, str],
+    req_body: Any,
+    response_body: Any,
+    failed: bool,
+    raw_failure_text: str | None,
+    duration_ms: float,
+    started_offset_ms: float,
+    source: str,
+    redact: bool,
+) -> NetworkRecord:
+    gql_op = _extract_graphql_operation(req_body, raw_url)
+    red_req_h = _redact_headers(raw_req_headers)
+    red_resp_h = _redact_headers(raw_resp_headers) if raw_resp_headers else {}
+    record = NetworkRecord(
+        method=method,
+        url=redact_url(raw_url) if redact else raw_url,
+        status=status,
+        resource_type=resource_type,
+        request_headers=red_req_h,
+        response_headers=red_resp_h,
+        request_body=redact_body(req_body) if redact else req_body,
+        response_body=redact_body(response_body) if redact else response_body,
+        failed=failed,
+        failure_text=(
+            redact_text(raw_failure_text)
+            if (redact and raw_failure_text is not None)
+            else raw_failure_text
+        ),
+        duration_ms=duration_ms,
+        started_offset_ms=started_offset_ms,
+        graphql_operation=gql_op,
+        source=source,
+    )
+    if not redact:
+        return record
+    return record.with_raw_snapshot(
+        url=raw_url,
+        request_headers=dict(raw_req_headers),
+        response_headers=dict(raw_resp_headers),
+        request_body=copy.deepcopy(req_body) if req_body is not None else None,
+        response_body=copy.deepcopy(response_body) if response_body is not None else None,
+        failure_text=raw_failure_text,
+        has_request_body=True,
+        has_response_body=True,
+        has_failure_text=failed,
+    )
 
 
 def build_response_network_record(
@@ -212,51 +325,21 @@ def build_response_network_record(
     redact: bool = True,
 ) -> NetworkRecord:
     """Build a Playwright `NetworkRecord` (optionally redacted with `_raw_snapshot`)."""
-    method = str(getattr(request, "method", "GET") or "GET").upper()
-    resource_type = str(getattr(request, "resource_type", "") or "")
-    gql_op = _extract_graphql_operation(req_body, raw_url)
-    red_req_h = _redact_headers(raw_req_headers)
-    red_resp_h = _redact_headers(raw_resp_headers)
-    if not redact:
-        return NetworkRecord(
-            method=method,
-            url=raw_url,
-            status=status,
-            resource_type=resource_type,
-            request_headers=red_req_h,
-            response_headers=red_resp_h,
-            request_body=req_body,
-            response_body=response_body,
-            failed=False,
-            failure_text=None,
-            duration_ms=duration_ms,
-            started_offset_ms=started_offset_ms,
-            graphql_operation=gql_op,
-            source=source,
-        )
-    return NetworkRecord(
-        method=method,
-        url=redact_url(raw_url),
+    return _make_network_record(
+        method=str(getattr(request, "method", "GET") or "GET").upper(),
+        raw_url=raw_url,
         status=status,
-        resource_type=resource_type,
-        request_headers=red_req_h,
-        response_headers=red_resp_h,
-        request_body=redact_body(req_body),
-        response_body=redact_body(response_body),
+        resource_type=str(getattr(request, "resource_type", "") or ""),
+        raw_req_headers=raw_req_headers,
+        raw_resp_headers=raw_resp_headers,
+        req_body=req_body,
+        response_body=response_body,
         failed=False,
-        failure_text=None,
+        raw_failure_text=None,
         duration_ms=duration_ms,
         started_offset_ms=started_offset_ms,
-        graphql_operation=gql_op,
         source=source,
-    ).with_raw_snapshot(
-        url=raw_url,
-        request_headers=dict(raw_req_headers),
-        response_headers=dict(raw_resp_headers),
-        request_body=copy.deepcopy(req_body) if req_body is not None else None,
-        response_body=copy.deepcopy(response_body) if response_body is not None else None,
-        has_request_body=True,
-        has_response_body=True,
+        redact=redact,
     )
 
 
@@ -275,56 +358,25 @@ def build_failed_network_record(
     redact: bool = True,
 ) -> NetworkRecord:
     """Build a failed/aborted Playwright `NetworkRecord`."""
-    method = method_override or str(getattr(request, "method", "GET") or "GET").upper()
-    resource_type = (
-        resource_type_override
-        if resource_type_override is not None
-        else str(getattr(request, "resource_type", "") or "")
-    )
-    gql_op = _extract_graphql_operation(req_body, raw_url)
-    red_req_h = _redact_headers(raw_req_headers)
-    if not redact:
-        return NetworkRecord(
-            method=method,
-            url=raw_url,
-            status=None,
-            resource_type=resource_type,
-            request_headers=red_req_h,
-            response_headers={},
-            request_body=req_body,
-            response_body=None,
-            failed=True,
-            failure_text=raw_failure_text,
-            duration_ms=duration_ms,
-            started_offset_ms=started_offset_ms,
-            graphql_operation=gql_op,
-            source=source,
-        )
-    return NetworkRecord(
-        method=method,
-        url=redact_url(raw_url),
+    return _make_network_record(
+        method=method_override or str(getattr(request, "method", "GET") or "GET").upper(),
+        raw_url=raw_url,
         status=None,
-        resource_type=resource_type,
-        request_headers=red_req_h,
-        response_headers={},
-        request_body=redact_body(req_body),
+        resource_type=(
+            resource_type_override
+            if resource_type_override is not None
+            else str(getattr(request, "resource_type", "") or "")
+        ),
+        raw_req_headers=raw_req_headers,
+        raw_resp_headers={},
+        req_body=req_body,
         response_body=None,
         failed=True,
-        failure_text=redact_text(raw_failure_text),
+        raw_failure_text=raw_failure_text,
         duration_ms=duration_ms,
         started_offset_ms=started_offset_ms,
-        graphql_operation=gql_op,
         source=source,
-    ).with_raw_snapshot(
-        url=raw_url,
-        request_headers=dict(raw_req_headers),
-        response_headers={},
-        request_body=copy.deepcopy(req_body) if req_body is not None else None,
-        response_body=None,
-        failure_text=raw_failure_text,
-        has_request_body=True,
-        has_response_body=True,
-        has_failure_text=True,
+        redact=redact,
     )
 
 

@@ -18,15 +18,11 @@ from reinwright.core._driver_actions import (
 )
 from reinwright.core._driver_common import (
     _build_mock_route_fulfillment,
+    _build_mock_route_record,
     _compile_route_pattern,
-    _extract_request_body,
-    _parse_response_body_text,
-    _read_response_text_safely,
-    _safe_raw_headers,
-    _should_capture_body,
+    _ensure_page_open,
+    _normalize_storage_dict,
     annotate_action_screenshot_bytes,
-    build_failed_network_record,
-    build_response_network_record,
     compute_scroll_delta,
     resolve_action_target,
     resolve_drag_destination,
@@ -46,16 +42,18 @@ from reinwright.core._driver_locators import (
     _gen_settle_after_navigation,
 )
 from reinwright.core._driver_observers import (
+    _build_observed_response_record,
     _PlaywrightObserverMixin,
     _resolve_observer_secret_scan_and_lock,
 )
 from reinwright.core._driver_security import (
     _LOCAL_STORAGE_JS,
-    _NO_BODY_HTTP_STATUSES,
     _PAGE_TEXT_JS,
+    _SESSION_STORAGE_JS,
     DEVICE_PROFILES,
     MAX_RESPONSE_BODY_BYTES,
     MAX_ROUTE_DELAY_MS,
+    _context_kwargs_for_profile,
     build_device_context_options,
     resolve_device_profile,
     validate_navigate_url,
@@ -150,11 +148,7 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         pw = sync_playwright().start()
         try:
             browser = getattr(pw, browser_type).launch(headless=headless)
-            context_kwargs = (
-                build_device_context_options(profile, viewport=viewport)
-                if profile is not None
-                else {"viewport": viewport or {"width": 1280, "height": 720}}
-            )
+            context_kwargs = _context_kwargs_for_profile(profile, viewport)
             context = browser.new_context(**context_kwargs)
             page = context.new_page()
             page.set_default_timeout(timeout_ms)
@@ -364,10 +358,8 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         time.sleep(capped_ms / 1000.0)
 
     def current_url(self) -> str:
-        try:
-            return str(self._page.url or "")
-        except Exception:
-            return ""
+        _ensure_page_open(self._page)
+        return str(self._page.url or "")
 
     def title(self) -> str:
         try:
@@ -382,19 +374,18 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
             return ""
 
     def cookies(self) -> list[dict[str, Any]]:
-        try:
-            return [dict(c) for c in self._page.context.cookies()]
-        except Exception:
-            return []
+        _ensure_page_open(self._page)
+        return [dict(c) for c in self._page.context.cookies()]
+
+    def _read_storage(self, js: str) -> dict[str, str]:
+        _ensure_page_open(self._page)
+        return _normalize_storage_dict(self._page.evaluate(js))
 
     def local_storage(self) -> dict[str, str]:
-        try:
-            result = self._page.evaluate(_LOCAL_STORAGE_JS)
-            if isinstance(result, dict):
-                return {str(k): str(v) for k, v in result.items()}
-        except Exception as exc:
-            _LOGGER.debug("Failed to read browser localStorage: %s", exc)
-        return {}
+        return self._read_storage(_LOCAL_STORAGE_JS)
+
+    def session_storage(self) -> dict[str, str]:
+        return self._read_storage(_SESSION_STORAGE_JS)
 
     def mock_route(self, config: MockRouteConfig) -> None:
         """Register a deterministic Playwright route mock or abort rule."""
@@ -411,49 +402,26 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
                 return
             if config.delay_ms > 0:
                 self._delay_route_ms(config.delay_ms, target_page=route_page)
-            req_url = str(getattr(req, "url", "") or config.url_pattern)
-            raw_req_headers = _safe_raw_headers(req)
-            req_body = _extract_request_body(req, raw_req_headers)
-            resource_type = str(getattr(req, "resource_type", "") or "xhr")
-            started_offset_ms = max(0.0, (time.perf_counter() - self._session_start) * 1000.0)
             self._mark_request_mocked(req)
-
             if config.abort:
                 route.abort()
-                record = build_failed_network_record(
-                    request=req,
-                    raw_url=req_url,
-                    raw_req_headers=raw_req_headers,
-                    req_body=req_body,
-                    raw_failure_text="Aborted by mock_route",
-                    duration_ms=float(config.delay_ms),
-                    started_offset_ms=started_offset_ms,
-                    source="mock",
-                    method_override=req_method or desired_method or "GET",
-                    resource_type_override=resource_type,
-                    redact=True,
-                )
+                raw_resp_headers: dict[str, str] | None = None
+                resp_body: Any = None
             else:
                 resp_headers, body_str, resp_body, _ = _build_mock_route_fulfillment(config)
                 route.fulfill(status=config.status, headers=resp_headers, body=body_str)
-                record = build_response_network_record(
-                    request=req,
-                    raw_url=req_url,
-                    status=config.status,
-                    raw_req_headers=raw_req_headers,
-                    raw_resp_headers=resp_headers,
-                    req_body=req_body,
-                    response_body=resp_body,
-                    duration_ms=float(config.delay_ms),
-                    started_offset_ms=started_offset_ms,
-                    source="mock",
-                    redact=True,
-                ).model_copy(
-                    update={
-                        "method": req_method or desired_method or "GET",
-                        "resource_type": resource_type,
-                    }
-                )
+                raw_resp_headers = resp_headers
+            record = _build_mock_route_record(
+                config,
+                req=req,
+                req_method=req_method,
+                desired_method=desired_method,
+                session_start=self._session_start,
+                now=time.perf_counter(),
+                max_bytes=self._max_response_body_bytes,
+                raw_resp_headers=raw_resp_headers,
+                resp_body=resp_body,
+            )
             for cb in list(self._network_callbacks):
                 cb(record)
 
@@ -472,47 +440,15 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
             if request is not None and self._consume_mocked_request(request):
                 self._pop_request_start(request)
                 return
-            raw_resp_headers = _safe_raw_headers(response)
-            content_type = raw_resp_headers.get("content-type", "").lower()
-            resp_url = str(getattr(response, "url", "") or "")
-            status = int(getattr(response, "status", 200))
-
-            now = time.perf_counter()
-            start = self._pop_request_start(request)
-            duration_ms = (now - start) * 1000.0 if start is not None else 0.0
-            started_offset_ms = max(
-                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
-            )
-            raw_req_headers = _safe_raw_headers(request) if request is not None else {}
-
             scan_secrets, _ = _resolve_observer_secret_scan_and_lock(self._network_callbacks)
-            response_body: Any = None
-            if status not in _NO_BODY_HTTP_STATUSES and _should_capture_body(
-                status, content_type, scan_secrets=scan_secrets
-            ):
-                raw_text = _read_response_text_safely(
-                    response, resp_headers=raw_resp_headers, max_bytes=self._max_response_body_bytes
-                )
-                if raw_text is not None:
-                    response_body = _parse_response_body_text(raw_text, content_type)
-
-            req_body = (
-                _extract_request_body(
-                    request, raw_req_headers, max_bytes=self._max_response_body_bytes
-                )
-                if request is not None
-                else None
-            )
-            record = build_response_network_record(
+            record, _, _, _ = _build_observed_response_record(
+                response,
                 request=request,
-                raw_url=resp_url,
-                status=status,
-                raw_req_headers=raw_req_headers,
-                raw_resp_headers=raw_resp_headers,
-                req_body=req_body,
-                response_body=response_body,
-                duration_ms=duration_ms,
-                started_offset_ms=started_offset_ms,
+                start=self._pop_request_start(request),
+                session_start=self._session_start,
+                max_bytes=self._max_response_body_bytes,
+                read_sync_body=True,
+                scan_secrets=scan_secrets,
                 redact=True,
             )
         except Exception as exc:

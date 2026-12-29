@@ -18,15 +18,18 @@ from reinwright.core._driver_common import (
     _mark_observed_obj,
     _parse_response_body_text,
     _pop_weak_entry,
+    _read_response_text_safely,
     _record_weak_entry,
     _remove_event_listener,
     _safe_raw_headers,
+    _should_capture_body,
     _WeakPageIdProxy,
     build_failed_network_record,
+    build_response_network_record,
     decode_body_text,
     extract_console_error_text,
 )
-from reinwright.core._driver_security import MAX_RESPONSE_BODY_BYTES
+from reinwright.core._driver_security import _NO_BODY_HTTP_STATUSES, MAX_RESPONSE_BODY_BYTES
 from reinwright.redaction import redact_body, redact_inline_secrets
 from reinwright.types import DeviceProfile, NetworkRecord
 
@@ -187,6 +190,78 @@ def _resolve_observer_secret_scan_and_lock(
             sync_inner = getattr(owner, "_sync", owner)
             record_lock = getattr(sync_inner, "_lock", None)
     return scan_secrets, record_lock
+
+
+def _build_observed_response_record(
+    response: Any,
+    *,
+    request: Any,
+    start: float | None,
+    session_start: float,
+    max_bytes: int,
+    read_sync_body: bool = False,
+    scan_secrets: bool = False,
+    redact: bool = True,
+) -> tuple[NetworkRecord, int, str, dict[str, str]]:
+    """Build a redacted `NetworkRecord` and metadata tuple from a Playwright response event."""
+    raw_resp_headers = _safe_raw_headers(response)
+    content_type = raw_resp_headers.get("content-type", "").lower()
+    raw_url = str(getattr(response, "url", "") or getattr(request, "url", "") or "")
+    status = int(getattr(response, "status", 200))
+    now = time.perf_counter()
+    duration_ms = (now - start) * 1000.0 if start is not None else 0.0
+    started_offset_ms = max(0.0, ((start if start is not None else now) - session_start) * 1000.0)
+    raw_req_headers = _safe_raw_headers(request) if request is not None else {}
+    response_body: Any = None
+    if (
+        read_sync_body
+        and status not in _NO_BODY_HTTP_STATUSES
+        and _should_capture_body(status, content_type, scan_secrets=scan_secrets)
+    ):
+        raw_text = _read_response_text_safely(
+            response, resp_headers=raw_resp_headers, max_bytes=max_bytes
+        )
+        if raw_text is not None:
+            response_body = _parse_response_body_text(raw_text, content_type)
+    req_body = (
+        _extract_request_body(request, raw_req_headers, max_bytes=max_bytes)
+        if request is not None
+        else None
+    )
+    record = build_response_network_record(
+        request=request,
+        raw_url=raw_url,
+        status=status,
+        raw_req_headers=raw_req_headers,
+        raw_resp_headers=raw_resp_headers,
+        req_body=req_body,
+        response_body=response_body,
+        duration_ms=duration_ms,
+        started_offset_ms=started_offset_ms,
+        redact=redact,
+    )
+    return record, status, content_type, raw_resp_headers
+
+
+def _build_observed_failed_record(
+    request: Any, *, start: float | None, session_start: float, max_bytes: int, redact: bool = True
+) -> NetworkRecord:
+    """Build a failed/aborted `NetworkRecord` from a Playwright `requestfailed` event."""
+    now = time.perf_counter()
+    failure = getattr(request, "failure", None)
+    raw_req_headers = _safe_raw_headers(request)
+    return build_failed_network_record(
+        request=request,
+        raw_url=str(getattr(request, "url", "") or ""),
+        raw_req_headers=raw_req_headers,
+        req_body=_extract_request_body(request, raw_req_headers, max_bytes=max_bytes),
+        raw_failure_text=str(failure) if failure else "request failed",
+        duration_ms=(now - start) * 1000.0 if start is not None else 0.0,
+        started_offset_ms=max(
+            0.0, ((start if start is not None else now) - session_start) * 1000.0
+        ),
+        redact=redact,
+    )
 
 
 class _PlaywrightObserverMixin:
@@ -450,27 +525,11 @@ class _PlaywrightObserverMixin:
             if self._consume_mocked_request(request):
                 self._pop_request_start(request)
                 return
-            now = time.perf_counter()
-            start = self._pop_request_start(request)
-            duration_ms = (now - start) * 1000.0 if start is not None else 0.0
-            started_offset_ms = max(
-                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
-            )
-            failure = getattr(request, "failure", None)
-            raw_failure_text = str(failure) if failure else "request failed"
-            raw_url = str(getattr(request, "url", "") or "")
-            raw_req_headers = _safe_raw_headers(request)
-            req_body = _extract_request_body(
-                request, raw_req_headers, max_bytes=self._max_response_body_bytes
-            )
-            record = build_failed_network_record(
-                request=request,
-                raw_url=raw_url,
-                raw_req_headers=raw_req_headers,
-                req_body=req_body,
-                raw_failure_text=raw_failure_text,
-                duration_ms=duration_ms,
-                started_offset_ms=started_offset_ms,
+            record = _build_observed_failed_record(
+                request,
+                start=self._pop_request_start(request),
+                session_start=self._session_start,
+                max_bytes=self._max_response_body_bytes,
                 redact=self._redact_observed_records,
             )
         except Exception as exc:

@@ -12,9 +12,9 @@ import inspect
 import json
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import Any
 
 import httpx
@@ -25,6 +25,10 @@ from reinwright._sans_io import (
     reject_awaitable,
     run_async,
     run_sync,
+)
+from reinwright.api._probe_scoping import (
+    _count_positional_params,
+    _merge_headers,
 )
 from reinwright.api._probe_scoping import (
     scoped_async_client_headers as _scoped_async_client_headers,
@@ -67,39 +71,6 @@ def extract_id_by_path(payload: Any, path: str) -> str | None:
     ):
         return None
     return str(resolved)
-
-
-def _merge_headers(
-    base: Mapping[str, str] | None, override: Mapping[str, str] | None
-) -> dict[str, str]:
-    merged: dict[str, str] = {}
-    lower_to_key: dict[str, str] = {}
-    for mapping in (base or {}, override or {}):
-        for key, value in mapping.items():
-            lower = key.lower()
-            if lower in lower_to_key:
-                del merged[lower_to_key[lower]]
-            merged[key] = value
-            lower_to_key[lower] = key
-    return merged
-
-
-def _count_positional_params(fn: Callable[..., Any]) -> tuple[int, bool] | None:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return None
-    positional_count = 0
-    has_var_positional = False
-    for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_POSITIONAL:
-            has_var_positional = True
-        elif param.kind in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        ):
-            positional_count += 1
-    return positional_count, has_var_positional
 
 
 def _call_client_factory_raw(
@@ -576,21 +547,25 @@ def _build_idempotency_report(
             f"Duplicate resource IDs created across {concurrency} concurrent requests: {unique_ids}"
         )
     if success_count > 1 and not unique_ids and (bool(id_json_path) or state_check is None):
-        if id_json_path:
-            failure_reasons.append(
-                f"Idempotency could not be verified: {success_count} concurrent 2xx responses "
-                f"succeeded but no resource IDs were extracted via id_json_path={id_json_path!r} (unique_ids is empty)"
-            )
-        else:
-            failure_reasons.append(
-                f"Idempotency could not be verified: {success_count} concurrent 2xx responses "
-                "succeeded with no id_json_path and no state_check configured"
-            )
+        why = (
+            f"no resource IDs were extracted via id_json_path={id_json_path!r} (unique_ids is empty)"
+            if id_json_path
+            else "no id_json_path and no state_check configured"
+        )
+        failure_reasons.append(
+            f"Idempotency could not be verified: {success_count} concurrent 2xx responses succeeded with {why}"
+        )
     if state_check_passed is False:
         failure_reasons.append("Post-probe state_check returned False.")
     if disallowed and allowed_statuses is not None:
         failure_reasons.append(
             f"Disallowed HTTP statuses {disallowed} (allowed: {sorted(allowed_statuses)})."
+        )
+    if success_count == 0 and not (
+        allowed_statuses and all(not (200 <= s < 300) for s in allowed_statuses)
+    ):
+        failure_reasons.append(
+            f"Idempotency probe received zero 2xx responses (statuses={statuses}); failing closed unless allowed_statuses explicitly specifies only non-2xx statuses."
         )
 
     safe_path = redact_text(redact_url(path))
@@ -618,6 +593,18 @@ def _build_idempotency_report(
     )
 
 
+@contextmanager
+def _probe_depth_scope(client: Any) -> Iterator[None]:
+    has_depth = hasattr(client, "_negative_probe_depth")
+    if has_depth:
+        client._negative_probe_depth += 1
+    try:
+        yield
+    finally:
+        if has_depth:
+            client._negative_probe_depth = max(0, client._negative_probe_depth - 1)
+
+
 def _prepare_isolated_sync_workers(client: Any, concurrency: int) -> list[ReinwrightAPIClient]:
     if not (
         isinstance(client, ReinwrightAPIClient)
@@ -640,6 +627,20 @@ def _cleanup_isolated_sync_workers(workers: Sequence[ReinwrightAPIClient]) -> No
             wc.close()
 
 
+def _init_idempotency_probe(
+    method: str,
+    concurrency: int,
+    headers: Mapping[str, str] | None,
+    idempotency_key: str | None,
+) -> tuple[str, dict[str, str], float]:
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1")
+    req_headers = _merge_headers(
+        headers, {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
+    )
+    return method.upper(), req_headers, time.perf_counter()
+
+
 def run_idempotency_probe(
     client: ReinwrightAPIClient,
     method: str,
@@ -654,51 +655,42 @@ def run_idempotency_probe(
     allowed_statuses: set[int] | None = None,
 ) -> IdempotencyReport:
     """Fire *concurrency* simultaneous identical requests to detect race/idempotency bugs."""
-    if concurrency < 1:
-        raise ValueError("concurrency must be >= 1")
     if state_check is not None:
         assert_sync_callable(
             state_check, name="state_check", hint="Use arun_idempotency_probe() instead."
         )
-    upper_method = method.upper()
-    req_headers = _merge_headers(
-        headers, {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
+    upper_method, req_headers, start = _init_idempotency_probe(
+        method, concurrency, headers, idempotency_key
     )
     barrier = threading.Barrier(concurrency)
-    start = time.perf_counter()
     worker_clients: list[ReinwrightAPIClient] = []
-    has_probe_depth = hasattr(client, "_negative_probe_depth")
-    if has_probe_depth:
-        client._negative_probe_depth += 1
-    try:
-        worker_clients = _prepare_isolated_sync_workers(client, concurrency)
+    with _probe_depth_scope(client):
+        try:
+            worker_clients = _prepare_isolated_sync_workers(client, concurrency)
 
-        def _worker(idx: int) -> tuple[int | None, str | None, str | None]:
-            target_client = worker_clients[idx] if worker_clients else client
-            try:
-                barrier.wait(timeout=30.0)
-            except threading.BrokenBarrierError as exc:
-                return None, None, f"BrokenBarrierError: {exc}"
-            try:
-                response = target_client.request(
-                    upper_method,
-                    path,
-                    headers=dict(req_headers) if req_headers else None,
-                    json=json_body,
-                )
-            except Exception as exc:
-                return None, None, f"{type(exc).__name__}: {redact_text(str(exc))}"
-            return _extract_idempotency_outcome(response, id_json_path)
+            def _worker(idx: int) -> tuple[int | None, str | None, str | None]:
+                target_client = worker_clients[idx] if worker_clients else client
+                try:
+                    barrier.wait(timeout=30.0)
+                except threading.BrokenBarrierError as exc:
+                    return None, None, f"BrokenBarrierError: {exc}"
+                try:
+                    response = target_client.request(
+                        upper_method,
+                        path,
+                        headers=dict(req_headers) if req_headers else None,
+                        json=json_body,
+                    )
+                except Exception as exc:
+                    return None, None, f"{type(exc).__name__}: {redact_text(str(exc))}"
+                return _extract_idempotency_outcome(response, id_json_path)
 
-        with ThreadPoolExecutor(max_workers=concurrency) as executor:
-            outcomes = [
-                f.result() for f in [executor.submit(_worker, i) for i in range(concurrency)]
-            ]
-    finally:
-        if has_probe_depth:
-            client._negative_probe_depth = max(0, client._negative_probe_depth - 1)
-        _cleanup_isolated_sync_workers(worker_clients)
-
+            with ThreadPoolExecutor(max_workers=concurrency) as executor:
+                outcomes = [
+                    f.result() for f in [executor.submit(_worker, i) for i in range(concurrency)]
+                ]
+        finally:
+            _cleanup_isolated_sync_workers(worker_clients)
     state_check_passed = (
         bool(
             reject_awaitable(
@@ -736,54 +728,44 @@ async def arun_idempotency_probe(
     allowed_statuses: set[int] | None = None,
 ) -> IdempotencyReport:
     """Fire *concurrency* simultaneous identical async requests using ``asyncio.Barrier``."""
-    if concurrency < 1:
-        raise ValueError("concurrency must be >= 1")
-    upper_method = method.upper()
-    req_headers = _merge_headers(
-        headers, {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
+    upper_method, req_headers, start = _init_idempotency_probe(
+        method, concurrency, headers, idempotency_key
     )
     if callable(astart_fn := getattr(client, "astart", None)):
         await maybe_await(astart_fn())
     barrier = asyncio.Barrier(concurrency)
-    start = time.perf_counter()
-    has_probe_depth = hasattr(client, "_negative_probe_depth")
-    if has_probe_depth:
-        client._negative_probe_depth += 1
     isolated_sync: list[Any] = []
-    try:
-        isolated_sync = _prepare_isolated_sync_workers(client, concurrency)
+    with _probe_depth_scope(client):
+        try:
+            isolated_sync = _prepare_isolated_sync_workers(client, concurrency)
 
-        async def _worker(idx: int) -> tuple[int | None, str | None, str | None]:
-            target_client: Any = isolated_sync[idx] if isolated_sync else client
-            try:
-                await asyncio.wait_for(barrier.wait(), timeout=30.0)
-            except (asyncio.BrokenBarrierError, TimeoutError) as exc:
-                return None, None, f"{type(exc).__name__}: {exc}"
-            try:
-                req_fn = target_client.request
-                hdrs = dict(req_headers) if req_headers else None
-                if inspect.iscoroutinefunction(req_fn) or isinstance(
-                    target_client, AsyncReinwrightAPIClient
-                ):
-                    response = await maybe_await(
-                        req_fn(upper_method, path, headers=hdrs, json=json_body)
-                    )
-                else:
-                    response = await maybe_await(
-                        await asyncio.to_thread(
-                            req_fn, upper_method, path, headers=hdrs, json=json_body
+            async def _worker(idx: int) -> tuple[int | None, str | None, str | None]:
+                target_client: Any = isolated_sync[idx] if isolated_sync else client
+                try:
+                    await asyncio.wait_for(barrier.wait(), timeout=30.0)
+                except (asyncio.BrokenBarrierError, TimeoutError) as exc:
+                    return None, None, f"{type(exc).__name__}: {exc}"
+                try:
+                    req_fn, hdrs = target_client.request, dict(req_headers) if req_headers else None
+                    if inspect.iscoroutinefunction(req_fn) or isinstance(
+                        target_client, AsyncReinwrightAPIClient
+                    ):
+                        response = await maybe_await(
+                            req_fn(upper_method, path, headers=hdrs, json=json_body)
                         )
-                    )
-            except Exception as exc:
-                return None, None, f"{type(exc).__name__}: {redact_text(str(exc))}"
-            return _extract_idempotency_outcome(response, id_json_path)
+                    else:
+                        response = await maybe_await(
+                            await asyncio.to_thread(
+                                req_fn, upper_method, path, headers=hdrs, json=json_body
+                            )
+                        )
+                except Exception as exc:
+                    return None, None, f"{type(exc).__name__}: {redact_text(str(exc))}"
+                return _extract_idempotency_outcome(response, id_json_path)
 
-        outcomes = await asyncio.gather(*(_worker(idx) for idx in range(concurrency)))
-    finally:
-        if has_probe_depth:
-            client._negative_probe_depth = max(0, client._negative_probe_depth - 1)
-        _cleanup_isolated_sync_workers(isolated_sync)
-
+            outcomes = await asyncio.gather(*(_worker(idx) for idx in range(concurrency)))
+        finally:
+            _cleanup_isolated_sync_workers(isolated_sync)
     state_check_passed = bool(await maybe_await(state_check())) if state_check is not None else None
     return _build_idempotency_report(
         upper_method=upper_method,

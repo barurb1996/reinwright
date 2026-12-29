@@ -723,26 +723,20 @@ def audit_security_headers(
             continue
 
         checked[header] = present and weak_reason is None
-        if not present:
-            findings.append(
-                SecurityFinding(
-                    rule_id=f"missing-header-{header}",
-                    category="headers",
-                    severity=_HEADER_SEVERITY.get(header, SecuritySeverity.MEDIUM),
-                    location=safe_url,
-                    message=f"Missing required security header: {header}",
-                    redacted_evidence=f"missing:{header}",
-                )
+        if not present or weak_reason is not None:
+            prefix, msg, ev = (
+                ("missing", f"Missing required security header: {header}", f"missing:{header}")
+                if not present
+                else ("weak", weak_reason or "", f"weak:{header}={raw_val[:80]}")
             )
-        elif weak_reason is not None:
             findings.append(
                 SecurityFinding(
-                    rule_id=f"weak-header-{header}",
+                    rule_id=f"{prefix}-header-{header}",
                     category="headers",
                     severity=_HEADER_SEVERITY.get(header, SecuritySeverity.MEDIUM),
                     location=safe_url,
-                    message=weak_reason,
-                    redacted_evidence=f"weak:{header}={raw_val[:80]}",
+                    message=msg,
+                    redacted_evidence=ev,
                 )
             )
 
@@ -767,6 +761,19 @@ def audit_cookies(
 ) -> list[SecurityFinding]:
     """Audit browser cookies for Secure, HttpOnly, and SameSite attributes."""
     findings: list[SecurityFinding] = []
+
+    def _cookie_finding(
+        rule_id: str, severity: SecuritySeverity, name: str, msg: str, ev: str
+    ) -> SecurityFinding:
+        return SecurityFinding(
+            rule_id=rule_id,
+            category="cookies",
+            severity=severity,
+            location=f"cookie:{name}",
+            message=msg,
+            redacted_evidence=ev,
+        )
+
     for cookie in cookies:
         name = str(cookie.get("name") or "<unnamed>")
         secure = bool(cookie.get("secure", False))
@@ -775,13 +782,12 @@ def audit_cookies(
         same_site_lower = same_site.lower()
         if (is_https or same_site_lower == "none") and not secure:
             findings.append(
-                SecurityFinding(
-                    rule_id="cookie-missing-secure",
-                    category="cookies",
-                    severity=SecuritySeverity.HIGH,
-                    location=f"cookie:{name}",
-                    message=f"Cookie {name!r} is missing the Secure flag.",
-                    redacted_evidence=f"cookie={name}; secure=False",
+                _cookie_finding(
+                    "cookie-missing-secure",
+                    SecuritySeverity.HIGH,
+                    name,
+                    f"Cookie {name!r} is missing the Secure flag.",
+                    f"cookie={name}; secure=False",
                 )
             )
         check_httponly = (
@@ -795,24 +801,22 @@ def audit_cookies(
             and not _is_httponly_exempt_cookie(name, httponly_exempt_cookies)
         ):
             findings.append(
-                SecurityFinding(
-                    rule_id="cookie-missing-httponly",
-                    category="cookies",
-                    severity=SecuritySeverity.MEDIUM,
-                    location=f"cookie:{name}",
-                    message=f"Cookie {name!r} is missing the HttpOnly flag.",
-                    redacted_evidence=f"cookie={name}; httpOnly=False",
+                _cookie_finding(
+                    "cookie-missing-httponly",
+                    SecuritySeverity.MEDIUM,
+                    name,
+                    f"Cookie {name!r} is missing the HttpOnly flag.",
+                    f"cookie={name}; httpOnly=False",
                 )
             )
         if same_site_lower not in ("strict", "lax", "none"):
             findings.append(
-                SecurityFinding(
-                    rule_id="cookie-missing-samesite",
-                    category="cookies",
-                    severity=SecuritySeverity.LOW,
-                    location=f"cookie:{name}",
-                    message=f"Cookie {name!r} is missing a valid SameSite attribute.",
-                    redacted_evidence=f"cookie={name}; sameSite={same_site or 'unset'}",
+                _cookie_finding(
+                    "cookie-missing-samesite",
+                    SecuritySeverity.LOW,
+                    name,
+                    f"Cookie {name!r} is missing a valid SameSite attribute.",
+                    f"cookie={name}; sameSite={same_site or 'unset'}",
                 )
             )
     return findings
@@ -965,6 +969,20 @@ def run_security_audit(
                 trusted_origins=effective_trusted_origins,
             )
             findings.extend(header_findings)
+        else:
+            findings.append(
+                SecurityFinding(
+                    rule_id="missing-telemetry-security-headers",
+                    category="headers",
+                    severity=SecuritySeverity.HIGH,
+                    location=safe_resolved_url or "network",
+                    message=(
+                        "No HTTP response headers were captured to verify security headers "
+                        "(check_headers=True); failing closed."
+                    ),
+                    redacted_evidence="responses_with_headers=0",
+                )
+            )
 
         # Also check CORS misconfigurations across all other network responses (e.g. XHR/fetch APIs)
         for rec in network_records:
@@ -989,79 +1007,53 @@ def run_security_audit(
             )
         )
 
-    if check_secrets:
-        if resolved_url:
-            secrets_scanned += 1
-            findings.extend(scan_secrets(resolved_url, location="page:url"))
+    def _scan_blob(raw: str, loc: str, *, ignore_jwt: bool = False) -> None:
+        nonlocal secrets_scanned
+        if not raw:
+            return
+        secrets_scanned += 1
+        found = scan_secrets(raw, location=loc)
+        findings.extend([f for f in found if f.rule_id != "secret-jwt"] if ignore_jwt else found)
 
+    if check_secrets:
+        _scan_blob(resolved_url, "page:url")
         for rec in network_records:
             scan_rec = rec.unredacted_record(keep_redacted_headers=True)
             safe_rec_url = _mask_snippet(rec.url)
-            suppress_response_jwt = _is_auth_token_response(
-                scan_rec,
-                auth_token_response_paths=auth_token_response_paths,
+            suppress_jwt = _is_auth_token_response(
+                scan_rec, auth_token_response_paths=auth_token_response_paths
             )
-            targets: list[tuple[str, str, bool]] = [
-                (
-                    f"network:response:{rec.method} {safe_rec_url}",
-                    _stringify_payload(scan_rec.response_body),
-                    suppress_response_jwt,
-                ),
-                (f"network:url:{rec.method}", scan_rec.url, False),
-            ]
+            _scan_blob(
+                _stringify_payload(scan_rec.response_body),
+                f"network:response:{rec.method} {safe_rec_url}",
+                ignore_jwt=suppress_jwt,
+            )
+            _scan_blob(scan_rec.url, f"network:url:{rec.method}")
             if not _is_auth_request(scan_rec):
-                targets.append(
-                    (
-                        f"network:request:{rec.method} {safe_rec_url}",
-                        _stringify_payload(scan_rec.request_body),
-                        False,
-                    )
+                _scan_blob(
+                    _stringify_payload(scan_rec.request_body),
+                    f"network:request:{rec.method} {safe_rec_url}",
                 )
-
-            for label, raw, ignore_jwt in targets:
-                if raw:
-                    secrets_scanned += 1
-                    scanned = scan_secrets(raw, location=label)
-                    if ignore_jwt:
-                        scanned = [f for f in scanned if f.rule_id != "secret-jwt"]
-                    findings.extend(scanned)
-
-            for header_map_name, header_map in (
+            for hmap_name, hmap in (
                 ("request_headers", scan_rec.request_headers),
                 ("response_headers", scan_rec.response_headers),
             ):
-                for h_key, h_val in header_map.items():
-                    if not h_val or h_val == "[REDACTED]":
-                        continue
-                    secrets_scanned += 1
-                    findings.extend(
-                        scan_secrets(
-                            f"{h_key}: {h_val}",
-                            location=f"network:{header_map_name}:{rec.method} {safe_rec_url}",
+                for h_key, h_val in hmap.items():
+                    if h_val and h_val != "[REDACTED]":
+                        _scan_blob(
+                            f"{h_key}: {h_val}", f"network:{hmap_name}:{rec.method} {safe_rec_url}"
                         )
-                    )
-
-        for storage_name, storage_map in (
+        for s_name, s_map in (
             ("localStorage", local_storage_map),
             ("sessionStorage", session_storage_map),
         ):
-            for s_key, s_val in storage_map.items():
-                if not s_val or s_val == "[REDACTED]":
-                    continue
-                secrets_scanned += 1
-                findings.extend(
-                    scan_secrets(f'{s_key}="{s_val}"', location=f"{storage_name}:{s_key}")
-                )
-
-        if dom_content:
-            secrets_scanned += 1
-            findings.extend(scan_secrets(dom_content, location="dom"))
-
+            for s_key, s_val in s_map.items():
+                if s_val and s_val != "[REDACTED]":
+                    _scan_blob(f'{s_key}="{s_val}"', f"{s_name}:{s_key}")
+        _scan_blob(dom_content, "dom")
         for err_kind, errs in (("console_error", console_errors), ("page_error", page_errors)):
             for idx, err in enumerate(errs):
-                if err:
-                    secrets_scanned += 1
-                    findings.extend(scan_secrets(err, location=f"{err_kind}[{idx}]"))
+                _scan_blob(err, f"{err_kind}[{idx}]")
 
     threshold = normalize_security_severity(min_severity)
     return SecurityReport(

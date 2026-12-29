@@ -253,3 +253,82 @@ async def test_audit_security_forwards_min_severity_and_require_httponly_all_syn
     with pytest.raises(SecurityViolationError) as async_http_exc:
         await ah.audit_security(require_httponly_all=True, fail_on=SecuritySeverity.MEDIUM)
     assert any("ui_theme" in f.location for f in async_http_exc.value.findings)
+
+
+@pytest.mark.asyncio
+async def test_audit_security_defaults_to_check_storage_true_and_sync_methods_reject_async() -> (
+    None
+):
+    from reinwright.harness.assertions import AssertionHarness
+    from reinwright.types import NetworkRecord
+
+    sync_default = inspect.signature(AssertionHarness.audit_security).parameters["check_storage"].default
+    async_default = inspect.signature(AsyncAssertionHarness.audit_security).parameters["check_storage"].default
+    assert sync_default is True
+    assert async_default is True
+
+    secret = "AKIAIOSFODNN7EXAMPLE"
+    headers_ok = {
+        "strict-transport-security": "max-age=31536000; includeSubDomains",
+        "content-security-policy": "default-src 'self'",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "referrer-policy": "strict-origin",
+    }
+    doc = NetworkRecord(
+        method="GET",
+        url="https://app.example.test/",
+        status=200,
+        resource_type="document",
+        response_headers=headers_ok,
+    )
+
+    class _LeakSyncDriver:
+        def attach_observer(self, **_kw: Any) -> None:
+            pass
+
+        def current_url(self) -> str:
+            return "https://app.example.test/"
+
+        def cookies(self) -> list[dict[str, Any]]:
+            return []
+
+        def local_storage(self) -> dict[str, str]:
+            return {"aws": secret}
+
+        def session_storage(self) -> dict[str, str]:
+            return {}
+
+    class _LeakAsyncPage:
+        url = "https://app.example.test/"
+
+        def on(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def remove_listener(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        async def cookies(self) -> list[dict[str, Any]]:
+            return []
+
+        async def evaluate(self, js: str) -> dict[str, str]:
+            return {"aws": secret} if "sessionStorage" in js else {}
+
+    sh = AssertionHarness(_LeakSyncDriver(), test_name="sync_default_storage")  # type: ignore[arg-type]
+    sh.record_network(doc)
+    srep = sh.audit_security()
+    assert srep.passed is False
+    assert any("localStorage" in f.location for f in srep.findings)
+
+    ah = AsyncAssertionHarness(test_name="async_default_storage")
+    ah.attach_async_page(_LeakAsyncPage(), default_invariants=False)
+    ah.record_network(doc)
+    arep = await ah.audit_security()
+    assert arep.passed is False
+    assert any("sessionStorage" in f.location for f in arep.findings)
+
+    for method in (ah.verify, ah.evaluate, ah.finalize):
+        with pytest.raises(RuntimeError, match="averify|aevaluate"):
+            method()
+    ah._detach_sync()
+

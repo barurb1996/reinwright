@@ -130,61 +130,41 @@ def _effective_status(ev: TestEvidence) -> str:
 def _extract_cost_usd(ev: TestEvidence) -> float:
     if ev.token_usage is not None:
         return float(ev.token_usage.cost_usd)
-    total = 0.0
-    for step in ev.steps:
-        if step.token_usage is not None:
-            total += float(step.token_usage.cost_usd)
-    for ext in ev.extractions:
-        if ext.token_usage is not None:
-            total += float(ext.token_usage.cost_usd)
-    return total
+    return sum(
+        (float(s.token_usage.cost_usd) for s in ev.steps if s.token_usage is not None),
+        start=sum(
+            float(e.token_usage.cost_usd) for e in ev.extractions if e.token_usage is not None
+        ),
+    )
 
 
-def _extract_lcp_ms(ev: TestEvidence) -> float | None:
-    values = [float(w.lcp_ms) for w in ev.web_vitals if w.lcp_ms is not None]
-    if not values:
-        return None
-    return max(values)
+def _extract_max_vital(ev: TestEvidence, attr: str) -> float | None:
+    values = [float(val) for w in ev.web_vitals if (val := getattr(w, attr)) is not None]
+    return max(values) if values else None
 
 
-def _extract_cls(ev: TestEvidence) -> float | None:
-    values = [float(w.cls) for w in ev.web_vitals if w.cls is not None]
-    if not values:
-        return None
-    return max(values)
+def _series_delta(vals: Sequence[float]) -> tuple[float | None, float | None, float | None]:
+    return (vals[0], vals[-1], vals[-1] - vals[0]) if vals else (None, None, None)
+
+
+def _kpi_card(label: str, value: str, sub: str) -> str:
+    return (
+        f'<div class="kpi-card"><div class="kpi-label">{label}</div>'
+        f'<div class="kpi-value mono">{value}</div>{sub}</div>\n'
+    )
 
 
 def _compute_pct_delta(first: float, latest: float) -> float:
-    """Compute percentage delta from *first* to *latest*.
-
-    - When `first > 0`: `((latest - first) / first) * 100.0`
-    - When `first == 0.0` and `latest > 0.0`: `100.0`
-    - When both are `0.0`: `0.0`
-    """
-    if first > 0.0:
-        return ((latest - first) / first) * 100.0
-    if latest > 0.0:
-        return 100.0
-    return 0.0
+    return ((latest - first) / first) * 100.0 if first > 0.0 else (100.0 if latest > 0.0 else 0.0)
 
 
 def _compute_cost_pct_delta(
-    first: float,
-    latest: float,
-    *,
-    min_cost_delta_usd: float = DEFAULT_MIN_COST_DELTA_USD,
+    first: float, latest: float, *, min_cost_delta_usd: float = DEFAULT_MIN_COST_DELTA_USD
 ) -> float:
-    """Compute percentage cost delta while avoiding false 100% spikes from $0.00 baselines.
-
-    When `first <= 0.0` and the absolute increase is strictly below `min_cost_delta_usd`,
-    returns `0.0` instead of reporting a spurious `100.0%` spike.
-    """
     if first > 0.0:
         return ((latest - first) / first) * 100.0
     delta = latest - first
-    if delta <= 0.0 or delta < min_cost_delta_usd:
-        return 0.0
-    return 100.0
+    return 0.0 if delta <= 0.0 or delta < min_cost_delta_usd else 100.0
 
 
 def _count_status_transitions(statuses: Sequence[str]) -> int:
@@ -200,19 +180,14 @@ def _compute_flakiness(
     *,
     min_transitions: int = DEFAULT_MIN_FLAKY_TRANSITIONS,
 ) -> float:
-    """Compute flakiness score in [0.0, 1.0] over non-skipped chronological statuses.
-
-    Requires at least ``min_transitions`` status flips (default 2: true oscillation
-    such as ``PASS -> FAIL -> PASS``) so a single bugfix (``FAIL -> PASS``) or clean
-    regression (``PASS -> FAIL``) is not misclassified as flaky.
-    """
+    """Compute flakiness score in [0.0, 1.0] requiring >= ``min_transitions`` flips."""
     effective = [s for s in statuses if s in ("passed", "failed")]
-    if len(effective) < 2:
-        return 0.0
-    transitions = sum(1 for a, b in zip(effective, effective[1:], strict=False) if a != b)
-    if transitions < min_transitions:
-        return 0.0
-    return transitions / (len(effective) - 1)
+    transitions = _count_status_transitions(effective)
+    return (
+        0.0
+        if len(effective) < 2 or transitions < min_transitions
+        else transitions / (len(effective) - 1)
+    )
 
 
 def _is_worker_shard_file(path: Path) -> bool:
@@ -221,91 +196,62 @@ def _is_worker_shard_file(path: Path) -> bool:
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str) or not (text := raw.strip()):
         return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
     try:
-        dt = datetime.fromisoformat(text)
+        dt = datetime.fromisoformat(f"{text[:-1]}+00:00" if text.endswith("Z") else text)
     except ValueError:
         return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
 def _extract_file_started_at(path: Path) -> datetime | None:
     """Return the earliest ``started_at`` UTC timestamp found in an evidence JSON/JSONL file."""
-    timestamps: list[datetime] = []
-    if path.suffix.lower() == ".jsonl":
-        try:
-            with path.open("r", encoding="utf-8") as fh:
-                for raw_line in fh:
-                    stripped = raw_line.strip()
-                    if not stripped:
-                        continue
-                    item = json.loads(stripped)
-                    if isinstance(item, dict):
-                        ts = _parse_iso_utc(item.get("started_at"))
-                        if ts is not None:
-                            timestamps.append(ts)
-        except Exception:
-            return None
-        return min(timestamps) if timestamps else None
-
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw_text = path.read_text(encoding="utf-8")
+        if path.suffix.lower() == ".jsonl":
+            records: list[Any] = [
+                json.loads(line) for line in raw_text.splitlines() if line.strip()
+            ]
+        else:
+            data = json.loads(raw_text)
+            if isinstance(data, list):
+                records = data
+            elif isinstance(data, dict):
+                ev = (
+                    data.get("evidences")
+                    if isinstance(data.get("evidences"), list)
+                    else data.get("tests")
+                )
+                records = ev if isinstance(ev, list) else [data]
+            else:
+                return None
     except Exception:
         return None
-
-    records: list[Any]
-    if isinstance(data, list):
-        records = data
-    elif isinstance(data, dict):
-        if isinstance(data.get("evidences"), list):
-            records = data["evidences"]
-        elif isinstance(data.get("tests"), list):
-            records = data["tests"]
-        else:
-            records = [data]
-    else:
-        return None
-
-    for item in records:
-        if isinstance(item, dict):
-            ts = _parse_iso_utc(item.get("started_at"))
-            if ts is not None:
-                timestamps.append(ts)
+    timestamps = [
+        ts
+        for item in records
+        if isinstance(item, dict) and (ts := _parse_iso_utc(item.get("started_at"))) is not None
+    ]
     return min(timestamps) if timestamps else None
 
 
 def _build_run_labels(paths: Sequence[Path]) -> list[str]:
     """Generate concise, unique display labels for chronological evidence file paths."""
-    stems = [p.stem for p in paths]
     stem_counts: dict[str, int] = {}
-    for s in stems:
-        stem_counts[s] = stem_counts.get(s, 0) + 1
-
-    raw_labels: list[str] = []
-    for p, stem in zip(paths, stems, strict=True):
-        if stem_counts[stem] == 1:
-            raw_labels.append(stem)
-        elif p.parent.name:
-            raw_labels.append(f"{p.parent.name}/{stem}")
-        else:
-            raw_labels.append(p.name)
-
-    # Disambiguate any remaining collisions deterministically
+    for p in paths:
+        stem_counts[p.stem] = stem_counts.get(p.stem, 0) + 1
+    raw_labels = [
+        p.stem
+        if stem_counts[p.stem] == 1
+        else (f"{p.parent.name}/{p.stem}" if p.parent.name else p.name)
+        for p in paths
+    ]
     seen: dict[str, int] = {}
     labels: list[str] = []
     for lbl in raw_labels:
-        count = seen.get(lbl, 0) + 1
-        seen[lbl] = count
-        if count == 1 and raw_labels.count(lbl) == 1:
-            labels.append(lbl)
-        else:
-            labels.append(f"{lbl} #{count}")
+        seen[lbl] = (count := seen.get(lbl, 0) + 1)
+        labels.append(lbl if count == 1 and raw_labels.count(lbl) == 1 else f"{lbl} #{count}")
     return labels
 
 
@@ -334,11 +280,16 @@ def discover_evidence_files(sources: Sequence[str | Path]) -> list[Path]:
                 and not p.name.startswith(".")
                 and not _is_worker_shard_file(p)
             ]
+            jsonl_dirs = {p.parent for p in candidates if p.name.lower() == "evidence.jsonl"}
+            candidates = [
+                p
+                for p in candidates
+                if not (p.name.lower() == "evidence.json" and p.parent in jsonl_dirs)
+            ]
 
             def _sort_key(p: Path, base: Path = path) -> tuple[int, datetime, str]:
                 rel = p.relative_to(base).as_posix()
-                ts = _extract_file_started_at(p)
-                if ts is not None:
+                if (ts := _extract_file_started_at(p)) is not None:
                     return (0, ts, rel)
                 try:
                     mtime = datetime.fromtimestamp(p.stat().st_mtime, tz=UTC)
@@ -373,18 +324,7 @@ def compute_trends(
     safe_title = _redact_inline_secrets(title)
     resolved_files = discover_evidence_files(evidence_files)
     if not resolved_files:
-        return TrendReport(
-            title=safe_title,
-            run_count=0,
-            runs=[],
-            tests=[],
-            flaky_tests=[],
-            overall_pass_rate=1.0,
-            first_total_cost_usd=0.0,
-            latest_total_cost_usd=0.0,
-            cost_delta_usd=0.0,
-            cost_increase_pct=None,
-        )
+        return TrendReport(title=safe_title, run_count=0)
 
     labels = _build_run_labels(resolved_files)
     run_snapshots: list[RunSnapshot] = []
@@ -411,8 +351,8 @@ def compute_trends(
             status = _effective_status(ev)
             dur_ms = float(ev.duration_ms)
             cost_usd = _extract_cost_usd(ev)
-            lcp_ms = _extract_lcp_ms(ev)
-            cls_val = _extract_cls(ev)
+            lcp_ms = _extract_max_vital(ev, "lcp_ms")
+            cls_val = _extract_max_vital(ev, "cls")
 
             if status == "passed":
                 run_passed += 1
@@ -454,46 +394,14 @@ def compute_trends(
     test_summaries: list[TestTrendSummary] = []
     for name in sorted(test_statuses):
         statuses = test_statuses[name]
-        durations = test_durations[name]
-        costs = test_costs[name]
-        lcps = test_lcps.get(name, [])
-        clss = test_clss.get(name, [])
-
-        passed_cnt = sum(1 for s in statuses if s == "passed")
-        failed_cnt = sum(1 for s in statuses if s == "failed")
-        skipped_cnt = sum(1 for s in statuses if s == "skipped")
+        durations, costs = test_durations[name], test_costs[name]
+        first_lcp, latest_lcp, lcp_delta = _series_delta(test_lcps.get(name, ()))
+        first_cls, latest_cls, cls_delta = _series_delta(test_clss.get(name, ()))
+        passed_cnt = statuses.count("passed")
+        failed_cnt = statuses.count("failed")
+        skipped_cnt = statuses.count("skipped")
         effective_cnt = passed_cnt + failed_cnt
-        pass_rate = (passed_cnt / effective_cnt) if effective_cnt > 0 else 1.0
         transitions = _count_status_transitions(statuses)
-        flakiness = _compute_flakiness(statuses, min_transitions=min_transitions)
-        is_flaky = transitions >= min_transitions
-
-        first_dur = durations[0]
-        latest_dur = durations[-1]
-        dur_delta = latest_dur - first_dur
-        dur_delta_pct = _compute_pct_delta(first_dur, latest_dur)
-
-        first_cost = costs[0]
-        latest_cost = costs[-1]
-        cost_delta = latest_cost - first_cost
-        cost_delta_pct = _compute_cost_pct_delta(
-            first_cost,
-            latest_cost,
-            min_cost_delta_usd=min_cost_delta_usd,
-        )
-
-        first_lcp = lcps[0] if lcps else None
-        latest_lcp = lcps[-1] if lcps else None
-        lcp_delta = (
-            (latest_lcp - first_lcp) if (first_lcp is not None and latest_lcp is not None) else None
-        )
-
-        first_cls = clss[0] if clss else None
-        latest_cls = clss[-1] if clss else None
-        cls_delta = (
-            (latest_cls - first_cls) if (first_cls is not None and latest_cls is not None) else None
-        )
-
         test_summaries.append(
             TestTrendSummary(
                 test_name=name,
@@ -501,19 +409,21 @@ def compute_trends(
                 passed=passed_cnt,
                 failed=failed_cnt,
                 skipped=skipped_cnt,
-                pass_rate=pass_rate,
-                flakiness_score=flakiness,
-                is_flaky=is_flaky,
+                pass_rate=(passed_cnt / effective_cnt) if effective_cnt > 0 else 1.0,
+                flakiness_score=_compute_flakiness(statuses, min_transitions=min_transitions),
+                is_flaky=transitions >= min_transitions,
                 transitions=transitions,
                 statuses=statuses,
-                first_duration_ms=first_dur,
-                latest_duration_ms=latest_dur,
-                duration_delta_ms=dur_delta,
-                duration_delta_pct=dur_delta_pct,
-                first_cost_usd=first_cost,
-                latest_cost_usd=latest_cost,
-                cost_delta_usd=cost_delta,
-                cost_delta_pct=cost_delta_pct,
+                first_duration_ms=durations[0],
+                latest_duration_ms=durations[-1],
+                duration_delta_ms=durations[-1] - durations[0],
+                duration_delta_pct=_compute_pct_delta(durations[0], durations[-1]),
+                first_cost_usd=costs[0],
+                latest_cost_usd=costs[-1],
+                cost_delta_usd=costs[-1] - costs[0],
+                cost_delta_pct=_compute_cost_pct_delta(
+                    costs[0], costs[-1], min_cost_delta_usd=min_cost_delta_usd
+                ),
                 first_lcp_ms=first_lcp,
                 latest_lcp_ms=latest_lcp,
                 lcp_delta_ms=lcp_delta,
@@ -595,9 +505,7 @@ def evaluate_trend_gates(
 
 
 def _fmt_signed_pct(pct: float | None) -> str:
-    if pct is None:
-        return ""
-    return f" ({pct:+.1f}%)"
+    return "" if pct is None else f" ({pct:+.1f}%)"
 
 
 def _fmt_duration_delta(t: TestTrendSummary) -> str:
@@ -611,65 +519,45 @@ def _fmt_cost_delta(t: TestTrendSummary) -> str:
 def _fmt_lcp_cls_delta(t: TestTrendSummary) -> str:
     if t.lcp_delta_ms is None and t.cls_delta is None:
         return "—"
-    lcp_part = f"LCP {t.lcp_delta_ms:+.0f}ms" if t.lcp_delta_ms is not None else "LCP —"
-    cls_part = f"CLS {t.cls_delta:+.3f}" if t.cls_delta is not None else "CLS —"
-    return f"{lcp_part} / {cls_part}"
+    lcp = f"LCP {t.lcp_delta_ms:+.0f}ms" if t.lcp_delta_ms is not None else "LCP —"
+    cls = f"CLS {t.cls_delta:+.3f}" if t.cls_delta is not None else "CLS —"
+    return f"{lcp} / {cls}"
 
 
 def format_trends_markdown(report: TrendReport) -> str:
     """Format a `TrendReport` as a clean GitHub-Flavored Markdown report."""
-    cost_pct_str = (
-        f" ({report.cost_increase_pct:+.1f}%)" if report.cost_increase_pct is not None else ""
-    )
-    lines: list[str] = [
+    lines = [
         f"# {_md_inline(report.title)}",
         "",
-        (
-            f"**Runs:** {report.run_count} | "
-            f"**Overall Pass Rate:** {report.overall_pass_rate * 100:.1f}% | "
-            f"**Flaky Tests:** {len(report.flaky_tests)} | "
-            f"**Total Cost:** ${report.first_total_cost_usd:.4f} -> "
-            f"${report.latest_total_cost_usd:.4f} ({report.cost_delta_usd:+.4f}${cost_pct_str})"
-        ),
+        f"**Runs:** {report.run_count} | **Overall Pass Rate:** {report.overall_pass_rate * 100:.1f}% | "
+        f"**Flaky Tests:** {len(report.flaky_tests)} | **Total Cost:** ${report.first_total_cost_usd:.4f} -> "
+        f"${report.latest_total_cost_usd:.4f} ({report.cost_delta_usd:+.4f}${_fmt_signed_pct(report.cost_increase_pct)})",
         "",
     ]
-
     if not report.tests:
-        lines.append("_No test evidence records found across the provided runs._")
-        lines.append("")
-        return "\n".join(lines)
-
+        return "\n".join([*lines, "_No test evidence records found across the provided runs._", ""])
     lines.extend(
         [
             "| Test | Runs | Pass Rate | Flakiness | Duration Δ | Cost Δ | LCP / CLS Δ |",
             "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
         ]
     )
-
-    for t in report.tests:
-        flaky_str = f"{t.flakiness_score * 100:.0f}% (FLAKY)" if t.is_flaky else "0%"
-        lines.append(
-            f"| `{_md_cell(t.test_name)}` | {t.runs} | {t.pass_rate * 100:.1f}% | "
-            f"{flaky_str} | {_fmt_duration_delta(t)} | {_fmt_cost_delta(t)} | "
-            f"{_fmt_lcp_cls_delta(t)} |"
-        )
-
+    lines.extend(
+        f"| `{_md_cell(t.test_name)}` | {t.runs} | {t.pass_rate * 100:.1f}% | "
+        f"{f'{t.flakiness_score * 100:.0f}% (FLAKY)' if t.is_flaky else '0%'} | "
+        f"{_fmt_duration_delta(t)} | {_fmt_cost_delta(t)} | {_fmt_lcp_cls_delta(t)} |"
+        for t in report.tests
+    )
     if report.flaky_tests:
         by_name = {t.test_name: t for t in report.tests}
         lines.extend(["", "## Flaky Tests", ""])
-        for name in report.flaky_tests:
-            item = by_name.get(name)
-            if item is None:
-                continue
-            history = " -> ".join(s.upper() for s in item.statuses)
-            lines.append(
-                f"- **`{_md_inline(name)}`** — flakiness `{item.flakiness_score:.2f}` "
-                f"({item.flakiness_score * 100:.0f}%), pass rate `{item.pass_rate * 100:.1f}%`, "
-                f"history: `{history}`"
-            )
-
-    lines.append("")
-    return "\n".join(lines)
+        lines.extend(
+            f"- **`{_md_inline(name)}`** — flakiness `{item.flakiness_score:.2f}` ({item.flakiness_score * 100:.0f}%), "
+            f"pass rate `{item.pass_rate * 100:.1f}%`, history: `{' -> '.join(s.upper() for s in item.statuses)}`"
+            for name in report.flaky_tests
+            if (item := by_name.get(name)) is not None
+        )
+    return "\n".join([*lines, ""])
 
 
 def _sanitize_trend_report(report: TrendReport) -> TrendReport:
@@ -699,197 +587,159 @@ def format_trends_json(report: TrendReport) -> str:
     return _sanitize_trend_report(report).model_dump_json(indent=2) + "\n"
 
 
+def _svg_shell(cls: str, width: int, height: int, aria: str, title: str, extra: str = "") -> str:
+    return (
+        f'<svg class="rw-svg-chart {cls}" viewBox="0 0 {width} {height}" role="img" aria-label="{aria}">'
+        f'<rect x="0" y="0" width="{width}" height="{height}" rx="8" fill="var(--surface-alt)" />'
+        f'<text x="16" y="23" fill="var(--text)" font-size="12.5" font-weight="700">{title}</text>{extra}'
+    )
+
+
+def _svg_txt(
+    x: float,
+    y: float,
+    text: str,
+    *,
+    anchor: str = "start",
+    size: str = "10.5",
+    fill: str = "var(--text-muted)",
+    mono: bool = True,
+) -> str:
+    font = ' font-family="monospace"' if mono else ""
+    return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}" fill="{fill}" font-size="{size}"{font}>{text}</text>'
+
+
 def _render_pass_rate_cost_svg(runs: Sequence[RunSnapshot]) -> str:
     """Render an inline SVG combo chart: run-over-run Pass Rate polyline + LLM Cost bars."""
-    width = 760
-    height = 280
-    pad_left = 56
-    pad_right = 68
-    pad_top = 40
-    pad_bottom = 52
-    chart_w = width - pad_left - pad_right
-    chart_h = height - pad_top - pad_bottom
-
+    width, height, pad_left, pad_right, pad_top, pad_bottom = 760, 280, 56, 68, 40, 52
+    chart_w, chart_h = width - pad_left - pad_right, height - pad_top - pad_bottom
+    legend = (
+        f'<rect x="{width - 235}" y="13" width="10" height="10" rx="2" fill="#2563eb" opacity="0.55" />'
+        + _svg_txt(width - 220, 22, "LLM Cost ($)", mono=False)
+        + f'<line x1="{width - 132}" y1="18" x2="{width - 114}" y2="18" stroke="#16a34a" stroke-width="2.5" />'
+        + f'<circle cx="{width - 123}" cy="18" r="3" fill="#16a34a" />'
+        + _svg_txt(width - 108, 22, "Pass Rate (%)", mono=False)
+    )
     parts: list[str] = [
-        f'<svg class="rw-svg-chart rw-trend-svg" viewBox="0 0 {width} {height}" '
-        'role="img" aria-label="Run-over-run Pass Rate and LLM Cost Trend Chart">',
-        f'<rect x="0" y="0" width="{width}" height="{height}" rx="8" fill="var(--surface-alt)" />',
-        '<text x="16" y="23" fill="var(--text)" font-size="12.5" font-weight="700">'
-        "Pass Rate (%) &amp; LLM Cost (USD) Across Runs</text>",
-        # Legend
-        f'<rect x="{width - 235}" y="13" width="10" height="10" rx="2" fill="#2563eb" opacity="0.55" />',
-        f'<text x="{width - 220}" y="22" fill="var(--text-muted)" font-size="10.5">LLM Cost ($)</text>',
-        f'<line x1="{width - 132}" y1="18" x2="{width - 114}" y2="18" stroke="#16a34a" stroke-width="2.5" />',
-        f'<circle cx="{width - 123}" cy="18" r="3" fill="#16a34a" />',
-        f'<text x="{width - 108}" y="22" fill="var(--text-muted)" font-size="10.5">Pass Rate (%)</text>',
+        _svg_shell(
+            "rw-trend-svg",
+            width,
+            height,
+            "Run-over-run Pass Rate and LLM Cost Trend Chart",
+            "Pass Rate (%) &amp; LLM Cost (USD) Across Runs",
+            legend,
+        )
     ]
-
     if not runs:
         parts.append(
-            f'<text x="{width / 2:.1f}" y="{height / 2:.1f}" text-anchor="middle" '
-            'fill="var(--text-muted)" font-size="12">No runs available to chart.</text>'
+            _svg_txt(
+                width / 2.0,
+                height / 2.0,
+                "No runs available to chart.",
+                anchor="middle",
+                size="12",
+                mono=False,
+            )
+            + "</svg>"
         )
-        parts.append("</svg>")
         return "".join(parts)
 
     max_cost = max((r.total_cost_usd for r in runs), default=0.0)
     cost_scale_max = max_cost * 1.15 if max_cost > 0.0 else 1.0
-
-    # Horizontal gridlines & dual Y-axes
     for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
         y = pad_top + (1.0 - frac) * chart_h
         parts.append(
-            f'<line x1="{pad_left}" y1="{y:.1f}" x2="{pad_left + chart_w}" y2="{y:.1f}" '
-            'stroke="var(--border)" stroke-dasharray="3,3" />'
-        )
-        parts.append(
-            f'<text x="{pad_left - 8}" y="{y + 3.5:.1f}" text-anchor="end" '
-            f'fill="var(--text-muted)" font-size="10" font-family="monospace">'
-            f"{int(round(frac * 100))}%</text>"
-        )
-        cost_tick = cost_scale_max * frac
-        parts.append(
-            f'<text x="{pad_left + chart_w + 8}" y="{y + 3.5:.1f}" text-anchor="start" '
-            f'fill="var(--text-muted)" font-size="10" font-family="monospace">'
-            f"${cost_tick:.3f}</text>"
+            f'<line x1="{pad_left}" y1="{y:.1f}" x2="{pad_left + chart_w}" y2="{y:.1f}" stroke="var(--border)" stroke-dasharray="3,3" />'
+            + _svg_txt(pad_left - 8, y + 3.5, f"{int(round(frac * 100))}%", anchor="end", size="10")
+            + _svg_txt(pad_left + chart_w + 8, y + 3.5, f"${cost_scale_max * frac:.3f}", size="10")
         )
 
     n = len(runs)
     bar_slot = chart_w / max(n, 1)
     bar_w = min(44.0, max(12.0, bar_slot * 0.48))
-
     points: list[tuple[float, float, RunSnapshot]] = []
     for idx, run in enumerate(runs):
         cx = pad_left + chart_w / 2.0 if n == 1 else pad_left + (idx + 0.5) * bar_slot
-
-        # Cost bar
-        cost_ratio = min(1.0, max(0.0, run.total_cost_usd / cost_scale_max))
-        bh = cost_ratio * chart_h
-        by = pad_top + chart_h - bh
+        bh = min(1.0, max(0.0, run.total_cost_usd / cost_scale_max)) * chart_h
         safe_label = _redact_inline_secrets(run.label)
         if bh > 0.0:
-            cost_tip = f"{safe_label}: LLM cost ${run.total_cost_usd:.4f}"
             parts.append(
-                f'<rect x="{cx - bar_w / 2.0:.1f}" y="{by:.1f}" width="{bar_w:.1f}" '
-                f'height="{max(2.0, bh):.1f}" rx="3" fill="#2563eb" opacity="0.45">'
-                f"<title>{_esc(cost_tip)}</title></rect>"
+                f'<rect x="{cx - bar_w / 2.0:.1f}" y="{pad_top + chart_h - bh:.1f}" width="{bar_w:.1f}" height="{max(2.0, bh):.1f}" rx="3" fill="#2563eb" opacity="0.45"><title>{_esc(f"{safe_label}: LLM cost ${run.total_cost_usd:.4f}")}</title></rect>'
             )
-
-        # Pass rate point
-        pr = min(1.0, max(0.0, run.pass_rate))
-        py = pad_top + (1.0 - pr) * chart_h
-        points.append((cx, py, run))
-
-        # X-axis label
-        short_label = _truncate(safe_label, 14)
+        points.append((cx, pad_top + (1.0 - min(1.0, max(0.0, run.pass_rate))) * chart_h, run))
         parts.append(
-            f'<text x="{cx:.1f}" y="{pad_top + chart_h + 18}" text-anchor="middle" '
-            f'fill="var(--text-muted)" font-size="10.5" font-family="monospace">'
-            f"{_esc(short_label)}</text>"
-        )
-        parts.append(
-            f'<text x="{cx:.1f}" y="{pad_top + chart_h + 33}" text-anchor="middle" '
-            f'fill="var(--text-muted)" font-size="9.5" font-family="monospace">'
-            f"{run.passed}/{run.total_tests}</text>"
+            _svg_txt(cx, pad_top + chart_h + 18, _esc(_truncate(safe_label, 14)), anchor="middle")
+            + _svg_txt(
+                cx,
+                pad_top + chart_h + 33,
+                f"{run.passed}/{run.total_tests}",
+                anchor="middle",
+                size="9.5",
+            )
         )
 
-    # Pass rate polyline
     if len(points) >= 2:
         poly_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in points)
         parts.append(
-            f'<polyline fill="none" stroke="#16a34a" stroke-width="2.5" '
-            f'stroke-linejoin="round" stroke-linecap="round" points="{poly_pts}" />'
+            f'<polyline fill="none" stroke="#16a34a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" points="{poly_pts}" />'
         )
-
-    # Pass rate markers & tooltips
     for cx, py, run in points:
         color = "#16a34a" if run.failed == 0 else ("#d97706" if run.pass_rate >= 0.5 else "#dc2626")
-        safe_label = _redact_inline_secrets(run.label)
-        tip = (
-            f"{safe_label}: {run.pass_rate * 100:.1f}% pass rate "
-            f"({run.passed} passed, {run.failed} failed, {run.skipped} skipped) · "
-            f"cost ${run.total_cost_usd:.4f}"
-        )
+        tip = f"{_redact_inline_secrets(run.label)}: {run.pass_rate * 100:.1f}% pass rate ({run.passed} passed, {run.failed} failed, {run.skipped} skipped) · cost ${run.total_cost_usd:.4f}"
         parts.append(
-            f'<circle cx="{cx:.1f}" cy="{py:.1f}" r="4.5" fill="{color}" '
-            f'stroke="var(--surface)" stroke-width="1.5"><title>{_esc(tip)}</title></circle>'
+            f'<circle cx="{cx:.1f}" cy="{py:.1f}" r="4.5" fill="{color}" stroke="var(--surface)" stroke-width="1.5"><title>{_esc(tip)}</title></circle>'
         )
-
     parts.append("</svg>")
     return "".join(parts)
 
 
 def _render_flakiness_svg(tests: Sequence[TestTrendSummary]) -> str:
     """Render an inline SVG horizontal flakiness bar chart."""
-    width = 760
-    top_pad = 36
-    bottom_pad = 18
-    row_h = 28
-    label_w = 260
-    chart_w = 390
-
+    width, top_pad, bottom_pad, row_h, label_w, chart_w = 760, 36, 18, 28, 260, 390
     ranked = sorted(tests, key=lambda t: (-t.flakiness_score, t.test_name))[:20]
-
     if not ranked:
-        height = 110
         return (
-            f'<svg class="rw-svg-chart rw-flakiness-svg" viewBox="0 0 {width} {height}" '
-            'role="img" aria-label="Test Flakiness Score Chart">'
-            f'<rect x="0" y="0" width="{width}" height="{height}" rx="8" fill="var(--surface-alt)" />'
-            '<text x="16" y="23" fill="var(--text)" font-size="12.5" font-weight="700">'
-            "Flakiness Score by Test</text>"
-            f'<text x="{width / 2:.1f}" y="68" text-anchor="middle" fill="var(--text-muted)" '
-            'font-size="12">No tests recorded.</text></svg>'
+            _svg_shell(
+                "rw-flakiness-svg",
+                width,
+                110,
+                "Test Flakiness Score Chart",
+                "Flakiness Score by Test",
+            )
+            + _svg_txt(
+                width / 2.0, 68, "No tests recorded.", anchor="middle", size="12", mono=False
+            )
+            + "</svg>"
         )
 
-    height = top_pad + len(ranked) * row_h + bottom_pad
     parts: list[str] = [
-        f'<svg class="rw-svg-chart rw-flakiness-svg" viewBox="0 0 {width} {height}" '
-        'role="img" aria-label="Test Flakiness Score Chart">',
-        f'<rect x="0" y="0" width="{width}" height="{height}" rx="8" fill="var(--surface-alt)" />',
-        '<text x="16" y="23" fill="var(--text)" font-size="12.5" font-weight="700">'
-        "Flakiness Score by Test (0% = Stable, 100% = Flips Every Run)</text>",
+        _svg_shell(
+            "rw-flakiness-svg",
+            width,
+            top_pad + len(ranked) * row_h + bottom_pad,
+            "Test Flakiness Score Chart",
+            "Flakiness Score by Test (0% = Stable, 100% = Flips Every Run)",
+        )
     ]
-
     for idx, t in enumerate(ranked):
-        y = top_pad + idx * row_h
-        score = min(1.0, max(0.0, t.flakiness_score))
-        if not t.is_flaky or score == 0.0:
-            bar_color = "#16a34a"
-            bar_w = 4.0
-            val_label = "0% (stable)"
-        elif score < 0.5:
-            bar_color = "#d97706"
-            bar_w = max(8.0, score * chart_w)
-            val_label = f"{score * 100:.0f}% (flaky)"
-        else:
-            bar_color = "#dc2626"
-            bar_w = max(8.0, score * chart_w)
-            val_label = f"{score * 100:.0f}% (flaky)"
-
+        y, score = top_pad + idx * row_h, min(1.0, max(0.0, t.flakiness_score))
+        bar_color, bar_w, val_label = (
+            ("#16a34a", 4.0, "0% (stable)")
+            if (not t.is_flaky or score == 0.0)
+            else (
+                ("#d97706" if score < 0.5 else "#dc2626"),
+                max(8.0, score * chart_w),
+                f"{score * 100:.0f}% (flaky)",
+            )
+        )
         safe_name = _redact_inline_secrets(t.test_name)
-        short_name = _truncate(safe_name, 34)
-        tip = (
-            f"{safe_name}: flakiness {score * 100:.1f}% "
-            f"({t.passed}P/{t.failed}F/{t.skipped}S across {t.runs} runs)"
-        )
+        tip = f"{safe_name}: flakiness {score * 100:.1f}% ({t.passed}P/{t.failed}F/{t.skipped}S across {t.runs} runs)"
         parts.append(
-            f'<text x="14" y="{y + 17}" fill="var(--text)" font-size="11" '
-            f'font-family="monospace">{_esc(short_name)}</text>'
+            _svg_txt(14, y + 17, _esc(_truncate(safe_name, 34)), size="11", fill="var(--text)")
+            + f'<rect x="{label_w}" y="{y + 6}" width="{chart_w}" height="14" rx="3" fill="rgba(148,163,184,0.18)" />'
+            + f'<rect x="{label_w}" y="{y + 6}" width="{bar_w:.1f}" height="14" rx="3" fill="{bar_color}"><title>{_esc(tip)}</title></rect>'
+            + _svg_txt(label_w + chart_w + 10, y + 17, _esc(val_label))
         )
-        parts.append(
-            f'<rect x="{label_w}" y="{y + 6}" width="{chart_w}" height="14" rx="3" '
-            'fill="rgba(148,163,184,0.18)" />'
-        )
-        parts.append(
-            f'<rect x="{label_w}" y="{y + 6}" width="{bar_w:.1f}" height="14" rx="3" '
-            f'fill="{bar_color}"><title>{_esc(tip)}</title></rect>'
-        )
-        parts.append(
-            f'<text x="{label_w + chart_w + 10}" y="{y + 17}" fill="var(--text-muted)" '
-            f'font-size="10.5" font-family="monospace">{_esc(val_label)}</text>'
-        )
-
     parts.append("</svg>")
     return "".join(parts)
 
@@ -908,15 +758,12 @@ _TRENDS_CSS: str = _load_trends_css()
 
 
 def _render_status_dots(statuses: Sequence[str]) -> str:
-    dots: list[str] = []
-    for idx, st in enumerate(statuses, start=1):
-        norm = st if st in ("passed", "failed", "skipped") else "skipped"
-        short = "P" if norm == "passed" else ("F" if norm == "failed" else "S")
-        label = norm.upper()
-        dots.append(
-            f'<span class="dot dot-{norm}" title="{_esc(f"Run {idx}: {label}")}">'
-            f"{_esc(short)}</span>"
-        )
+    dots = [
+        f'<span class="dot dot-{norm}" title="{_esc(f"Run {idx}: {norm.upper()}")}">'
+        f"{'P' if norm == 'passed' else ('F' if norm == 'failed' else 'S')}</span>"
+        for idx, st in enumerate(statuses, start=1)
+        for norm in (st if st in ("passed", "failed", "skipped") else "skipped",)
+    ]
     return f'<span class="status-strip">{"".join(dots)}</span>'
 
 
@@ -987,56 +834,44 @@ def render_trends_html(report: TrendReport) -> str:
         f"({report.cost_delta_usd:+.4f}$, {cost_pct_label})"
     )
 
+    kpi_html = (
+        _kpi_card(
+            "Chronological Runs",
+            str(report.run_count),
+            f'<div class="kpi-sub">{len(report.tests)} unique test(s) tracked</div>',
+        )
+        + _kpi_card(
+            "Overall Pass Rate",
+            f"{report.overall_pass_rate * 100:.1f}%",
+            f'<div class="kpi-sub"><span class="badge {pass_cls}">Zero-Trust Verified</span></div>',
+        )
+        + _kpi_card(
+            "Flaky Tests",
+            str(flaky_count),
+            f'<div class="kpi-sub"><span class="badge {flaky_cls}">'
+            f"{'Action Required' if flaky_count > 0 else 'Zero Flakiness'}</span></div>",
+        )
+        + _kpi_card(
+            "Latest Run LLM Cost",
+            f"${report.latest_total_cost_usd:.4f}",
+            f'<div class="kpi-sub mono">{_esc(cost_sub)}</div>',
+        )
+    )
     return (
         "<!DOCTYPE html>\n"
-        '<html lang="en">\n'
-        "<head>\n"
-        '<meta charset="utf-8" />\n'
+        '<html lang="en">\n<head>\n<meta charset="utf-8" />\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1" />\n'
-        f"<title>{escaped_title}</title>\n"
-        f"<style>{_TRENDS_CSS}</style>\n"
-        "</head>\n"
-        "<body>\n"
-        "<header>\n"
-        f"<h1>{escaped_title}</h1>\n"
+        f"<title>{escaped_title}</title>\n<style>{_TRENDS_CSS}</style>\n</head>\n"
+        f"<body>\n<header>\n<h1>{escaped_title}</h1>\n"
         '<p class="subtitle">Reinwright Zero-Trust Historical Trends Dashboard (Offline Self-Contained HTML5)</p>\n'
-        "</header>\n"
-        "<main>\n"
-        '<section class="kpi-grid" aria-label="Summary KPIs">\n'
-        '<div class="kpi-card">'
-        '<div class="kpi-label">Chronological Runs</div>'
-        f'<div class="kpi-value mono">{report.run_count}</div>'
-        f'<div class="kpi-sub">{len(report.tests)} unique test(s) tracked</div>'
-        "</div>\n"
-        '<div class="kpi-card">'
-        '<div class="kpi-label">Overall Pass Rate</div>'
-        f'<div class="kpi-value mono">{report.overall_pass_rate * 100:.1f}%</div>'
-        f'<div class="kpi-sub"><span class="badge {pass_cls}">Zero-Trust Verified</span></div>'
-        "</div>\n"
-        '<div class="kpi-card">'
-        '<div class="kpi-label">Flaky Tests</div>'
-        f'<div class="kpi-value mono">{flaky_count}</div>'
-        f'<div class="kpi-sub"><span class="badge {flaky_cls}">'
-        f"{'Action Required' if flaky_count > 0 else 'Zero Flakiness'}</span></div>"
-        "</div>\n"
-        '<div class="kpi-card">'
-        '<div class="kpi-label">Latest Run LLM Cost</div>'
-        f'<div class="kpi-value mono">${report.latest_total_cost_usd:.4f}</div>'
-        f'<div class="kpi-sub mono">{_esc(cost_sub)}</div>'
-        "</div>\n"
-        "</section>\n"
+        "</header>\n<main>\n"
+        f'<section class="kpi-grid" aria-label="Summary KPIs">\n{kpi_html}</section>\n'
         '<section class="charts-grid">\n'
         f'<div class="panel"><h2>Run-over-Run Pass Rate &amp; Cost</h2>{trend_svg}</div>\n'
         f'<div class="panel"><h2>Test Flakiness Distribution</h2>{flakiness_svg}</div>\n'
-        "</section>\n"
-        '<section class="panel">\n'
-        "<h2>Per-Test Historical Trends</h2>\n"
-        f"{table_section}\n"
-        "</section>\n"
+        f'</section>\n<section class="panel">\n<h2>Per-Test Historical Trends</h2>\n{table_section}\n</section>\n'
         "<footer>Generated by Reinwright Historical Trends — Pure Offline HTML5 + Inline SVG</footer>\n"
-        "</main>\n"
-        "</body>\n"
-        "</html>\n"
+        "</main>\n</body>\n</html>\n"
     )
 
 

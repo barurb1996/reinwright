@@ -27,6 +27,7 @@ from reinwright.harness._harness_helpers import (
     _LOCAL_STORAGE_JS,
     _SESSION_STORAGE_JS,
     _active_url_rules,
+    _auth_matrix_probe_patterns,
     _check_selector_visible,
     _format_failure_report,
     _has_active_page_invariants,
@@ -388,6 +389,10 @@ class AsyncAssertionHarness:
             self._sync._a11y_reports.append(report)
         return report
 
+    async def _raise_fail_fast(self, exc_cls: type[ZeroTrustViolationError], **kw: Any) -> None:
+        ver_report = await self.aevaluate()
+        raise exc_cls(_format_failure_report(self.test_name, ver_report), report=ver_report, **kw)
+
     async def audit_security(
         self,
         *,
@@ -395,7 +400,7 @@ class AsyncAssertionHarness:
         check_headers: bool = True,
         check_cookies: bool = True,
         check_secrets: bool = True,
-        check_storage: bool = False,
+        check_storage: bool = True,
         check_https: bool = False,
         trusted_origins: Sequence[str] | None = None,
         httponly_exempt_cookies: Collection[str] | None = None,
@@ -434,12 +439,7 @@ class AsyncAssertionHarness:
             require_httponly_all=require_httponly_all,
         )
         if triggered:
-            ver_report = await self.aevaluate()
-            raise SecurityViolationError(
-                _format_failure_report(self.test_name, ver_report),
-                findings=triggered,
-                report=ver_report,
-            )
+            await self._raise_fail_fast(SecurityViolationError, findings=triggered)
         return report
 
     async def collect_web_vitals(self, *, timeout_s: float = 0.0) -> WebVitalsReport:
@@ -509,12 +509,7 @@ class AsyncAssertionHarness:
         with self._sync._lock:
             self._sync._visual_diffs.append(result)
         if fail_fast and not result.passed:
-            ver_report = await self.aevaluate()
-            raise VisualRegressionError(
-                _format_failure_report(self.test_name, ver_report),
-                diffs=[result],
-                report=ver_report,
-            )
+            await self._raise_fail_fast(VisualRegressionError, diffs=[result])
         return result
 
     async def expect_auth_matrix(
@@ -531,7 +526,11 @@ class AsyncAssertionHarness:
             raise TypeError("expect_auth_matrix() requires 'cases'.")
         from reinwright.api.security_probes import arun_auth_matrix, run_auth_matrix
 
-        with self._sync._negative_probe_scope(cross_thread=True):
+        with contextlib.ExitStack() as stack:
+            for pat in _auth_matrix_probe_patterns(client, cases):
+                stack.enter_context(
+                    self._sync._negative_probe_scope(url_pattern=pat, cross_thread=True)
+                )
             report = (
                 await arun_auth_matrix(
                     client, roles=roles, cases=cases, body_predicate=body_predicate
@@ -545,11 +544,8 @@ class AsyncAssertionHarness:
             report, client=client, cases=cases, roles=roles, name=name
         )
         if fail_fast and not report.passed:
-            ver_report = await self.aevaluate()
-            raise SecurityViolationError(
-                _format_failure_report(self.test_name, ver_report),
-                findings=list(report.security_findings),
-                report=ver_report,
+            await self._raise_fail_fast(
+                SecurityViolationError, findings=list(report.security_findings)
             )
         return report
 
@@ -571,43 +567,28 @@ class AsyncAssertionHarness:
     ) -> IdempotencyReport:
         from reinwright.api.security_probes import arun_idempotency_probe, run_idempotency_probe
 
+        probe_kw: dict[str, Any] = {
+            "concurrency": concurrency,
+            "json_body": json_body,
+            "headers": headers,
+            "idempotency_key": idempotency_key,
+            "id_json_path": id_json_path,
+            "state_check": state_check,
+            "allowed_statuses": allowed_statuses,
+        }
         with self._sync._negative_probe_scope(url_pattern=path, cross_thread=True):
             report = (
-                await arun_idempotency_probe(
-                    client,
-                    method,
-                    path,
-                    concurrency=concurrency,
-                    json_body=json_body,
-                    headers=headers,
-                    idempotency_key=idempotency_key,
-                    id_json_path=id_json_path,
-                    state_check=state_check,
-                    allowed_statuses=allowed_statuses,
-                )
+                await arun_idempotency_probe(client, method, path, **probe_kw)
                 if _is_async_api_client(client)
                 else await asyncio.to_thread(
-                    run_idempotency_probe,
-                    client,
-                    method,
-                    path,
-                    concurrency=concurrency,
-                    json_body=json_body,
-                    headers=headers,
-                    idempotency_key=idempotency_key,
-                    id_json_path=id_json_path,
-                    state_check=state_check,
-                    allowed_statuses=allowed_statuses,
+                    run_idempotency_probe, client, method, path, **probe_kw
                 )
             )
         self._sync.chaos._record_idempotency_report(
             report, method=method, path=path, concurrency=concurrency, name=name
         )
         if fail_fast and not report.passed:
-            ver_report = await self.aevaluate()
-            raise ZeroTrustViolationError(
-                _format_failure_report(self.test_name, ver_report), report=ver_report
-            )
+            await self._raise_fail_fast(ZeroTrustViolationError)
         return report
 
     async def expect_sql_row(
@@ -643,10 +624,7 @@ class AsyncAssertionHarness:
         )
         self._sync.record_assertion_result(result)
         if fail_fast and not result.passed:
-            report = await self.aevaluate()
-            raise ZeroTrustViolationError(
-                _format_failure_report(self.test_name, report), report=report
-            )
+            await self._raise_fail_fast(ZeroTrustViolationError)
         return result
 
     def capture_webhooks(
@@ -914,13 +892,27 @@ class AsyncAssertionHarness:
         """Alias for :meth:`averify`."""
         return await self.averify()
 
+    def _reject_sync_with_async_target(self) -> None:
+        if (
+            self._async_driver is not None
+            or self._page is not None
+            or self._async_bridge is not None
+        ):
+            raise RuntimeError(
+                "AsyncAssertionHarness has an attached async driver/page/bridge; "
+                "await averify()/aevaluate() instead."
+            )
+
     def finalize(self) -> VerificationReport:
+        self._reject_sync_with_async_target()
         return self._sync.verify()
 
     def evaluate(self) -> VerificationReport:
+        self._reject_sync_with_async_target()
         return self._sync.evaluate()
 
     def verify(self) -> VerificationReport:
+        self._reject_sync_with_async_target()
         return self._sync.verify()
 
     def build_evidence(

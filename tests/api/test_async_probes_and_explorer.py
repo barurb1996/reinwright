@@ -867,3 +867,109 @@ def test_auth_matrix_zero_checks_emits_finding_clean_message_and_redacts_metadat
             assert async_rep.security_findings[0].rule_id == "auth-matrix-zero-checks"
 
     asyncio.run(_run_async())
+
+
+@pytest.mark.parametrize("status_code", [404, 401, 422])
+def test_idempotency_probe_fails_closed_when_zero_2xx_unless_non_2xx_allowed(
+    status_code: int,
+) -> None:
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, json={"error": "rejected"})
+
+    with ReinwrightAPIClient(
+        base_url="https://api.example.test",
+        transport=httpx.MockTransport(_handler),
+    ) as client:
+        rep = run_idempotency_probe(client, "POST", "/pay", concurrency=5)
+        assert rep.success_count == 0
+        assert rep.passed is False
+        assert "zero 2xx" in rep.message.lower()
+
+        # Explicitly allowing only non-2xx statuses permits the probe to pass
+        allowed_rep = run_idempotency_probe(
+            client, "POST", "/pay", concurrency=5, allowed_statuses={status_code}
+        )
+        assert allowed_rep.passed is True
+
+    async def _run_async() -> None:
+        async with AsyncReinwrightAPIClient(
+            base_url="https://api.example.test",
+            transport=httpx.MockTransport(_handler),
+        ) as aclient:
+            arep = await arun_idempotency_probe(aclient, "POST", "/pay", concurrency=5)
+            assert arep.success_count == 0
+            assert arep.passed is False
+            assert "zero 2xx" in arep.message.lower()
+
+            # Mixed {200, status_code} with zero 2xx still fails closed
+            mixed_rep = await arun_idempotency_probe(
+                aclient, "POST", "/pay", concurrency=5, allowed_statuses={200, status_code}
+            )
+            assert mixed_rep.passed is False
+
+            allowed_arep = await arun_idempotency_probe(
+                aclient, "POST", "/pay", concurrency=5, allowed_statuses={status_code}
+            )
+            assert allowed_arep.passed is True
+
+    asyncio.run(_run_async())
+
+
+@pytest.mark.asyncio
+async def test_async_client_contextvar_probe_depth_and_scoped_auth_matrix_do_not_mute_5xx() -> None:
+    from reinwright.exceptions import ZeroTrustViolationError
+    from reinwright.harness.async_harness import AsyncAssertionHarness
+
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/orders/1":
+            probe_started.set()
+            await release_probe.wait()
+            return httpx.Response(401, json={"error": "unauthorized"})
+        if request.url.path == "/boom":
+            return httpx.Response(500, json={"error": "real outage"})
+        return httpx.Response(200, json={"ok": True})
+
+    cases = [
+        AuthMatrixCase(
+            name="order_1",
+            method="GET",
+            path="/orders/1",
+            expected_statuses={"anon": {401}},
+        )
+    ]
+    harness = AsyncAssertionHarness(test_name="scoped_probe_isolation")
+    harness.invariants(no_5xx=True, no_4xx=False)
+
+    async with AsyncReinwrightAPIClient(
+        base_url="https://api.example.test",
+        transport=httpx.MockTransport(_handler),
+    ) as client:
+        harness.attach_async_api(client)
+
+        async def _normal_call() -> Any:
+            await probe_started.wait()
+            try:
+                return await client.get("/boom")
+            finally:
+                release_probe.set()
+
+        matrix_rep, boom_resp = await asyncio.gather(
+            harness.expect_auth_matrix(client, cases, roles={"anon": {}}),
+            _normal_call(),
+        )
+        assert matrix_rep.passed is True
+        assert boom_resp.status_code == 500
+        assert boom_resp.record.is_negative_probe is False
+        assert any(
+            r.url.endswith("/orders/1") and r.is_negative_probe for r in harness.network_records
+        )
+        assert any(
+            r.url.endswith("/boom") and not r.is_negative_probe for r in harness.network_records
+        )
+        with pytest.raises(ZeroTrustViolationError) as exc_info:
+            await harness.averify()
+        assert any(v.rule == "no_5xx" for v in exc_info.value.report.invariant_violations)
+

@@ -9,6 +9,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -142,6 +143,7 @@ class _BaseAPIClient:
         redactor: Any | None,
         on_record: Callable[[NetworkRecord], Any] | None,
         on_assertion: Callable[[AssertionResult], Any] | None,
+        use_contextvar_probe_depth: bool = False,
     ) -> None:
         self.base_url = base_url
         self._secret_header_names: frozenset[str] = frozenset(
@@ -159,7 +161,23 @@ class _BaseAPIClient:
         self.records: list[NetworkRecord] = []
         self.history: list[NetworkRecord] = self.records
         self._session_start = time.perf_counter()
-        self._negative_probe_depth: int = 0
+        self._negative_probe_depth_var: ContextVar[int] | None = (
+            ContextVar("rw_negative_probe_depth", default=0) if use_contextvar_probe_depth else None
+        )
+        self._negative_probe_depth_val: int = 0
+
+    @property
+    def _negative_probe_depth(self) -> int:
+        var = self._negative_probe_depth_var
+        return var.get() if var is not None else self._negative_probe_depth_val
+
+    @_negative_probe_depth.setter
+    def _negative_probe_depth(self, value: int) -> None:
+        v = max(0, int(value))
+        if (var := self._negative_probe_depth_var) is not None:
+            var.set(v)
+        else:
+            self._negative_probe_depth_val = v
 
     def _redact_url_value(self, url: str) -> str:
         safe = redact_url(url)
@@ -194,6 +212,64 @@ class _BaseAPIClient:
             return res
         return record
 
+    def _make_api_record(
+        self,
+        *,
+        method: str,
+        raw_url: str,
+        status: int | None,
+        resource_type: str = "fetch",
+        raw_req_headers: Mapping[str, str],
+        raw_resp_headers: Mapping[str, str],
+        req_body: Any,
+        response_body: Any = None,
+        failed: bool = False,
+        failure_text: str | None = None,
+        duration_ms: float,
+        started_offset_ms: float,
+        graphql_operation: str | None = None,
+        extra_secret_names: frozenset[str] | None = None,
+        is_negative_probe: bool,
+        has_failure_text: bool = False,
+    ) -> NetworkRecord:
+        return NetworkRecord(
+            method=method,
+            url=self._redact_url_value(raw_url),
+            status=status,
+            resource_type=resource_type,
+            request_headers=self._redact_headers_value(
+                raw_req_headers, extra_secret_names=extra_secret_names
+            ),
+            response_headers=(
+                self._redact_headers_value(raw_resp_headers, extra_secret_names=extra_secret_names)
+                if raw_resp_headers
+                else {}
+            ),
+            request_body=self._redact_body_value(req_body),
+            response_body=self._redact_body_value(response_body)
+            if response_body is not None
+            else None,
+            failed=failed,
+            failure_text=(
+                self._redact_text_value(failure_text) if failure_text is not None else None
+            ),
+            duration_ms=duration_ms,
+            graphql_operation=graphql_operation,
+            source="api",
+            is_negative_probe=is_negative_probe,
+            started_offset_ms=started_offset_ms,
+        ).with_raw_snapshot(
+            url=raw_url,
+            request_headers=dict(raw_req_headers),
+            response_headers=dict(raw_resp_headers),
+            request_body=copy.deepcopy(req_body) if req_body is not None else None,
+            response_body=copy.deepcopy(response_body) if response_body is not None else None,
+            failure_text=failure_text,
+            has_request_body=True,
+            has_response_body=True,
+            has_failure_text=has_failure_text,
+        )
+
     def _build_failed_record_common(
         self,
         *,
@@ -211,9 +287,7 @@ class _BaseAPIClient:
         secret_header_names: frozenset[str],
         is_negative_probe: bool,
     ) -> NetworkRecord:
-        merged_req_headers = dict(client_headers)
-        if headers:
-            merged_req_headers.update(headers)
+        merged_req_headers = {**client_headers, **(headers or {})}
         if (exc_req := getattr(exc, "request", None)) is not None:
             raw_failed_url = str(exc_req.url)
         else:
@@ -221,33 +295,20 @@ class _BaseAPIClient:
             if params is not None:
                 with contextlib.suppress(Exception):
                     raw_failed_url = str(httpx.URL(raw_failed_url).copy_merge_params(params))
-        return NetworkRecord(
+        return self._make_api_record(
             method=method,
-            url=self._redact_url_value(raw_failed_url),
+            raw_url=raw_failed_url,
             status=None,
-            resource_type="fetch",
-            request_headers=self._redact_headers_value(
-                merged_req_headers, extra_secret_names=secret_header_names
-            ),
-            response_headers={},
-            request_body=self._redact_body_value(req_body),
-            response_body=None,
+            raw_req_headers=merged_req_headers,
+            raw_resp_headers={},
+            req_body=req_body,
             failed=True,
-            failure_text=self._redact_text_value(str(exc)),
-            duration_ms=duration_ms,
-            graphql_operation=graphql_operation,
-            source="api",
-            is_negative_probe=is_negative_probe,
-            started_offset_ms=started_offset_ms,
-        ).with_raw_snapshot(
-            url=raw_failed_url,
-            request_headers=merged_req_headers,
-            response_headers={},
-            request_body=copy.deepcopy(req_body) if req_body is not None else None,
-            response_body=None,
             failure_text=str(exc),
-            has_request_body=True,
-            has_response_body=True,
+            duration_ms=duration_ms,
+            started_offset_ms=started_offset_ms,
+            graphql_operation=graphql_operation,
+            extra_secret_names=secret_header_names,
+            is_negative_probe=is_negative_probe,
             has_failure_text=True,
         )
 
@@ -268,34 +329,19 @@ class _BaseAPIClient:
         raw_resp_headers = _extract_headers(response.headers)
         parsed_body = _parse_response_body(response)
         raw_url = str(response.url)
-        record = NetworkRecord(
+        record = self._make_api_record(
             method=upper_method,
-            url=self._redact_url_value(raw_url),
+            raw_url=raw_url,
             status=response.status_code,
-            resource_type="fetch",
-            request_headers=self._redact_headers_value(
-                raw_req_headers, extra_secret_names=secret_header_names
-            ),
-            response_headers=self._redact_headers_value(
-                raw_resp_headers, extra_secret_names=secret_header_names
-            ),
-            request_body=self._redact_body_value(req_body),
-            response_body=self._redact_body_value(parsed_body),
-            failed=False,
-            failure_text=None,
+            raw_req_headers=raw_req_headers,
+            raw_resp_headers=raw_resp_headers,
+            req_body=req_body,
+            response_body=parsed_body,
             duration_ms=duration_ms,
-            graphql_operation=graphql_operation,
-            source="api",
-            is_negative_probe=is_negative_probe,
             started_offset_ms=started_offset_ms,
-        ).with_raw_snapshot(
-            url=raw_url,
-            request_headers=raw_req_headers,
-            response_headers=raw_resp_headers,
-            request_body=copy.deepcopy(req_body) if req_body is not None else None,
-            response_body=copy.deepcopy(parsed_body) if parsed_body is not None else None,
-            has_request_body=True,
-            has_response_body=True,
+            graphql_operation=graphql_operation,
+            extra_secret_names=secret_header_names,
+            is_negative_probe=is_negative_probe,
         )
         api_resp = APIResponse(
             status_code=response.status_code,

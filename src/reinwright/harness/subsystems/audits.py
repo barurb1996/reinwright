@@ -33,27 +33,22 @@ class AuditsSubsystem:
 
     @property
     def a11y_reports(self) -> list[A11yReport]:
-        """Return all recorded accessibility audit reports."""
         return self._harness.a11y_reports
 
     @property
     def security_reports(self) -> list[SecurityReport]:
-        """Return all recorded security audit reports."""
         return self._harness.security_reports
 
     @property
     def auth_matrix_reports(self) -> list[AuthMatrixReport]:
-        """Return all recorded OWASP API #1 BOLA/IDOR auth matrix reports."""
         return self._harness.auth_matrix_reports
 
     @property
     def visual_diffs(self) -> list[VisualDiffResult]:
-        """Return all recorded visual regression comparison results."""
         return self._harness.visual_diffs
 
     @property
     def web_vitals(self) -> list[WebVitalsReport]:
-        """Return all captured Web Vitals snapshots."""
         return self._harness.web_vitals
 
     def collect_web_vitals(self) -> WebVitalsReport:
@@ -195,7 +190,7 @@ class AuditsSubsystem:
         check_headers: bool = True,
         check_cookies: bool = True,
         check_secrets: bool = True,
-        check_storage: bool = False,
+        check_storage: bool = True,
         check_https: bool = False,
         trusted_origins: Sequence[str] | None = None,
         httponly_exempt_cookies: Collection[str] | None = None,

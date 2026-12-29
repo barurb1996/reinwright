@@ -21,13 +21,12 @@ from reinwright.core._driver_actions import (
 )
 from reinwright.core._driver_common import (
     _build_mock_route_fulfillment,
+    _build_mock_route_record,
     _compile_route_pattern,
-    _extract_request_body,
-    _safe_raw_headers,
+    _ensure_page_open,
+    _normalize_storage_dict,
     _should_capture_body,
     annotate_action_screenshot_bytes,
-    build_failed_network_record,
-    build_response_network_record,
 )
 from reinwright.core._driver_locators import (
     _acall_locator_with_timeout,
@@ -44,15 +43,17 @@ from reinwright.core._driver_locators import (
 )
 from reinwright.core._driver_observers import (
     _AsyncBodyTaskQueue,
+    _build_observed_response_record,
     _PlaywrightObserverMixin,
     _resolve_observer_secret_scan_and_lock,
 )
 from reinwright.core._driver_security import (
     _LOCAL_STORAGE_JS,
     _PAGE_TEXT_JS,
+    _SESSION_STORAGE_JS,
     MAX_RESPONSE_BODY_BYTES,
     MAX_ROUTE_DELAY_MS,
-    build_device_context_options,
+    _context_kwargs_for_profile,
     resolve_device_profile,
 )
 from reinwright.core.grounding import extract_page_snapshot_async
@@ -66,6 +67,16 @@ from reinwright.types import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+async def _aclose_resources(resources: Sequence[Any], playwright: Any | None) -> None:
+    for resource in resources:
+        if resource is not None:
+            with contextlib.suppress(Exception):
+                await maybe_await(resource.close())
+    if playwright is not None:
+        with contextlib.suppress(Exception):
+            await maybe_await(playwright.stop())
 
 
 class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
@@ -249,22 +260,13 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
             context: Any = None
             try:
                 browser = await getattr(pw, browser_type).launch(headless=headless)
-                context_kwargs = (
-                    build_device_context_options(self._device_profile, viewport=viewport)
-                    if self._device_profile is not None
-                    else {"viewport": viewport or {"width": 1280, "height": 720}}
-                )
+                context_kwargs = _context_kwargs_for_profile(self._device_profile, viewport)
                 context = await browser.new_context(**context_kwargs)
                 page = await context.new_page()
                 if callable(set_timeout := getattr(page, "set_default_timeout", None)):
                     set_timeout(timeout_ms)
             except Exception:
-                for res in (context, browser):
-                    if res is not None:
-                        with contextlib.suppress(Exception):
-                            await maybe_await(res.close())
-                with contextlib.suppress(Exception):
-                    await maybe_await(pw.stop())
+                await _aclose_resources((context, browser), pw)
                 raise
 
             self._page, self._owned_context, self._owned_browser, self._owned_playwright = (
@@ -380,9 +382,8 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
         if self._page is None and not self._started:
             return ""
         page = await self._ensure_started()
-        with contextlib.suppress(Exception):
-            return str(page.url or "")
-        return ""
+        _ensure_page_open(page)
+        return str(page.url or "")
 
     async def title(self) -> str:
         page = await self._ensure_started()
@@ -398,20 +399,21 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
 
     async def cookies(self) -> list[dict[str, Any]]:
         page = await self._ensure_started()
-        with contextlib.suppress(Exception):
-            if (context := getattr(page, "context", None)) is not None:
-                return [dict(c) for c in await maybe_await(context.cookies())]
-        return []
+        _ensure_page_open(page)
+        if (context := getattr(page, "context", None)) is None:
+            return []
+        return [dict(c) for c in await maybe_await(context.cookies())]
+
+    async def _read_storage(self, js: str) -> dict[str, str]:
+        page = await self._ensure_started()
+        _ensure_page_open(page)
+        return _normalize_storage_dict(await maybe_await(page.evaluate(js)))
 
     async def local_storage(self) -> dict[str, str]:
-        page = await self._ensure_started()
-        try:
-            result = await maybe_await(page.evaluate(_LOCAL_STORAGE_JS))
-            if isinstance(result, dict):
-                return {str(k): str(v) for k, v in result.items()}
-        except Exception as exc:
-            _LOGGER.debug("Failed to read async browser localStorage: %s", exc)
-        return {}
+        return await self._read_storage(_LOCAL_STORAGE_JS)
+
+    async def session_storage(self) -> dict[str, str]:
+        return await self._read_storage(_SESSION_STORAGE_JS)
 
     async def _capture_action_screenshot(
         self, action: AgentAction, target_x: float | None, target_y: float | None
@@ -520,54 +522,28 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
                 return
             if config.delay_ms > 0:
                 await asyncio.sleep(min(int(config.delay_ms), MAX_ROUTE_DELAY_MS) / 1000.0)
-            raw_url = str(getattr(req, "url", "") or config.url_pattern)
-            raw_req_headers = _safe_raw_headers(req)
-            req_body = _extract_request_body(
-                req, raw_req_headers, max_bytes=self._max_response_body_bytes
-            )
-            resource_type = str(getattr(req, "resource_type", "") or "xhr")
-            started_offset_ms = max(0.0, (time.perf_counter() - self._session_start) * 1000.0)
             self._mark_request_mocked(req)
-
             if config.abort:
                 await maybe_await(route.abort())
-                record = build_failed_network_record(
-                    request=req,
-                    raw_url=raw_url,
-                    raw_req_headers=raw_req_headers,
-                    req_body=req_body,
-                    raw_failure_text="Aborted by mock_route",
-                    duration_ms=float(config.delay_ms),
-                    started_offset_ms=started_offset_ms,
-                    source="mock",
-                    method_override=req_method or desired_method or "GET",
-                    resource_type_override=resource_type,
-                    redact=True,
-                )
+                raw_resp_headers: dict[str, str] | None = None
+                resp_body: Any = None
             else:
                 resp_headers, body_str, resp_body, _ = _build_mock_route_fulfillment(config)
                 await maybe_await(
                     route.fulfill(status=config.status, headers=resp_headers, body=body_str)
                 )
                 raw_resp_headers = {str(k).lower(): str(v) for k, v in resp_headers.items()}
-                record = build_response_network_record(
-                    request=req,
-                    raw_url=raw_url,
-                    status=config.status,
-                    raw_req_headers=raw_req_headers,
-                    raw_resp_headers=raw_resp_headers,
-                    req_body=req_body,
-                    response_body=resp_body,
-                    duration_ms=float(config.delay_ms),
-                    started_offset_ms=started_offset_ms,
-                    source="mock",
-                    redact=True,
-                ).model_copy(
-                    update={
-                        "method": req_method or desired_method or "GET",
-                        "resource_type": resource_type,
-                    }
-                )
+            record = _build_mock_route_record(
+                config,
+                req=req,
+                req_method=req_method,
+                desired_method=desired_method,
+                session_start=self._session_start,
+                now=time.perf_counter(),
+                max_bytes=self._max_response_body_bytes,
+                raw_resp_headers=raw_resp_headers,
+                resp_body=resp_body,
+            )
             for cb in list(self._network_callbacks):
                 cb(record)
 
@@ -593,42 +569,17 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
             if request is not None and self._consume_mocked_request(request):
                 self._pop_request_start(request)
                 return
-            raw_resp_headers = _safe_raw_headers(response)
-            content_type = raw_resp_headers.get("content-type", "").lower()
-            raw_url = str(getattr(response, "url", "") or getattr(request, "url", "") or "")
-            status = int(getattr(response, "status", 200))
-
-            now = time.perf_counter()
-            start = self._pop_request_start(request)
-            duration_ms = (now - start) * 1000.0 if start is not None else 0.0
-            started_offset_ms = max(
-                0.0, ((start if start is not None else now) - self._session_start) * 1000.0
-            )
-            raw_req_headers = _safe_raw_headers(request) if request is not None else {}
-            req_body = (
-                _extract_request_body(
-                    request, raw_req_headers, max_bytes=self._max_response_body_bytes
-                )
-                if request is not None
-                else None
-            )
-            record = build_response_network_record(
+            record, status, content_type, raw_resp_headers = _build_observed_response_record(
+                response,
                 request=request,
-                raw_url=raw_url,
-                status=status,
-                raw_req_headers=raw_req_headers,
-                raw_resp_headers=raw_resp_headers,
-                req_body=req_body,
-                response_body=None,
-                duration_ms=duration_ms,
-                started_offset_ms=started_offset_ms,
+                start=self._pop_request_start(request),
+                session_start=self._session_start,
+                max_bytes=self._max_response_body_bytes,
                 redact=True,
             )
-
             scan_secrets, record_lock = _resolve_observer_secret_scan_and_lock(
                 self._network_callbacks
             )
-
             if _should_capture_body(status, content_type, scan_secrets=scan_secrets):
                 self._body_queue.schedule_body_capture(
                     response, record, content_type, raw_resp_headers, lock=record_lock
@@ -664,13 +615,9 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
             with contextlib.suppress(Exception):
                 await self.stop_tracing(None)
         if self._owned_context is not None or self._owned_browser is not None:
-            for resource in (self._page, self._owned_context, self._owned_browser):
-                if resource is not None:
-                    with contextlib.suppress(Exception):
-                        await maybe_await(resource.close())
-            if self._owned_playwright is not None:
-                with contextlib.suppress(Exception):
-                    await maybe_await(self._owned_playwright.stop())
+            await _aclose_resources(
+                (self._page, self._owned_context, self._owned_browser), self._owned_playwright
+            )
         self._owned_context = self._owned_browser = self._owned_playwright = None
         self._started = False
 
