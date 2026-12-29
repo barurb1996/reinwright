@@ -213,6 +213,10 @@ def test_async_dropin_zero_trust_trace_on_failure(
         async def test_fail_async(page):
             await page.goto("{dropin_server}/silent-500")
             await page.wait_for_timeout(150)
+
+        async def test_pytest_fail_async(page):
+            await page.goto("{dropin_server}/ok")
+            pytest.fail("explicit BaseException failure")
         """
     )
     report_dir = pytester.path / "report-async"
@@ -222,18 +226,22 @@ def test_async_dropin_zero_trust_trace_on_failure(
         f"--reinwright-report-dir={report_dir}",
         "-v",
     )
-    result.assert_outcomes(passed=1, failed=1)
+    result.assert_outcomes(passed=1, failed=2)
 
     zips = sorted((report_dir / "traces").glob("*.zip")) if (report_dir / "traces").is_dir() else []
-    assert len(zips) == 1, f"Expected exactly 1 trace zip for failing async test, got: {zips}"
-    _assert_valid_trace_zip(zips[0])
+    assert len(zips) == 2, f"Expected 2 trace zips for failing async tests, got: {zips}"
+    for zp in zips:
+        _assert_valid_trace_zip(zp)
 
     records = _load_jsonl_records(report_dir)
     by_name = {r["test_name"].split("::")[-1]: r for r in records}
     assert not by_name["test_pass_async"]["metadata"].get("trace_path")
-    trace_rel = by_name["test_fail_async"]["metadata"].get("trace_path")
-    assert trace_rel and trace_rel.startswith("traces/") and trace_rel.endswith(".zip")
-    assert (report_dir / trace_rel).resolve() == zips[0].resolve()
-
     html = (report_dir / "report.html").read_text(encoding="utf-8")
-    assert trace_rel in html
+    seen_paths: set[str] = set()
+    for failing_name in ("test_fail_async", "test_pytest_fail_async"):
+        trace_rel = by_name[failing_name]["metadata"].get("trace_path")
+        assert trace_rel and trace_rel.startswith("traces/") and trace_rel.endswith(".zip")
+        assert (report_dir / trace_rel).is_file()
+        assert trace_rel in html
+        seen_paths.add((report_dir / trace_rel).resolve().as_posix())
+    assert seen_paths == {zp.resolve().as_posix() for zp in zips}

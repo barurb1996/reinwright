@@ -36,8 +36,6 @@ from reinwright.types import (
 )
 from tests.conftest import FakeBrowserDriver, make_png_bytes
 
-Image = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
-
 
 class CheckoutSummary(BaseModel):
     subtotal: float
@@ -105,14 +103,15 @@ class TestGroundingAndAnnotation:
         assert isinstance(fake_driver, BrowserDriver)
 
     def test_draw_action_marker_annotates_png_without_changing_dimensions(self) -> None:
+        pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
         raw_png = make_png_bytes(width=200, height=120, color=(255, 255, 255))
         annotated_png = draw_action_marker(raw_png, x=80.0, y=60.0, label="CLICK #3")
 
         assert isinstance(annotated_png, bytes)
         assert annotated_png != raw_png
 
-        orig_img = Image.open(io.BytesIO(raw_png))
-        ann_img = Image.open(io.BytesIO(annotated_png))
+        orig_img = pil_img.open(io.BytesIO(raw_png))
+        ann_img = pil_img.open(io.BytesIO(annotated_png))
         assert ann_img.size == orig_img.size
 
         # Pixels around (80, 60) should be visibly modified by the concentric ring/marker

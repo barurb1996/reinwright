@@ -21,9 +21,6 @@ from typing import Any
 import httpx
 import pytest
 
-pytest.importorskip("PIL", reason="optional pillow dependency not installed")
-from PIL import Image, ImageDraw
-
 from reinwright.core import grounding as grounding_mod
 from reinwright.core.grounding import (
     _DOM_EXTRACT_JS,
@@ -51,8 +48,12 @@ from reinwright.types import (
 
 def _make_rich_png(width: int = 1280, height: int = 720) -> bytes:
     """Create a deterministic non-uniform PNG that compresses well as JPEG."""
+    pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
+    pil_draw = pytest.importorskip(
+        "PIL.ImageDraw", reason="optional pillow dependency not installed"
+    )
     rng = random.Random(1337)
-    img = Image.new("RGB", (width, height))
+    img = pil_img.new("RGB", (width, height))
     px = img.load()
     assert px is not None
     for y in range(height):
@@ -62,7 +63,7 @@ def _make_rich_png(width: int = 1280, height: int = 720) -> bytes:
                 (y * 5 + rng.randint(0, 35)) % 256,
                 ((x + y) * 2 + rng.randint(0, 35)) % 256,
             )
-    draw = ImageDraw.Draw(img)
+    draw = pil_draw.Draw(img)
     for idx in range(10):
         x0 = (idx * 103) % (width - 120)
         y0 = (idx * 61) % (height - 80)
@@ -202,7 +203,8 @@ class TestRW08CardContextAndVisionCompression:
         assert jpeg_b64.startswith("/9j/")
         assert len(jpeg_b64) < len(png_b64) * 0.40
 
-        with Image.open(io.BytesIO(base64.b64decode(jpeg_b64))) as img:
+        pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
+        with pil_img.open(io.BytesIO(base64.b64decode(jpeg_b64))) as img:
             assert img.format == "JPEG"
             assert img.size == (960, 540)
 

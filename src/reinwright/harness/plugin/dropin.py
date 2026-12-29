@@ -200,8 +200,8 @@ def _wrap_async_call(
                     )
                     raise
             return res
-        except Exception:
-            failed = True
+        except BaseException as exc:
+            failed = not isinstance(exc, (pytest.skip.Exception, KeyboardInterrupt, SystemExit))
             raise
         finally:
             if astopper is not None:

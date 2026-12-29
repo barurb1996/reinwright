@@ -17,9 +17,6 @@ from typing import Any, Literal
 import httpx
 import pytest
 
-pytest.importorskip("PIL", reason="optional pillow dependency not installed")
-from PIL import Image, ImageDraw
-
 from reinwright.core.providers import (
     AnthropicProvider,
     GeminiProvider,
@@ -39,7 +36,8 @@ from tests.conftest import default_element_marks
 @lru_cache(maxsize=4)
 def _make_small_png_b64(width: int = 64, height: int = 64) -> str:
     """Create a small solid-color synthetic PNG (< 16KB, width <= 960)."""
-    img = Image.new("RGB", (width, height), color=(230, 236, 245))
+    pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
+    img = pil_img.new("RGB", (width, height), color=(230, 236, 245))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     raw = buf.getvalue()
@@ -52,13 +50,17 @@ def _make_small_png_b64(width: int = 64, height: int = 64) -> str:
 @lru_cache(maxsize=4)
 def _make_large_realistic_png_b64(width: int = 1280, height: int = 720) -> str:
     """Create a deterministic noisy/patterned 1280x720 PNG (> 16KB) that compresses well to JPEG."""
+    pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
+    pil_draw = pytest.importorskip(
+        "PIL.ImageDraw", reason="optional pillow dependency not installed"
+    )
     rng = random.Random(1337)
     # Generate a textured 256x144 patch and scale/tile it with crisp UI rectangles on top
     patch_w, patch_h = 256, 144
     patch_bytes = rng.randbytes(patch_w * patch_h * 3)
-    patch = Image.frombytes("RGB", (patch_w, patch_h), patch_bytes)
-    img = patch.resize((width, height), Image.Resampling.BILINEAR)
-    draw = ImageDraw.Draw(img)
+    patch = pil_img.frombytes("RGB", (patch_w, patch_h), patch_bytes)
+    img = patch.resize((width, height), pil_img.Resampling.BILINEAR)
+    draw = pil_draw.Draw(img)
     for idx in range(20):
         x0 = (idx * 97) % (width - 160)
         y0 = (idx * 61) % (height - 90)
@@ -550,7 +552,8 @@ class TestMultiProviderVisionCompression:
         assert sent_b64.startswith("/9j/")
         compressed_bytes = base64.b64decode(sent_b64)
         assert len(compressed_bytes) < len(original_bytes)
-        with Image.open(io.BytesIO(compressed_bytes)) as img:
+        pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
+        with pil_img.open(io.BytesIO(compressed_bytes)) as img:
             assert img.format == "JPEG"
             assert img.width <= 960
 

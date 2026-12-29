@@ -16,9 +16,6 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("PIL", reason="optional pillow dependency not installed")
-from PIL import Image, ImageDraw
-
 from reinwright.core._driver_security import _default_upload_roots
 from reinwright.core.chaos import simulate_network
 from reinwright.core.driver import (
@@ -379,9 +376,13 @@ def _solid_png(
     box: tuple[int, int, int, int] | None = None,
     box_color: tuple[int, int, int] = (200, 40, 40),
 ) -> bytes:
-    img = Image.new("RGB", (width, height), color=color)
+    pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
+    pil_draw = pytest.importorskip(
+        "PIL.ImageDraw", reason="optional pillow dependency not installed"
+    )
+    img = pil_img.new("RGB", (width, height), color=color)
     if box is not None:
-        draw = ImageDraw.Draw(img)
+        draw = pil_draw.Draw(img)
         draw.rectangle(list(box), fill=box_color)
     buf = io.BytesIO()
     img.save(buf, format="PNG")

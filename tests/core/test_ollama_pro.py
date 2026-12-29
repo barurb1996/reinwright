@@ -32,14 +32,13 @@ from reinwright.types import (
 )
 from tests.conftest import default_element_marks, make_png_bytes
 
-Image = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
-
 
 def _make_large_noisy_png(width: int = 1200, height: int = 800) -> bytes:
     """Create a deterministic noisy RGB PNG guaranteed to exceed 16 KB."""
+    pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
     rng = random.Random(42)
     raw_pixels = rng.randbytes(width * height * 3)
-    image = Image.frombytes("RGB", (width, height), raw_pixels)
+    image = pil_img.frombytes("RGB", (width, height), raw_pixels)
     buf = io.BytesIO()
     image.save(buf, format="PNG")
     data = buf.getvalue()

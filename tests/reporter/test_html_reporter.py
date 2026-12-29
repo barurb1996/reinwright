@@ -36,11 +36,14 @@ from tests.conftest import make_png_bytes
 
 
 def _build_sample_evidences() -> list[TestEvidence]:
-    import pytest
+    import importlib.util
 
-    pytest.importorskip("PIL", reason="optional pillow dependency not installed")
     raw_png = make_png_bytes(width=180, height=110, color=(235, 240, 248))
-    annotated_png = draw_action_marker(raw_png, x=90.0, y=55.0, label="CLICK #3")
+    annotated_png = (
+        draw_action_marker(raw_png, x=90.0, y=55.0, label="CLICK #3")
+        if importlib.util.find_spec("PIL") is not None
+        else raw_png
+    )
     raw_b64 = PageSnapshot.encode_png(raw_png)
     ann_b64 = PageSnapshot.encode_png(annotated_png)
 

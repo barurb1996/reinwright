@@ -12,9 +12,6 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("PIL", reason="optional pillow dependency not installed")
-from PIL import Image, ImageDraw
-
 import reinwright.reporter as reporter_pkg
 import reinwright.reporter.summary as summary_mod
 from reinwright.harness.xdist_merge import (
@@ -76,8 +73,12 @@ from reinwright.types import (
 
 
 def _make_png_b64(width: int = 320, height: int = 180, *, seed: int = 1) -> str:
+    pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
+    pil_draw = pytest.importorskip(
+        "PIL.ImageDraw", reason="optional pillow dependency not installed"
+    )
     rng = random.Random(seed)
-    img = Image.new("RGB", (width, height))
+    img = pil_img.new("RGB", (width, height))
     px = img.load()
     assert px is not None
     for y in range(height):
@@ -87,7 +88,7 @@ def _make_png_b64(width: int = 320, height: int = 180, *, seed: int = 1) -> str:
                 (y * 5 + rng.randint(0, 30)) % 256,
                 ((x + y) * 3 + rng.randint(0, 30)) % 256,
             )
-    draw = ImageDraw.Draw(img)
+    draw = pil_draw.Draw(img)
     draw.rectangle([10, 10, width - 10, height - 10], outline=(255, 255, 255))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -557,6 +558,7 @@ class TestSummaryHelpersMovedToReporter:
         assert "app_logs" not in source
 
     def test_webp_asset_is_valid_webp_when_supported(self, tmp_path: Path) -> None:
+        pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
         if not _webp_supported():
             pytest.skip("Pillow WebP support unavailable")
         png_b64 = _make_png_b64(640, 360, seed=21)
@@ -564,7 +566,7 @@ class TestSummaryHelpersMovedToReporter:
         out_html = generate_html_report(ev, tmp_path / "report.html", single_file=False)
         webp_files = list((out_html.parent / "assets").glob("*.webp"))
         assert len(webp_files) == 1
-        with Image.open(io.BytesIO(webp_files[0].read_bytes())) as img:
+        with pil_img.open(io.BytesIO(webp_files[0].read_bytes())) as img:
             assert img.format == "WEBP"
         # Ensure we didn't write unused base64
         assert base64.b64encode(webp_files[0].read_bytes()).decode("ascii")[:30] not in out_html.read_text(encoding="utf-8")

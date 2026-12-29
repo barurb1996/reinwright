@@ -19,12 +19,6 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-pytest.importorskip("starlette", reason="optional starlette dependency not installed")
-from starlette.applications import Starlette
-from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from starlette.routing import Route
-
 from reinwright.api.async_client import (
     AsyncReinwrightAPIClient,
     AsyncStreamingResponse,
@@ -66,7 +60,13 @@ def _resolve_playwright_browsers_path() -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def _build_starlette_app() -> tuple[Starlette, dict[str, Any]]:
+def _build_starlette_app() -> tuple[Any, dict[str, Any]]:
+    pytest.importorskip("starlette", reason="optional starlette dependency not installed")
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, PlainTextResponse, StreamingResponse
+    from starlette.routing import Route
+
     lifecycle: dict[str, Any] = {
         "startup_count": 0,
         "shutdown_count": 0,
@@ -1165,6 +1165,7 @@ class TestZeroConfigDropInPlugin:
     def test_async_harness_and_async_api_client_fixtures_work_without_pytest_asyncio(
         self, pytester: pytest.Pytester
     ) -> None:
+        pytest.importorskip("starlette", reason="optional starlette dependency not installed")
         pytester.makeconftest(
             """
             import pytest

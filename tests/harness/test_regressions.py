@@ -22,9 +22,6 @@ from typing import Any
 
 import httpx
 import pytest
-
-pytest.importorskip("PIL", reason="optional pillow dependency not installed")
-from PIL import Image, ImageDraw
 from pydantic import BaseModel
 
 from reinwright.core.agent import AIDriver
@@ -126,8 +123,12 @@ def _launch_playwright_or_skip(**kwargs: Any) -> PlaywrightDriver:
 
 def _make_non_uniform_png(width: int = 1280, height: int = 720) -> bytes:
     """Create a deterministic non-uniform PNG that compresses realistically in JPEG vs PNG."""
+    pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
+    pil_draw = pytest.importorskip(
+        "PIL.ImageDraw", reason="optional pillow dependency not installed"
+    )
     rng = random.Random(42)
-    img = Image.new("RGB", (width, height))
+    img = pil_img.new("RGB", (width, height))
     px = img.load()
     assert px is not None
     for y in range(height):
@@ -137,7 +138,7 @@ def _make_non_uniform_png(width: int = 1280, height: int = 720) -> bytes:
                 (y * 5 + rng.randint(0, 40)) % 256,
                 ((x + y) * 2 + rng.randint(0, 40)) % 256,
             )
-    draw = ImageDraw.Draw(img)
+    draw = pil_draw.Draw(img)
     for idx in range(12):
         x0 = (idx * 97) % (width - 120)
         y0 = (idx * 53) % (height - 80)
@@ -1155,11 +1156,12 @@ class TestRW06SelectOptionsPromptAndLoopDetector:
 
 class TestRW07ScreenshotCompressionAndReporting:
     def test_encode_compressed_screenshot_reduces_size_and_preserves_aspect_ratio(self) -> None:
+        pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
         raw_png = _make_non_uniform_png(1280, 720)
         b64_jpeg = encode_compressed_screenshot(raw_png, fmt="jpeg", quality=72, max_width=960)
         jpeg_bytes = base64.b64decode(b64_jpeg)
 
-        with Image.open(io.BytesIO(jpeg_bytes)) as img:
+        with pil_img.open(io.BytesIO(jpeg_bytes)) as img:
             assert img.format == "JPEG"
             assert img.size == (960, 540)
 

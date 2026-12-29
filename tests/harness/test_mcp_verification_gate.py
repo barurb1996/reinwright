@@ -726,7 +726,6 @@ class TestVerifyUrlTool:
     def test_verify_url_ssrf_protection_enforced_strictly(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
         # Cloud metadata always blocked even with allow_private_hosts=True
         for blocked in (
             "http://169.254.169.254/latest/meta-data/",
@@ -770,6 +769,7 @@ class TestVerifyUrlTool:
             browser_pool=_FakePrivatePool(),  # type: ignore[arg-type]
         )
         try:
+            pytest.importorskip("axe_playwright_python", reason="optional a11y extra not installed")
             resp_ok = server_optin.call_tool(
                 "verify_url",
                 {"url": "http://192.168.1.50/health"},

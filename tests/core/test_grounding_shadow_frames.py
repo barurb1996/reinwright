@@ -20,13 +20,12 @@ from reinwright.core.providers.base import (
 from reinwright.types import PageSnapshot
 from tests.conftest import skip_or_fail_if_browser_required
 
-Image = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
-
 
 def _make_solid_png_b64(
     width: int, height: int, color: tuple[int, int, int] = (240, 244, 248)
 ) -> str:
-    img = Image.new("RGB", (width, height), color=color)
+    pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
+    img = pil_img.new("RGB", (width, height), color=color)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii")
@@ -41,7 +40,8 @@ def _make_noisy_png_b64(width: int = 320, height: int = 320) -> str:
         pixels[idx] = (state >> 16) & 0xFF
         pixels[idx + 1] = (state >> 8) & 0xFF
         pixels[idx + 2] = state & 0xFF
-    img = Image.frombytes("RGB", (width, height), bytes(pixels))
+    pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
+    img = pil_img.frombytes("RGB", (width, height), bytes(pixels))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     raw = buf.getvalue()
@@ -72,7 +72,8 @@ class TestCompressVisionScreenshotAuto:
         assert result is not None
         assert result.startswith("/9j/")
         assert detect_image_media_type(result) == "image/jpeg"
-        with Image.open(io.BytesIO(base64.b64decode(result))) as out_img:
+        pil_img = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
+        with pil_img.open(io.BytesIO(base64.b64decode(result))) as out_img:
             assert out_img.width == 960
 
     def test_min_bytes_none_forces_jpeg_even_for_small_png(self) -> None:
