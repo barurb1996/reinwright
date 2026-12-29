@@ -53,7 +53,7 @@ jobs:
 | `python-version` | `3.12` | Python version passed to `actions/setup-python@v7`. |
 | `extras` | `web` | Reinwright extras (`web`, `a11y`, `mcp`, `all`, or empty for 2-dep core). |
 | `reinwright-version` | `""` | Optional PEP 440 version constraint for Reinwright (e.g. `==4.0.0` or `>=4.0.0,<5.0.0`). Empty installs latest. |
-| `install-command` | `""` | Optional shell command run before pytest to install your project and test dependencies (e.g. `pip install -e .`). |
+| `install-command` | `""` | Optional shell command run before pytest to install your project and test dependencies (e.g. `pip install -e . pytest-playwright pytest-asyncio` when tests use `pytest-playwright`'s `page` fixture or async tests). |
 | `install-playwright` | `auto` | Install Chromium with OS dependencies (`playwright install --with-deps chromium`): `auto` (installs when `extras` includes `web`/`a11y`/`all`), `true`, or `false`. |
 | `zero-trust` | `true` | Pass `--reinwright-zero-trust` to auto-attach runtime invariants to Playwright `page` fixtures. |
 | `trace` | `on-failure` | Playwright trace recording mode (`off`, `on-failure`, `all`). |

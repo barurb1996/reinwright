@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from reinwright.exceptions import ReinwrightError, SecurityViolationError, VisualRegressionError
+from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import (
     A11yImpact,
     A11yReport,
@@ -252,13 +253,17 @@ class AuditsSubsystem:
     ) -> AuthMatrixReport:
         with self._harness._lock:
             self._harness._auth_matrix_reports.append(report)
-        label = name or f"auth_matrix ({len(cases)} case(s), {len(roles)} role(s))"
-        msg = (
-            f"Auth matrix passed ({report.passed_checks}/{report.total_checks} checks)."
-            if report.passed
-            else f"Auth matrix detected {report.failed_checks}/{report.total_checks} "
-            f"BOLA/IDOR violation(s): {'; '.join(v.message for v in report.violations[:3])}"
-        )
+        raw_label = name or f"auth_matrix ({len(cases)} case(s), {len(roles)} role(s))"
+        label = redact_inline_secrets(redact_url(raw_label))
+        if report.passed:
+            msg = f"Auth matrix passed ({report.passed_checks}/{report.total_checks} checks)."
+        elif report.total_checks == 0:
+            msg = "Auth matrix executed 0 checks (no matching roles/cases); failing closed."
+        else:
+            msg = (
+                f"Auth matrix detected {report.failed_checks}/{report.total_checks} "
+                f"BOLA/IDOR violation(s): {'; '.join(v.message for v in report.violations[:3])}"
+            )
         self._harness.record_assertion(
             label,
             passed=report.passed,
@@ -268,10 +273,13 @@ class AuditsSubsystem:
             category="security",
         )
         if report.security_findings:
+            safe_url = redact_inline_secrets(
+                redact_url(str(getattr(client, "base_url", "") or "api"))
+            )
             with self._harness._lock:
                 self._harness._security_reports.append(
                     SecurityReport(
-                        url=getattr(client, "base_url", "") or "api",
+                        url=safe_url,
                         findings=list(report.security_findings),
                         passed=False,
                     )

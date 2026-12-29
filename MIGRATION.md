@@ -15,7 +15,7 @@ Reinwright **`v4.0.0`** is a focused major release that trims non-core scope dow
    - Removed `src/reinwright/contracts/`, `[openapi]` / `[contracts]` extras, `diff_api_contract` MCP tool (`reinwright mcp` now exposes **3 tools**: `verify_url`, `verify_flow`, `inspect_failure`), and CLI `verify-contract` / `api-diff`.
    - **Kept:** Strict Pydantic v2 schema validation (`expect_network`, `expect_api`, `expect_webhook`, `ai.read`).
 3. **`perf/` load runner removed (`web_vitals` relocated):**
-   - Removed `src/reinwright/perf/` (load/k6/Locust tooling) and CLI `export-load` / `load`.
+   - Removed `src/reinwright/perf/` (load/k6/Locust tooling) and CLI `perf-compare`.
    - **Relocated:** `web_vitals` (`evaluate_web_vitals`, `WebVitalsSLAResult`) moved to **`reinwright.audits`** (`reinwright.audits.web_vitals`). Use dedicated tools like k6 or Locust for sustained load testing.
 4. **Slim `__all__` and removed shims:**
    - Removed 150 `_COMPAT_LAZY_EXPORTS` from `reinwright.__init__` (`__all__` has **27** curated symbols). Import specialized types/helpers from their canonical submodules (e.g. `from reinwright.types import AuthMatrixCase`, `from reinwright.core.providers.ollama import OllamaProvider`).

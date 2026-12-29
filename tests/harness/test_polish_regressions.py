@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -28,14 +27,6 @@ from reinwright.types import (
     TestEvidence,
     TestStatus,
 )
-
-Image = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
-
-
-def _blank_png(width: int, height: int) -> bytes:
-    buf = io.BytesIO()
-    Image.new("RGB", (width, height), color=(255, 255, 255)).save(buf, format="PNG")
-    return buf.getvalue()
 
 
 class _FakeConfig:

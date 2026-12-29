@@ -71,8 +71,9 @@ def meets_min_severity(severity: SecuritySeverity, min_severity: SecuritySeverit
 
 
 _AUTH_COOKIE_NAME_RE = re.compile(
-    r"(?i)(?:session|sess|sid|auth|token|jwt|access|refresh|login|user|account|id_token|sso|"
-    r"phpsessid|jsessionid|aspsessionid|cfid|cftoken|remember|credential|bearer|api[-_]?key)"
+    r"(?i)(?:session|sess|auth|token|jwt|refresh|login|user|account|id_token|"
+    r"phpsessid|jsessionid|aspsessionid|cfid|cftoken|remember|credential|bearer|api[-_]?key|"
+    r"(?<![a-z0-9])(?:sid|access|sso)(?![a-z0-9]))"
 )
 
 

@@ -245,3 +245,117 @@ def test_async_dropin_zero_trust_trace_on_failure(
         assert trace_rel in html
         seen_paths.add((report_dir / trace_rel).resolve().as_posix())
     assert seen_paths == {zp.resolve().as_posix() for zp in zips}
+
+
+def test_async_dropin_zero_trust_default_trace_off_no_unverified_teardown(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    dropin_server: str,
+) -> None:
+    """Default `--reinwright-zero-trust` (`--reinwright-trace=off`) drains async bodies in call phase."""
+    _configure_pw_env(monkeypatch)
+    pytester.makeconftest(
+        """
+        import pytest_asyncio
+        from playwright.async_api import async_playwright
+
+        @pytest_asyncio.fixture
+        async def page():
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=True)
+                context = await browser.new_context()
+                pg = await context.new_page()
+                try:
+                    yield pg
+                finally:
+                    await context.close()
+                    await browser.close()
+        """
+    )
+    pytester.makepyfile(
+        test_async_default_off=f"""
+        import pytest
+
+        pytestmark = pytest.mark.asyncio
+
+        async def test_fail_default_trace_off(page):
+            await page.goto("{dropin_server}/silent-500")
+            await page.wait_for_timeout(150)
+        """
+    )
+    report_dir = pytester.path / "report-default-off"
+    result = pytester.runpytest(
+        "--reinwright-zero-trust",
+        f"--reinwright-report-dir={report_dir}",
+        "-v",
+    )
+    result.assert_outcomes(failed=1)
+    stdout = result.stdout.str()
+    assert "async_teardown_unverified" not in stdout
+    zips = sorted((report_dir / "traces").glob("*.zip")) if (report_dir / "traces").is_dir() else []
+    assert zips == []
+    records = _load_jsonl_records(report_dir)
+    assert len(records) == 1
+    rules = {v["rule"] for v in records[0]["verification"]["invariant_violations"]}
+    assert "no_5xx" in rules
+    assert "async_teardown_unverified" not in rules
+    assert not records[0]["metadata"].get("trace_path")
+
+
+def test_async_preattached_bridge_preserves_dropin_trace_on_failure(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    dropin_server: str,
+) -> None:
+    """Pre-attached async bridge inside setup still records `--reinwright-trace=on-failure`."""
+    _configure_pw_env(monkeypatch)
+    pytester.makeconftest(
+        """
+        import pytest_asyncio
+        from playwright.async_api import async_playwright
+
+        @pytest_asyncio.fixture
+        async def page():
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=True)
+                context = await browser.new_context()
+                pg = await context.new_page()
+                try:
+                    yield pg
+                finally:
+                    await context.close()
+                    await browser.close()
+
+        @pytest_asyncio.fixture
+        async def preattached_page(page, async_harness):
+            async_harness.attach_async_page(page, default_invariants=True)
+            return page
+        """
+    )
+    pytester.makepyfile(
+        test_preattached=f"""
+        import pytest
+
+        pytestmark = pytest.mark.asyncio
+
+        async def test_preattached_fail(preattached_page, page):
+            await preattached_page.goto("{dropin_server}/silent-500")
+            await preattached_page.wait_for_timeout(150)
+        """
+    )
+    report_dir = pytester.path / "report-preattached"
+    result = pytester.runpytest(
+        "--reinwright-zero-trust",
+        "--reinwright-trace=on-failure",
+        f"--reinwright-report-dir={report_dir}",
+        "-v",
+    )
+    result.assert_outcomes(failed=1)
+    zips = sorted((report_dir / "traces").glob("*.zip")) if (report_dir / "traces").is_dir() else []
+    assert len(zips) == 1
+    _assert_valid_trace_zip(zips[0])
+    records = _load_jsonl_records(report_dir)
+    trace_rel = records[0]["metadata"].get("trace_path")
+    assert trace_rel and (report_dir / trace_rel).resolve() == zips[0].resolve()
+    html = (report_dir / "report.html").read_text(encoding="utf-8")
+    assert trace_rel in html

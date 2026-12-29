@@ -368,9 +368,15 @@ class OpenAIProvider(_StructuredHTTPProvider):
                 provider=self.provider_name,
             )
         choice = choices[0] if isinstance(choices[0], dict) else {}
-        if choice.get("finish_reason") == "length":
+        finish_reason = choice.get("finish_reason")
+        if finish_reason == "length":
             raise ProviderError(
                 "OpenAI API response was truncated (finish_reason='length'); increase max_tokens.",
+                provider=self.provider_name,
+            )
+        if finish_reason == "content_filter":
+            raise ProviderError(
+                "OpenAI API response was blocked by content filter (finish_reason='content_filter').",
                 provider=self.provider_name,
             )
         message = choice.get("message") if isinstance(choice.get("message"), dict) else None

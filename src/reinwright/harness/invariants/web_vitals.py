@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from reinwright.harness.invariants._common import _maybe_redact
+from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import (
     InvariantConfig,
     InvariantViolation,
@@ -48,10 +48,7 @@ def check_web_vitals_invariants(
             if val is not None and val > threshold:
                 breaches.append(
                     {
-                        "url": _maybe_redact(
-                            report.url,
-                            redact=bool(invariants.no_secret_leaks),
-                        ),
+                        "url": redact_inline_secrets(redact_url(report.url)),
                         field_name: val,
                     }
                 )

@@ -304,8 +304,10 @@ jobs:
           assert reinwright.__version__
           PY
 
-      - name: Run core-only test suite
-        run: pytest -m "not browser" -q
+      - name: Run core-only doctor and test suite
+        run: |
+          reinwright doctor
+          pytest -m "not browser" -q
 
   browser-integration:
     name: Browser Integration (Headless Chromium)

@@ -346,6 +346,17 @@ def _gen_auth_matrix(
 
     duration_ms = max(0.0, (time.perf_counter() - start) * 1000.0)
     total_checks, failed_checks = len(results), len(violations)
+    if total_checks == 0:
+        security_findings.append(
+            SecurityFinding(
+                rule_id="auth-matrix-zero-checks",
+                category="authz",
+                severity=SecuritySeverity.HIGH,
+                location="auth_matrix",
+                message="Auth matrix executed 0 checks (no matching roles/cases); failing closed.",
+                redacted_evidence="total_checks=0; failed_checks=0",
+            )
+        )
     return AuthMatrixReport(
         total_checks=total_checks,
         passed_checks=total_checks - failed_checks,

@@ -8,22 +8,27 @@ In Reinwright **v4.0.0**, Core Web Vitals moved from the removed `perf/` pillar 
 from reinwright.audits.web_vitals import evaluate_web_vitals
 
 def test_checkout_web_vitals(page, harness):
-    harness.attach(page)
-    page.goto("https://your-app.example.com/checkout")
-    vitals = harness.collect_web_vitals(
-        max_lcp_ms=2500,
+    harness.attach(page).invariants(
+        max_lcp_ms=2500.0,
         max_cls=0.1,
-        max_ttfb_ms=800,
+        max_ttfb_ms=800.0,
     )
-    assert vitals.passed
+    page.goto("https://your-app.example.com/checkout")
+    vitals = harness.collect_web_vitals()
+    assert evaluate_web_vitals(vitals, max_lcp_ms=2500.0, max_cls=0.1, max_ttfb_ms=800.0).passed
 ```
 
 ## Async Parity (`AsyncAssertionHarness`)
 
 ```python
+import pytest
+from reinwright.audits.web_vitals import evaluate_web_vitals
+
+@pytest.mark.asyncio
 async def test_async_web_vitals(async_harness):
-    vitals = await async_harness.collect_web_vitals(max_lcp_ms=2500, max_cls=0.1)
-    assert vitals.passed
+    async_harness.invariants(max_lcp_ms=2500.0, max_cls=0.1)
+    vitals = await async_harness.collect_web_vitals()
+    assert evaluate_web_vitals(vitals, max_lcp_ms=2500.0, max_cls=0.1).passed
 ```
 
 ## Standalone Evaluation

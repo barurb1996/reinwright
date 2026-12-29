@@ -286,6 +286,7 @@ def _finalize_item_evidence(
         metadata=metadata,
     )
 
+    screenshot_mode = _o._resolve_screenshot_mode(item.config)
     trace_rel_path = _o._stash_get(
         item, _o._STASH_TRACE_REL_PATH, None, legacy_attr="_reinwright_trace_rel_path"
     )
@@ -309,7 +310,6 @@ def _finalize_item_evidence(
                 update={"metadata": {**evidence.metadata, "trace_path": trace_rel_path}}
             )
 
-        screenshot_mode = _o._resolve_screenshot_mode(item.config)
         if screenshot_mode in ("none", "off") or (
             screenshot_mode == "on-failure"
             and evidence.status == TestStatus.PASSED
@@ -317,7 +317,6 @@ def _finalize_item_evidence(
         ):
             evidence = _strip_step_screenshots(evidence)
 
-    screenshot_mode = _o._resolve_screenshot_mode(item.config)
     report_dir = _o._resolve_report_dir(item.config)
     from reinwright.harness.xdist_merge import flush_test_evidence
 
@@ -370,7 +369,7 @@ def pytest_runtest_setup(item: pytest.Item) -> Generator[None, Any, None]:
     if existing_harness is not None:
         existing_bridge = existing_harness.get_playwright_bridge()
         if existing_bridge is not None and getattr(existing_bridge, "page", None) is page:
-            _wrap_async_call(item, existing_harness, async_arg)
+            _wire_dropin_tracing(item, existing_harness, async_arg, page, existing_bridge)
             return
         target_harness: Any = (
             async_arg

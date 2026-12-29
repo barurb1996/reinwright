@@ -13,6 +13,7 @@ import re
 import statistics
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +23,7 @@ if str(SRC_DIR) not in sys.path:
 
 import reinwright  # noqa: E402
 from reinwright.harness.assertions import AssertionHarness  # noqa: E402
+from reinwright.harness.async_harness import AsyncAssertionHarness  # noqa: E402
 
 SITE_DIR = REPO_ROOT / "site"
 BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
@@ -81,6 +83,77 @@ def _validate_no_personal_paths(errors: list[str]) -> None:
                 errors.append(
                     f"Leaked personal path matching {pat.pattern!r} in {path.relative_to(REPO_ROOT)}"
                 )
+
+
+def _check_python_snippet(code: str, label: str, errors: list[str]) -> None:
+    try:
+        tree = ast.parse(code, filename=label)
+    except SyntaxError as exc:
+        errors.append(f"{label} syntax error: {exc}")
+        return
+    harness_cls_map: dict[str, type[object]] = {
+        "AssertionHarness": AssertionHarness,
+        "AsyncAssertionHarness": AsyncAssertionHarness,
+    }
+    var_bindings: dict[str, type[object]] = {
+        "harness": AssertionHarness,
+        "async_harness": AsyncAssertionHarness,
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg) and isinstance(node.annotation, ast.Name):
+            if (cls := harness_cls_map.get(node.annotation.id)) is not None:
+                var_bindings[node.arg] = cls
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            if isinstance(node.value.func, ast.Name) and (
+                cls := harness_cls_map.get(node.value.func.id)
+            ) is not None:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        var_bindings[tgt.id] = cls
+        elif isinstance(node, ast.withitem) and isinstance(node.context_expr, ast.Call):
+            if isinstance(node.context_expr.func, ast.Name) and (
+                cls := harness_cls_map.get(node.context_expr.func.id)
+            ) is not None and isinstance(node.optional_vars, ast.Name):
+                var_bindings[node.optional_vars.id] = cls
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "reinwright":
+            for alias in node.names:
+                if alias.name not in reinwright.__all__:
+                    errors.append(
+                        f"{label} imports {alias.name!r} not in reinwright.__all__"
+                    )
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and (cls := var_bindings.get(node.func.value.id)) is not None
+        ):
+            method = getattr(cls, node.func.attr, None)
+            if method is None:
+                errors.append(
+                    f"{label} calls missing {cls.__name__}.{node.func.attr}"
+                )
+                continue
+            sig = inspect.signature(method)
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if not has_varkw:
+                for kw in node.keywords:
+                    if kw.arg is not None and kw.arg not in sig.parameters:
+                        errors.append(
+                            f"{label} passes invalid kwarg {kw.arg!r} "
+                            f"to {cls.__name__}.{node.func.attr}"
+                        )
+
+
+def _validate_doc_code_blocks(errors: list[str]) -> None:
+    for doc_path in sorted((REPO_ROOT / "docs").glob("*.md")):
+        text = doc_path.read_text(encoding="utf-8")
+        rel = doc_path.relative_to(REPO_ROOT)
+        for idx, match in enumerate(re.finditer(r"```python\n(.*?)```", text, re.DOTALL), 1):
+            code = textwrap.dedent(match.group(1))
+            _check_python_snippet(code, f"{rel}:block-{idx}", errors)
 
 
 def validate_all() -> list[str]:
@@ -154,41 +227,7 @@ def validate_all() -> list[str]:
                 errors.append("site/app.js CODE_SNIPPETS must not contain removed 'mobile' snippet")
             if key == "cli":
                 continue
-            try:
-                tree = ast.parse(code, filename=f"site/app.js:{key}")
-            except SyntaxError as exc:
-                errors.append(f"site/app.js snippet {key!r} syntax error: {exc}")
-                continue
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module == "reinwright":
-                    for alias in node.names:
-                        if alias.name not in reinwright.__all__:
-                            errors.append(
-                                f"site/app.js snippet {key!r} imports {alias.name!r} not in reinwright.__all__"
-                            )
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id == "harness"
-                ):
-                    method = getattr(AssertionHarness, node.func.attr, None)
-                    if method is None:
-                        errors.append(
-                            f"site/app.js snippet {key!r} calls missing AssertionHarness.{node.func.attr}"
-                        )
-                        continue
-                    sig = inspect.signature(method)
-                    has_varkw = any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    )
-                    if not has_varkw:
-                        for kw in node.keywords:
-                            if kw.arg is not None and kw.arg not in sig.parameters:
-                                errors.append(
-                                    f"site/app.js snippet {key!r} passes invalid kwarg {kw.arg!r} "
-                                    f"to AssertionHarness.{node.func.attr}"
-                                )
+            _check_python_snippet(code, f"site/app.js snippet {key!r}", errors)
 
     site_data = json.loads((SITE_DIR / "data" / "benchmarks.json").read_text(encoding="utf-8"))
     if site_data.get("current_release") != reinwright.__version__:
@@ -270,6 +309,7 @@ def validate_all() -> list[str]:
                 f"site={eject_site.get(key)!r} vs raw={eject_agg.get(key)!r}"
             )
 
+    _validate_doc_code_blocks(errors)
     _validate_markdown_links(errors)
     _validate_no_personal_paths(errors)
     return errors

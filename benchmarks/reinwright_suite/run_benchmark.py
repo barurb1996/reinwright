@@ -1,4 +1,4 @@
-"""Benchmark runner & report aggregator for Reinwright v1.2.0 (S1-S5).
+"""Benchmark runner & report aggregator for Reinwright (S1-S4).
 
 Executes real native `pytest` runs of `benchmarks/reinwright_suite/`, extracts exact
 telemetry from Reinwright's `evidence.json`, persists validated `BenchmarkRunRecord`
@@ -726,7 +726,7 @@ def main() -> int:
     parser.add_argument(
         "--only",
         default="all",
-        help="Comma-separated stages: s1_record,s1_replay,s2,s3,s4,s5,reports (or 'all').",
+        help="Comma-separated stages: s1_record,s1_replay,s2,s3,s4,reports (or 'all').",
     )
     parser.add_argument(
         "--n",

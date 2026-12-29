@@ -211,13 +211,13 @@ def _query_dbapi_cursor_sync(
 ) -> list[dict[str, Any]]:
     cursor: Any = None
     try:
-        cursor = conn.cursor()
+        raw_cursor = conn.cursor()
+        reject_awaitable(raw_cursor, name="cursor", hint=_ASYNC_SQL_HINT)
         if (
-            hasattr(cursor, "__aenter__") and not hasattr(cursor, "__enter__")
-        ) or inspect.iscoroutinefunction(getattr(cursor, "execute", None)):
-            cursor = None
+            hasattr(raw_cursor, "__aenter__") and not hasattr(raw_cursor, "__enter__")
+        ) or inspect.iscoroutinefunction(getattr(raw_cursor, "execute", None)):
             raise TypeError(f"Async SQL connection requires {_ASYNC_SQL_HINT}")
-        reject_awaitable(cursor, name="cursor", hint=_ASYNC_SQL_HINT)
+        cursor = raw_cursor
         exec_res = (
             cursor.execute(query) if _is_empty_params(params) else cursor.execute(query, params)
         )
@@ -396,9 +396,9 @@ class SQLOracle:
             return _query_sqlalchemy_conn_or_session_sync(connection_or_path, query, params)
         if callable(connect_fn := getattr(connection_or_path, "connect", None)):
             cm = connect_fn()
+            reject_awaitable(cm, name="engine.connect", hint=_ASYNC_SQL_HINT)
             if hasattr(cm, "__aenter__") and not hasattr(cm, "__enter__"):
                 raise TypeError(f"Async SQL engine requires {_ASYNC_SQL_HINT}")
-            reject_awaitable(cm, name="engine.connect", hint=_ASYNC_SQL_HINT)
             if hasattr(cm, "__enter__") and hasattr(cm, "__exit__"):
                 with cm as checked_out:
                     return SQLOracle._query_checked_out_sync(checked_out, query, params)

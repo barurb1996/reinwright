@@ -149,6 +149,28 @@ class TestOpenAIProvider:
         with pytest.raises(ProviderError):
             provider.decide_action(goal="Login", snapshot=sample_snapshot, history=[])
 
+    def test_content_filter_finish_reason_raises_provider_error(
+        self, sample_snapshot: PageSnapshot
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "content_filter",
+                            "message": {"role": "assistant", "content": None},
+                        }
+                    ]
+                },
+            )
+
+        config = ProviderConfig(provider=ProviderName.OPENAI, api_key="sk-test-key")
+        provider = OpenAIProvider(config, transport=httpx.MockTransport(handler))
+
+        with pytest.raises(ProviderError, match="content_filter"):
+            provider.decide_action(goal="Login", snapshot=sample_snapshot, history=[])
+
 
 class TestAnthropicProvider:
     def test_decide_action_headers_vision_and_parsing(self, sample_snapshot: PageSnapshot) -> None:

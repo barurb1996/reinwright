@@ -1,8 +1,5 @@
 """Runtime Zero-Trust AI Oracle Guard ("AI Drives & Probes, Human Judges").
-
-Detects misuse of AI entrypoints (`ai.achieve`, `ai.read`, `ai_api.explore`) as pass/fail
-test oracles via verdict prompt phrasing (EN/PL) or boolean/verdict extraction schemas.
-Foundation module: imports ONLY Python stdlib, `pydantic`, and sibling Foundation modules.
+Detects verdict prompts (EN/PL) or boolean/verdict schemas. Foundation-only imports.
 """
 
 from __future__ import annotations
@@ -22,6 +19,7 @@ from pydantic import BaseModel, RootModel
 from pydantic.fields import FieldInfo
 
 from reinwright.exceptions import AIOracleForbiddenError
+from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import OracleGuardEvent
 
 OracleGuardMode = Literal["strict", "warn", "off"]
@@ -727,7 +725,7 @@ def validate_no_ai_oracle(
         suggestion = _SCHEMA_SUGGESTION
     if rule is None:
         return None
-    excerpt = " ".join(safe_prompt.split())
+    excerpt = " ".join(redact_inline_secrets(redact_url(safe_prompt)).split())
     excerpt = excerpt if len(excerpt) <= 120 else f"{excerpt[:117]}..."
     event = OracleGuardEvent(
         entrypoint=entrypoint,

@@ -79,7 +79,7 @@ Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_S
 | `python-version` | `3.12` | Python version configured via `actions/setup-python@v7`. |
 | `extras` | `web` | Comma-separated extras (`web`, `a11y`, `mcp`, `all`, or empty for 2-dep core). |
 | `reinwright-version` | `""` | Optional PEP 440 version constraint for Reinwright (e.g. `==4.0.0` or `>=4.0.0,<5.0.0`). Empty installs latest. |
-| `install-command` | `""` | Optional shell command run before pytest to install your project and test dependencies (e.g. `pip install -e .`). |
+| `install-command` | `""` | Optional shell command run before pytest to install your project and test dependencies (e.g. `pip install -e . pytest-playwright pytest-asyncio` when tests use `pytest-playwright`'s `page` fixture or async tests). |
 | `install-playwright` | `auto` | Run `playwright install --with-deps chromium`: `auto` (installs when `extras` includes `web`/`a11y`/`all`), `true`, or `false`. |
 | `zero-trust` | `true` | Pass `--reinwright-zero-trust` to auto-attach invariants to Playwright `page` fixtures. |
 | `trace` | `on-failure` | Playwright trace recording mode (`off`, `on-failure`, `all`). |

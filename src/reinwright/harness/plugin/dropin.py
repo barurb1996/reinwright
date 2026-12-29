@@ -158,12 +158,13 @@ def _wrap_async_call(
         and getattr(async_arg, "sync_harness", None) is active_harness
         and callable(getattr(async_arg, "averify", None))
     )
+    has_async_bridge = bridge is not None and callable(getattr(bridge, "adrain", None))
     want_trace = (
         page is not None and trace_mode in ("on-failure", "all") and _is_async_playwright_page(page)
     )
     orig = getattr(item, "obj", None)
     if (
-        (not bound_async and not want_trace)
+        (not bound_async and not want_trace and not has_async_bridge)
         or orig is None
         or getattr(orig, "_rw_averify_wrapped", False)
         or not inspect.iscoroutinefunction(inspect.unwrap(orig))

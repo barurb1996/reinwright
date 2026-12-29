@@ -14,6 +14,11 @@ def _close_if_coroutine(value: Any) -> None:
     if inspect.iscoroutine(value):
         with contextlib.suppress(Exception):
             value.close()
+    elif callable(close_fn := getattr(value, "close", None)) and not inspect.iscoroutinefunction(
+        close_fn
+    ):
+        with contextlib.suppress(Exception):
+            close_fn()
 
 
 def assert_sync_callable(fn: Any, *, name: str, hint: str = "") -> None:

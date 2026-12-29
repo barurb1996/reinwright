@@ -811,3 +811,59 @@ def test_ai_api_explorer_fails_closed_on_deep_percent_encoding_and_pre_record_er
         assert err_report.requests_sent == 2
         assert len(err_report.records) == 1
         assert err_report.records[0].url == "https://api.example.test/v1/ok"
+
+
+def test_auth_matrix_zero_checks_emits_finding_clean_message_and_redacts_metadata() -> None:
+    from reinwright.exceptions import SecurityViolationError
+    from reinwright.harness.assertions import AssertionHarness
+
+    secret_token = "sk-zero-check-secret-9876543210"
+    secret_url = f"https://api.example.test/?api_key={secret_token}"
+    cases = [
+        AuthMatrixCase(
+            name="admin_only",
+            method="GET",
+            path="/admin",
+            expected_statuses={"admin": {200}},
+        )
+    ]
+
+    with ReinwrightAPIClient(
+        base_url=secret_url,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200)),
+    ) as client:
+        sync_rep = run_auth_matrix(client, roles={"anon": {}}, cases=cases)
+        assert sync_rep.total_checks == 0
+        assert sync_rep.passed is False
+        assert len(sync_rep.security_findings) == 1
+        assert sync_rep.security_findings[0].rule_id == "auth-matrix-zero-checks"
+
+        harness = AssertionHarness(test_name="zero_checks")
+        with pytest.raises(SecurityViolationError) as exc_info:
+            harness.expect_auth_matrix(
+                client,
+                cases,
+                roles={"anon": {}},
+                name=f"matrix?token={secret_token}",
+                fail_fast=True,
+            )
+        assert len(exc_info.value.findings) == 1
+        assert exc_info.value.findings[0].rule_id == "auth-matrix-zero-checks"
+        assert "0/0 BOLA/IDOR violation(s): " not in str(exc_info.value)
+        assert "0 checks" in str(exc_info.value)
+        assert secret_token not in harness.assertions[-1].name
+        assert secret_token not in harness.security_reports[-1].url
+        assert secret_token not in str(exc_info.value)
+
+    async def _run_async() -> None:
+        async with AsyncReinwrightAPIClient(
+            base_url=secret_url,
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200)),
+        ) as aclient:
+            async_rep = await arun_auth_matrix(aclient, roles={"anon": {}}, cases=cases)
+            assert async_rep.total_checks == 0
+            assert async_rep.passed is False
+            assert len(async_rep.security_findings) == 1
+            assert async_rep.security_findings[0].rule_id == "auth-matrix-zero-checks"
+
+    asyncio.run(_run_async())

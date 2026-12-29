@@ -25,7 +25,7 @@ Reinwright ships **first-class native async parity** across browser driving, LLM
 
 `AsyncPlaywrightDriver` shares locator-first action resolution, Set-of-Mark grounding (`extract_page_snapshot_async`), secret redaction, and network/WebSocket/GraphQL/SSE parsers with `PlaywrightDriver`.
 
-The `async_driver` and `async_ai` pytest fixtures use lazy startup (`AsyncPlaywrightDriver.lazy(...)`) so they initialize cleanly on whichever event loop your test runs in (works seamlessly with `pytest-asyncio`, `anyio`, or `asyncio.run`).
+The `async_driver` and `async_ai` pytest fixtures use lazy startup (`AsyncPlaywrightDriver.lazy(...)`) and require `pytest-asyncio` (while standalone `async with await AsyncPlaywrightDriver.launch(...)` and `AsyncReinwrightAPIClient(...)` work under `anyio` or `asyncio.run`).
 
 ```python
 import pytest
@@ -56,7 +56,7 @@ async def test_async_checkout(async_ai: AsyncAIDriver, async_harness: AsyncAsser
     await async_harness.expect_text("Order Summary", timeout_s=5.0)
     await async_harness.collect_web_vitals()
     assert (await async_harness.audit_security()).passed
-    await async_harness.afinalize()
+    await async_harness.averify()
 ```
 
 ### Standalone `AsyncPlaywrightDriver` Lifecycle

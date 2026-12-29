@@ -2,7 +2,7 @@
 
 Adopt Reinwright incrementally on any existing `pytest-playwright` suite — **zero LLM API keys, `$0.00` token cost, and zero rewritten selectors**.
 
-In paired live benchmarks (S8), attaching Reinwright to an existing Playwright page added **`+1.5 ms` (`+0.33%`) overhead** while catching 100% of silent HTTP `500` responses and uncaught JavaScript `pageerror` exceptions out of the box.
+In paired live benchmarks (S8), attaching Reinwright to an existing Playwright page added **`+1.5 ms` (`+0.33%`, `± 42.6 ms SD, N=9`) overhead** while catching 100% of silent HTTP `500` responses and uncaught JavaScript `pageerror` exceptions out of the box.
 
 ---
 
@@ -35,7 +35,8 @@ When active, Reinwright automatically attaches `PlaywrightZeroTrustBridge` (sync
 === "Sync (`harness.attach(page)`)"
 
     ```python
-    from reinwright import A11yImpact, AssertionHarness
+    from reinwright import AssertionHarness
+    from reinwright.types import A11yImpact
 
     def test_checkout_dropin(page, harness: AssertionHarness):
         harness.attach(page).invariants(
@@ -70,7 +71,8 @@ When active, Reinwright automatically attaches `PlaywrightZeroTrustBridge` (sync
 
     ```python
     import pytest
-    from reinwright import A11yImpact, AsyncAssertionHarness
+    from reinwright import AsyncAssertionHarness
+    from reinwright.types import A11yImpact
 
     @pytest.mark.asyncio
     async def test_async_checkout_dropin(async_page, async_harness: AsyncAssertionHarness):
@@ -89,7 +91,7 @@ When active, Reinwright automatically attaches `PlaywrightZeroTrustBridge` (sync
         await async_harness.collect_web_vitals()
         assert (await async_harness.audit_a11y(min_impact=A11yImpact.SERIOUS)).passed
         assert (await async_harness.audit_security()).passed
-        await async_harness.afinalize()
+        await async_harness.averify()
     ```
 
 !!! note "Ownership Guarantee"

@@ -402,9 +402,14 @@ def test_run_security_audit_httponly_scoped_to_auth_cookies_by_default() -> None
         {"name": "locale", "value": "en", "secure": True, "httpOnly": False, "sameSite": "Lax"},
         {"name": "lang", "value": "pl", "secure": True, "httpOnly": False, "sameSite": "Lax"},
         {"name": "consent", "value": "yes", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "sidebar_open", "value": "1", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "accessibility_mode", "value": "high", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "lesson_progress", "value": "3", "secure": True, "httpOnly": False, "sameSite": "Lax"},
         {"name": "session_id", "value": "s", "secure": True, "httpOnly": False, "sameSite": "Lax"},
         {"name": "auth_token", "value": "t", "secure": True, "httpOnly": False, "sameSite": "Lax"},
         {"name": "connect.sid", "value": "c", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "access_token", "value": "a", "secure": True, "httpOnly": False, "sameSite": "Lax"},
+        {"name": "sso_state", "value": "o", "secure": True, "httpOnly": False, "sameSite": "Lax"},
         {"name": "JSESSIONID", "value": "j", "secure": True, "httpOnly": False, "sameSite": "Lax"},
         {"name": "PHPSESSID", "value": "p", "secure": True, "httpOnly": False, "sameSite": "Lax"},
     ]
@@ -420,6 +425,8 @@ def test_run_security_audit_httponly_scoped_to_auth_cookies_by_default() -> None
         "cookie:session_id",
         "cookie:auth_token",
         "cookie:connect.sid",
+        "cookie:access_token",
+        "cookie:sso_state",
         "cookie:JSESSIONID",
         "cookie:PHPSESSID",
     }

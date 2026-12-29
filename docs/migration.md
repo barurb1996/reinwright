@@ -11,7 +11,7 @@ Reinwright **`v4.0.0`** focuses the platform on **4 acyclic pillars** (`core/`, 
    - Removed `src/reinwright/contracts/`, `[openapi]`/`[contracts]` extras, `diff_api_contract` MCP tool (now **3 tools**: `verify_url`, `verify_flow`, `inspect_failure`), and CLI `verify-contract`/`api-diff`.
    - Kept: Pydantic v2 schema validation (`expect_network`, `expect_api`, `expect_webhook`, `ai.read`).
 3. **`perf/` load runner removed (`web_vitals` relocated):**
-   - Removed `src/reinwright/perf/` (load/k6/Locust tooling) and CLI `export-load`/`load`.
+   - Removed `src/reinwright/perf/` (load/k6/Locust tooling) and CLI `perf-compare`.
    - Relocated `evaluate_web_vitals` and `WebVitalsSLAResult` to `reinwright.audits` — see [Core Web Vitals Audits](web-vitals.md).
 4. **Slim public API & removed shims:**
    - Removed 150 `_COMPAT_LAZY_EXPORTS` (`reinwright.__all__` has **27** curated symbols), 12 deprecated `assert_*` aliases on `AsyncAssertionHarness`, `AgentConfig.enable_batching`, and `TestEvidence._drop_legacy_fields`.

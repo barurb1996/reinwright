@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import warnings
 from typing import Any
 
 import httpx
@@ -15,14 +16,16 @@ from reinwright.api.client import ReinwrightAPIClient
 from reinwright.core.compiler import EjectOptions, compile_steps_to_playwright
 from reinwright.core.providers.base import parse_agent_action, parse_json_payload
 from reinwright.core.replay_cache import sanitize_action_for_cache
-from reinwright.exceptions import ProviderError, ZeroTrustViolationError
+from reinwright.exceptions import AIOracleForbiddenError, ProviderError, ZeroTrustViolationError
 from reinwright.harness.assertions import AssertionHarness, _format_failure_report
 from reinwright.harness.async_harness import AsyncAssertionHarness
 from reinwright.harness.evaluator import ZeroTrustEvaluator
+from reinwright.harness.invariants.web_vitals import check_web_vitals_invariants
 from reinwright.harness.mcp import ssrf as mcp_ssrf
 from reinwright.harness.mcp import tools_verify as mcp_tools_verify
 from reinwright.harness.mcp.server import ReinwrightMCPServer
 from reinwright.harness.upstream_mock import UpstreamMockServer, UpstreamRequest
+from reinwright.oracle_guard import validate_no_ai_oracle
 from reinwright.redaction import redact_headers, redact_inline_secrets
 from reinwright.reporter.sections.card import _render_trace_bar, _safe_trace_href
 from reinwright.reporter.summary import build_summary_payload, format_markdown_summary
@@ -41,6 +44,7 @@ from reinwright.types import (
     TestEvidence,
     TestStatus,
     VerificationReport,
+    WebVitalsReport,
 )
 from tests.conftest import FakeBrowserDriver
 
@@ -638,3 +642,44 @@ def test_group7_mcp_stderr_log_and_tools_verify_redact_chained_cause(
     assert "DB connection failed" in buf.getvalue()
     _assert_no_canaries(payload_text, label="ReinwrightMCPServer.call_tool error payload")
     _assert_no_canaries(buf.getvalue(), label="ReinwrightMCPServer.call_tool stderr")
+
+
+def test_web_vitals_breach_redacts_url_even_when_no_secret_leaks_false() -> None:
+    violations: list[InvariantViolation] = []
+    report = WebVitalsReport(
+        url=(
+            f"https://user:{CANARY_DB_PASS}@app.example.test/checkout"
+            f"?api_key={CANARY_API_KEY}&token={CANARY_OPENAI}"
+        ),
+        lcp_ms=4200.0,
+    )
+    check_web_vitals_invariants(
+        InvariantConfig(no_secret_leaks=False, max_lcp_ms=2500.0),
+        [report],
+        violations,
+    )
+    assert len(violations) == 1
+    _assert_no_canaries(violations[0].model_dump_json(), label="web_vitals breach url")
+
+
+def test_oracle_guard_redacts_prompt_excerpt_across_event_error_and_warning() -> None:
+    secret_prompt = f"Verify that checkout works at https://app.test/?api_key={CANARY_API_KEY} {CANARY_BLOB}"
+    events: list[Any] = []
+    with pytest.raises(AIOracleForbiddenError) as exc_info:
+        validate_no_ai_oracle(
+            secret_prompt, entrypoint="ai.achieve", mode="strict", on_violation=events.append
+        )
+    assert len(events) == 1
+    _assert_no_canaries(events[0].model_dump_json(), label="OracleGuardEvent strict")
+    _assert_no_canaries(str(exc_info.value), label="AIOracleForbiddenError")
+
+    warn_events: list[Any] = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        validate_no_ai_oracle(
+            secret_prompt, entrypoint="ai.read", mode="warn", on_violation=warn_events.append
+        )
+    assert len(warn_events) == 1
+    assert caught
+    _assert_no_canaries(warn_events[0].model_dump_json(), label="OracleGuardEvent warn")
+    _assert_no_canaries(str(caught[0].message), label="OracleGuard warning")

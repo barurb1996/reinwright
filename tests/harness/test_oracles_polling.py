@@ -434,3 +434,41 @@ def test_sync_sql_and_webhook_oracles_reject_async_predicates_without_warning() 
         conn.close()
 
     assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+def test_sync_sql_oracle_rejects_awaitable_async_context_manager_without_warning() -> None:
+    class _CoroCM:
+        def __init__(self) -> None:
+            async def _inner() -> None:
+                return None
+
+            self._coro = _inner()
+
+        def __await__(self) -> Any:
+            return self._coro.__await__()
+
+        def close(self) -> None:
+            self._coro.close()
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    class _AsyncCursorConn:
+        def cursor(self) -> Any:
+            return _CoroCM()
+
+    class _AsyncEngine:
+        def connect(self) -> Any:
+            return _CoroCM()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError, match="awaitable|async"):
+            SQLOracle.query_rows(_AsyncCursorConn(), "SELECT 1")
+        with pytest.raises(TypeError, match="awaitable|async"):
+            SQLOracle.query_rows(_AsyncEngine(), "SELECT 1")
+
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
