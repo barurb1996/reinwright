@@ -500,6 +500,22 @@ def _mark_observed_obj(obj: Any, weak_set: weakref.WeakSet[Any], fallback: dict[
         return True
 
 
+def _consume_observed_obj(
+    obj: Any, weak_set: weakref.WeakSet[Any], fallback: dict[int, Any]
+) -> bool:
+    if obj is None:
+        return False
+    try:
+        found = obj in weak_set
+        weak_set.discard(obj)
+        return found
+    except TypeError:
+        if fallback.get(id(obj)) is not obj:
+            return False
+        fallback.pop(id(obj), None)
+        return True
+
+
 def _record_weak_entry(
     key: Any,
     value: Any,

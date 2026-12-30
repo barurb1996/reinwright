@@ -28,10 +28,7 @@ from reinwright.reporter.sections.invariants import (
     _render_runtime_errors_section,
 )
 from reinwright.reporter.sections.security_a11y import (
-    _collect_a11y_reports,
-    _collect_auth_matrix_reports,
-    _collect_idempotency_reports,
-    _collect_security_reports,
+    _collect_reports,
     _render_a11y_security_section,
 )
 from reinwright.reporter.sections.timeline import _render_timeline_section
@@ -280,10 +277,13 @@ def _render_test_card(
 
     perf_count = len(ev.web_vitals)
     a11y_sec_count = (
-        sum(len(r.violations) for r in _collect_a11y_reports(ev))
-        + sum(len(r.findings) for r in _collect_security_reports(ev))
-        + sum(r.failed_checks or len(r.violations) for r in _collect_auth_matrix_reports(ev))
-        + sum(0 if r.passed else 1 for r in _collect_idempotency_reports(ev))
+        sum(len(r.violations) for r in _collect_reports(ev, "a11y_reports"))
+        + sum(len(r.findings) for r in _collect_reports(ev, "security_reports"))
+        + sum(
+            r.failed_checks or len(r.violations)
+            for r in _collect_reports(ev, "auth_matrix_reports")
+        )
+        + sum(0 if r.passed else 1 for r in _collect_reports(ev, "idempotency_reports"))
     )
     visual_count = len(_collect_visual_diffs(ev))
     agg_tokens = _aggregate_token_usage(ev)

@@ -584,12 +584,6 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
         proc.wait(timeout=2.0)
 
 
-def _is_pytest_progress_line(line: str) -> bool:
-    return bool(stripped := line.strip()) and any(
-        tok in stripped for tok in _PYTEST_PROGRESS_TOKENS
-    )
-
-
 def _run_pytest_subprocess(
     cmd: list[str],
     *,
@@ -648,12 +642,9 @@ def _run_pytest_subprocess(
         while done_streams < 2 or proc.poll() is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _terminate_process_group(proc)
-                t_out.join(timeout=1.0)
-                t_err.join(timeout=1.0)
                 step += 1
                 _emit_progress_safe(progress_callback, step, None, timeout_msg)
-                raise RuntimeError(timeout_msg)
+                raise subprocess.TimeoutExpired(cmd, timeout_s)
 
             wait_slice = min(remaining, heartbeat)
             try:
@@ -675,24 +666,24 @@ def _run_pytest_subprocess(
                 done_streams += 1
                 continue
 
-            if _is_pytest_progress_line(raw_line):
+            if (stripped := raw_line.strip()) and any(
+                tok in stripped for tok in _PYTEST_PROGRESS_TOKENS
+            ):
                 step += 1
-                redacted_line = _redact_strict_text(raw_line.strip())
-                _emit_progress_safe(progress_callback, step, None, redacted_line[:240])
+                _emit_progress_safe(
+                    progress_callback, step, None, _redact_strict_text(stripped)[:240]
+                )
                 last_emit = time.monotonic()
 
         returncode = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
-    except subprocess.TimeoutExpired as exc:
+    except BaseException as exc:
         _terminate_process_group(proc)
         t_out.join(timeout=1.0)
         t_err.join(timeout=1.0)
-        raise RuntimeError(
-            f"{label} timed out after {timeout_s}s for target {safe_target!r}."
-        ) from exc
-    except BaseException:
-        _terminate_process_group(proc)
-        t_out.join(timeout=1.0)
-        t_err.join(timeout=1.0)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise RuntimeError(
+                f"{label} timed out after {timeout_s}s for target {safe_target!r}."
+            ) from exc
         raise
 
     t_out.join(timeout=2.0)

@@ -946,6 +946,73 @@ def test_browser_pool_terminates_transport_proc_when_off_thread_close_raises_gre
     assert "pw" in terminated
 
 
+def test_browser_pool_close_timeout_terminates_transport_proc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from reinwright.harness.mcp import browser_pool as bp_mod
+
+    monkeypatch.setattr(bp_mod, "_SHUTDOWN_TIMEOUT_S", 0.05)
+    release = threading.Event()
+    terminated: list[str] = []
+
+    def _make_proc(label: str) -> Any:
+        return type("_Proc", (), {"terminate": lambda _self: terminated.append(label)})()
+
+    def _hang_close(_self: Any) -> None:
+        release.wait(timeout=2.0)
+
+    stale_browser = type(
+        "_Browser",
+        (),
+        {
+            "close": _hang_close,
+            "_impl_obj": type(
+                "_Impl",
+                (),
+                {
+                    "_connection": type(
+                        "_Conn",
+                        (),
+                        {"_transport": type("_Tr", (), {"_proc": _make_proc("browser")})()},
+                    )()
+                },
+            )(),
+        },
+    )()
+    stale_pw = type(
+        "_PW",
+        (),
+        {
+            "stop": lambda _self: None,
+            "_impl_obj": type(
+                "_Impl",
+                (),
+                {
+                    "_connection": type(
+                        "_Conn",
+                        (),
+                        {"_transport": type("_Tr", (), {"_proc": _make_proc("pw")})()},
+                    )()
+                },
+            )(),
+        },
+    )()
+
+    pool = MCPBrowserPool()
+    fake_exec = ThreadPoolExecutor(max_workers=1)
+    pool._executor = fake_exec
+    pool._browser = stale_browser
+    pool._playwright = stale_pw
+    try:
+        pool.close()
+        assert "browser" in terminated
+        assert "pw" in terminated
+    finally:
+        release.set()
+
+
 def test_run_pytest_subprocess_terminates_group_on_base_exception(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

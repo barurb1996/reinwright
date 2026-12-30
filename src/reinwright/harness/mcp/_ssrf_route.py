@@ -73,12 +73,12 @@ def _cap_put(cache: dict[Any, Any], key: Any, val: Any, limit: int = 256) -> Non
 
 
 def _normalize_origin(url: str) -> tuple[str, str, int]:
+    parts = urlsplit(url)
+    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower().rstrip(".")
     try:
-        parts = urlsplit(url)
-        scheme, host = parts.scheme.lower(), (parts.hostname or "").lower().rstrip(".")
         port = parts.port
     except ValueError:
-        return ("", "", 0)
+        port = None
     return (scheme, host, port if port is not None else _DEFAULT_SCHEME_PORTS.get(scheme, 0))
 
 
@@ -101,7 +101,10 @@ def _inspect_redirect_chain(req: Any, cur_url: str) -> tuple[int, tuple[str, str
         seen.add(id(node))
         hop += 1
         if node_url := str(getattr(node, "url", "") or ""):
-            root_origin = _normalize_origin(node_url)
+            try:
+                root_origin = _normalize_origin(node_url)
+            except ValueError:
+                return _MAX_REDIRECT_HOPS + 1, ("", "", 0)
         node = getattr(node, "redirected_from", None)
     return hop, root_origin
 

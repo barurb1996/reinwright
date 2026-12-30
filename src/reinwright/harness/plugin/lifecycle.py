@@ -41,6 +41,8 @@ def _is_collect_only(config: pytest.Config) -> bool:
 def _has_reinwright_config_options(config: pytest.Config) -> bool:
     """Return True when any Reinwright CLI flag, ini option, or env var is explicitly active."""
     for opt in _o._REINWRIGHT_CLI_OPTIONS:
+        if opt in ("--reinwright-no-dotenv", "--reinwright-no-zero-trust"):
+            continue
         try:
             val = config.getoption(opt)
         except (ValueError, KeyError, AttributeError):

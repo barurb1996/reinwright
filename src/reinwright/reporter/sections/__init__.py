@@ -70,10 +70,7 @@ from reinwright.reporter.sections.invariants import (
     _render_runtime_errors_section,
 )
 from reinwright.reporter.sections.security_a11y import (
-    _collect_a11y_reports,
-    _collect_auth_matrix_reports,
-    _collect_idempotency_reports,
-    _collect_security_reports,
+    _collect_reports,
     _render_a11y_security_section,
 )
 from reinwright.reporter.sections.timeline import (
@@ -101,10 +98,7 @@ __all__ = [
     "_aggregate_token_usage",
     "_apply_screenshot_mode",
     "_build_invariant_rows",
-    "_collect_a11y_reports",
-    "_collect_auth_matrix_reports",
-    "_collect_idempotency_reports",
-    "_collect_security_reports",
+    "_collect_reports",
     "_collect_visual_diffs",
     "_compress_image_b64_for_external",
     "_compress_image_b64_to_jpeg",

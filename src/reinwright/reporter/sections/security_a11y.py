@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from reinwright.reporter.sections.common import (
     _dedup_models,
     _format_duration,
@@ -9,35 +11,16 @@ from reinwright.reporter.sections.common import (
     _redact_url,
     esc,
 )
-from reinwright.types import (
-    A11yReport,
-    AuthMatrixReport,
-    IdempotencyReport,
-    SecurityReport,
-    TestEvidence,
-)
+from reinwright.types import TestEvidence
 
 _SEVERITY_RANK: dict[str, int] = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
 
-def _collect_a11y_reports(ev: TestEvidence) -> list[A11yReport]:
-    extra = ev.verification.a11y_reports if ev.verification is not None else ()
-    return _dedup_models(ev.a11y_reports, extra)
-
-
-def _collect_security_reports(ev: TestEvidence) -> list[SecurityReport]:
-    extra = ev.verification.security_reports if ev.verification is not None else ()
-    return _dedup_models(ev.security_reports, extra)
-
-
-def _collect_auth_matrix_reports(ev: TestEvidence) -> list[AuthMatrixReport]:
-    extra = ev.verification.auth_matrix_reports if ev.verification is not None else ()
-    return _dedup_models(ev.auth_matrix_reports, extra)
-
-
-def _collect_idempotency_reports(ev: TestEvidence) -> list[IdempotencyReport]:
-    extra = ev.verification.idempotency_reports if ev.verification is not None else ()
-    return _dedup_models(ev.idempotency_reports, extra)
+def _collect_reports(ev: TestEvidence, attr: str) -> list[Any]:
+    return _dedup_models(
+        getattr(ev, attr),
+        getattr(ev.verification, attr) if ev.verification is not None else (),
+    )
 
 
 def _status_badge(passed: bool, pass_label: str, fail_label: str) -> str:
@@ -66,10 +49,10 @@ def _append_section(
 
 
 def _render_a11y_security_section(ev: TestEvidence) -> str:
-    a11y_reports = _collect_a11y_reports(ev)
-    sec_reports = _collect_security_reports(ev)
-    auth_matrix_reports = _collect_auth_matrix_reports(ev)
-    idempotency_reports = _collect_idempotency_reports(ev)
+    a11y_reports = _collect_reports(ev, "a11y_reports")
+    sec_reports = _collect_reports(ev, "security_reports")
+    auth_matrix_reports = _collect_reports(ev, "auth_matrix_reports")
+    idempotency_reports = _collect_reports(ev, "idempotency_reports")
     if not (a11y_reports or sec_reports or auth_matrix_reports or idempotency_reports):
         return (
             '<section class="evidence-section">'
@@ -133,22 +116,23 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
                     if sec_rep.min_severity is not None
                     else None
                 )
-                row_parts = []
-                for f in sec_rep.findings:
-                    non_failing = sec_rep.passed or (
-                        min_rank is not None and _SEVERITY_RANK.get(f.severity.value, 0) < min_rank
+                rows = "".join(
+                    f'<tr class="{"" if nf else "row-fail"}">'
+                    f'<td><span class="badge {"badge-neutral" if nf else "badge-fail"}">{esc(f.severity.value.upper())}</span></td>'
+                    f'<td class="mono">{esc(f.rule_id)}</td><td><span class="cat-pill">{esc(f.category)}</span></td>'
+                    f'<td class="mono small cell-wrap">{esc(_redact_inline_secrets(f.location) if f.location else "—")}</td>'
+                    f'<td class="cell-wrap">{esc(_redact_inline_secrets(f.message))}</td>'
+                    f'<td class="mono small cell-wrap"><code>{esc(_redact_inline_secrets(f.redacted_evidence) if f.redacted_evidence else "—")}</code></td></tr>'
+                    for f in sec_rep.findings
+                    if (
+                        nf := sec_rep.passed
+                        or (
+                            min_rank is not None
+                            and _SEVERITY_RANK.get(f.severity.value, 0) < min_rank
+                        )
                     )
-                    row_cls = "" if non_failing else "row-fail"
-                    badge_cls = "badge-neutral" if non_failing else "badge-fail"
-                    row_parts.append(
-                        f'<tr class="{row_cls}">'
-                        f'<td><span class="badge {badge_cls}">{esc(f.severity.value.upper())}</span></td>'
-                        f'<td class="mono">{esc(f.rule_id)}</td><td><span class="cat-pill">{esc(f.category)}</span></td>'
-                        f'<td class="mono small cell-wrap">{esc(_redact_inline_secrets(f.location) if f.location else "—")}</td>'
-                        f'<td class="cell-wrap">{esc(_redact_inline_secrets(f.message))}</td>'
-                        f'<td class="mono small cell-wrap"><code>{esc(_redact_inline_secrets(f.redacted_evidence) if f.redacted_evidence else "—")}</code></td></tr>'
-                    )
-                rows = "".join(row_parts)
+                    is not None
+                )
                 body = _render_table(
                     ("Severity", "Rule", "Category", "Location", "Message", "Redacted Evidence"),
                     rows,
@@ -262,10 +246,4 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
     return '<section class="evidence-section">' + "".join(parts) + "</section>"
 
 
-__all__ = [
-    "_collect_a11y_reports",
-    "_collect_auth_matrix_reports",
-    "_collect_idempotency_reports",
-    "_collect_security_reports",
-    "_render_a11y_security_section",
-]
+__all__ = ["_collect_reports", "_render_a11y_security_section"]

@@ -130,15 +130,17 @@ class MCPBrowserPool:
         return self._browser is not None and not self._closed
 
     @staticmethod
-    def _terminate_transport_proc(obj: Any) -> None:
-        impl = getattr(obj, "_impl_obj", obj)
-        proc = getattr(
-            getattr(getattr(impl, "_connection", None), "_transport", None), "_proc", None
-        )
-        terminate = getattr(proc, "terminate", None)
-        if callable(terminate):
-            with contextlib.suppress(Exception):
-                terminate()
+    def _terminate_transport_proc(*objs: Any) -> None:
+        for obj in objs:
+            if obj is None:
+                continue
+            impl = getattr(obj, "_impl_obj", obj)
+            proc = getattr(
+                getattr(getattr(impl, "_connection", None), "_transport", None), "_proc", None
+            )
+            if callable(terminate := getattr(proc, "terminate", None)):
+                with contextlib.suppress(Exception):
+                    terminate()
 
     @classmethod
     def _close_resources(cls, browser: Any, pw: Any) -> None:
@@ -159,6 +161,10 @@ class MCPBrowserPool:
 
     def _is_stale_locked(self, generation: int | None) -> bool:
         return self._closed or (generation is not None and self._generation != generation)
+
+    def _require_active_locked(self, generation: int | None) -> None:
+        if self._is_stale_locked(generation):
+            raise RuntimeError("MCPBrowserPool executor was reset.")
 
     def _teardown_browser_on_thread(self, generation: int | None = None) -> None:
         """Close the current browser and stop Playwright (must run on the pool thread).
@@ -202,15 +208,12 @@ class MCPBrowserPool:
             teardown_thread.start()
             teardown_thread.join(timeout=_HUNG_TEARDOWN_JOIN_S)
             if teardown_thread.is_alive():
-                for obj in (stale_browser, stale_pw):
-                    if obj is not None:
-                        self._terminate_transport_proc(obj)
+                self._terminate_transport_proc(stale_browser, stale_pw)
 
     def _ensure_browser_on_thread(self, generation: int | None = None) -> Any:
         """Return a live connected Chromium browser, launching lazily or recovering if dead."""
         with self._lock:
-            if self._is_stale_locked(generation):
-                raise RuntimeError("MCPBrowserPool executor was reset.")
+            self._require_active_locked(generation)
             current_browser, current_pw = self._browser, self._playwright
         if current_browser is not None and _is_browser_connected(current_browser):
             return current_browser
@@ -272,8 +275,7 @@ class MCPBrowserPool:
                 self._close_page_and_context(page, context)
                 if attempt == 0 and _is_browser_closed_error(exc):
                     with self._lock:
-                        if self._is_stale_locked(generation):
-                            raise RuntimeError("MCPBrowserPool executor was reset.") from exc
+                        self._require_active_locked(generation)
                     _stderr_log(
                         f"browser pool detected closed/crashed browser during new_context; "
                         f"relaunching ({_redact_text(str(exc))})"
@@ -325,8 +327,7 @@ class MCPBrowserPool:
 
                 try:
                     with self._lock:
-                        if self._is_stale_locked(generation):
-                            raise RuntimeError("MCPBrowserPool executor was reset.")
+                        self._require_active_locked(generation)
                     return fn(driver)
                 finally:
                     with contextlib.suppress(Exception):
@@ -352,6 +353,7 @@ class MCPBrowserPool:
             executor = self._executor
             self._executor = None
             pool_tid = self._thread_id
+            stale_b, stale_p = self._browser, self._playwright
 
         if executor is not None:
             timed_out = False
@@ -365,11 +367,7 @@ class MCPBrowserPool:
             except Exception as exc:
                 timed_out = True
                 _stderr_log(f"browser pool shutdown warning: {_redact_text(str(exc))}")
-                with self._lock:
-                    stale_b, stale_p = self._browser, self._playwright
-                for obj in (stale_b, stale_p):
-                    if obj is not None:
-                        self._terminate_transport_proc(obj)
+                self._terminate_transport_proc(stale_b, stale_p)
             finally:
                 executor.shutdown(wait=not timed_out, cancel_futures=True)
 

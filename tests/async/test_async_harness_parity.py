@@ -952,3 +952,51 @@ def test_async_page_mock_network_aexpect_webhook_and_aassert_that() -> None:
         assert not any("/api/checkout" in r.name for r in url_exc.value.report.network_results)
 
     asyncio.run(_run())
+
+
+def test_mock_network_on_async_page_suppresses_bridge_double_recording() -> None:
+    async def _run() -> None:
+        page = _FakeAsyncPage()
+        harness = AsyncAssertionHarness(test_name="async_mock_dedup")
+        harness.attach_async_page(page)
+        harness.expect_network("/api/items", method="GET", status=200, min_calls=1, max_calls=1)
+
+        await harness.mock_network("**/api/items", method="GET", status=200, json_body={"ok": True})
+        await harness.mock_network("**/api/fail", method="POST", abort=True)
+
+        class _Req:
+            def __init__(self, url: str, method: str) -> None:
+                self.url = url
+                self.method = method
+                self.headers: dict[str, str] = {}
+                self.resource_type = "fetch"
+                self.failure = "net::ERR_FAILED"
+
+        # 1. Fulfilled mock: route handler runs AND Playwright emits "response" for same request
+        req_ok = _Req("https://app.example.test/api/items", "GET")
+        route_ok = _FakeAsyncRoute(req_ok.url)
+        route_ok.request = req_ok
+        await page.routes[0][1](route_ok)
+        fake_resp = SimpleNamespace(
+            url=req_ok.url,
+            status=200,
+            headers={"content-type": "application/json"},
+            request=req_ok,
+        )
+        for cb in page.listeners.get("response", ()):
+            cb(fake_resp)
+
+        # 2. Aborted mock: route handler runs AND Playwright emits "requestfailed" for same request
+        req_fail = _Req("https://app.example.test/api/fail", "POST")
+        route_fail = _FakeAsyncRoute(req_fail.url)
+        route_fail.request = req_fail
+        await page.routes[1][1](route_fail)
+        for cb in page.listeners.get("requestfailed", ()):
+            cb(req_fail)
+
+        assert [r.url for r in harness.network_records] == [req_ok.url, req_fail.url]
+        harness.invariants(no_5xx=False, no_4xx=False, max_failed_requests=None)
+        report = await harness.averify()
+        assert report.passed is True
+
+    asyncio.run(_run())

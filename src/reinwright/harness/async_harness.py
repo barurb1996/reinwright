@@ -793,12 +793,17 @@ class AsyncAssertionHarness:
                 raise ReinwrightError(
                     f"Attached async page ({type(page).__name__}) does not support route()."
                 )
+            bridge = self._async_bridge
+            mark_mocked = (
+                getattr(bridge, "mark_request_mocked", None) if bridge is not None else None
+            )
             pat, handler = await _register_async_route_mock(
                 page,
                 cfg,
                 on_record=self.record_network,
                 session_start=self._session_start,
                 max_bytes=MAX_RESPONSE_BODY_BYTES,
+                mark_mocked=mark_mocked if callable(mark_mocked) else None,
             )
             self._page_route_handlers.append((pat, handler))
             return self

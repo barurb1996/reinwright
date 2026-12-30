@@ -932,3 +932,41 @@ class TestPluginDXFixes:
         assert launched and launched[0][0] == "firefox" and launched[0][1] is False
         with pytest.raises(StopIteration):
             next(gen)
+
+    def test_has_reinwright_config_options_ignores_negative_flags(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from reinwright.harness.plugin import lifecycle as _lc
+
+        for key in (
+            "REINWRIGHT_PROVIDER",
+            "REINWRIGHT_MODEL",
+            "REINWRIGHT_CACHE",
+            "REINWRIGHT_TRACE",
+            "REINWRIGHT_DEVICE",
+            "REINWRIGHT_ZERO_TRUST",
+            "REINWRIGHT_ORACLE_GUARD",
+            "REINWRIGHT_API_BASE_URL",
+            "REINWRIGHT_BROWSER",
+            "REINWRIGHT_SCREENSHOTS",
+            "REINWRIGHT_CACHE_DIR",
+            "REINWRIGHT_REPORT_DIR",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+        class _Cfg:
+            def __init__(self, opts: dict[str, Any]) -> None:
+                self._opts = opts
+
+            def getoption(self, name: str) -> Any:
+                return self._opts.get(name)
+
+            def getini(self, name: str) -> str:
+                return ""
+
+        assert _lc._has_reinwright_config_options(_Cfg({"--reinwright-no-dotenv": True})) is False  # type: ignore[arg-type]
+        assert (
+            _lc._has_reinwright_config_options(_Cfg({"--reinwright-no-zero-trust": True})) is False  # type: ignore[arg-type]
+        )
+        assert _lc._has_reinwright_config_options(_Cfg({"--reinwright-provider": "mock"})) is True  # type: ignore[arg-type]
+        assert _lc._has_reinwright_config_options(_Cfg({"--reinwright-zero-trust": True})) is True  # type: ignore[arg-type]

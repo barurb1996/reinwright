@@ -15,6 +15,8 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from reinwright.core._driver_common import (
+    _consume_observed_obj,
+    _mark_observed_obj,
     _pop_weak_entry,
     _record_weak_entry,
     _remove_event_listener,
@@ -115,6 +117,8 @@ class AsyncPlaywrightZeroTrustBridge:
             weakref.WeakKeyDictionary()
         )
         self._request_start_times_fallback: dict[int, tuple[Any, float]] = {}
+        self._mocked_requests: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._mocked_requests_fallback: dict[int, Any] = {}
         self._body_queue = _AsyncBodyTaskQueue(self._max_response_body_bytes)
         self._pending_tasks = self._body_queue.pending_tasks
         if auto_attach:
@@ -191,6 +195,8 @@ class AsyncPlaywrightZeroTrustBridge:
             self._body_queue.cancel_all()
             self._request_start_times.clear()
             self._request_start_times_fallback.clear()
+            self._mocked_requests.clear()
+            self._mocked_requests_fallback.clear()
         finally:
             if self._get_bridge_slot() is self:
                 self._set_bridge_slot(None)
@@ -220,6 +226,24 @@ class AsyncPlaywrightZeroTrustBridge:
         await self.aclose()
         return False
 
+    def mark_request_mocked(self, request: Any) -> None:
+        if request is not None:
+            _mark_observed_obj(request, self._mocked_requests, self._mocked_requests_fallback)
+
+    def _consume_mocked_request(self, request: Any) -> bool:
+        return _consume_observed_obj(request, self._mocked_requests, self._mocked_requests_fallback)
+
+    def _pop_start(self, request: Any) -> float | None:
+        return _pop_weak_entry(
+            request, self._request_start_times, self._request_start_times_fallback
+        )
+
+    def _skip_mocked(self, request: Any) -> bool:
+        if self._consume_mocked_request(request):
+            self._pop_start(request)
+            return True
+        return False
+
     def _handle_request(self, request: Any) -> None:
         _record_weak_entry(
             request,
@@ -231,12 +255,12 @@ class AsyncPlaywrightZeroTrustBridge:
     def _handle_response(self, response: Any) -> None:
         try:
             request = getattr(response, "request", None)
+            if self._skip_mocked(request):
+                return
             record, status, content_type, raw_resp_headers = _build_observed_response_record(
                 response,
                 request=request,
-                start=_pop_weak_entry(
-                    request, self._request_start_times, self._request_start_times_fallback
-                ),
+                start=self._pop_start(request),
                 session_start=self._session_start,
                 max_bytes=self._max_response_body_bytes,
                 redact=True,
@@ -260,11 +284,11 @@ class AsyncPlaywrightZeroTrustBridge:
 
     def _handle_request_failed(self, request: Any) -> None:
         try:
+            if self._skip_mocked(request):
+                return
             record = _build_observed_failed_record(
                 request,
-                start=_pop_weak_entry(
-                    request, self._request_start_times, self._request_start_times_fallback
-                ),
+                start=self._pop_start(request),
                 session_start=self._session_start,
                 max_bytes=self._max_response_body_bytes,
                 redact=True,

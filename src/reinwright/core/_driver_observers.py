@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from reinwright.core._driver_common import (
+    _consume_observed_obj,
     _extract_request_body,
     _mark_observed_obj,
     _parse_response_body_text,
@@ -483,18 +484,7 @@ class _PlaywrightObserverMixin:
             _mark_observed_obj(request, self._mocked_requests, self._mocked_requests_fallback)
 
     def _consume_mocked_request(self, request: Any) -> bool:
-        if request is None:
-            return False
-        try:
-            if request in self._mocked_requests:
-                self._mocked_requests.discard(request)
-                return True
-            return False
-        except TypeError:
-            if self._mocked_requests_fallback.get(id(request)) is request:
-                self._mocked_requests_fallback.pop(id(request), None)
-                return True
-            return False
+        return _consume_observed_obj(request, self._mocked_requests, self._mocked_requests_fallback)
 
     def _clear_pending_dialog_listener(self) -> None:
         pending = self._pending_dialog_listener
