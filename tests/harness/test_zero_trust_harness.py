@@ -195,9 +195,18 @@ class TestZeroTrustInvariants:
             "http://127.0.0.1\t@public.example/",
             "http:///no-host",
             "https://",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            " javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "blob:https://evil.test/123",
+            "about:config",
         ):
             assert _is_domain_allowed(bad, ["public.example"]) is False, bad
         assert _is_domain_allowed("about:blank", ["public.example"]) is True
+        assert _is_domain_allowed("about:srcdoc", ["public.example"]) is True
+        assert _is_domain_allowed("/relative/path", ["public.example"]) is True
         assert _is_domain_allowed("https://app.public.example/ok", ["public.example"]) is True
 
     def test_max_step_duration_ms_invariant(self) -> None:

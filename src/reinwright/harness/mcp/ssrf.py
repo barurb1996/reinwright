@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import sys
+import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -53,24 +54,14 @@ _VALUE_PYTEST_FLAGS = frozenset(
     | _ENUM_PYTEST_FLAGS.keys()
 )
 _BLOCKED_METADATA_HOSTS = frozenset(
-    {
-        "metadata",
-        "metadata.google.internal",
-        "metadata.goog",
-        "metadata.azure.com",
-        "metadata.azure.internal",
-        "metadata.aws.internal",
-        "metadata.internal",
-        "instance-data",
-        "instance-data.ec2.internal",
-    }
+    {"metadata", "metadata.google.internal", "metadata.goog", "metadata.azure.com"}
+    | {"metadata.azure.internal", "metadata.aws.internal", "metadata.internal"}
+    | {"instance-data", "instance-data.ec2.internal"}
 )
-# Unconditionally blocked even with allow_private_network=True
 _BLOCKED_IPV4_NETWORKS = tuple(
     ipaddress.IPv4Network(n)
     for n in ("169.254.0.0/16", "100.100.100.200/32", "224.0.0.0/4", "240.0.0.0/4")
 )
-# Blocked by default; permitted only with explicit allow_private_network=True
 _BLOCKED_PRIVATE_IPV4_NETWORKS = tuple(
     ipaddress.IPv4Network(n)
     for n in (
@@ -120,11 +111,14 @@ _SHELL_METACHARS_RE = re.compile(r"[;|&`$<>\\\r\n\x00]")
 _PATH_METACHARS_RE = re.compile(r"[;|&`$<>\r\n\x00]")
 _POSITIVE_INT_RE = re.compile(r"^[1-9]\d*$")
 _POSITIVE_FLOAT_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)$")
-_SAFE_EXPR_RE = re.compile(r"^[A-Za-z0-9_.\-:\s()\[\]=/+*,]+$")
+_SAFE_EXPR_RE = re.compile(r"^(?!-)[A-Za-z0-9_.\-:\s()\[\]=/+*,]+$")
 _SAFE_DEVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.\-()/+]*$")
 _SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/\-]*$")
 _IP_NUMERIC_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
 _WINDOWS_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
+_IDNA_DOT_MAP = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+_IPV6_ZONE_HOST_RE = re.compile(r"^[0-9a-fA-F:.]+%25[A-Za-z0-9._~-]+$")
+_FORBIDDEN_HOST_CHARS_RE = re.compile(r"[\s/@\\?#]")
 
 
 def _stderr_log(message: str) -> None:
@@ -300,6 +294,31 @@ def _resolve_allow_private_network(
     )
 
 
+def _normalize_hostname(
+    hostname: str, *, allow_ipv6_zone: bool = False, raw_host_part: str = ""
+) -> str:
+    """Normalize Unicode/IDNA hostnames and reject ``%``, control/``Cf``, or delimiter tricks."""
+    raw = hostname.strip()
+    norm = unicodedata.normalize("NFKC", raw).translate(_IDNA_DOT_MAP).lower()
+    if any(unicodedata.category(c) == "Cf" or ord(c) < 0x20 or c == "\x7f" for c in raw + norm):
+        raise ValueError(f"Blocked invisible/control chars in {hostname!r} (SSRF protection).")
+    if "%" in norm:
+        if not (
+            allow_ipv6_zone and raw_host_part.startswith("[") and _IPV6_ZONE_HOST_RE.fullmatch(norm)
+        ):
+            raise ValueError(f"Blocked percent-encoded hostname {hostname!r} (SSRF protection).")
+    elif _FORBIDDEN_HOST_CHARS_RE.search(norm) or (
+        raw_host_part and ":" in norm and not raw_host_part.startswith("[")
+    ):
+        raise ValueError(f"Blocked invalid hostname {hostname!r} (SSRF protection).")
+    if norm.isascii():
+        return norm
+    try:
+        return norm.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise ValueError(f"Blocked invalid IDNA hostname {hostname!r} (SSRF protection).") from exc
+
+
 def _is_blocked_metadata_hostname(hostname: str) -> bool:
     normalized = hostname.strip().lower().rstrip(".")
     if not normalized:
@@ -322,7 +341,16 @@ def _parse_ip_address(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
     cleaned = hostname.strip()
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
-    cleaned = cleaned.split("%", 1)[0].rstrip(".")
+    if "%" in cleaned:
+        if ":" not in cleaned:
+            return None
+        head, zone = cleaned.split("%", 1)
+        if not zone or "%" in zone:
+            return None
+        with contextlib.suppress(ValueError):
+            return ipaddress.IPv6Address(head)
+        return None
+    cleaned = cleaned.rstrip(".")
     if not cleaned:
         return None
     with contextlib.suppress(ValueError):
@@ -333,25 +361,18 @@ def _parse_ip_address(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
         nums: list[int] = []
         for part in parts:
             low = part.lower()
+            base = 16 if low.startswith("0x") else (8 if len(low) > 1 and low[0] == "0" else 10)
             try:
-                base = (
-                    16
-                    if low.startswith("0x")
-                    else (8 if len(low) > 1 and low.startswith("0") else 10)
-                )
                 nums.append(int(low, base))
             except ValueError:
                 return None
-        if len(nums) == 1 and 0 <= nums[0] <= 0xFFFFFFFF:
-            return ipaddress.IPv4Address(nums[0])
-        if len(nums) == 2 and nums[0] <= 0xFF and nums[1] <= 0xFFFFFF:
-            return ipaddress.IPv4Address((nums[0] << 24) | nums[1])
-        if len(nums) == 3 and nums[0] <= 0xFF and nums[1] <= 0xFF and nums[2] <= 0xFFFF:
-            return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | nums[2])
-        if len(nums) == 4 and all(n <= 0xFF for n in nums):
-            return ipaddress.IPv4Address(
-                (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
-            )
+        if all(n <= 0xFF for n in nums[:-1]) and 0 <= nums[-1] <= (
+            0xFFFFFFFF >> (8 * (len(nums) - 1))
+        ):
+            acc = 0
+            for i, n in enumerate(nums[:-1]):
+                acc |= n << (24 - 8 * i)
+            return ipaddress.IPv4Address(acc | nums[-1])
     return None
 
 
@@ -360,33 +381,23 @@ def _is_blocked_ssrf_ip(
 ) -> bool:
     """Return True if *ip* targets metadata, link-local, multicast/reserved, or private SSRF ranges."""
     if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            return _is_blocked_ssrf_ip(ip.ipv4_mapped, allow_private_network=allow_private_network)
-        if ip.sixtofour is not None and _is_blocked_ssrf_ip(
-            ip.sixtofour, allow_private_network=allow_private_network
-        ):
-            return True
-        if ip.teredo is not None and any(
-            _is_blocked_ssrf_ip(v4, allow_private_network=allow_private_network) for v4 in ip.teredo
-        ):
-            return True
+        embedded = [a for a in (ip.ipv4_mapped, ip.sixtofour, *(ip.teredo or ())) if a is not None]
         if (
             ip in _IPV6_NAT64_NET
             or ip in _IPV6_NAT64_PRIVATE_NET
             or ip in _IPV6_V4TRANSLATED_NET
             or (ip in _IPV6_V4COMPAT_NET and ip not in (_IPV6_UNSPECIFIED, _IPV6_LOOPBACK))
         ):
-            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
-            if _is_blocked_ssrf_ip(embedded_v4, allow_private_network=allow_private_network):
-                return True
-        blocked: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = _BLOCKED_IPV6_NETWORKS
-        priv: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
-            _BLOCKED_PRIVATE_IPV6_NETWORKS
+            embedded.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+        if any(
+            _is_blocked_ssrf_ip(v4, allow_private_network=allow_private_network) for v4 in embedded
+        ):
+            return True
+        return any(ip in n for n in _BLOCKED_IPV6_NETWORKS) or (
+            not allow_private_network and any(ip in n for n in _BLOCKED_PRIVATE_IPV6_NETWORKS)
         )
-    else:
-        blocked, priv = _BLOCKED_IPV4_NETWORKS, _BLOCKED_PRIVATE_IPV4_NETWORKS
-    return any(ip in n for n in blocked) or (
-        not allow_private_network and any(ip in n for n in priv)
+    return any(ip in n for n in _BLOCKED_IPV4_NETWORKS) or (
+        not allow_private_network and any(ip in n for n in _BLOCKED_PRIVATE_IPV4_NETWORKS)
     )
 
 
@@ -394,7 +405,7 @@ def _validate_resolved_dns(
     hostname: str, port: int, *, allow_private_network: bool = False
 ) -> None:
     """Resolve *hostname* via ``socket.getaddrinfo`` and fail-closed on errors or blocked IPs."""
-    normalized = hostname.strip().lower().rstrip(".")
+    normalized = _normalize_hostname(hostname).rstrip(".")
     if not normalized:
         raise ValueError("URL must include a non-empty hostname (SSRF protection).")
     if _is_blocked_metadata_hostname(normalized):
@@ -408,7 +419,7 @@ def _validate_resolved_dns(
             raise ValueError(f"Blocked localhost hostname {hostname!r} (SSRF protection).")
         return
     try:
-        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        addr_infos = socket.getaddrinfo(normalized, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ValueError(
             f"Blocked {hostname!r}: DNS resolution failed ({exc}) (SSRF protection)."
@@ -450,9 +461,11 @@ def _validate_network_url(
     hostname = parsed.hostname
     if not parsed.netloc or not hostname:
         raise ValueError(f"URL must include a hostname: {cleaned!r}")
-    if _is_blocked_metadata_hostname(hostname):
+    raw_host_part = parsed.netloc.rsplit("@", 1)[-1]
+    norm_host = _normalize_hostname(hostname, allow_ipv6_zone=True, raw_host_part=raw_host_part)
+    if _is_blocked_metadata_hostname(norm_host):
         raise ValueError(f"Blocked cloud metadata hostname {hostname!r} (SSRF protection).")
-    parsed_ip = _parse_ip_address(hostname)
+    parsed_ip = _parse_ip_address(norm_host)
     if parsed_ip is not None:
         if _is_blocked_ssrf_ip(parsed_ip, allow_private_network=allow_private_network):
             raise ValueError(
@@ -463,7 +476,7 @@ def _validate_network_url(
             port = parsed.port or _DEFAULT_SCHEME_PORTS[scheme]
         except ValueError as exc:
             raise ValueError(f"Invalid port in URL {cleaned!r}: {exc}") from exc
-        _validate_resolved_dns(hostname, port, allow_private_network=allow_private_network)
+        _validate_resolved_dns(norm_host, port, allow_private_network=allow_private_network)
     return cleaned
 
 

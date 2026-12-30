@@ -1913,3 +1913,106 @@ class TestP0SdkAsyncAndToolFixes:
         assert len(blocked) == 1
         p2_continue = [p for m, p in s2.sent if m == "Fetch.continueRequest"][-1]
         assert "headers" not in p2_continue
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "http://285203916%36/",
+            "http://213070643%33/",
+            "http://1.1.1.1%2e169.254.169.254.nip.io/",
+            "http://1.1.1.1%2elocalhost/",
+            "http://285203916\uff0536/",
+            "http://[::ffff:1.1.1.1%2elocalhost]/",
+            "http://169\u3002254\u3002169\u3002254/",
+            "http://169\uff0e254\uff0e169\uff0e254/",
+            "http://metadata\u3002google\u3002internal/",
+            "http://localhost\u3002/",
+            "http://localhost\uff61/",
+            "http://\uff11\uff16\uff19.\uff12\uff15\uff14.\uff11\uff16\uff19.\uff12\uff15\uff14/",
+            "http://\u24db\u24de\u24d2\u24d0\u24db\u24d7\u24de\u24e2\u24e3/",
+            "http://127.0.0.1\u200b/",
+        ],
+    )
+    def test_ssrf_blocks_percent_and_unicode_idna_bypasses_pre_dns(
+        self, monkeypatch: pytest.MonkeyPatch, bad_url: str
+    ) -> None:
+        from reinwright.harness.mcp.ssrf import (
+            _parse_ip_address,
+            _validate_extra_args,
+            _validate_http_url,
+            _validate_ws_url,
+        )
+
+        dns_calls: list[str] = []
+
+        def _fake_dns(host: str, port: int, *a: Any, **kw: Any) -> list[Any]:
+            dns_calls.append(host)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_dns)
+
+        with pytest.raises(ValueError):
+            _validate_http_url(bad_url)
+        assert dns_calls == [], f"DNS must not be queried for pre-DNS SSRF target {bad_url!r}"
+
+        ws_url = bad_url.replace("http://", "ws://", 1) + "ws"
+        with pytest.raises(ValueError):
+            _validate_ws_url(ws_url)
+        with pytest.raises(ValueError):
+            _validate_extra_args([f"--reinwright-api-base-url={bad_url}"])
+
+        assert _parse_ip_address("285203916%36") is None
+        assert _parse_ip_address("1.1.1.1%2elocalhost") is None
+
+    @pytest.mark.parametrize(
+        "meta_url",
+        [
+            "http://169\u3002254\u3002169\u3002254/",
+            "http://metadata\u3002google\u3002internal/",
+            "http://\uff11\uff16\uff19.\uff12\uff15\uff14.\uff11\uff16\uff19.\uff12\uff15\uff14/",
+            "http://[::1%25lo0]/",
+            "http://[fe80::1%25en0]/",
+        ],
+    )
+    def test_ssrf_unicode_metadata_and_ipv6_zone_blocked(
+        self, monkeypatch: pytest.MonkeyPatch, meta_url: str
+    ) -> None:
+        from reinwright.harness.mcp.ssrf import _validate_http_url
+
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda _host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))
+            ],
+        )
+        with pytest.raises(ValueError):
+            _validate_http_url(meta_url, allow_private_network=False)
+        if "::1" not in meta_url:
+            with pytest.raises(ValueError):
+                _validate_http_url(meta_url, allow_private_network=True)
+
+    @pytest.mark.parametrize(
+        "bad_args",
+        [
+            ["-k", "--version"],
+            ["-k", "-V"],
+            ["-m", "--version"],
+            ["-m", "-V"],
+            ["-k=--version"],
+            ["-m=-V"],
+            ["-k", " --version"],
+        ],
+    )
+    def test_verify_flow_rejects_leading_dash_flag_injection_in_k_m(
+        self, bad_args: list[str]
+    ) -> None:
+        from reinwright.harness.mcp.ssrf import _validate_extra_args
+
+        with pytest.raises(ValueError):
+            _validate_extra_args(bad_args)
+        assert _validate_extra_args(["-k", "test_checkout and not test_slow"]) == [
+            "-k",
+            "test_checkout and not test_slow",
+        ]
+        assert _validate_extra_args(["-m", "smoke-test"]) == ["-m", "smoke-test"]

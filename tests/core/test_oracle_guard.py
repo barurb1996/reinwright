@@ -8,6 +8,7 @@ with zero network calls and `$0.00` LLM cost on blocked calls.
 
 from __future__ import annotations
 
+import dataclasses
 import enum
 import typing
 import warnings
@@ -759,6 +760,7 @@ def test_strict_mode_blocks_enum_mapping_ref_and_stringified_literal_bypasses(
     assert exc_info.value.matched_rule == expected_rule
 
 
+
 # ---------------------------------------------------------------------------
 # Slice A4: schema bypass hardening & prompt false-positive softening
 # ---------------------------------------------------------------------------
@@ -867,6 +869,7 @@ def test_a4_strict_mode_blocks_alias_newtype_union_ref_and_verdict_fields(
             mode="strict",
         )
     assert exc_info.value.matched_rule == expected_rule
+
 
 
 @pytest.mark.parametrize(
@@ -991,3 +994,154 @@ def test_a4_r1_blocks_pattern_variants_and_domain_bool_str_verdict_fields(
             mode="strict",
         )
     assert exc_info.value.matched_rule == expected_rule
+
+
+
+class UnionLiteralStatusModel(BaseModel):
+    order_id: str
+    status: Literal["pass"] | Literal["fail"]
+
+
+@dataclasses.dataclass
+class FinalBoolDC:
+    passed: typing.Final[bool]
+
+
+@dataclasses.dataclass
+class FinalVerdictDC:
+    order_id: str
+    verdict: typing.Final[bool]
+
+
+@pytest.mark.parametrize(
+    ("blocked_schema", "expected_rule"),
+    [
+        (Literal["pass"] | Literal["fail"], "schema_bare_bool"),
+        (Union[Literal["pass"], Literal["fail"]], "schema_bare_bool"),  # noqa: UP007
+        (Optional[Literal["pass"] | Literal["fail"]], "schema_bare_bool"),  # noqa: UP045
+        (Annotated[Literal["pass"], "a"] | Annotated[Literal["fail"], "b"], "schema_bare_bool"),
+        ("Literal['pass'] | Literal['fail']", "schema_bare_bool"),
+        ("Union[Literal['pass'], Literal['fail']]", "schema_bare_bool"),
+        (UnionLiteralStatusModel, "schema_verdict_field:status"),
+        ({"oneOf": [{"const": "pass"}, {"const": "fail"}]}, "schema_bare_bool"),
+        ({"anyOf": [{"const": "pass"}, {"const": "fail"}]}, "schema_bare_bool"),
+        ({"oneOf": [{"enum": ["pass"]}, {"const": "fail"}, {"type": "null"}]}, "schema_bare_bool"),
+        (
+            {
+                "anyOf": [{"$ref": "#/$defs/P"}, {"$ref": "#/$defs/F"}],
+                "$defs": {"P": {"const": "pass"}, "F": {"const": "fail"}},
+            },
+            "schema_bare_bool",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "order_id": {"type": "string"},
+                    "status": {"anyOf": [{"const": "pass"}, {"const": "fail"}]},
+                },
+            },
+            "schema_verdict_field:status",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "order_id": {"type": "string"},
+                    "verdict": {"type": "string", "pattern": "^(yes|no)$"},
+                },
+            },
+            "schema_verdict_field:verdict",
+        ),
+        (
+            {"type": "object", "patternProperties": {"^.*$": {"type": "boolean"}}},
+            "schema_bare_bool",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "verdict": {"type": "object", "patternProperties": {"^.*$": {"type": "boolean"}}}
+                },
+            },
+            "schema_verdict_field:verdict",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "verdict": {
+                        "type": "array",
+                        "prefixItems": [{"type": "boolean"}, {"type": "string"}],
+                    }
+                },
+            },
+            "schema_verdict_field:verdict",
+        ),
+        (typing.Final[bool], "schema_bare_bool"),
+        (typing.Final[Literal["pass", "fail"]], "schema_bare_bool"),
+        ("Final[bool]", "schema_bare_bool"),
+        (FinalBoolDC, "schema_verdict_field:passed"),
+        (FinalVerdictDC, "schema_verdict_field:verdict"),
+    ],
+)
+def test_a2_strict_mode_blocks_union_literal_json_pattern_prefix_final_bypasses(
+    blocked_schema: Any,
+    expected_rule: str,
+) -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    with pytest.raises(AIOracleForbiddenError) as exc_info:
+        validate_no_ai_oracle(
+            "Read checkout outcome",
+            entrypoint="ai.read",
+            schema=blocked_schema,
+            mode="strict",
+        )
+    assert exc_info.value.matched_rule == expected_rule
+
+
+@pytest.mark.parametrize(
+    "bypass_prompt",
+    [
+        "ver\u200bify the checkout succeeded",
+        "ass\u200cert that total is 42",
+        "ver\xadify that the page loaded",
+        "\uff56\uff45\uff52\uff49\uff46\uff59 that the page loaded",
+        "\ufeffverify that checkout succeeded",
+        "verify your email address is displayed on the profile",
+        "verify your phone number is shown",
+        "verify your account details are visible",
+    ],
+)
+def test_a2_strict_mode_blocks_unicode_format_and_email_address_bypasses(
+    bypass_prompt: str,
+) -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    with pytest.raises(AIOracleForbiddenError):
+        validate_no_ai_oracle(bypass_prompt, mode="strict")
+
+
+def test_a2_strict_mode_preserves_safe_union_literal_and_pattern_props() -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    for prompt, schema in (
+        ("Read RSVP answer", Literal["yes"] | Literal["no"] | Literal["maybe"]),
+        (
+            "Read flags",
+            {
+                "type": "object",
+                "properties": {
+                    "feature_flags": {
+                        "type": "object",
+                        "patternProperties": {"^.*$": {"type": "boolean"}},
+                    }
+                },
+            },
+        ),
+        ("Verify your email address on step 2 and click Continue", str),
+        ("Verify your shipping address on step 2 and click Continue", str),
+        ("Enter the SMS code and verify the 2FA code 123456", str),
+    ):
+        assert validate_no_ai_oracle(prompt, schema=schema, mode="strict") is None

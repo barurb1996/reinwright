@@ -44,12 +44,13 @@ def _is_domain_allowed(url: str, allowed_domains: Sequence[str]) -> bool:
     if any(ch == "\\" or ord(ch) < 0x20 or ch == "\x7f" for ch in url):
         return False
     try:
-        parsed = urlparse(url)
+        parsed = urlparse(url.strip())
         hostname = parsed.hostname
     except ValueError:
         return False
     if not hostname:
-        return parsed.scheme.lower() not in {"http", "https"}
+        scheme = parsed.scheme.lower()
+        return scheme == "" or (scheme == "about" and parsed.path.lower() in {"blank", "srcdoc"})
     host = hostname.lower()
     normalized = [d for d in (_normalize_domain(item) for item in allowed_domains) if d]
     return any(host == dom or host.endswith(f".{dom}") for dom in normalized)
