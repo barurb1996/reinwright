@@ -80,6 +80,16 @@ Issues = "https://github.com/barurb1996/reinwright/issues"
 [tool.hatch.build.targets.wheel]
 packages = ["src/reinwright"]
 
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "src/reinwright",
+  "pyproject.toml",
+  "README.md",
+  "LICENSE",
+  "CHANGELOG.md",
+  "MIGRATION.md",
+]
+
 [tool.ruff]
 target-version = "py311"
 line-length = 100

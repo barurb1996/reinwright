@@ -391,15 +391,13 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
 
     async def title(self) -> str:
         page = await self._ensure_started()
-        with contextlib.suppress(Exception):
-            return str((await maybe_await(page.title())) or "")
-        return ""
+        _ensure_page_open(page)
+        return str((await maybe_await(page.title())) or "")
 
     async def page_text(self) -> str:
         page = await self._ensure_started()
-        with contextlib.suppress(Exception):
-            return str((await maybe_await(page.evaluate(_PAGE_TEXT_JS))) or "")
-        return ""
+        _ensure_page_open(page)
+        return str((await maybe_await(page.evaluate(_PAGE_TEXT_JS))) or "")
 
     async def cookies(self) -> list[dict[str, Any]]:
         page = await self._ensure_started()

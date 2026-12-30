@@ -545,20 +545,19 @@ class _PlaywrightObserverMixin:
         for cb in list(self._network_callbacks):
             cb(record)
 
+    def _emit_telemetry(self, callbacks: Sequence[Callable[[str], None]], raw: str) -> None:
+        safe = redact_inline_secrets(raw) if self._redact_observed_records else raw
+        for cb in list(callbacks):
+            owner = getattr(cb, "__self__", None)
+            cb(raw if getattr(owner, "_accepts_raw_telemetry", False) is True else safe)
+
     def _handle_console(self, message: Any) -> None:
-        if not self._console_callbacks:
-            return
-        rendered = extract_console_error_text(message, redact=self._redact_observed_records)
-        if rendered is None:
-            return
-        for cb in list(self._console_callbacks):
-            cb(rendered)
+        if (
+            self._console_callbacks
+            and (raw := extract_console_error_text(message, redact=False)) is not None
+        ):
+            self._emit_telemetry(self._console_callbacks, raw)
 
     def _handle_page_error(self, error: Any) -> None:
-        if not self._page_error_callbacks:
-            return
-        rendered = (
-            redact_inline_secrets(str(error)) if self._redact_observed_records else str(error)
-        )
-        for cb in list(self._page_error_callbacks):
-            cb(rendered)
+        if self._page_error_callbacks:
+            self._emit_telemetry(self._page_error_callbacks, str(error))

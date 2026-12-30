@@ -281,11 +281,14 @@ class AsyncPlaywrightZeroTrustBridge:
         self._harness.record_network(record)
 
     def _handle_console(self, message: Any) -> None:
-        if (rendered := extract_console_error_text(message, redact=True)) is not None:
-            self._harness.record_console_error(rendered)
+        if (raw := extract_console_error_text(message, redact=False)) is not None:
+            accepts_raw = getattr(self._harness, "_accepts_raw_telemetry", False) is True
+            self._harness.record_console_error(raw if accepts_raw else redact_inline_secrets(raw))
 
     def _handle_page_error(self, error: Any) -> None:
-        self._harness.record_page_error(redact_inline_secrets(str(error)))
+        raw = str(error)
+        accepts_raw = getattr(self._harness, "_accepts_raw_telemetry", False) is True
+        self._harness.record_page_error(raw if accepts_raw else redact_inline_secrets(raw))
 
 
 def attach_async_playwright_page(

@@ -82,6 +82,8 @@ class AssertionHarness:
     :attr:`oracles`, :attr:`chaos`).
     """
 
+    _accepts_raw_telemetry: bool = True
+
     def __init__(
         self,
         driver: BrowserDriver | None = None,

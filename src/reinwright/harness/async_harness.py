@@ -125,6 +125,8 @@ def _is_async_api_client(client: Any) -> bool:
 class AsyncAssertionHarness:
     """Native async deterministic oracle composing :class:`AssertionHarness`."""
 
+    _accepts_raw_telemetry: bool = True
+
     def __init__(
         self,
         *,

@@ -85,9 +85,10 @@ Drop Reinwright Zero-Trust verification, HTML5 Evidence Reports, `$GITHUB_STEP_S
 | `trace` | `on-failure` | Playwright trace recording mode (`off`, `on-failure`, `all`). |
 | `report-dir` | `.reinwright-report` | Directory for evidence, HTML5 report, SARIF 2.1.0, and summary Markdown. |
 | `pytest-args` | `""` | Additional pytest flags (safely parsed with Python `shlex.split`, `shell=False`). |
-| `comment-pr` | `true` | Post or update a single PR comment tagged with `<!-- reinwright-zero-trust-summary -->`. |
-| `upload-sarif` | `true` | Upload `results.sarif` via `github/codeql-action/upload-sarif@v4`. |
-| `fail-on-error` | `true` | Exit non-zero if pytest or Zero-Trust invariants fail. |
+| `comment-pr` | `true` | Post or update a single PR comment tagged with `<!-- reinwright-zero-trust-summary -->` (`continue-on-error: true` so read-only fork PR tokens do not fail the job). |
+| `upload-sarif` | `true` | Upload `results.sarif` via `github/codeql-action/upload-sarif@v4` (authenticated with `token: ${{ inputs.github-token }}`, `continue-on-error: true` for fork PR safety). |
+| `sarif-category` | `reinwright-zero-trust` | Category label passed to `github/codeql-action/upload-sarif@v4` (useful for matrix jobs). |
+| `fail-on-error` | `true` | Exit non-zero if pytest or Zero-Trust invariants fail (report generation passes `--no-fail` so `fail-on-error: "false"` succeeds while still producing HTML/SARIF/summary artifacts). |
 | `github-token` | `${{ github.token }}` | Token for PR comments and SARIF upload. |
 
 ### Outputs

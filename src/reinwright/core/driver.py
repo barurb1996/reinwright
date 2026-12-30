@@ -365,16 +365,12 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         return str(self._page.url or "")
 
     def title(self) -> str:
-        try:
-            return str(self._page.title() or "")
-        except Exception:
-            return ""
+        _ensure_page_open(self._page)
+        return str(self._page.title() or "")
 
     def page_text(self) -> str:
-        try:
-            return str(self._page.evaluate(_PAGE_TEXT_JS) or "")
-        except Exception:
-            return ""
+        _ensure_page_open(self._page)
+        return str(self._page.evaluate(_PAGE_TEXT_JS) or "")
 
     def cookies(self) -> list[dict[str, Any]]:
         _ensure_page_open(self._page)

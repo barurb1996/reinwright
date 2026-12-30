@@ -1618,3 +1618,199 @@ def test_task2_underscore_tokens_custom_auth_exceptions_denylist_and_trace_href(
     assert _safe_trace_href("traces/%252e%252e/secret.zip") is None
     assert _safe_trace_href("traces/%2525252525252e%2525252525252e/secret.zip") is None
     assert _safe_trace_href("traces/run%201/trace.zip") == "traces/run%201/trace.zip"
+
+
+def test_live_playwright_observers_detect_console_and_pageerror_secrets_and_keep_sinks_redacted() -> None:
+    """All 4 live Playwright observer paths preserve raw secret scanning inside harness while redacting public sinks."""
+    from reinwright.core.async_driver import AsyncPlaywrightDriver
+    from reinwright.core.driver import PlaywrightDriver
+    from reinwright.harness.async_playwright_bridge import AsyncPlaywrightZeroTrustBridge
+    from reinwright.harness.playwright_bridge import PlaywrightZeroTrustBridge
+
+    aws_key = "AKIAIOSFODNN7EXAMPLE"
+    sk_key = "sk-proj-1234567890abcdef1234567890"
+    console_raw = f"Auth key {aws_key}"
+    page_err_raw = f"Uncaught Error: token {sk_key}"
+
+    class _ConsoleMsg:
+        def type(self) -> str:
+            return "error"
+
+        def text(self) -> str:
+            return console_raw
+
+    class _EmitterContext:
+        def cookies(self) -> list[dict[str, Any]]:
+            return []
+
+    class _EmitterPage:
+        def __init__(self) -> None:
+            self.url = "https://app.example.test/"
+            self.context = _EmitterContext()
+            self._handlers: dict[str, list[Any]] = {}
+
+        def on(self, event: str, cb: Any) -> None:
+            self._handlers.setdefault(event, []).append(cb)
+
+        def remove_listener(self, event: str, cb: Any) -> None:
+            if event in self._handlers and cb in self._handlers[event]:
+                self._handlers[event].remove(cb)
+
+        def emit(self, event: str, payload: Any) -> None:
+            for cb in list(self._handlers.get(event, ())):
+                cb(payload)
+
+        def is_closed(self) -> bool:
+            return False
+
+        def title(self) -> str:
+            return "OK"
+
+        def evaluate(self, _js: str, *_args: Any) -> Any:
+            return {}
+
+    class _AsyncEmitterContext:
+        async def cookies(self) -> list[dict[str, Any]]:
+            return []
+
+    class _AsyncEmitterPage(_EmitterPage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.context = _AsyncEmitterContext()  # type: ignore[assignment]
+
+        async def title(self) -> str:  # type: ignore[override]
+            return "OK"
+
+        async def evaluate(self, _js: str, *_args: Any) -> Any:
+            return {}
+
+    def _assert_harness_caught_both(
+        public_console: list[str],
+        public_page_errors: list[str],
+        eval_report: VerificationReport,
+        sec_report: Any,
+        *,
+        label: str,
+    ) -> None:
+        assert public_console and all(aws_key not in msg for msg in public_console), label
+        assert public_page_errors and all(sk_key not in msg for msg in public_page_errors), label
+        assert eval_report.passed is False, label
+        assert any(v.rule == "no_secret_leaks" for v in eval_report.invariant_violations), label
+        assert sec_report.passed is False, label
+        assert sec_report.findings, label
+        assert aws_key not in sec_report.model_dump_json(), label
+        assert sk_key not in sec_report.model_dump_json(), label
+
+    # 1. Sync PlaywrightDriver + AssertionHarness + standalone redacted observer callback
+    sync_page = _EmitterPage()
+    sync_drv = PlaywrightDriver(sync_page, include_screenshots=False)
+    sync_h = AssertionHarness(sync_drv, test_name="live_sync_driver")
+    sync_h.invariants(no_console_errors=False, no_page_errors=False, no_secret_leaks=True)
+    standalone_console: list[str] = []
+    standalone_page_err: list[str] = []
+    sync_drv.attach_observer(
+        on_console_error=standalone_console.append,
+        on_page_error=standalone_page_err.append,
+    )
+    sync_page.emit("console", _ConsoleMsg())
+    sync_page.emit("pageerror", RuntimeError(page_err_raw))
+    _assert_harness_caught_both(
+        sync_h.console_errors,
+        sync_h.page_errors,
+        sync_h.evaluate(),
+        sync_h.audit_security(check_headers=False, check_cookies=False, check_secrets=True),
+        label="PlaywrightDriver",
+    )
+    assert standalone_console and aws_key not in standalone_console[0]
+    assert standalone_page_err and sk_key not in standalone_page_err[0]
+
+    # 2. Sync PlaywrightZeroTrustBridge + AssertionHarness
+    bridge_page = _EmitterPage()
+    bridge_h = AssertionHarness(test_name="live_sync_bridge")
+    bridge_h.invariants(no_console_errors=False, no_page_errors=False, no_secret_leaks=True)
+    bridge = PlaywrightZeroTrustBridge(bridge_page, bridge_h)
+    try:
+        bridge_page.emit("console", _ConsoleMsg())
+        bridge_page.emit("pageerror", RuntimeError(page_err_raw))
+        _assert_harness_caught_both(
+            bridge_h.console_errors,
+            bridge_h.page_errors,
+            bridge_h.evaluate(),
+            bridge_h.audit_security(check_headers=False, check_cookies=False, check_secrets=True),
+            label="PlaywrightZeroTrustBridge",
+        )
+    finally:
+        bridge.detach()
+
+    # 3 & 4. Async AsyncPlaywrightDriver & AsyncPlaywrightZeroTrustBridge (+ standalone redacted callback)
+    async def _run_async_paths() -> None:
+        async_drv_page = _AsyncEmitterPage()
+        async_drv = AsyncPlaywrightDriver(async_drv_page, include_screenshots=False)
+        async_h = AsyncAssertionHarness(test_name="live_async_driver")
+        async_h.attach_async_driver(async_drv)
+        async_h.invariants(no_console_errors=False, no_page_errors=False, no_secret_leaks=True)
+        a_standalone_console: list[str] = []
+        a_standalone_page_err: list[str] = []
+        async_drv.attach_observer(
+            on_console_error=a_standalone_console.append,
+            on_page_error=a_standalone_page_err.append,
+        )
+        async_drv_page.emit("console", _ConsoleMsg())
+        async_drv_page.emit("pageerror", RuntimeError(page_err_raw))
+        _assert_harness_caught_both(
+            async_h.console_errors,
+            async_h.page_errors,
+            await async_h.aevaluate(),
+            await async_h.audit_security(
+                check_headers=False, check_cookies=False, check_secrets=True
+            ),
+            label="AsyncPlaywrightDriver",
+        )
+        assert a_standalone_console and aws_key not in a_standalone_console[0]
+        assert a_standalone_page_err and sk_key not in a_standalone_page_err[0]
+
+        async_bridge_page = _AsyncEmitterPage()
+        async_bridge_h = AsyncAssertionHarness(test_name="live_async_bridge")
+        async_bridge_h.invariants(
+            no_console_errors=False, no_page_errors=False, no_secret_leaks=True
+        )
+        abridge = AsyncPlaywrightZeroTrustBridge(async_bridge_page, async_bridge_h)
+        try:
+            async_bridge_page.emit("console", _ConsoleMsg())
+            async_bridge_page.emit("pageerror", RuntimeError(page_err_raw))
+            _assert_harness_caught_both(
+                async_bridge_h.console_errors,
+                async_bridge_h.page_errors,
+                await async_bridge_h.aevaluate(),
+                await async_bridge_h.audit_security(
+                    check_headers=False, check_cookies=False, check_secrets=True
+                ),
+                label="AsyncPlaywrightZeroTrustBridge",
+            )
+        finally:
+            abridge.detach()
+
+        # Non-harness minimal fake passed to AsyncPlaywrightZeroTrustBridge still receives redacted telemetry
+        class _MinimalFakeHarness:
+            def __init__(self) -> None:
+                self.console: list[str] = []
+                self.page_errors: list[str] = []
+
+            def record_console_error(self, msg: str) -> None:
+                self.console.append(msg)
+
+            def record_page_error(self, msg: str) -> None:
+                self.page_errors.append(msg)
+
+        min_page = _AsyncEmitterPage()
+        min_h = _MinimalFakeHarness()
+        min_bridge = AsyncPlaywrightZeroTrustBridge(min_page, min_h)
+        try:
+            min_page.emit("console", _ConsoleMsg())
+            min_page.emit("pageerror", RuntimeError(page_err_raw))
+            assert min_h.console and aws_key not in min_h.console[0]
+            assert min_h.page_errors and sk_key not in min_h.page_errors[0]
+        finally:
+            min_bridge.detach()
+
+    asyncio.run(_run_async_paths())

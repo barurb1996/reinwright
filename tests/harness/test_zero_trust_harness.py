@@ -582,3 +582,74 @@ class TestClassCFailClosedOraclesAndTelemetry:
         assert not worker_errors
         assert "emitted-during-evaluate" in harness.console_errors
         assert any("/api/side" in r.url for r in harness.network_records)
+
+    def test_closed_page_expect_text_absent_and_expect_title_empty_fail_closed(self) -> None:
+        """Closed pages must never yield AssertionResult(passed=True) on negative text or empty title."""
+        import asyncio
+
+        from reinwright.core.async_driver import AsyncPlaywrightDriver
+        from reinwright.core.driver import PlaywrightDriver
+        from reinwright.harness.async_harness import AsyncAssertionHarness
+
+        class _TargetClosedError(RuntimeError):
+            pass
+
+        class _ClosedSyncPage:
+            url = "https://app.example.test/"
+
+            def __init__(self, *, closed: bool = True) -> None:
+                self._closed = closed
+
+            def is_closed(self) -> bool:
+                return self._closed
+
+            def title(self) -> str:
+                raise _TargetClosedError("Target page, context or browser has been closed")
+
+            def evaluate(self, _js: str, *_args: object) -> object:
+                raise _TargetClosedError("Target page, context or browser has been closed")
+
+        class _ClosedAsyncPage(_ClosedSyncPage):
+            async def title(self) -> str:  # type: ignore[override]
+                raise _TargetClosedError("Target page, context or browser has been closed")
+
+            async def evaluate(self, _js: str, *_args: object) -> object:
+                raise _TargetClosedError("Target page, context or browser has been closed")
+
+        sync_h = AssertionHarness(PlaywrightDriver(_ClosedSyncPage(), include_screenshots=False))
+        with pytest.raises(RuntimeError, match="closed"):
+            sync_h.expect_text("Internal Server Error", present=False)
+        with pytest.raises(RuntimeError, match="closed"):
+            sync_h.expect_title("", exact=True)
+
+        # Even if is_closed() lagged behind a race, TargetClosedError from Playwright must propagate.
+        sync_race_h = AssertionHarness(
+            PlaywrightDriver(_ClosedSyncPage(closed=False), include_screenshots=False)
+        )
+        with pytest.raises(_TargetClosedError):
+            sync_race_h.expect_text("Internal Server Error", present=False)
+        with pytest.raises(_TargetClosedError):
+            sync_race_h.expect_title("", exact=True)
+
+        async def _run_async() -> None:
+            drv = AsyncPlaywrightDriver(_ClosedAsyncPage(), include_screenshots=False)
+            with pytest.raises(RuntimeError, match="closed"):
+                await drv.page_text()
+            with pytest.raises(RuntimeError, match="closed"):
+                await drv.title()
+
+            ah_closed = AsyncAssertionHarness(test_name="closed_async_page")
+            ah_closed._page = _ClosedAsyncPage(closed=True)
+            with pytest.raises(RuntimeError, match="closed"):
+                await ah_closed.expect_text("Internal Server Error", present=False)
+            with pytest.raises(RuntimeError, match="closed"):
+                await ah_closed.expect_title("", exact=True)
+
+            ah_race = AsyncAssertionHarness(test_name="race_closed_async_page")
+            ah_race._page = _ClosedAsyncPage(closed=False)
+            with pytest.raises(_TargetClosedError):
+                await ah_race.expect_text("Internal Server Error", present=False)
+            with pytest.raises(_TargetClosedError):
+                await ah_race.expect_title("", exact=True)
+
+        asyncio.run(_run_async())

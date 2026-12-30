@@ -383,10 +383,91 @@ async def test_real_chromium_session_storage_leak_and_closed_page_fail_closed(
                 aharness.verify()
 
             await page.close()
+            with pytest.raises(Exception, match="(?i)closed"):
+                await aharness.expect_text("Internal Server Error", present=False)
+            with pytest.raises(Exception, match="(?i)closed"):
+                await aharness.expect_title("", exact=True)
             with pytest.raises(ZeroTrustViolationError) as aclosed_exc:
                 await aharness.averify()
             assert aclosed_exc.value.report.passed is False
             assert aclosed_exc.value.report.invariant_violations
+        finally:
+            await browser.close()
+
+
+async def test_real_chromium_console_and_pageerror_secret_leaks_and_closed_sync_oracles(
+    async_demo_server: str,
+) -> None:
+    """Real Chromium: console.error/pageerror secret leaks fail closed while public lists stay redacted."""
+    import asyncio
+
+    from playwright.async_api import async_playwright
+    from playwright.sync_api import sync_playwright
+
+    from reinwright.core.driver import PlaywrightDriver
+    from reinwright.harness.assertions import AssertionHarness
+
+    aws_key = "AKIAIOSFODNN7EXAMPLE"
+    sk_key = "sk-proj-1234567890abcdef1234567890"
+
+    def _run_sync() -> None:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                driver = PlaywrightDriver(page, include_screenshots=False)
+                harness = AssertionHarness(driver, test_name="sync_console_secret_chromium")
+                harness.invariants(no_console_errors=False, no_page_errors=False, no_secret_leaks=True)
+                driver.goto(async_demo_server)
+                page.evaluate("k => console.error('Auth key ' + k)", aws_key)
+                page.evaluate("k => setTimeout(() => { throw new Error('Token ' + k); }, 0)", sk_key)
+                page.wait_for_timeout(100)
+
+                assert harness.console_errors and all(aws_key not in m for m in harness.console_errors)
+                assert harness.page_errors and all(sk_key not in m for m in harness.page_errors)
+                report = harness.evaluate()
+                assert report.passed is False
+                assert any(v.rule == "no_secret_leaks" for v in report.invariant_violations)
+                sec_report = harness.audit_security(check_headers=False, check_cookies=False, check_secrets=True)
+                assert sec_report.passed is False
+                assert aws_key not in sec_report.model_dump_json()
+                assert sk_key not in sec_report.model_dump_json()
+
+                page.close()
+                with pytest.raises(Exception, match="(?i)closed"):
+                    harness.expect_text("Internal Server Error", present=False)
+                with pytest.raises(Exception, match="(?i)closed"):
+                    harness.expect_title("", exact=True)
+            finally:
+                browser.close()
+
+    await asyncio.to_thread(_run_sync)
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            harness = AsyncAssertionHarness(test_name="async_console_secret_chromium")
+            harness.attach_async_page(
+                page,
+                invariants={"no_console_errors": False, "no_page_errors": False, "no_secret_leaks": True},
+            )
+            await page.goto(async_demo_server)
+            await page.evaluate("k => console.error('Auth key ' + k)", aws_key)
+            await page.evaluate("k => setTimeout(() => { throw new Error('Token ' + k); }, 0)", sk_key)
+            await page.wait_for_timeout(100)
+
+            assert harness.console_errors and all(aws_key not in m for m in harness.console_errors)
+            assert harness.page_errors and all(sk_key not in m for m in harness.page_errors)
+            report = await harness.aevaluate()
+            assert report.passed is False
+            assert any(v.rule == "no_secret_leaks" for v in report.invariant_violations)
+            sec_report = await harness.audit_security(
+                check_headers=False, check_cookies=False, check_secrets=True
+            )
+            assert sec_report.passed is False
+            assert aws_key not in sec_report.model_dump_json()
+            assert sk_key not in sec_report.model_dump_json()
         finally:
             await browser.close()
 

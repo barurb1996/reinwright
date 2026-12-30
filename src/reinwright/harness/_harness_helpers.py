@@ -257,11 +257,13 @@ async def _read_page_url(page: Any) -> str:
 
 
 async def _read_page_title(page: Any) -> str:
+    _ensure_page_open(page)
     raw = getattr(page, "title", "")
     return str((await maybe_await(raw()) if callable(raw) else raw) or "")
 
 
 async def _read_page_text(page: Any) -> str:
+    _ensure_page_open(page)
     for attr, args in (
         ("evaluate", (_PAGE_TEXT_JS,)),
         ("page_text", ()),
@@ -269,9 +271,13 @@ async def _read_page_text(page: Any) -> str:
         ("content", ()),
     ):
         if callable(fn := getattr(page, attr, None)):
-            with contextlib.suppress(Exception):
+            try:
                 if isinstance(text := await maybe_await(fn(*args)), str):
                     return text
+            except Exception as exc:
+                _ensure_page_open(page)
+                if type(exc).__name__ == "TargetClosedError" or "closed" in str(exc).lower():
+                    raise
     return ""
 
 

@@ -115,8 +115,8 @@ flowchart TD
 1. **SSRF Defense-in-Depth (`mcp/ssrf.py`):**
    - Allows only `http://` and `https://` schemes.
    - Unconditionally blocks cloud metadata, link-local, multicast, and reserved IP ranges (`169.254.0.0/16`, `100.100.100.200`, `fe80::/10`, `fd00:ec2::254`, `metadata.google.internal`, wildcard DNS metadata hosts, DNS rebinding).
-   - Fail-closed DNS resolution plus Playwright `context.route("**/*")` hop-by-hop redirect validation (`max_redirects=0`).
+   - Fail-closed DNS resolution plus Playwright HTTP/WebSocket interception and per-page CDP `Fetch.enable`/`Network.enable` hop-by-hop redirect validation (`max_redirects=0`, since Playwright `context.route` skips Chromium `3xx` follow-ups).
    - Private/loopback ranges (`localhost`, `127.0.0.0/8`, RFC 1918, CGNAT, `fc00::/7`) are blocked unless the server operator explicitly passes `--allow-private-network` AND the caller requests `allow_private_hosts=true`.
-2. **Workspace Confinement (`REINWRIGHT_MCP_ROOT`):** All test targets, OpenAPI specs, replay caches, and evidence paths are resolved strictly within `REINWRIGHT_MCP_ROOT` (defaults to `cwd`), blocking `..` traversal and escaping symlinks.
+2. **Workspace Confinement (`REINWRIGHT_MCP_ROOT`):** All test targets, replay caches, and evidence paths are resolved strictly within `REINWRIGHT_MCP_ROOT` (defaults to `cwd`), blocking `..` traversal and escaping symlinks.
 3. **Subprocess Flag Allowlisting:** `verify_flow` runs `subprocess.Popen(..., shell=False)` with a strict pytest flag allowlist (blocking `-c`, `-o`, `-p`, `--rootdir`, `--confcutdir`, and shell metacharacters).
 4. **End-to-End Redaction & Stdio Discipline:** Every response passes through `reinwright.redaction`, and tool stdout is captured thread-locally to `sys.stderr` so `sys.stdout` carries strictly MCP SDK frames.

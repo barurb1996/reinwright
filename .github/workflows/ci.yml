@@ -37,7 +37,7 @@ jobs:
           pip install -e ".[dev,all]"
 
       - name: Lint with Ruff
-        run: ruff check src tests examples benchmarks
+        run: ruff check src tests examples benchmarks scripts
 
       - name: Check source formatting with Ruff
         run: ruff format --check src/reinwright
