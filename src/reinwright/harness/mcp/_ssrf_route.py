@@ -111,8 +111,6 @@ def _attach_cdp_redirect_guard(
     """Guard all Chromium pages/popups via CDP ``Fetch``+``Network`` (``ctx.route`` skips 3xx)."""
     if context is None or not callable(new_cdp := getattr(context, "new_cdp_session", None)):
         return
-    redirect_chains: dict[str, tuple[int, tuple[str, str, int] | None]] = {}
-    initial_origins: dict[str, tuple[str, str, int]] = {}
     local_ids: set[int] = set()
 
     def _is_guarded(pg: Any) -> bool:
@@ -136,6 +134,9 @@ def _attach_cdp_redirect_guard(
                 return
         except Exception:
             return
+        # CDP Fetch requestIds are per-session/per-page, so isolate chain state per page.
+        redirect_chains: dict[str, tuple[int, tuple[str, str, int] | None]] = {}
+        initial_origins: dict[str, tuple[str, str, int]] = {}
 
         def _fail(rid: str, url: str, msg: str) -> None:
             blocked.append(_redact_text(url))

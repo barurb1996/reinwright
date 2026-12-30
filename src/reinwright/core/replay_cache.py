@@ -1721,7 +1721,7 @@ class ReplayCacheStore:
                 entry_meta[key] = meta
 
             doc["version"] = doc.get("version", 2)
-            doc["test_name"] = test_name
+            doc["test_name"] = redact_inline_secrets(redact_url(test_name))
             doc["entries"] = entries
             if entry_meta:
                 doc["entry_meta"] = entry_meta
@@ -1913,7 +1913,7 @@ class ReplayCacheStore:
             extractions[key] = dict(recipe)
 
             doc["version"] = doc.get("version", 2)
-            doc["test_name"] = test_name
+            doc["test_name"] = redact_inline_secrets(redact_url(test_name))
             doc["entries"] = dict(doc.get("entries") or {})
             doc["extractions"] = extractions
             if not doc.get("entry_meta"):

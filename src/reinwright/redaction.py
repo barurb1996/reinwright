@@ -221,10 +221,11 @@ _PART_FILENAME_RE = re.compile(
     r"""\bfilename=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;\r\n]+))""", re.IGNORECASE
 )
 _BINARY_CT_RE = re.compile(
-    r"^(?:image|audio|video|font)/|^application/(?:pdf|octet-stream|zip|gzip)$", re.IGNORECASE
+    r"^(?:image|audio|video|font)/|^application/(?:pdf|zip|gzip)$", re.IGNORECASE
 )
 _TEXT_FILENAME_RE = re.compile(
-    r"(?:^|/)\.env(?:\.[^/]+)?$|\.(?:env|json|txt|csv|yml|yaml|toml|ini|cfg|conf|xml|key|pem|properties)$",
+    r"(?:^|[/\\])(?:\.env(?:\.[^/\\]+)?|\.envrc|\.npmrc|\.netrc|\.pgpass|id_(?:rsa|ed25519|ecdsa|dsa)|credentials)$"
+    r"|\.(?:env|json|txt|csv|yml|yaml|toml|ini|cfg|conf|xml|key|pem|properties)$",
     re.IGNORECASE,
 )
 _BLOB_SECRET_HINT_RE = re.compile(

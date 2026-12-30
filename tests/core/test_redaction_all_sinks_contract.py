@@ -1008,3 +1008,271 @@ def test_a4_r1_cookie_and_digest_json_dict_and_x_set_cookie_redaction() -> None:
     parsed_jd = json.loads(red_jd)
     assert parsed_jd["Accept"] == "*/*"
     assert parsed_jd["Authorization"] == "[REDACTED]"
+
+
+# ---------------------------------------------------------------------------
+# Final review regression tests (Phase A fix wave)
+# ---------------------------------------------------------------------------
+
+
+def test_final_review_replay_cache_redacts_test_name_on_disk(tmp_path: Any) -> None:
+    from reinwright.core.replay_cache import ReplayCacheStore
+
+    store = ReplayCacheStore(tmp_path / ".reinwright-cache")
+    secret_test_name = (
+        f"tests/test_auth.py::test_login[{CANARY_OPENAI}-"
+        f"https://app.example.test/?api_key={CANARY_API_KEY}&session_id={CANARY_SESSION_ID}-"
+        f"{CANARY_DB_URI}-{CANARY_JWT}]"
+    )
+    action_path = store.put_action(
+        secret_test_name,
+        "step_1",
+        AgentAction(action=ActionType.CLICK, mark_id=1, reason="safe click"),
+    )
+    _assert_no_canaries(action_path.name, label="put_action filename")
+    action_disk = action_path.read_text(encoding="utf-8")
+    _assert_no_canaries(action_disk, label="put_action disk JSON")
+    assert json.loads(action_disk)["test_name"] != secret_test_name
+
+    extraction_path = store.put_extraction(
+        secret_test_name,
+        "total_price",
+        {"selector": "#total", "kind": "text"},
+    )
+    extraction_disk = extraction_path.read_text(encoding="utf-8")
+    _assert_no_canaries(extraction_disk, label="put_extraction disk JSON")
+    assert json.loads(extraction_disk)["test_name"] != secret_test_name
+
+
+def test_final_review_zero_trust_dropin_redacts_and_fails_closed() -> None:
+    from reinwright.harness.plugin.dropin import _attach_zero_trust_page_bridge
+
+    class _SyncEventPage:
+        def __init__(self) -> None:
+            self.url = "https://app.example.test/"
+            self._handlers: dict[str, list[Any]] = {}
+
+        def on(self, event: str, handler: Any) -> None:
+            self._handlers.setdefault(event, []).append(handler)
+
+        def off(self, event: str, handler: Any) -> None:
+            if event in self._handlers and handler in self._handlers[event]:
+                self._handlers[event].remove(handler)
+
+        def evaluate(self, _js: str) -> dict[str, str]:
+            return {}
+
+        def emit(self, event: str, payload: Any) -> None:
+            for handler in list(self._handlers.get(event, ())):
+                handler(payload)
+
+    class _FakeConsoleMsg:
+        def __init__(self, text: str) -> None:
+            self.type = "error"
+            self._text = text
+
+        def text(self) -> str:
+            return self._text
+
+    # (a) Console OpenAI key + page error secret recorded on a drop-in zero-trust harness
+    h_console = AssertionHarness(test_name="zt_dropin_console")
+    page_c = _SyncEventPage()
+    _attach_zero_trust_page_bridge(page_c, h_console)
+    assert not getattr(h_console, "_reinwright_zt_redaction_wrapped", False)
+    h_console.invariants(no_secret_leaks=True, no_console_errors=False, no_page_errors=False)
+    h_console.record_console_error(f"Leaked {CANARY_OPENAI}")
+    h_console.record_page_error(f"Crash {CANARY_DB_URI}")
+    page_c.emit("console", _FakeConsoleMsg(f"Bridge {CANARY_JWT}"))
+    page_c.emit("pageerror", RuntimeError(f"BridgeErr {CANARY_OPENAI}"))
+
+    assert CANARY_OPENAI not in json.dumps(h_console.console_errors)
+    assert CANARY_JWT not in json.dumps(h_console.console_errors)
+    assert CANARY_DB_PASS not in json.dumps(h_console.page_errors)
+    assert CANARY_OPENAI not in json.dumps(h_console.page_errors)
+    rep_c = h_console.evaluate()
+    assert rep_c.passed is False
+    assert any(v.rule == "no_secret_leaks" for v in rep_c.invariant_violations)
+    _assert_no_canaries(rep_c.model_dump_json(), label="zt dropin console evaluate")
+    sec_c = h_console.audit_security(check_headers=False, check_cookies=False, check_secrets=True)
+    assert sec_c.passed is False
+    _assert_no_canaries(sec_c.model_dump_json(), label="zt dropin console audit_security")
+
+    # (b) Query-param api_key NetworkRecord
+    h_net = AssertionHarness(test_name="zt_dropin_network")
+    page_n = _SyncEventPage()
+    _attach_zero_trust_page_bridge(page_n, h_net)
+    h_net.invariants(no_secret_leaks=True)
+    h_net.record_network(
+        NetworkRecord(
+            method="GET",
+            url=f"https://app.example.test/api/profile?api_key={CANARY_API_KEY}",
+            status=200,
+        )
+    )
+    assert CANARY_API_KEY not in h_net.network_records[0].url
+    rep_n = h_net.evaluate()
+    assert rep_n.passed is False
+    assert any(v.rule == "no_secret_leaks" for v in rep_n.invariant_violations)
+    _assert_no_canaries(rep_n.model_dump_json(), label="zt dropin network evaluate")
+    sec_n = h_net.audit_security(check_headers=False, check_cookies=False, check_secrets=True)
+    assert sec_n.passed is False
+    _assert_no_canaries(sec_n.model_dump_json(), label="zt dropin network audit_security")
+
+
+def test_final_review_multipart_octet_stream_redacts_creds_preserves_binary() -> None:
+    from reinwright.redaction import redact_body
+
+    raw_key_body = (
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        "SUPER_SECRET_KEY_MATERIAL\n"
+        "-----END OPENSSH PRIVATE KEY-----"
+    )
+    octet_creds = (
+        "--b42\r\n"
+        'Content-Disposition: form-data; name="keyfile"; filename="id_rsa"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+        f"{raw_key_body}\r\n"
+        "--b42\r\n"
+        'Content-Disposition: form-data; name="rcfile"; filename=".envrc"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+        f"export API_KEY={CANARY_API_KEY}\r\n"
+        "--b42\r\n"
+        'Content-Disposition: form-data; name="mystery"; filename="blob.bin"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+        f"SECRET_TOKEN={CANARY_OPENAI}\r\n"
+        "--b42--\r\n"
+    )
+    red_creds = redact_body(octet_creds)
+    assert "SUPER_SECRET_KEY_MATERIAL" not in red_creds
+    assert CANARY_API_KEY not in red_creds
+    assert CANARY_OPENAI not in red_creds
+
+    png_bytes = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe"
+    opaque_bin = "\x00\xff\xfe\x80\x81BINARYPAYLOAD"
+    binary_mp = (
+        "--b42\r\n"
+        'Content-Disposition: form-data; name="img"; filename="photo.png"\r\n'
+        "Content-Type: image/png\r\n\r\n"
+        f"{png_bytes}\r\n"
+        "--b42\r\n"
+        'Content-Disposition: form-data; name="raw"; filename="data.bin"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+        f"{opaque_bin}\r\n"
+        "--b42--\r\n"
+    )
+    red_bin = redact_body(binary_mp)
+    assert png_bytes in red_bin
+    assert opaque_bin in red_bin
+
+
+def test_final_review_async_body_capture_not_orphaned_on_redaction_clone() -> None:
+    from reinwright.core.async_driver import AsyncPlaywrightDriver
+    from reinwright.harness.async_playwright_bridge import attach_async_playwright_page
+
+    gql_secret_op = f"Op_sk-proj-{CANARY_OPENAI_MID}abcd1234"
+    gql_req_body = json.dumps(
+        {
+            "operationName": gql_secret_op,
+            "query": f"query {gql_secret_op} {{ viewer {{ id }} }}",
+        }
+    )
+    gql_resp_body = json.dumps(
+        {"errors": [{"message": f"boom api_key={CANARY_API_KEY} {CANARY_OPENAI}"}]}
+    )
+
+    class _FakeAsyncReq:
+        url = "https://app.example.test/graphql"
+        method = "POST"
+        resource_type = "fetch"
+        headers = {"content-type": "application/json"}
+        post_data = gql_req_body
+
+    class _FakeAsyncResp:
+        def __init__(self) -> None:
+            self.url = "https://app.example.test/graphql"
+            self.status = 200
+            self.headers = {"content-type": "application/json"}
+            self.request = _FakeAsyncReq()
+            self.text_calls = 0
+
+        async def text(self) -> str:
+            self.text_calls += 1
+            await asyncio.sleep(0)
+            return gql_resp_body
+
+    class _FakeAsyncEventPage:
+        url = "https://app.example.test/"
+
+        def __init__(self) -> None:
+            self._handlers: dict[str, list[Any]] = {}
+
+        def on(self, event: str, handler: Any) -> None:
+            self._handlers.setdefault(event, []).append(handler)
+
+        def off(self, event: str, handler: Any) -> None:
+            if event in self._handlers and handler in self._handlers[event]:
+                self._handlers[event].remove(handler)
+
+        def evaluate(self, _js: str) -> dict[str, str]:
+            return {}
+
+        def emit(self, event: str, payload: Any) -> None:
+            for handler in list(self._handlers.get(event, ())):
+                handler(payload)
+
+    class _CloningHarness(AssertionHarness):
+        def record_network(self, record: NetworkRecord) -> NetworkRecord:
+            # Force a clone even when all fields are already redacted.
+            cloned = record.model_copy(deep=True)
+            cloned._raw_snapshot = getattr(record, "_raw_snapshot", None)
+            return super().record_network(cloned)
+
+    async def _run() -> None:
+        # 1. AsyncPlaywrightZeroTrustBridge path
+        page1 = _FakeAsyncEventPage()
+        h1 = _CloningHarness(test_name="async_bridge_clone")
+        h1.invariants(no_graphql_errors=True, no_secret_leaks=True)
+        bridge = attach_async_playwright_page(page1, h1, default_invariants=False)
+        resp1 = _FakeAsyncResp()
+        page1.emit("response", resp1)
+        await bridge.adrain(timeout_s=1.0)
+        bridge.detach()
+
+        assert resp1.text_calls == 1
+        rec1 = h1.network_records[0]
+        assert rec1.response_body is not None
+        assert gql_secret_op not in str(rec1.graphql_operation)
+        assert CANARY_API_KEY not in json.dumps(rec1.response_body)
+        assert CANARY_OPENAI not in json.dumps(rec1.response_body)
+        rep1 = h1.evaluate()
+        assert rep1.passed is False
+        rules1 = {v.rule for v in rep1.invariant_violations}
+        assert "no_graphql_errors" in rules1
+        assert "no_secret_leaks" in rules1
+        _assert_no_canaries(rep1.model_dump_json(), label="async bridge clone evaluate")
+
+        # 2. AsyncPlaywrightDriver path
+        page2 = _FakeAsyncEventPage()
+        h2 = _CloningHarness(test_name="async_driver_clone")
+        h2.invariants(no_graphql_errors=True, no_secret_leaks=True)
+        drv = AsyncPlaywrightDriver(page2)
+        drv.attach_observer(on_network=h2.record_network)
+        resp2 = _FakeAsyncResp()
+        drv._handle_response(resp2)
+        await drv.adrain(timeout_s=1.0)
+        drv.detach_listeners()
+
+        assert resp2.text_calls == 1
+        rec2 = h2.network_records[0]
+        assert rec2.response_body is not None
+        assert gql_secret_op not in str(rec2.graphql_operation)
+        assert CANARY_API_KEY not in json.dumps(rec2.response_body)
+        assert CANARY_OPENAI not in json.dumps(rec2.response_body)
+        rep2 = h2.evaluate()
+        assert rep2.passed is False
+        rules2 = {v.rule for v in rep2.invariant_violations}
+        assert "no_graphql_errors" in rules2
+        assert "no_secret_leaks" in rules2
+        _assert_no_canaries(rep2.model_dump_json(), label="async driver clone evaluate")
+
+    asyncio.run(_run())

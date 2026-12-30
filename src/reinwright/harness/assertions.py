@@ -1084,8 +1084,8 @@ class AssertionHarness:
                 return True
         return False
 
-    def record_network(self, record: NetworkRecord) -> None:
-        """Record a captured HTTP request/response observed from browser or API client."""
+    def record_network(self, record: NetworkRecord) -> NetworkRecord:
+        """Record a captured HTTP request/response and return the stored record."""
         record = _redact_network_record(record)
         with self._lock:
             if not record.is_negative_probe and self._matches_active_negative_probe_unlocked(
@@ -1093,6 +1093,7 @@ class AssertionHarness:
             ):
                 record.is_negative_probe = True
             self._network_records.append(record)
+        return record
 
     def record_console_error(self, message: str) -> None:
         """Record a ``console.error`` message observed from the browser."""

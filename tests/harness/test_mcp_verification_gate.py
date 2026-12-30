@@ -1806,3 +1806,110 @@ class TestP0SdkAsyncAndToolFixes:
 
         diag = inspect_failure(evidence_path=str(ev_file))
         assert diag["tests"][0]["artifacts"]["screenshot_paths"] == [str(shot.resolve())]
+
+    def test_cdp_redirect_guard_isolates_request_ids_across_pages(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from reinwright.harness.mcp import _ssrf_route
+
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))
+            ],
+        )
+
+        class _FakeCDP:
+            def __init__(self) -> None:
+                self.handlers: dict[str, Any] = {}
+                self.sent: list[tuple[str, dict[str, Any]]] = []
+
+            def on(self, event: str, handler: Any) -> None:
+                self.handlers[event] = handler
+
+            def send(self, method: str, params: dict[str, Any] | None = None) -> None:
+                self.sent.append((method, params or {}))
+
+        class _FakePage:
+            pass
+
+        class _FakeContext:
+            def __init__(self, p1: _FakePage, p2: _FakePage) -> None:
+                self.pages = [p1, p2]
+                self.sessions: dict[int, _FakeCDP] = {}
+                self.on_handlers: dict[str, Any] = {}
+
+            def new_cdp_session(self, pg: _FakePage) -> _FakeCDP:
+                sess = _FakeCDP()
+                self.sessions[id(pg)] = sess
+                return sess
+
+            def on(self, event: str, handler: Any) -> None:
+                self.on_handlers[event] = handler
+
+        p1, p2 = _FakePage(), _FakePage()
+        ctx = _FakeContext(p1, p2)
+        blocked: list[str] = []
+        _ssrf_route._attach_cdp_redirect_guard(ctx, p1, blocked, allow_private=False)
+        s1, s2 = ctx.sessions[id(p1)], ctx.sessions[id(p2)]
+
+        # Both pages emit identical CDP requestId "interception-job-1.0" with different origins.
+        s1.handlers["Fetch.requestPaused"](
+            {
+                "requestId": "interception-job-1.0",
+                "request": {"url": "https://a.example/start", "headers": {}},
+            }
+        )
+        s2.handlers["Fetch.requestPaused"](
+            {
+                "requestId": "interception-job-1.0",
+                "request": {"url": "https://b.example/start", "headers": {}},
+            }
+        )
+        # Page 1 chains MAX_REDIRECT_HOPS + 1 redirects reusing IDs "hop-1".. -> exceeds limit on p1 only.
+        prev = "interception-job-1.0"
+        for hop in range(1, _ssrf_route._MAX_REDIRECT_HOPS + 2):
+            rid = f"hop-{hop}"
+            s1.handlers["Fetch.requestPaused"](
+                {
+                    "requestId": rid,
+                    "redirectedRequestId": prev,
+                    "request": {
+                        "url": f"https://a.example/step/{hop}",
+                        "headers": {"Authorization": "Bearer secret-a"},
+                    },
+                }
+            )
+            prev = rid
+        # Page 1 redirecting "interception-job-1.0" to b.example is cross-origin -> Authorization stripped.
+        s1.handlers["Fetch.requestPaused"](
+            {
+                "requestId": "xorigin-1",
+                "redirectedRequestId": "interception-job-1.0",
+                "request": {
+                    "url": "https://b.example/other",
+                    "headers": {"Authorization": "Bearer secret-a"},
+                },
+            }
+        )
+        p1_xorigin = [p for m, p in s1.sent if m == "Fetch.continueRequest"][-1]
+        assert "headers" in p1_xorigin
+        assert all(h["name"].lower() != "authorization" for h in p1_xorigin["headers"])
+        assert len(blocked) == 1  # only Page 1's excess hop
+
+        # Page 2 redirects once from its own "interception-job-1.0" -> "hop-1" to same origin b.example.
+        # Must NOT be blocked by Page 1's hop chain and must NOT lose Authorization header!
+        s2.handlers["Fetch.requestPaused"](
+            {
+                "requestId": "hop-1",
+                "redirectedRequestId": "interception-job-1.0",
+                "request": {
+                    "url": "https://b.example/next",
+                    "headers": {"Authorization": "Bearer secret-b"},
+                },
+            }
+        )
+        assert len(blocked) == 1
+        p2_continue = [p for m, p in s2.sent if m == "Fetch.continueRequest"][-1]
+        assert "headers" not in p2_continue

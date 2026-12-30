@@ -249,13 +249,14 @@ class AsyncPlaywrightZeroTrustBridge:
             self._harness.record_network(_fallback_network_record(response, exc))
             return
 
+        stored = self._harness.record_network(record)
+        target = stored if isinstance(stored, NetworkRecord) else record
         if _should_capture_body(
             status, content_type, scan_secrets=_harness_scans_secrets(self._harness)
         ):
             self._body_queue.schedule_body_capture(
-                response, record, content_type, raw_resp_headers, lock=self._harness_lock()
+                response, target, content_type, raw_resp_headers, lock=self._harness_lock()
             )
-        self._harness.record_network(record)
 
     def _handle_request_failed(self, request: Any) -> None:
         try:

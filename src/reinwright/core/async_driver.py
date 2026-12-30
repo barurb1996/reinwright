@@ -63,6 +63,7 @@ from reinwright.types import (
     DeviceProfile,
     ElementMark,
     MockRouteConfig,
+    NetworkRecord,
     PageSnapshot,
 )
 
@@ -583,16 +584,22 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
             scan_secrets, record_lock = _resolve_observer_secret_scan_and_lock(
                 self._network_callbacks
             )
-            if _should_capture_body(status, content_type, scan_secrets=scan_secrets):
-                self._body_queue.schedule_body_capture(
-                    response, record, content_type, raw_resp_headers, lock=record_lock
-                )
         except Exception as exc:
             _LOGGER.debug("Ignoring error while recording async Playwright response: %s", exc)
             return
 
+        targets: list[NetworkRecord] = []
+        seen_ids: set[int] = set()
         for cb in list(self._network_callbacks):
-            cb(record)
+            res = cb(record)
+            tgt = res if isinstance(res, NetworkRecord) else record
+            if id(tgt) not in seen_ids:
+                seen_ids.add(id(tgt))
+                targets.append(tgt)
+        if _should_capture_body(status, content_type, scan_secrets=scan_secrets):
+            self._body_queue.schedule_body_capture(
+                response, targets, content_type, raw_resp_headers, lock=record_lock
+            )
 
     async def start_tracing(
         self, *, screenshots: bool = True, snapshots: bool = True, sources: bool = False

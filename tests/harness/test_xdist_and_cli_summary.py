@@ -617,7 +617,12 @@ class TestGitHubActionsWorkflowTemplate:
         assert "pyproject.toml" in pre_build_section
         assert "src/reinwright/__init__.py" in pre_build_section
         assert "PYTHONPATH=src python -c 'import reinwright" not in pre_build_section
-        assert 'import reinwright' not in pre_build_section
+        assert "import reinwright" not in pre_build_section
+
+        # Post-wheel tag check must only run for refs/tags/v*, not workflow_dispatch on v* branches.
+        smoke_section = build_section.split("Smoke-test wheel in clean virtualenv", 1)[1]
+        assert 'os.environ.get("GITHUB_REF", "").startswith("refs/tags/v")' in smoke_section
+        assert 'if ref_name.startswith("v"):' not in smoke_section
 
         for required_asset in (
             "py.typed",

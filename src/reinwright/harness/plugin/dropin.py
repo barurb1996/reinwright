@@ -325,51 +325,8 @@ def _is_async_playwright_page(page: Any) -> bool:
     return False
 
 
-def _enable_zero_trust_redaction(active_harness: AssertionHarness) -> None:
-    """Wrap telemetry recording on an auto-created zero-trust harness to redact secrets eagerly."""
-    if getattr(active_harness, "_reinwright_zt_redaction_wrapped", False):
-        return
-
-    from reinwright.redaction import (
-        redact_body,
-        redact_headers,
-        redact_inline_secrets,
-        redact_text,
-        redact_url,
-    )
-
-    orig_network = active_harness.record_network
-    orig_console = active_harness.record_console_error
-    orig_page_error = active_harness.record_page_error
-
-    def _redacted_network(record: Any) -> None:
-        lock = getattr(active_harness, "_lock", None)
-        ctx = lock if lock is not None else contextlib.nullcontext()
-        with ctx:
-            record.url = redact_url(record.url)
-            record.request_headers = redact_headers(record.request_headers)
-            record.response_headers = redact_headers(record.response_headers)
-            record.request_body = redact_body(record.request_body)
-            record.response_body = redact_body(record.response_body)
-            if record.failure_text is not None:
-                record.failure_text = redact_text(record.failure_text)
-        orig_network(record)
-
-    def _redacted_console(message: str) -> None:
-        orig_console(redact_inline_secrets(message))
-
-    def _redacted_page_error(message: str) -> None:
-        orig_page_error(redact_inline_secrets(message))
-
-    active_harness.record_network = _redacted_network  # type: ignore[method-assign]
-    active_harness.record_console_error = _redacted_console  # type: ignore[method-assign]
-    active_harness.record_page_error = _redacted_page_error  # type: ignore[method-assign]
-    active_harness._reinwright_zt_redaction_wrapped = True  # type: ignore[attr-defined]
-
-
 def _attach_zero_trust_page_bridge(page: Any, active_harness: AssertionHarness) -> Any:
-    """Attach sync or async Zero-Trust bridge with default runtime invariants and redaction enabled."""
-    _enable_zero_trust_redaction(active_harness)
+    """Attach sync or async Zero-Trust bridge with default runtime invariants enabled."""
     if _is_async_playwright_page(page):
         from reinwright.harness.async_playwright_bridge import attach_async_playwright_page
 

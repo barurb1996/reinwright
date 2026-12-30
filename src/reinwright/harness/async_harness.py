@@ -1088,8 +1088,8 @@ class AsyncAssertionHarness:
     def ensure_default_invariants(self, **kwargs: Any) -> None:
         self._sync.ensure_default_invariants(**kwargs)
 
-    def record_network(self, record: NetworkRecord) -> None:
-        self._sync.record_network(record)
+    def record_network(self, record: NetworkRecord) -> NetworkRecord:
+        return self._sync.record_network(record)
 
     def record_console_error(self, message: str) -> None:
         self._sync.record_console_error(message)

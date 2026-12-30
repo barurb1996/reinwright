@@ -119,7 +119,7 @@ class _AsyncBodyTaskQueue:
     def schedule_body_capture(
         self,
         response: Any,
-        record: NetworkRecord | None,
+        record: NetworkRecord | Sequence[NetworkRecord] | None,
         content_type: str,
         resp_headers: Mapping[str, str],
         *,
@@ -131,10 +131,17 @@ class _AsyncBodyTaskQueue:
         text_fn = getattr(response, "text", None)
         if not callable(text_fn):
             return
+        targets = (
+            ()
+            if record is None
+            else (record,)
+            if isinstance(record, NetworkRecord)
+            else tuple(record)
+        )
 
         def _handle_raw(raw_val: Any) -> None:
-            if record is not None:
-                self.apply_body_to_record(raw_val, record, content_type, lock=lock)
+            for target in targets:
+                self.apply_body_to_record(raw_val, target, content_type, lock=lock)
 
         if not inspect.iscoroutinefunction(text_fn):
             try:

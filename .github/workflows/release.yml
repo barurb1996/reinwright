@@ -153,8 +153,8 @@ jobs:
           from pathlib import Path
           import reinwright
 
-          ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          if ref_name.startswith("v"):
+          if os.environ.get("GITHUB_REF", "").startswith("refs/tags/v"):
+              ref_name = os.environ.get("GITHUB_REF_NAME", "")
               expected = f"v{reinwright.__version__}"
               assert ref_name == expected, f"Wheel tag mismatch: {ref_name!r} != {expected!r}"
           pkg_dir = Path(reinwright.__file__).resolve().parent

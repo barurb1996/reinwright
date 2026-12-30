@@ -292,7 +292,9 @@ def _make_network_record(
         ),
         duration_ms=duration_ms,
         started_offset_ms=started_offset_ms,
-        graphql_operation=gql_op,
+        graphql_operation=(
+            redact_inline_secrets(gql_op) if (redact and gql_op is not None) else gql_op
+        ),
         source=source,
     )
     if not redact:

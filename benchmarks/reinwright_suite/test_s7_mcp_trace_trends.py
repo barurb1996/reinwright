@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from reinwright import AssertionHarness, __version__
-from reinwright.harness.mcp_server import ReinwrightMCPServer
+from reinwright.harness.mcp import ReinwrightMCPServer
 from reinwright.reporter.summary import load_evidence, save_evidence
 from reinwright.reporter.trends import (
     compute_trends,
