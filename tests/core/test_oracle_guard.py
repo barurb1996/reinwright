@@ -1145,3 +1145,119 @@ def test_a2_strict_mode_preserves_safe_union_literal_and_pattern_props() -> None
         ("Enter the SMS code and verify the 2FA code 123456", str),
     ):
         assert validate_no_ai_oracle(prompt, schema=schema, mode="strict") is None
+
+
+@pytest.mark.parametrize(
+    ("blocked_schema", "expected_rule"),
+    [
+        (
+            {"oneOf": [{"anyOf": [{"const": "pass"}]}, {"const": "fail"}]},
+            "schema_bare_bool",
+        ),
+        (
+            {
+                "oneOf": [{"$ref": "#/$defs/A"}, {"const": "fail"}],
+                "$defs": {"A": {"anyOf": [{"const": "pass"}]}},
+            },
+            "schema_bare_bool",
+        ),
+        (
+            {
+                "oneOf": [
+                    {"anyOf": [{"const": "pass"}, {"type": "null"}]},
+                    {"const": "fail"},
+                ]
+            },
+            "schema_bare_bool",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "verdict": {
+                        "type": "object",
+                        "properties": {"note": {"type": "string"}},
+                        "patternProperties": {"^.*$": {"type": "boolean"}},
+                    }
+                },
+            },
+            "schema_verdict_field:verdict",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "verdict": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}},
+                        "patternProperties": {"^.*$": {"type": "boolean"}},
+                    }
+                },
+            },
+            "schema_verdict_field:verdict",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"notes": {"type": "string"}},
+                "patternProperties": {"^.*$": {"type": "boolean"}},
+            },
+            "schema_bare_bool",
+        ),
+    ],
+)
+def test_a2_r1_blocks_nested_json_union_literals_and_pattern_props_with_properties(
+    blocked_schema: Any,
+    expected_rule: str,
+) -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    with pytest.raises(AIOracleForbiddenError) as exc_info:
+        validate_no_ai_oracle(
+            "Read checkout outcome",
+            entrypoint="ai.read",
+            schema=blocked_schema,
+            mode="strict",
+        )
+    assert exc_info.value.matched_rule == expected_rule
+
+
+def test_a2_r1_allows_non_verdict_objects_with_pattern_properties() -> None:
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    for schema in (
+        {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string"},
+                "feature_flags": {
+                    "type": "object",
+                    "properties": {"beta": {"type": "boolean"}},
+                    "patternProperties": {"^.*$": {"type": "boolean"}},
+                },
+            },
+        },
+        {
+            "type": "object",
+            "properties": {"order_id": {"type": "string"}},
+            "patternProperties": {"^flag_": {"type": "boolean"}},
+        },
+        {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string"},
+                "status": {
+                    "type": "object",
+                    "properties": {"code": {"type": "string"}},
+                    "patternProperties": {"^flag_": {"type": "boolean"}},
+                },
+            },
+        },
+        {
+            "oneOf": [
+                {"anyOf": [{"const": "pass"}, {"type": "string"}]},
+                {"const": "fail"},
+            ]
+        },
+    ):
+        assert validate_no_ai_oracle("Read order details", schema=schema, mode="strict") is None
