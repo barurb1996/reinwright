@@ -133,9 +133,10 @@ def _convert_gemini_schema_node(
         raw_type = non_null_types[0]
 
     if "const" in node and "enum" not in node:
-        out["enum"] = [node["const"]]
+        const_val = node["const"]
+        if isinstance(const_val, str):
+            out["enum"] = [const_val]
         if raw_type is None:
-            const_val = node["const"]
             if isinstance(const_val, bool):
                 raw_type = "boolean"
             elif isinstance(const_val, int):
@@ -169,7 +170,7 @@ def _convert_gemini_schema_node(
         enum_vals = [v for v in node["enum"] if v is not None]
         if len(enum_vals) < len(node["enum"]):
             out["nullable"] = True
-        if enum_vals:
+        if enum_vals and all(isinstance(v, str) for v in enum_vals):
             out["enum"] = enum_vals
 
     if out["type"] == "object":
@@ -265,6 +266,7 @@ _GEMINI_SCHEMA_ERROR_MARKERS: tuple[str, ...] = (
     "schema depth",
     "schema nesting",
     "too many states for serving",
+    "only allowed for string type",
     "json_schema",
     "json schema",
 )
@@ -293,10 +295,12 @@ class GeminiProvider(_StructuredHTTPProvider):
         thinking_budget: int | None = _UNSET,
         use_response_schema: bool = True,
     ) -> None:
-        api_key = config.api_key or os.environ.get("GEMINI_API_KEY")
+        api_key = (
+            config.api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        )
         if not api_key:
             raise ProviderError(
-                "Gemini API key is missing. Set GEMINI_API_KEY or pass ProviderConfig(api_key=...).",
+                "Gemini API key is missing. Set GEMINI_API_KEY (or GOOGLE_API_KEY) or pass ProviderConfig(api_key=...).",
                 provider=self.provider_name,
             )
         model = config.model or DEFAULT_GEMINI_MODEL
@@ -441,14 +445,13 @@ class GeminiProvider(_StructuredHTTPProvider):
             for part in resp_parts
             if isinstance(part, dict) and "text" in part and not part.get("thought")
         ]
-        if not text_chunks:
-            text_chunks = [
-                str(part.get("text", ""))
-                for part in resp_parts
-                if isinstance(part, dict) and "text" in part
-            ]
         combined = "".join(text_chunks).strip()
         if not combined:
+            if any(isinstance(part, dict) and part.get("thought") for part in resp_parts):
+                raise ProviderError(
+                    "Gemini API response contained only thought parts and no final answer text.",
+                    provider=self.provider_name,
+                )
             raise ProviderError(
                 "Gemini API response candidate contained empty text.",
                 provider=self.provider_name,

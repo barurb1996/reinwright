@@ -618,3 +618,114 @@ class TestProviderEdgeCasesAndTaskIsolation:
             assert provider.last_token_usage is None
         finally:
             provider.close()
+
+    def test_openai_strict_schema_preserves_const_and_single_allof(self) -> None:
+        from typing import Literal
+
+        from pydantic import BaseModel, Field
+
+        from reinwright.core.providers.openai import to_openai_json_schema
+
+        class Sub(BaseModel):
+            code: str
+
+        class Tagged(BaseModel):
+            kind: Literal["invoice"]
+            sub: Sub = Field(description="Invoice details")
+
+        raw = Tagged.model_json_schema()
+        raw["properties"]["sub"] = {
+            "allOf": [{"$ref": "#/$defs/Sub"}],
+            "description": "Wrapped invoice details",
+        }
+        converted = to_openai_json_schema(raw)
+        assert converted is not None
+        assert converted["properties"]["kind"]["enum"] == ["invoice"]
+        assert converted["properties"]["sub"]["type"] == "object"
+        assert converted["properties"]["sub"]["description"] == "Wrapped invoice details"
+        assert converted["properties"]["sub"]["properties"]["code"] == {"type": "string"}
+        # Multi-element allOf stays rejected
+        assert (
+            to_openai_json_schema(
+                {"type": "object", "properties": {"x": {"allOf": [{"type": "string"}, {"minLength": 1}]}}}
+            )
+            is None
+        )
+
+    def test_gemini_google_api_key_fallback_and_env_detection(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for var in (
+            "REINWRIGHT_PROVIDER",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "OLLAMA_HOST",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("GOOGLE_API_KEY", "AIza-google-fallback")
+
+        detected = create_provider(None)
+        assert isinstance(detected, GeminiProvider)
+        explicit = create_provider(ProviderConfig(provider=ProviderName.GEMINI, api_key=None))
+        assert isinstance(explicit, GeminiProvider)
+
+    def test_sync_provider_timeout_budget_monotonic_across_fallback(
+        self, sample_snapshot: PageSnapshot
+    ) -> None:
+        import time
+
+        from reinwright.core.providers.base import provider_timeout_budget
+
+        timeouts_seen: list[float] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            ext_timeout = request.extensions.get("timeout", {})
+            read_t = ext_timeout.get("read") if isinstance(ext_timeout, dict) else ext_timeout
+            assert isinstance(read_t, (int, float))
+            timeouts_seen.append(float(read_t))
+            if len(timeouts_seen) == 1:
+                time.sleep(0.15)
+                return httpx.Response(
+                    400, json={"error": {"message": "Invalid json_schema strict mode"}}
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"content": '{"action": "done", "reason": "ok"}'}}
+                    ]
+                },
+            )
+
+        provider = OpenAIProvider(
+            ProviderConfig(provider=ProviderName.OPENAI, api_key="sk-budget-sync", timeout_s=5.0),
+            transport=httpx.MockTransport(handler),
+            max_retries=0,
+        )
+        with provider_timeout_budget(0.25):
+            action = provider.decide_action(goal="Done", snapshot=sample_snapshot, history=[])
+        assert action.action == ActionType.DONE
+        assert len(timeouts_seen) == 2
+        assert timeouts_seen[0] <= 0.25
+        assert timeouts_seen[1] <= 0.12
+
+        # Exhausted deadline prevents fallback call altogether
+        calls = 0
+
+        def slow_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            time.sleep(0.26)
+            return httpx.Response(
+                400, json={"error": {"message": "Invalid json_schema strict mode"}}
+            )
+
+        provider_slow = OpenAIProvider(
+            ProviderConfig(provider=ProviderName.OPENAI, api_key="sk-budget-sync", timeout_s=5.0),
+            transport=httpx.MockTransport(slow_handler),
+            max_retries=0,
+        )
+        with provider_timeout_budget(0.20), pytest.raises(ProviderError, match="timeout budget"):
+            provider_slow.decide_action(goal="Done", snapshot=sample_snapshot, history=[])
+        assert calls == 1

@@ -58,7 +58,7 @@ def _detect_provider_from_env() -> ProviderName:
         return ProviderName.OPENAI
     if os.environ.get("ANTHROPIC_API_KEY"):
         return ProviderName.ANTHROPIC
-    if os.environ.get("GEMINI_API_KEY"):
+    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
         return ProviderName.GEMINI
     if os.environ.get("OLLAMA_HOST"):
         return ProviderName.OLLAMA

@@ -226,6 +226,55 @@ class TestOffscreenPromptFormatting:
             'OFF-SCREEN BELOW VIEWPORT: <button> [CTA] "Put in basket" (in: "Widget - $12.00")'
         ]
 
+    def test_hidden_iframe_bounding_box_none_is_skipped(self) -> None:
+        class _FrameEl:
+            def __init__(self, box: dict[str, float] | None) -> None:
+                self._box = box
+
+            def bounding_box(self) -> dict[str, float] | None:
+                return self._box
+
+        class _Frame:
+            def __init__(self, name: str, box: dict[str, float] | None, elements: list[dict[str, object]]) -> None:
+                self.name = name
+                self.url = f"https://example.test/{name}"
+                self._box = box
+                self._elements = elements
+                self.parent_frame = None
+                self.eval_args: list[dict[str, object]] = []
+
+            def frame_element(self) -> _FrameEl:
+                return _FrameEl(self._box)
+
+            def evaluate(self, script: str, arg: object = None) -> dict[str, object]:
+                if isinstance(arg, dict):
+                    self.eval_args.append(arg)
+                    elems = self._elements if arg.get("maxElements", 0) else []
+                    return {"elements": elems, "textExcerpt": f"{self.name} text"}
+                return {"url": self.url, "title": "Main", "viewportWidth": 1280, "viewportHeight": 720, "elements": [], "textExcerpt": "main"}
+
+        class _Page(_Frame):
+            def __init__(self, children: list[_Frame]) -> None:
+                super().__init__("main", {"x": 0, "y": 0, "width": 1280, "height": 720}, [])
+                self.main_frame = self
+                self.frames = [self, *children]
+
+        hidden = _Frame(
+            "hidden_frame",
+            None,
+            [{"tag": "button", "text": "Hidden Btn", "selector": "#hidden", "bbox": {"x": 0, "y": 0, "w": 100, "h": 30}}],
+        )
+        visible = _Frame(
+            "visible_frame",
+            {"x": 10, "y": 20, "width": 300, "height": 200},
+            [{"tag": "button", "text": "Visible Btn", "selector": "#vis", "bbox": {"x": 5, "y": 5, "w": 100, "h": 30}}],
+        )
+        page = _Page([hidden, visible])
+        snap = extract_page_snapshot(page, include_screenshot=False, pierce_iframes=True)
+        assert hidden.eval_args[-1]["maxElements"] == 0
+        assert [m.text for m in snap.marks] == ["Visible Btn"]
+        assert snap.marks[0].bbox.x == 15.0 and snap.marks[0].bbox.y == 25.0
+
 
 @pytest.mark.browser
 class TestOffscreenLiveChromium:

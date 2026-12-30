@@ -647,3 +647,98 @@ class TestReplayCacheRealismClassE:
                 data=alice_data,
             )
             assert hit_alice is not None and hit_alice.action == action.action
+
+    def test_heal_step_index_strictly_monotonic(self, tmp_path: Path) -> None:
+        store = ReplayCacheStore(tmp_path)
+        url = "https://app.example.com/login"
+        driver = FakeBrowserDriver(url=url)
+        marks = driver.snapshot().marks
+        k1 = store.compute_key(goal="Sign in", url=url, step_index=1, marks=marks)
+        k2 = store.compute_key(goal="Sign in", url=url, step_index=2, marks=marks)
+        k3 = store.compute_key(goal="Sign in", url=url, step_index=3, marks=marks)
+        store.put_action(
+            "heal_mono", k1, AgentAction(action=ActionType.CLICK, mark_id=3, reason="ok"),
+            goal="Sign in", url=url, step_index=1,
+        )
+        store.put_action(
+            "heal_mono", k2, AgentAction(action=ActionType.CLICK, mark_id=999, reason="stale"),
+            target_mark=next(m for m in marks if m.mark_id == 3),
+            goal="Sign in", url=url, step_index=2,
+        )
+        store.put_action(
+            "heal_mono", k3, AgentAction(action=ActionType.DONE, reason="done"),
+            goal="Sign in", url=url, step_index=3,
+        )
+        ai = AIDriver(
+            driver,
+            MockProvider(actions=[AgentAction(action=ActionType.CLICK, mark_id=3, reason="heal")]),
+            config=AgentConfig(step_delay_ms=0, cache_mode=CacheMode.HEAL, cache_dir=str(tmp_path)),
+            test_name="heal_mono",
+        )
+        res = ai.achieve("Sign in")
+        indices = [s.step_index for s in res.steps]
+        assert indices == sorted(set(indices))
+        assert indices == [1, 2, 3, 4]
+
+    def test_ai_read_include_screenshot_false_skips_screenshot_and_som(
+        self, tmp_path: Path
+    ) -> None:
+        from pydantic import BaseModel
+
+        class _Out(BaseModel):
+            total: float
+
+        class _CountingDriver(FakeBrowserDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.snapshot_calls: list[dict[str, object]] = []
+
+            def snapshot(
+                self,
+                *,
+                include_screenshot: bool | None = None,
+                annotate_som: bool | None = None,
+            ) -> object:
+                self.snapshot_calls.append(
+                    {"include_screenshot": include_screenshot, "annotate_som": annotate_som}
+                )
+                return super().snapshot()
+
+        driver = _CountingDriver()
+        ai = AIDriver(
+            driver,
+            MockProvider(extractions=[{"total": 19.99}]),
+            config=AgentConfig(
+                include_screenshots=True, cache_mode=CacheMode.OFF, cache_dir=str(tmp_path)
+            ),
+        )
+        val = ai.read("Get total", _Out, include_screenshot=False)
+        assert val.total == 19.99
+        assert driver.snapshot_calls == [{"include_screenshot": False, "annotate_som": False}]
+
+    def test_ai_read_record_warns_on_unsupported_nested_schema(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import logging
+
+        from pydantic import BaseModel
+
+        class _Item(BaseModel):
+            name: str
+
+        class _Nested(BaseModel):
+            items: list[_Item]
+
+        ai = AIDriver(
+            FakeBrowserDriver(),
+            MockProvider(extractions=[{"items": [{"name": "Widget"}]}]),
+            config=AgentConfig(cache_mode=CacheMode.RECORD, cache_dir=str(tmp_path)),
+            test_name="nested_warn_test",
+        )
+        with (
+            caplog.at_level(logging.WARNING),
+            pytest.warns(UserWarning, match="Skipping extraction recipe"),
+        ):
+            out = ai.read("List items", _Nested, include_screenshot=False)
+        assert out.items[0].name == "Widget"
+        assert any("Skipping extraction recipe" in rec.message for rec in caplog.records)

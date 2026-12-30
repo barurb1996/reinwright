@@ -449,3 +449,40 @@ class TestSyncASGITransportLifespanParity:
         assert not bg_thread.is_alive()
         # Repeated close() is idempotent
         transport.close()
+
+    def test_explorer_strips_duplicated_base_url_prefix(self) -> None:
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            return httpx.Response(200, json={"ok": True})
+
+        provider = MockProvider(
+            extractions=[
+                {"method": "GET", "path": "https://api.example.com/v1/users", "done": False},
+                {"method": "GET", "path": "/v1/users", "done": False},
+                {"method": "GET", "path": "/v1-admin/secret", "done": False},
+                {"method": "GET", "path": "/users", "done": False},
+                {"done": True, "reason": "done"},
+            ]
+        )
+        with ReinwrightAPIClient(
+            base_url="https://api.example.com/v1",
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            report = AIAPIExplorer(client, provider).explore(
+                "Inspect users",
+                allowed_methods=("GET",),
+                allowed_paths=("/v1/users",),
+                max_requests=5,
+                max_rejections=3,
+            )
+        assert seen == [
+            "https://api.example.com/v1/users",
+            "https://api.example.com/v1/users",
+            "https://api.example.com/v1/users",
+        ]
+        assert report.requests_sent == 3
+        assert _normalize_path("/v1/users", "/v1") == "/users"
+        assert _normalize_path("/v1", "/v1") == "/"
+        assert _normalize_path("/v1-admin/secret", "/v1") == "/v1-admin/secret"

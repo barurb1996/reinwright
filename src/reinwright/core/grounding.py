@@ -891,6 +891,8 @@ def _gen_extract_page_snapshot(
                     offset_x, offset_y, frame_visible = _box_overlaps_viewport(
                         fbox, viewport_width, viewport_height
                     )
+                else:
+                    frame_visible = False
                 if frame_visible and check_iframe_occlusion:
                     owner = getattr(frame, "parent_frame", None) or page
                     owner_eval = getattr(owner, "evaluate", None)

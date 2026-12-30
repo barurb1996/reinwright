@@ -231,7 +231,7 @@ def provider_timeout_budget(timeout_s: float | None) -> Iterator[None]:
     if timeout_s is None:
         yield
         return
-    token = _PROVIDER_TIMEOUT_BUDGET_S.set(max(0.0, float(timeout_s)))
+    token = _PROVIDER_TIMEOUT_BUDGET_S.set(time.monotonic() + max(0.0, float(timeout_s)))
     try:
         yield
     finally:
@@ -1074,28 +1074,27 @@ class _ProviderCore:
             self._backoff_base_s if backoff_base_s is None else max(0.0, float(backoff_base_s))
         )
         max_delay = self._backoff_max_s if backoff_max_s is None else max(0.0, float(backoff_max_s))
-        active_budget = timeout_s if timeout_s is not None else _PROVIDER_TIMEOUT_BUDGET_S.get()
-        deadline: float | None = None
-        if active_budget is not None:
-            if active_budget <= 0.0:
-                raise ProviderError(
-                    f"{self.provider_name} request timed out: timeout budget exhausted",
-                    provider=self.provider_name,
-                    retryable=False,
-                )
-            deadline = time.perf_counter() + float(active_budget)
+        deadline = _PROVIDER_TIMEOUT_BUDGET_S.get()
+        if timeout_s is not None:
+            deadline = time.monotonic() + float(timeout_s)
+        if deadline is not None and deadline - time.monotonic() <= 0.0:
+            raise ProviderError(
+                f"{self.provider_name} request timed out: timeout budget exhausted",
+                provider=self.provider_name,
+                retryable=False,
+            )
 
         def _within_deadline(delay: float) -> bool:
             if deadline is None:
                 return True
-            remaining = deadline - time.perf_counter()
+            remaining = deadline - time.monotonic()
             return remaining > 0.0 and delay < remaining
 
         response: httpx.Response | None = None
         for attempt in range(retries + 1):
             post_kwargs: dict[str, Any] = {}
             if deadline is not None:
-                remaining_s = deadline - time.perf_counter()
+                remaining_s = deadline - time.monotonic()
                 if remaining_s <= 0.0:
                     raise ProviderError(
                         f"{self.provider_name} request timed out: timeout budget exhausted",

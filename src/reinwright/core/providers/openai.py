@@ -120,6 +120,33 @@ def _convert_openai_strict_node(
                 out_union["description"] = node["description"]
             return out_union
 
+    if "allOf" in node:
+        parts = node["allOf"]
+        if not isinstance(parts, list) or len(parts) != 1:
+            return None
+        conv_all = _convert_openai_strict_node(parts[0], defs, seen_refs=seen_refs)
+        if conv_all is None:
+            return None
+        if isinstance(node.get("description"), str) and "description" not in conv_all:
+            conv_all = {**conv_all, "description": node["description"]}
+        return conv_all
+
+    if "const" in node and "enum" not in node:
+        const_val = node["const"]
+        if const_val is None:
+            return {"type": "null"}
+        node = {**node, "enum": [const_val]}
+        if "type" not in node:
+            node["type"] = (
+                "boolean"
+                if isinstance(const_val, bool)
+                else "integer"
+                if isinstance(const_val, int)
+                else "number"
+                if isinstance(const_val, float)
+                else "string"
+            )
+
     raw_type = node.get("type")
     nullable = False
     if isinstance(raw_type, list):

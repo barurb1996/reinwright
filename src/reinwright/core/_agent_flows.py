@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+import warnings
 from collections import deque
 from collections.abc import Generator, Mapping
 from typing import Any, TypeVar
@@ -637,7 +638,7 @@ def _gen_read(
     )
     snapshot = (
         (yield from agent._gen_take_snapshot(include_screenshot=False, annotate_som=False))
-        if turbo_read
+        if (turbo_read or not include_screenshot)
         else (yield from agent._gen_take_snapshot())
     )
     adapter: TypeAdapter[T] = TypeAdapter(schema)
@@ -776,6 +777,7 @@ def _gen_read(
         and ext_key is not None
         and cache_mode in (CacheMode.RECORD, CacheMode.HEAL)
     ):
+        skip_reason: str | None = None
         try:
             synthesis = yield from _gen_synthesize_extraction_recipe_with_diagnostics(
                 validated_serializable=validated_serializable,
@@ -785,12 +787,7 @@ def _gen_read(
                 json_schema=wire_schema,
             )
             if synthesis.recipe is None:
-                if synthesis.rejected_reason:
-                    logging.getLogger(__name__).debug(
-                        "Extraction recipe rejected for %s: %s",
-                        schema_name,
-                        synthesis.rejected_reason,
-                    )
+                skip_reason = synthesis.rejected_reason
             else:
                 re_cand = yield from _gen_execute_extraction_recipe(
                     synthesis.recipe, has_page=has_page, snapshot=snapshot
@@ -802,8 +799,12 @@ def _gen_read(
                         (agent._test_name, ext_key, synthesis.recipe),
                         {},
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            skip_reason = str(exc) or type(exc).__name__
+        if skip_reason:
+            msg = f"Skipping extraction recipe for {schema_name}: {redact_inline_secrets(skip_reason)}"
+            logging.getLogger(__name__).warning("%s", msg)
+            warnings.warn(msg, UserWarning, stacklevel=2)
 
     yield from _gen_emit_extraction(raw_output, validated_serializable, True, None, extract_usage)
     return validated

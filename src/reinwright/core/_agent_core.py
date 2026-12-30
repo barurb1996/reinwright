@@ -697,8 +697,9 @@ class _BaseAIDriver:
                 plan.snapshot, action_for_overlay, outcome, self.config
             )
 
+        prev_idx = state.steps[-1].step_index if state.steps else 0
         step = StepRecord(
-            step_index=step_index,
+            step_index=max(step_index, prev_idx + 1),
             goal=state.goal,
             url_before=plan.url_before,
             url_after=url_after,

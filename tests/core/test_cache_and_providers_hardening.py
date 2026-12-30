@@ -991,3 +991,57 @@ class TestProviderConfigPricingOverrides:
         assert estimate_cost_usd(
             "custom-enterprise-model-v2", 1_000_000, 500_000, config=cfg_explicit
         ) == pytest.approx(2.0)
+
+    def test_gemini_non_string_enum_omitted_and_schema_error_recognized(self) -> None:
+        from typing import Literal
+
+        from reinwright.core.providers.gemini import _is_response_schema_error
+        from reinwright.exceptions import ProviderError
+
+        class _IntEnumPayload(BaseModel):
+            tier: Literal[1, 2, 3]
+            label: Literal["a", "b"]
+
+        converted = to_gemini_response_schema(_IntEnumPayload.model_json_schema())
+        assert converted is not None
+        assert converted["properties"]["tier"]["type"] == "integer"
+        assert "enum" not in converted["properties"]["tier"]
+        assert converted["properties"]["label"]["enum"] == ["a", "b"]
+
+        const_int = to_gemini_response_schema({"const": 7, "type": "integer"})
+        assert const_int == {"type": "integer"}
+
+        err = ProviderError(
+            "Gemini API returned HTTP 400: enum is only allowed for STRING type",
+            provider="gemini",
+            status_code=400,
+        )
+        assert _is_response_schema_error(err) is True
+
+    @pytest.mark.parametrize(
+        "parts",
+        [
+            [{"thought": True, "text": '{"action": "click", "mark_id": 3, "reason": "draft"}'}],
+            [
+                {"thought": True, "text": '{"action": "click", "mark_id": 3, "reason": "draft"}'},
+                {"text": "   "},
+            ],
+        ],
+    )
+    def test_gemini_thought_only_parts_raise_provider_error(
+        self, sample_snapshot: PageSnapshot, parts: list[dict[str, Any]]
+    ) -> None:
+        from reinwright.exceptions import ProviderError
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": parts}}]})
+
+        provider = GeminiProvider(
+            ProviderConfig(
+                provider=ProviderName.GEMINI,
+                model="gemini-2.5-pro",
+                api_key="AIza-test",
+            ),
+            transport=httpx.MockTransport(handler),
+        )
+        with pytest.raises(ProviderError, match="thought"):
+            provider.decide_action(goal="Click login", snapshot=sample_snapshot, history=[])

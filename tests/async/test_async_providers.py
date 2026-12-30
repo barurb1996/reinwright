@@ -387,6 +387,47 @@ class TestAsyncProvidersParity:
 
         asyncio.run(_run())
 
+    def test_async_provider_timeout_budget_monotonic_across_fallback(self) -> None:
+        snapshot = _make_snapshot()
+        timeouts_seen: list[float] = []
+
+        async def _handler(request: httpx.Request) -> httpx.Response:
+            ext_timeout = request.extensions.get("timeout", {})
+            read_t = ext_timeout.get("read") if isinstance(ext_timeout, dict) else ext_timeout
+            assert isinstance(read_t, (int, float))
+            timeouts_seen.append(float(read_t))
+            if len(timeouts_seen) == 1:
+                await asyncio.sleep(0.15)
+                return httpx.Response(
+                    400, json={"error": {"message": "Invalid responseSchema nesting"}}
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {"content": {"parts": [{"text": '{"action": "done", "reason": "ok"}'}]}}
+                    ]
+                },
+            )
+
+        async def _run() -> None:
+            cfg = ProviderConfig(
+                provider=ProviderName.GEMINI, api_key="gem-budget-key", timeout_s=5.0
+            )
+            async with GeminiProvider(
+                cfg, async_transport=httpx.MockTransport(_handler), max_retries=0
+            ) as provider:
+                with provider_timeout_budget(0.25):
+                    action = await provider.adecide_action(
+                        goal="Done", snapshot=snapshot, history=[]
+                    )
+                assert action.action == ActionType.DONE
+
+        asyncio.run(_run())
+        assert len(timeouts_seen) == 2
+        assert timeouts_seen[0] <= 0.25
+        assert timeouts_seen[1] <= 0.12
+
     def test_gemini_async_decide_batch_extract_and_schema_fallback(self) -> None:
         snapshot = _make_snapshot()
         calls = 0

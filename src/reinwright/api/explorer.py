@@ -80,11 +80,16 @@ def _has_unsafe_path_syntax(raw_path: str) -> bool:
     return any(seg == ".." for seg in safe_urlsplit(decoded_raw).path.split("/"))
 
 
-def _normalize_path(raw_path: str) -> str:
+def _normalize_path(raw_path: str, base_path: str = "") -> str:
     decoded = _unquote_fully(safe_urlsplit(raw_path.strip()).path) or "/"
     if not decoded.startswith("/"):
         decoded = f"/{decoded}"
-    return f"/{posixpath.normpath(decoded).lstrip('/')}"
+    norm = f"/{posixpath.normpath(decoded).lstrip('/')}"
+    if base_path:
+        norm_base = _normalize_path(base_path).rstrip("/")
+        if norm_base and (norm == norm_base or norm.startswith(f"{norm_base}/")):
+            norm = norm[len(norm_base) :] or "/"
+    return norm
 
 
 def _redact_preview_text(text: str) -> str:
@@ -107,16 +112,16 @@ def _build_redacted_body_preview(body: Any, text: str, *, max_chars: int = 200) 
     return _redact_preview_text(rendered)[:max_chars] if rendered else ""
 
 
-def _is_path_allowed(raw_path: str, allowed_paths: Sequence[str]) -> bool:
+def _is_path_allowed(raw_path: str, allowed_paths: Sequence[str], *, base_path: str = "") -> bool:
     if not allowed_paths:
         return True
     if _has_unsafe_path_syntax(raw_path):
         return False
-    norm_path = _normalize_path(raw_path)
+    norm_path = _normalize_path(raw_path, base_path)
     for pattern in allowed_paths:
         if not pattern or not pattern.strip() or _has_unsafe_path_syntax(pattern):
             continue
-        norm_pattern = _normalize_path(pattern)
+        norm_pattern = _normalize_path(pattern, base_path)
         if norm_path == norm_pattern:
             return True
         if any(ch in norm_pattern for ch in "*?["):
@@ -244,6 +249,7 @@ class _BaseAPIExplorer:
         parsed_base = safe_urlsplit(base_url) if base_url else None
         base_netloc = parsed_base.netloc if parsed_base else ""
         base_scheme = parsed_base.scheme.lower() if parsed_base else ""
+        base_path = parsed_base.path if parsed_base else ""
 
         probe_schema = _APIProbeProposal.model_json_schema()
         requests_sent = llm_calls = consecutive_rejections = 0
@@ -375,9 +381,9 @@ class _BaseAPIExplorer:
                     break
                 continue
 
-            norm_path = _normalize_path(raw_path)
+            norm_path = _normalize_path(raw_path, base_path)
             safe_norm_path = redact_url(norm_path)
-            if not _is_path_allowed(norm_path, config.allowed_paths):
+            if not _is_path_allowed(raw_path, config.allowed_paths, base_path=base_path):
                 if _handle_rejection(
                     f"disallowed_path:{safe_norm_path}",
                     f"path {safe_norm_path} is outside allowed_paths",
