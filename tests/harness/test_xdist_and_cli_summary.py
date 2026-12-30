@@ -605,8 +605,20 @@ class TestGitHubActionsWorkflowTemplate:
         assert 'pytest -m "not browser"' in raw
         assert "needs: [verify, core-only-install, browser-integration]" in raw
         assert "RELEASE_TAG" in raw
+        assert "GITHUB_REF_NAME" in raw
         assert "reinwright.__version__" in raw
         assert "twine check dist/*" in raw
+
+        # Pre-build tag lockstep check must use pure stdlib (tomllib + ast), never bare `import reinwright`
+        build_section = raw.split("  build:\n", 1)[1].split("  publish:\n", 1)[0]
+        pre_build_section = build_section.split("python -m build", 1)[0]
+        assert "tomllib" in pre_build_section
+        assert "import ast" in pre_build_section
+        assert "pyproject.toml" in pre_build_section
+        assert "src/reinwright/__init__.py" in pre_build_section
+        assert "PYTHONPATH=src python -c 'import reinwright" not in pre_build_section
+        assert 'import reinwright' not in pre_build_section
+
         for required_asset in (
             "py.typed",
             "core/assets/",

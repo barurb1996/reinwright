@@ -687,6 +687,52 @@ class TestAsyncPlaywrightBridgeAndHarness:
 
         asyncio.run(_run())
 
+    def test_attach_async_playwright_page_does_not_duplicate_attached_async_driver_listeners(
+        self,
+    ) -> None:
+        from reinwright.core.async_driver import AsyncPlaywrightDriver
+
+        async def _run() -> None:
+            page = _FakeAsyncPage()
+            other_page = _FakeAsyncPage()
+            driver = AsyncPlaywrightDriver(page, include_screenshots=False, annotate_som=False)
+            ah = AsyncAssertionHarness(test_name="test_no_duplicate_async_listeners")
+            ah.attach_async_driver(driver)
+
+            async with attach_async_playwright_page(
+                page,
+                ah,
+                invariants={
+                    "no_5xx": False,
+                    "no_console_errors": False,
+                    "no_page_errors": False,
+                    "max_failed_requests": 1,
+                },
+            ) as bridge:
+                assert bridge.attached is True
+                # Only the driver's single listener set should be registered on `page`
+                assert all(len(handlers) == 1 for handlers in page.listeners.values())
+
+                page.emit_response("https://app.example.com/api/items", status=200)
+                page.emit_request_failed("https://app.example.com/api/boom")
+                page.emit_console_error("single console error")
+                page.emit_page_error("single page error")
+                await ah.averify()
+
+            # Driver remains attached after exiting the delegating bridge context
+            assert all(len(handlers) == 1 for handlers in page.listeners.values())
+            assert len(ah.network_records) == 2
+            assert len(ah.console_errors) == 1
+            assert len(ah.page_errors) == 1
+
+            # A different page (e.g. popup tab) still attaches its own real bridge listeners
+            async with attach_async_playwright_page(other_page, ah) as popup_bridge:
+                assert popup_bridge.attached is True
+                assert all(len(handlers) == 1 for handlers in other_page.listeners.values())
+            assert all(len(handlers) == 0 for handlers in other_page.listeners.values())
+
+        asyncio.run(_run())
+
     def test_async_harness_dom_assertions_polling_and_wait_until(self) -> None:
         async def _run() -> None:
             page = _FakeAsyncPage(

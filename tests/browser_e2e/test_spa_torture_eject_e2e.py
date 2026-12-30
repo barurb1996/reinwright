@@ -71,29 +71,6 @@ def page() -> Generator[Page, None, None]:
         pw.stop()
 """
 
-_EJECTED_ASYNC_CONFTEST_PY = """\
-from __future__ import annotations
-
-from collections.abc import AsyncGenerator
-
-import pytest_asyncio
-from playwright.async_api import Page, async_playwright
-
-
-@pytest_asyncio.fixture
-async def page() -> AsyncGenerator[Page, None]:
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
-        context = await browser.new_context(viewport={"width": 1280, "height": 720})
-        pg = await context.new_page()
-        pg.set_default_timeout(10_000)
-        try:
-            yield pg
-        finally:
-            await context.close()
-            await browser.close()
-"""
-
 
 class _ScriptedRecordProvider:
     """Offline deterministic provider choosing actions from live snapshots during RECORD."""
@@ -741,3 +718,52 @@ def test_eject_shadow_dom_and_attached_verify_on_real_chromium(
         f"--- STDOUT ---\n{proc.stdout}\n"
         f"--- STDERR ---\n{proc.stderr}"
     )
+
+
+@pytest.mark.browser
+def test_ejected_async_driver_and_bridge_record_events_once_on_real_chromium(
+    local_test_server: str,
+    tmp_path: Path,
+) -> None:
+    """Real Chromium: async_driver + async_harness + attach_async_playwright_page records each event once."""
+    ejected_dir = tmp_path / "async_single_obs"
+    ejected_dir.mkdir(parents=True, exist_ok=True)
+    ejected_file = ejected_dir / "test_single_observer.py"
+    ejected_file.write_text(
+        f"""\
+from __future__ import annotations
+
+import pytest
+
+from reinwright import AsyncAssertionHarness
+from reinwright.core.async_driver import AsyncPlaywrightDriver
+from reinwright.harness.async_playwright_bridge import attach_async_playwright_page
+
+
+@pytest.mark.asyncio
+async def test_single_observer(
+    async_driver: AsyncPlaywrightDriver, async_harness: AsyncAssertionHarness
+) -> None:
+    await async_driver.start()
+    page = async_driver.page
+    async with attach_async_playwright_page(
+        page,
+        async_harness,
+        invariants={{"no_5xx": False, "no_console_errors": False, "no_page_errors": False}},
+    ):
+        await page.goto({local_test_server + "/bridge-500"!r})
+        await page.wait_for_function("() => window.__fetch500Done === true")
+        await page.evaluate("() => console.error('once-only-err')")
+        await page.wait_for_timeout(50)
+        await async_harness.averify()
+    fail_500 = [r for r in async_harness.network_records if "/api/fail-500" in r.url]
+    assert len(fail_500) == 1, f"Expected 1 /api/fail-500 record, got {{len(fail_500)}}: {{fail_500}}"
+    errs = [e for e in async_harness.console_errors if "once-only-err" in e]
+    assert len(errs) == 1, f"Expected 1 console error, got {{len(errs)}}: {{errs}}"
+""",
+        encoding="utf-8",
+    )
+    proc = _run_ejected_pytest(
+        ejected_dir, ejected_file, base_url=local_test_server, async_mode=True
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

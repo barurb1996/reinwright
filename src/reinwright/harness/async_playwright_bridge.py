@@ -94,6 +94,7 @@ class AsyncPlaywrightZeroTrustBridge:
         *,
         auto_attach: bool = True,
         max_response_body_bytes: int = MAX_RESPONSE_BODY_BYTES,
+        _driver_delegate: Any | None = None,
     ) -> None:
         if page is None:
             raise ValueError(
@@ -104,6 +105,7 @@ class AsyncPlaywrightZeroTrustBridge:
 
         self._page = page
         self._harness: Any = harness
+        self._driver_delegate: Any | None = _driver_delegate
         self._max_response_body_bytes = max(1, int(max_response_body_bytes))
         self._session_start = time.perf_counter()
         self._attached = False
@@ -147,7 +149,9 @@ class AsyncPlaywrightZeroTrustBridge:
 
     def attach(self) -> AsyncPlaywrightZeroTrustBridge:
         """Attach runtime listeners to :attr:`page` idempotently."""
-        if self._attached and not self._detached:
+        if (self._attached and not self._detached) or self._driver_delegate is not None:
+            self._detached = False
+            self._attached = True
             self._set_bridge_slot(self)
             return self
         self._detached = False
@@ -167,8 +171,9 @@ class AsyncPlaywrightZeroTrustBridge:
 
     def detach(self) -> None:
         """Idempotently remove all Reinwright listeners without ever closing the user's page."""
-        if self._detached or not self._attached:
+        if self._detached or not self._attached or self._driver_delegate is not None:
             self._detached = True
+            self._attached = False
             if self._get_bridge_slot() is self:
                 self._set_bridge_slot(None)
             return
@@ -194,6 +199,10 @@ class AsyncPlaywrightZeroTrustBridge:
 
     async def adrain(self, *, timeout_s: float = 0.5) -> None:
         """Await any in-flight async response-body capture tasks with a bounded timeout."""
+        if self._driver_delegate is not None:
+            if callable(adrain_fn := getattr(self._driver_delegate, "adrain", None)):
+                await adrain_fn(timeout_s=timeout_s)
+            return
         await self._body_queue.adrain(timeout_s=timeout_s)
 
     async def aclose(self) -> None:
@@ -295,7 +304,18 @@ def attach_async_playwright_page(
     else:
         if existing is not None and callable(detach_fn := getattr(existing, "detach", None)):
             detach_fn()
-        bridge = AsyncPlaywrightZeroTrustBridge(page, harness, auto_attach=True)
+        drv = getattr(harness, "async_driver", None) or getattr(harness, "_async_driver", None)
+        drv_observes_page = (
+            drv is not None
+            and getattr(drv, "page", None) is page
+            and getattr(drv, "_listeners_attached", True)
+        )
+        if drv_observes_page:
+            bridge = AsyncPlaywrightZeroTrustBridge(
+                page, harness, auto_attach=False, _driver_delegate=drv
+            ).attach()
+        else:
+            bridge = AsyncPlaywrightZeroTrustBridge(page, harness, auto_attach=True)
 
     if invariants:
         harness.invariants(**dict(invariants))

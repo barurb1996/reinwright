@@ -102,16 +102,39 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify release tag matches reinwright.__version__
+      - name: Verify release tag matches pyproject.toml and __init__.py
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          EXPECTED="v$(PYTHONPATH=src python -c 'import reinwright; print(reinwright.__version__)')"
-          if [[ "${RELEASE_TAG}" != "${EXPECTED}" ]]; then
-            echo "Release tag mismatch: ${RELEASE_TAG} != ${EXPECTED}" >&2
-            exit 1
-          fi
+          python - <<'PY'
+          import ast
+          import os
+          import pathlib
+          import tomllib
+
+          tag = os.environ["RELEASE_TAG"]
+          pyproject_ver = tomllib.loads(
+              pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          init_tree = ast.parse(
+              pathlib.Path("src/reinwright/__init__.py").read_text(encoding="utf-8")
+          )
+          init_ver = next(
+              ast.literal_eval(node.value)
+              for node in init_tree.body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)
+          )
+          if pyproject_ver != init_ver:
+              raise SystemExit(
+                  f"Version mismatch: pyproject.toml={pyproject_ver!r} != __init__.py={init_ver!r}"
+              )
+          expected = f"v{pyproject_ver}"
+          if tag != expected:
+              raise SystemExit(f"Release tag mismatch: {tag!r} != {expected!r}")
+          print(f"Tag lockstep OK: {tag}")
+          PY
 
       - name: Build and validate distribution packages
         run: |
@@ -126,9 +149,14 @@ jobs:
           /tmp/rw-wheel-smoke/bin/pip install --upgrade pip
           /tmp/rw-wheel-smoke/bin/pip install dist/*.whl
           /tmp/rw-wheel-smoke/bin/python - <<'PY'
+          import os
           from pathlib import Path
           import reinwright
 
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_name.startswith("v"):
+              expected = f"v{reinwright.__version__}"
+              assert ref_name == expected, f"Wheel tag mismatch: {ref_name!r} != {expected!r}"
           pkg_dir = Path(reinwright.__file__).resolve().parent
           required = [
               "py.typed",
