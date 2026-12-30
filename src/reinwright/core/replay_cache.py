@@ -1923,8 +1923,7 @@ class ReplayCacheStore:
         with self._file_lock(path):
             doc = self._read_document_for_write(path)
             extractions = dict(doc.get("extractions") or {})
-            safe_recipe = redact_body(recipe)
-            extractions[key] = dict(safe_recipe) if isinstance(safe_recipe, Mapping) else {}
+            extractions[key] = _sanitize_recipe(recipe)
             self._stamp_doc(
                 doc, test_name, dict(doc.get("entries") or {}), doc.get("entry_meta"), extractions
             )
@@ -1938,6 +1937,32 @@ class ReplayCacheStore:
             return
         with self._file_lock(path):
             path.unlink(missing_ok=True)
+
+
+def _sanitize_recipe_fields(value: Any, *, key: str = "") -> Any:
+    """Preserve `recipe["fields"]` schema structure while scrubbing embedded secret strings."""
+    if isinstance(value, Mapping):
+        return {k: _sanitize_recipe_fields(v, key=str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_recipe_fields(item, key=key) for item in value]
+    if isinstance(value, str):
+        return (
+            redact_inline_secrets(value, include_kv=False)
+            if key == "selector"
+            else redact_inline_secrets(redact_url(value))
+        )
+    return value
+
+
+def _sanitize_recipe(recipe: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        k: (
+            _sanitize_recipe_fields(v)
+            if k == "fields" and isinstance(v, Mapping)
+            else (REDACTED if isinstance(k, str) and is_sensitive_key(k) else redact_body(v))
+        )
+        for k, v in recipe.items()
+    }
 
 
 __all__ = [

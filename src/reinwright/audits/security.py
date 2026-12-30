@@ -273,50 +273,26 @@ def _scan_secrets_chunk(text: str, *, safe_location: str) -> list[SecurityFindin
             )
         )
 
+    crit, high = SecuritySeverity.CRITICAL, SecuritySeverity.HIGH
     for regex, rule_id, severity, msg in (
-        (
-            AWS_KEY_RE,
-            "secret-aws-key",
-            SecuritySeverity.CRITICAL,
-            "Potential AWS access key ID exposed.",
-        ),
-        (
-            ANTHROPIC_KEY_RE,
-            "secret-anthropic-key",
-            SecuritySeverity.CRITICAL,
-            "Potential Anthropic API key exposed.",
-        ),
-        (
-            OPENAI_KEY_RE,
-            "secret-openai-key",
-            SecuritySeverity.CRITICAL,
-            "Potential OpenAI API key exposed.",
-        ),
+        (AWS_KEY_RE, "secret-aws-key", crit, "Potential AWS access key ID exposed."),
+        (ANTHROPIC_KEY_RE, "secret-anthropic-key", crit, "Potential Anthropic API key exposed."),
+        (OPENAI_KEY_RE, "secret-openai-key", crit, "Potential OpenAI API key exposed."),
         (
             GITHUB_TOKEN_RE,
             "secret-github-token",
-            SecuritySeverity.CRITICAL,
+            crit,
             "Potential GitHub personal/app token exposed.",
         ),
         (
             STRIPE_KEY_RE,
             "secret-stripe-key",
-            SecuritySeverity.HIGH,
+            high,
             "Potential Stripe secret/restricted API key exposed.",
         ),
-        (
-            GOOGLE_API_KEY_RE,
-            "secret-google-api-key",
-            SecuritySeverity.HIGH,
-            "Potential Google API key exposed.",
-        ),
-        (
-            SLACK_TOKEN_RE,
-            "secret-slack-token",
-            SecuritySeverity.CRITICAL,
-            "Potential Slack API token exposed.",
-        ),
-        (JWT_RE, "secret-jwt", SecuritySeverity.HIGH, "Potential JSON Web Token (JWT) exposed."),
+        (GOOGLE_API_KEY_RE, "secret-google-api-key", high, "Potential Google API key exposed."),
+        (SLACK_TOKEN_RE, "secret-slack-token", crit, "Potential Slack API token exposed."),
+        (JWT_RE, "secret-jwt", high, "Potential JSON Web Token (JWT) exposed."),
     ):
         for match in regex.finditer(text):
             token_val = match.group(1)

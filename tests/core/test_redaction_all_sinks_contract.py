@@ -1399,9 +1399,14 @@ def test_task2_multipart_blobs_nested_and_rfc5987_name_star() -> None:
     assert b"NestedSecretVal777" not in red_nested
     assert b"[REDACTED]" in red_nested
 
-    # Excessive nesting depth (>4) stays bounded and still scrubs inline secrets
-    deep = b"sk_" + b"live_51AbCdEfGhIjKlMnOp"
-    for idx in range(7, 0, -1):
+    # Excessive nesting depth (>4) fails closed with [REDACTED] (even for sensitive fields)
+    deep = (
+        b"--b6\r\n"
+        b'Content-Disposition: form-data; name="password"\r\n\r\n'
+        b"DeepFieldPw999\r\n"
+        b"--b6--\r\n"
+    )
+    for idx in range(5, 0, -1):
         bname = f"b{idx}".encode()
         deep = (
             b"--" + bname + b"\r\n"
@@ -1411,7 +1416,8 @@ def test_task2_multipart_blobs_nested_and_rfc5987_name_star() -> None:
             + b"\r\n--" + bname + b"--\r\n"
         )
     red_deep = redact_body(deep)
-    assert b"live_51AbCdEfGhIjKlMnOp" not in red_deep
+    assert b"DeepFieldPw999" not in red_deep
+    assert b"[REDACTED]" in red_deep
 
 
 def test_task2_replay_cache_file_paths_and_put_extraction_redacted(tmp_path: Any) -> None:
@@ -1428,19 +1434,38 @@ def test_task2_replay_cache_file_paths_and_put_extraction_redacted(tmp_path: Any
     _assert_no_canaries(" ".join(sanitized.file_paths), label="sanitize_action_for_cache.file_paths")
 
     store = ReplayCacheStore(tmp_path / "cache")
+    gh_tok = "ghp_" + "1234567890abcdefghijklmnop"
     cache_path = store.put_extraction(
         "test_extract_secret",
         "k1",
         {
-            "type": "css",
-            "selector": "#price",
-            "password": "RecipeSecretPassword",
+            "version": 2,
+            "password": "Hunter2!",
+            "fields": {
+                "csrf_token": {
+                    "kind": "str",
+                    "dom": {"selector": '[data-token="promo"]'},
+                },
+                "x": {
+                    "kind": "str",
+                    "dom": {"selector": f'[data-tok="Bearer {gh_tok}"]'},
+                },
+            },
             "nested": [{"url": f"https://u:{CANARY_DB_PASS}@h/x?api_key={CANARY_API_KEY}"}],
         },
     )
     raw_disk = cache_path.read_text(encoding="utf-8")
-    assert "RecipeSecretPassword" not in raw_disk
+    assert "Hunter2!" not in raw_disk
+    assert gh_tok not in raw_disk
     _assert_no_canaries(raw_disk, label="put_extraction on disk")
+    loaded = store.get_extraction("test_extract_secret", "k1")
+    assert loaded is not None
+    assert loaded["password"] == "[REDACTED]"
+    assert loaded["fields"]["csrf_token"] == {
+        "kind": "str",
+        "dom": {"selector": '[data-token="promo"]'},
+    }
+    assert gh_tok not in loaded["fields"]["x"]["dom"]["selector"]
 
 
 def test_task2_underscore_tokens_custom_auth_exceptions_denylist_and_trace_href(
@@ -1478,6 +1503,43 @@ def test_task2_underscore_tokens_custom_auth_exceptions_denylist_and_trace_href(
     assert "Bearer [REDACTED]" in red_mixed
     assert "status=ok" in red_mixed
     assert "tokSecret12345" not in red_mixed
+
+    # AUTH_DIGEST_RE: no cross-line bleed, no trailing-quote leak in mask_inline_secrets, no prose FP
+    from reinwright.redaction import INLINE_KV_SECRET_RE, JSON_SECRET_KV_RE, mask_inline_secrets
+
+    assert (
+        redact_inline_secrets("Authorization: Negotiate\nX-Public: hello")
+        == "Authorization: Negotiate\nX-Public: hello"
+    )
+    masked_digest = mask_inline_secrets(
+        'Authorization: Digest username="u", response="secret123"\nNext: safe'
+    )
+    assert "secret123" not in masked_digest
+    assert 'us***3"' not in masked_digest
+    assert masked_digest == "Authorization: Digest [REDACTED]\nNext: safe"
+    assert (
+        redact_inline_secrets("Note: authorization: please check docs")
+        == "Note: authorization: please check docs"
+    )
+    assert (
+        redact_inline_secrets("Authorization: CustomScheme MySecretVal999")
+        == "Authorization: CustomScheme [REDACTED]"
+    )
+
+    # Publicly exported JSON_SECRET_KV_RE and INLINE_KV_SECRET_RE still filter to sensitive keys and stay linear
+    import time
+
+    assert JSON_SECRET_KV_RE.search('{"name": "alice"}') is None
+    assert JSON_SECRET_KV_RE.search('{"password": "secret"}') is not None
+    assert INLINE_KV_SECRET_RE.search("status=open") is None
+    assert INLINE_KV_SECRET_RE.search("password=secret") is not None
+    for pat, adv in (
+        (JSON_SECRET_KV_RE, '"' + "password" * 6000 + "x"),
+        (INLINE_KV_SECRET_RE, "password" * 6000 + " "),
+    ):
+        t0 = time.perf_counter()
+        pat.search(adv)
+        assert (time.perf_counter() - t0) * 1000.0 < 100.0
 
     # Agent exceptions redact goal / reason unconditionally
     e1 = MaxStepsExceededError(f"Login {CANARY_BLOB}", 5)

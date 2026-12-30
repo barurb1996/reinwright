@@ -23,18 +23,9 @@ SECRET_HEADER_NAMES: frozenset[str] = frozenset(
     | {"x-hub-signature-256", "stripe-signature"}
 )
 SENSITIVE_HEADER_KEYWORDS: tuple[str, ...] = (
-    "auth",
-    "token",
-    "secret",
-    "api-key",
-    "apikey",
-    "cookie",
-    "password",
-    "passwd",
-    "credential",
-    "signature",
-    "session",
-    "private-key",
+    ("auth", "token", "secret", "api-key", "apikey", "cookie")
+    + ("password", "passwd", "credential")
+    + ("signature", "session", "private-key")
 )
 SENSITIVE_QUERY_EXACT: frozenset[str] = frozenset(
     {"api_key", "apikey", "token", "access_token", "refresh_token", "id_token", "secret"}
@@ -43,54 +34,23 @@ SENSITIVE_QUERY_EXACT: frozenset[str] = frozenset(
     | {"session", "session_id"}
 )
 SENSITIVE_QUERY_SUBSTRINGS: tuple[str, ...] = (
-    "api_key",
-    "apikey",
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "passcode",
-    "private_key",
-    "privatekey",
-    "signature",
-    "credential",
+    ("api_key", "apikey", "token", "secret")
+    + ("password", "passwd", "passcode")
+    + ("private_key", "privatekey", "signature", "credential")
 )
 SENSITIVE_BODY_KEY_SUBSTRINGS: tuple[str, ...] = (
-    "password",
-    "passwd",
-    "pwd",
-    "passcode",
-    "pin",
-    "cvc",
-    "cvv",
-    "ssn",
-    "secret",
-    "client_secret",
-    "api_key",
-    "apikey",
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "auth_token",
-    "private_key",
-    "privatekey",
-    "token",
-    "authorization",
+    ("password", "passwd", "pwd", "passcode", "pin", "cvc", "cvv", "ssn", "secret")
+    + ("client_secret", "api_key", "apikey", "access_token", "refresh_token", "id_token")
+    + ("auth_token", "private_key", "privatekey", "token", "authorization")
 )
 _SENSITIVE_KEY_EXACT_TOKENS: frozenset[str] = frozenset(
     {"password", "passwd", "pwd", "passcode", "pin", "cvc", "cvv", "ssn", "secret"}
     | {"apikey", "token", "tokens", "authorization"}
 )
 _SENSITIVE_KEY_LONG_SUBSTRINGS: tuple[str, ...] = (
-    "password",
-    "passwd",
-    "passcode",
-    "secret",
-    "api_key",
-    "apikey",
-    "private_key",
-    "privatekey",
-    "authorization",
+    ("password", "passwd", "passcode")
+    + ("secret", "api_key", "apikey")
+    + ("private_key", "privatekey", "authorization")
 )
 NON_SENSITIVE_TOKEN_KEYS: frozenset[str] = frozenset(
     {"prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "reasoning_tokens"}
@@ -148,9 +108,7 @@ DB_URI_SCHEMES: tuple[str, ...] = (
     "mongodb+srv",
     "redis",
     "rediss",
-    "amqp",
-    "amqps",
-)
+) + ("amqp", "amqps")
 _URI_SCHEME_PATTERN = r"https?|wss?|ftp|(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?|sqlite|mssql|oracle)(?:\+[a-z0-9_.-]+)?"
 URL_USERINFO_PAIR_RE = re.compile(
     rf"(?i)((?:{_URI_SCHEME_PATTERN})://)([^/@?#\s:'\"<>]*):([^/@?#\s'\"<>]+)@"
@@ -168,11 +126,24 @@ TEXT_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&#])([A-Za-z0-9_.%-]+)(=)(?!\[REDACTED\](?:[&#\s'\"<>)\]]|$))([^&#\s'\"<>)\]]+)"
 )
 _REDACTED_USERINFO_RE = re.compile(r"^(\s*(?:[A-Za-z][A-Za-z0-9+.-]*:)?//)([^/?#]*@)")
+_SECRET_KV_KEYS = (
+    r"password|passwd|passcode|pwd|pin|cvc|cvv|ssn|client[_-]?secret|secret|"
+    r"api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"auth[_-]?token|private[_-]?key|privatekey|token|authorization"
+)
+_JSON_VAL_RE = r"""(?:(")((?:\\.|[^\\"\r\n])*)"|(')((?:\\.|[^\\'\r\n])*)')"""
+_INLINE_VAL_RE = (
+    r"""(?:(")((?:\\.|[^\\"\r\n])*)"|(')((?:\\.|[^\\'\r\n])*)'|([^\s,;"'&{}\[\]()<>]{3,}))"""
+)
+_JSON_KV_SCAN_RE = re.compile(rf"""((["'])([A-Za-z0-9_.-]+)\2\s*:\s*){_JSON_VAL_RE}""")
+_INLINE_KV_SCAN_RE = re.compile(
+    rf"""(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)\s*([=:])\s*{_INLINE_VAL_RE}"""
+)
 JSON_SECRET_KV_RE = re.compile(
-    r"""((["'])([A-Za-z0-9_.-]+)\2\s*:\s*)(?:(")((?:\\.|[^\\"\r\n])*)"|(')((?:\\.|[^\\'\r\n])*)')"""
+    rf"""(?i)((["'])(?=[A-Za-z0-9_.-]*(?:{_SECRET_KV_KEYS}))([A-Za-z0-9_.-]+)\2\s*:\s*){_JSON_VAL_RE}"""
 )
 INLINE_KV_SECRET_RE = re.compile(
-    r"""(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)\s*([=:])\s*(?:(")((?:\\.|[^\\"\r\n])*)"|(')((?:\\.|[^\\'\r\n])*)'|([^\s,;"'&{}\[\]()<>]{3,}))"""
+    rf"""(?i)(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*(?:{_SECRET_KV_KEYS}))([A-Za-z0-9_-]+)\s*([=:])\s*{_INLINE_VAL_RE}"""
 )
 HARDCODED_PASSWORD_RE = re.compile(
     r"""(?i)(?:["']?)\b(password|passwd|pwd|passcode|db_password|admin_password|secret_key|client_secret)\b"""
@@ -230,9 +201,24 @@ _COOKIE_KV_RE = re.compile(
 COOKIE_HEADER_RE = re.compile(
     r"""(?im)((?:^|(?<=[\s{,'"]))(?:x-)?(?:set-)?cookie\s*:\s*)([^\r\n]+)"""
 )
+_AUTH_NON_BEARER_SCHEMES = (
+    r"digest|aws4-hmac-sha256|negotiate|ntlm|oauth|hoba|mutual|"
+    r"scram-sha-(?:1|256|512)|vapid|dpop|hawk|signature|mac"
+)
+_AUTH_SCHEME_SKIP_WORDS: frozenset[str] = frozenset(
+    {"bearer", "basic", "token", "apikey", "digest", "aws4-hmac-sha256", "negotiate", "ntlm"}
+    | {"oauth", "hoba", "mutual", "vapid", "dpop", "hawk", "signature", "mac"}
+)
+_MASKED_AFTER_SCHEME_RE = re.compile(
+    r"^[ \t]+(?:\[REDACTED\]|[A-Za-z0-9._~+/=-]{2,4}\*{3}[A-Za-z0-9._~+/=-]{2,4})"
+)
+_LOWER_PROSE_AFTER_AUTH_RE = re.compile(r"^[ \t]+[a-z]+(?:[ \t]|$)")
 AUTH_DIGEST_RE = re.compile(
-    r"""(?i)\b((?:proxy-)?authorization\s*:\s*(?!(?:bearer|basic|token|apikey)\s)[A-Za-z0-9._+-]+\s+|"""
-    r"""digest\s+(?=username=|realm=|nonce=|uri=|response=|opaque=))([^\r\n]+)"""
+    rf"""(?i)\b((?:proxy-)?authorization[ \t]*:[ \t]*"""
+    rf"""(?:(?:{_AUTH_NON_BEARER_SCHEMES})[ \t]+"""
+    rf"""|(?!(?:bearer|basic|token|apikey)[ \t])[A-Za-z0-9._+-]{{2,32}}[ \t]+"""
+    r"""(?=\S*(?:[0-9=+/._-]|(?-i:[a-z][A-Z]|[A-Z]{2,}))))"""
+    r"""|digest[ \t]+(?=username=|realm=|nonce=|uri=|response=|opaque=))([^\r\n]+)"""
 )
 AWS_KEY_INLINE_RE = re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16,})(?![A-Za-z0-9])")
 INLINE_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -543,12 +529,20 @@ def _replace_inline_kv_secret(match: re.Match[str], *, masker: Callable[[str], s
             else (None, match.group(7))
         )
     )
+    val_low = val.lower()
     if (
         not is_sensitive_key(key_name)
         or is_placeholder_value(val)
-        or val.lower() in {"bearer", "basic", "token", "apikey"}
+        or val_low in _AUTH_SCHEME_SKIP_WORDS
+        or val_low.startswith("scram-sha-")
     ):
         return match.group(0)
+    if quote is None and key_name.lower().endswith("authorization"):
+        after = match.string[match.end() :]
+        if _MASKED_AFTER_SCHEME_RE.match(after) or (
+            val.isalpha() and val.islower() and _LOWER_PROSE_AFTER_AUTH_RE.match(after)
+        ):
+            return match.group(0)
     if (
         quote is None
         and len(val) < 4
@@ -593,7 +587,11 @@ def _scrub_prefixed_header(
 
 
 def _scrub_inline_secrets(
-    text: str, *, masker: Callable[[str], str], skip_placeholders: bool = False
+    text: str,
+    *,
+    masker: Callable[[str], str],
+    skip_placeholders: bool = False,
+    include_kv: bool = True,
 ) -> str:
     """Shared inline secret scrubbing engine backing both redaction and diagnostic masking."""
     if not text:
@@ -608,11 +606,15 @@ def _scrub_inline_secrets(
         ),
         out,
     )
-    for regex in (
-        COOKIE_HEADER_RE,
+    out = _scrub_prefixed_header(
+        out, COOKIE_HEADER_RE, masker=masker, skip_placeholders=skip_placeholders
+    )
+    out = _scrub_prefixed_header(
+        out,
         AUTH_DIGEST_RE,
-    ):
-        out = _scrub_prefixed_header(out, regex, masker=masker, skip_placeholders=skip_placeholders)
+        masker=lambda v: REDACTED if any(ch in v for ch in " \t=\"'") else masker(v),
+        skip_placeholders=skip_placeholders,
+    )
     out = TEXT_QUERY_SECRET_RE.sub(
         lambda m: _replace_text_query_secret(m, masker=masker, skip_placeholders=skip_placeholders),
         out,
@@ -620,16 +622,20 @@ def _scrub_inline_secrets(
     out = BEARER_BASIC_RE.sub(lambda m: _replace_bearer_basic(m, masker=masker), out)
     for pattern in INLINE_KEY_PATTERNS:
         out = pattern.sub(lambda m: masker(m.group(0)), out)
-    out = JSON_SECRET_KV_RE.sub(
+    if not include_kv:
+        return out
+    out = _JSON_KV_SCAN_RE.sub(
         lambda m: _replace_json_secret_kv(m, masker=masker, skip_placeholders=skip_placeholders),
         out,
     )
-    return INLINE_KV_SECRET_RE.sub(lambda m: _replace_inline_kv_secret(m, masker=masker), out)
+    return _INLINE_KV_SCAN_RE.sub(lambda m: _replace_inline_kv_secret(m, masker=masker), out)
 
 
-def redact_inline_secrets(text: str) -> str:
+def redact_inline_secrets(text: str, *, include_kv: bool = True) -> str:
     """Scrub URL/DB userinfo, sensitive query params, tokens, keys, PEMs, and k=v secrets."""
-    return _scrub_inline_secrets(text, masker=lambda _val: REDACTED, skip_placeholders=False)
+    return _scrub_inline_secrets(
+        text, masker=lambda _val: REDACTED, skip_placeholders=False, include_kv=include_kv
+    )
 
 
 redact_text = redact_inline_secrets
@@ -664,8 +670,12 @@ def _scrub_multipart_part(
         return f"{safe_headers}{REDACTED}"
     ct_m = _PART_CT_RE.search(header_block)
     ct = ct_m.group(1).lower() if ct_m else ""
-    if ct.startswith("multipart/") and _depth < 4:
-        return f"{safe_headers}{_redact_multipart_text(part_body, _depth=_depth + 1)}"
+    if ct.startswith("multipart/"):
+        return (
+            f"{safe_headers}{_redact_multipart_text(part_body, _depth=_depth + 1)}"
+            if _depth < 4
+            else f"{safe_headers}{REDACTED}"
+        )
     if "filename=" in header_block.lower():
         fn_m = _PART_FILENAME_RE.search(header_block)
         fname = (fn_m.group(1) or fn_m.group(2) or fn_m.group(3) or "").lower() if fn_m else ""
