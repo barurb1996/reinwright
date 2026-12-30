@@ -2,7 +2,7 @@
 
 Uses Reinwright v1.0.0's built-in deterministic shift-left audit APIs:
 - `harness.collect_web_vitals()` + `standard_user` vs `performance_glitch_user` delta
-- `harness.audit_a11y(min_impact=A11yImpact.MINOR)` (8 WCAG 2.1 Level A/AA rules)
+- `harness.audit_a11y(min_impact=A11yImpact.MINOR)` (`axe-core` WCAG 2.0/2.1/2.2 rules)
 - `harness.audit_security(check_headers=True, check_cookies=True, check_secrets=True, check_https=True)`
 
 Zero LLM calls. Note: `harness.verify()` intentionally raises `SecurityViolationError` /
@@ -83,13 +83,13 @@ def test_s4_saucedemo_shift_left_audits(
         ),
     )
 
-    # 2. Accessibility: deterministic WCAG 2.1 Level A/AA audit across 8 rules
+    # 2. Accessibility: deterministic axe-core WCAG 2.0/2.1/2.2 audit (>= 8 rules)
     a11y_report = harness.audit_a11y(min_impact=A11yImpact.MINOR)
     harness.check(
         "a11y_rules_executed",
-        len(a11y_report.checked_rules) == 8,
+        len(a11y_report.checked_rules) >= 8,
         detail=f"checked={len(a11y_report.checked_rules)} violations={len(a11y_report.violations)}",
-        expected=8,
+        expected=">=8",
         actual=len(a11y_report.checked_rules),
     )
 

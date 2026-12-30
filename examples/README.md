@@ -92,6 +92,9 @@ pytest examples/test_saucedemo.py --reinwright-device="iPhone 15"
 # Scaffold starter UI, API, or full Zero-Trust tests
 reinwright init --template full
 
+# Eject recorded replay caches into standalone Playwright tests (sync or --async, --no-harness)
+reinwright eject .reinwright-cache/ -o tests/test_ejected.py --check
+
 # Render HTML5 v2, JUnit XML, and SARIF 2.1.0 from saved evidence JSON or xdist shard dirs
 reinwright report .reinwright-report/ \
   --output .reinwright-report/report.html \

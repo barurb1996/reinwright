@@ -38,7 +38,7 @@ uv run playwright install chromium  # optional, for real Chromium tests (`pytest
 All unit, AST architecture guard, and cross-pillar integration tests run **100% offline** without network access or live LLM API keys (using `MockProvider`, `FakeBrowserDriver`, and `httpx.MockTransport`). Real Chromium integration tests live under `tests/browser_e2e/` and require `uv run playwright install chromium`.
 
 ```bash
-uv run ruff check src tests examples benchmarks
+uv run ruff check src tests examples benchmarks scripts
 uv run ruff format --check src/reinwright
 uv run mypy src/reinwright
 uv run pytest -m "not browser"

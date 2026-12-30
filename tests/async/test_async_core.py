@@ -950,7 +950,8 @@ class TestAsyncAIDriver:
             config=AgentConfig(oracle_guard_mode="warn", include_screenshots=False),
             hooks=[hook],
         )
-        res = asyncio.run(ai_warn.achieve("Verify that the button is visible"))
+        with pytest.warns(UserWarning, match="Zero-Trust Oracle Guard warning"):
+            res = asyncio.run(ai_warn.achieve("Verify that the button is visible"))
         assert res.completed is True
         assert len(provider.action_calls) == 1
         assert len(hook.oracle_events) == 3

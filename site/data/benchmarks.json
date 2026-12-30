@@ -87,6 +87,7 @@
       "s1_cold_usd": 0.0349,
       "s1_replay_usd": 0.0349,
       "s1_replay_s": 33.44,
+      "timing_mode": "in-process",
       "core_pkgs": 10,
       "direct_pkgs": 3,
       "transitive_pkgs_with_pytest": 15,

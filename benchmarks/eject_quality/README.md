@@ -20,4 +20,4 @@ Each scenario is compiled in **both sync and `--async` modes** (10 generated tes
 python benchmarks/eject_quality/run_eject_benchmark.py
 ```
 
-Writes the measured JSON artifact to [`benchmarks/results/eject_quality_v3_0_0.json`](../results/eject_quality_v3_0_0.json).
+Writes the measured JSON artifact to `benchmarks/results/eject_quality_v<version>.json` (derived dynamically from `reinwright.__version__`; historical v3.0.0 archive: [`benchmarks/results/eject_quality_v3_0_0.json`](../results/eject_quality_v3_0_0.json)).

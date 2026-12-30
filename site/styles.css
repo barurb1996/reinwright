@@ -318,7 +318,7 @@ section {
 /* Chart rows */
 .chart-row {
   display: grid;
-  grid-template-columns: 210px 1fr 120px;
+  grid-template-columns: 220px 1fr 290px;
   align-items: center;
   gap: 14px;
   padding: 9px 0;
@@ -372,6 +372,7 @@ section {
   font-size: 0.84rem;
   text-align: right;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 /* Tables */
@@ -543,5 +544,6 @@ footer {
   }
   .chart-val {
     text-align: left;
+    white-space: normal;
   }
 }

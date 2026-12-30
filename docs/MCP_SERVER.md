@@ -15,6 +15,8 @@ Reinwright's MCP server lives under `src/reinwright/harness/mcp/` (`python -m re
 | `mcp/server.py` | `ReinwrightMCPServer`, official `mcp` SDK stdio transport (`run_mcp_sdk_stdio` / `run_stdio_server`) with `asyncio.to_thread` offload, `notifications/progress` forwarding, thread-local `stdout` -> `stderr` isolation, and clean `atexit` shutdown. |
 | `mcp/browser_pool.py` | `MCPBrowserPool`: lazily started warm headless Chromium pool pinned to a single dedicated `ThreadPoolExecutor(max_workers=1)` thread, isolated per-request `BrowserContext`, crash recovery, and clean shutdown. |
 | `mcp/ssrf.py` | Fail-closed SSRF URL/IP/DNS validation, hop-by-hop redirect guard, `REINWRIGHT_MCP_ROOT` workspace confinement, pytest flag allowlist, and secret redaction. |
+| `mcp/_ssrf_route.py` | Playwright HTTP/WebSocket + per-page CDP redirect SSRF route-guard helpers for MCP. |
+| `mcp/_stdio.py` | Thread-safe per-thread `stdout` -> `stderr` redirection shared by MCP server and browser pool. |
 | `mcp/framing.py` | Canonical 3-tool JSON Schema definitions (`CORE_TOOL_DEFINITIONS` / `TOOL_DEFINITIONS`) and strict argument validation (`type`, `enum`, `minimum`, finite numbers). |
 | `mcp/tools_verify.py` | `verify_url` and `verify_flow` (streaming `Popen` with redacted progress notifications & heartbeats). |
 | `mcp/tools_diagnose.py` | `inspect_failure` (redacted root causes, `primary_category`, `actionable_fixes`, trace & screenshot paths). |

@@ -182,8 +182,9 @@ function renderE2EChart(contenders, metric) {
     } else if (metric === "replay") {
       val = c.s1_replay_s;
       maxVal = Math.max(...contenders.map((x) => x.s1_replay_s));
+      const timingLabel = c.timing_mode === "in-process" ? "in-proc" : "wall";
       const innerNote = c.s1_replay_inner_s ? ` (${c.s1_replay_inner_s.toFixed(2)}s in-test)` : "";
-      label = `${c.s1_replay_s.toFixed(2)}s wall${innerNote} ($${c.s1_replay_usd.toFixed(4)})`;
+      label = `${c.s1_replay_s.toFixed(2)}s ${timingLabel}${innerNote} ($${c.s1_replay_usd.toFixed(4)})`;
       barClass = c.highlight ? "rw" : val > 10 ? "warn" : "mid";
     } else if (metric === "pkgs") {
       val = c.core_pkgs;

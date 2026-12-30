@@ -24,10 +24,7 @@ Apples-to-apples benchmark specifications covering:
 When running optional live-LLM benchmarks on `v3.0.0` (including native `AsyncPlaywrightDriver` / `AsyncAIDriver` / `AsyncAssertionHarness` flows), use the following templates with explicit spend caps:
 
 ```bash
-# 1. Browserless API Zero-Trust benchmark ($0.00, 2 core deps, 0 Playwright binaries)
-pytest benchmarks/reinwright_suite/test_s9_backend_powerhouse.py -v
-
-# 2. Live E2E Record -> Replay ($0.00) -> Eject pipeline (requires reinwright[web] + API key)
+# Live E2E Record -> Replay ($0.00) -> Eject pipeline (requires reinwright[web] + API key)
 pytest benchmarks/reinwright_suite/test_s1_checkout.py \
   --reinwright-provider=anthropic \
   --reinwright-model=claude-haiku-4-5-20251001 \
@@ -125,7 +122,7 @@ uv run --no-project --with-editable . --with pytest --with pyyaml pytest benchma
 #### Run Pure-AI ("AI-stuff") contender (isolated dependencies)
 ```powershell
 $env:PYTHONPATH = "."
-uv run --no-project --with playwright --with httpx --with pydantic --with pillow --with pytest pytest benchmarks/ai_stuff_suite -q
+uv run --no-project --with playwright --with httpx --with pydantic --with pillow --with pytest pytest benchmarks/ai_suite -q
 ```
 *(Pure-AI uses direct Anthropic Messages API via `httpx` or `anthropic` SDK with `claude-haiku-4-5-20251001` — no Reinwright harness/invariants imported! If an external agent package is desired, add `--with ...` to the `uv run --no-project` command rather than editing `pyproject.toml`.)*
 
@@ -302,7 +299,7 @@ Each Wave 1 worker writes its benchmark results to its dedicated JSON file using
 | :--- | :--- | :--- | :--- |
 | **Playwright** | `benchmarks/playwright_suite/` | `benchmarks/results/playwright.json` | Optional traces/screenshots under `benchmarks/results/playwright_artifacts/` |
 | **Reinwright v1.0.0** | `benchmarks/reinwright_suite/` | `benchmarks/results/reinwright.json` | `benchmarks/results/reinwright_report/report.html`, `evidence.json`, `benchmarks/results/reinwright_junit.xml`, `benchmarks/results/reinwright_results.sarif` |
-| **Pure-AI ("AI-stuff")** | `benchmarks/ai_stuff_suite/` | `benchmarks/results/ai_stuff.json` | Optional raw LLM transcripts/logs under `benchmarks/results/ai_stuff_artifacts/` |
+| **Pure-AI ("AI-stuff")** | `benchmarks/ai_suite/` | `benchmarks/results/ai_stuff.json` | Optional raw LLM transcripts/logs under `benchmarks/results/ai_stuff_artifacts/` |
 
 ### Required Fields per `BenchmarkRunRecord` (`benchmarks/common/metrics.py`)
 ```json

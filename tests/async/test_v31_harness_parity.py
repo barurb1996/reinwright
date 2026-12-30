@@ -79,7 +79,7 @@ def test_async_network_chaos_controller_lives_in_core_chaos_and_reexports() -> N
 
 @pytest.mark.asyncio
 async def test_async_expect_url_and_title_default_substring_and_deprecated_assert_exact() -> None:
-    """v3.1 Decision #1: expect_url/expect_title default to substring match; deprecated assert_* keep exact match."""
+    """expect_url/expect_title default to substring match and enforce exact=True / contains=False."""
     page = _StubAsyncPage("https://shop.example.test/orders/42?ref=abc", "Order #42 - Reinwright Shop")
     harness = AsyncAssertionHarness(test_name="test_url_title_parity")
     harness._page = page

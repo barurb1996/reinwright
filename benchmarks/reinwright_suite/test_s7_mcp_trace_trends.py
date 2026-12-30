@@ -1,8 +1,8 @@
 """Scenario S7 — Agent-Native MCP Probe, Playwright Trace on Failure & Historical Trends.
 
 Exercises three v1.4.0 enterprise & agent-native capabilities at $0.00 LLM cost:
-- Part A: Live JSON-RPC 2.0 MCP server (`initialize` -> `tools/list` ->
-  `tools/call` `probe_url_zero_trust` on live `https://www.saucedemo.com/`).
+- Part A: In-process MCP 3-tool Verification Gate API (`list_tools` ->
+  `call_tool("verify_url", ...)` on live `https://www.saucedemo.com/`).
 - Part B: Real Playwright Trace on Failure (`--reinwright-trace=on-failure`)
   via subprocess pytest: verifies failing test writes valid `.zip`, records
   `metadata["trace_path"]` in `evidence.json`, and links it in `report.html`,
@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from reinwright import AssertionHarness, __version__
+from reinwright import AssertionHarness
 from reinwright.harness.mcp import ReinwrightMCPServer
 from reinwright.reporter.summary import load_evidence, save_evidence
 from reinwright.reporter.trends import (
@@ -266,67 +266,45 @@ def test_s7_mcp_trace_and_historical_trends(
 ) -> None:
     """S7: Live MCP JSON-RPC 2.0 probe + Playwright Trace on Failure + Historical Trends."""
     # ------------------------------------------------------------------
-    # Part A: Live MCP JSON-RPC 2.0 `probe_url_zero_trust` on SauceDemo
+    # Part A: Live MCP 3-tool `verify_url` API on SauceDemo
     # ------------------------------------------------------------------
     server = ReinwrightMCPServer()
-
-    init_resp = server.handle_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"clientInfo": {"name": "s7-benchmark", "version": "1.0"}},
+    try:
+        tool_names = [t["name"] for t in server.list_tools()]
+        assert set(tool_names) == {
+            "verify_url",
+            "verify_flow",
+            "inspect_failure",
         }
-    )
-    assert init_resp is not None and "result" in init_resp
-    assert init_resp["result"]["serverInfo"]["name"] == "reinwright"
-    assert init_resp["result"]["serverInfo"]["version"] == __version__
 
-    list_resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert list_resp is not None
-    tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-    assert set(tool_names) == {
-        "probe_url_zero_trust",
-        "run_zero_trust_tests",
-        "inspect_evidence",
-        "summarize_evidence",
-    }
-
-    probe_start = time.perf_counter()
-    call_resp = server.handle_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "probe_url_zero_trust",
-                "arguments": {
-                    "url": "https://www.saucedemo.com/",
-                    "check_a11y": True,
-                    "check_security": True,
-                    "check_web_vitals": True,
-                    "timeout_ms": 15000,
-                },
+        probe_start = time.perf_counter()
+        tool_result = server.call_tool(
+            "verify_url",
+            {
+                "url": "https://www.saucedemo.com/",
+                "check_a11y": True,
+                "check_security": True,
+                "check_vitals": True,
+                "timeout_s": 15.0,
             },
-        }
-    )
-    mcp_probe_ms = round((time.perf_counter() - probe_start) * 1000.0, 2)
+        )
+        mcp_probe_ms = round((time.perf_counter() - probe_start) * 1000.0, 2)
+    finally:
+        server.close()
 
-    assert call_resp is not None and "result" in call_resp
-    tool_result = call_resp["result"]
     assert tool_result["isError"] is False
     probe_payload = json.loads(tool_result["content"][0]["text"])
 
-    assert probe_payload["llm_calls"] == 0
-    assert probe_payload["cost_usd"] == 0.0
+    assert probe_payload["llm_cost_usd"] == 0.0
     assert probe_payload["web_vitals"] is not None
     assert probe_payload["web_vitals"].get("dom_nodes") is not None
 
     a11y_data = probe_payload["a11y"]
     assert a11y_data is not None
-    assert len(a11y_data["checked_rules"]) == 8
+    assert a11y_data["engine"] == "axe"
+    assert isinstance(a11y_data["violation_count"], int)
 
-    sec_data = probe_payload["security"]
+    sec_data = probe_payload["security_headers"]
     assert sec_data is not None
     missing_headers = [k for k, ok in sec_data["headers_checked"].items() if not ok]
     assert len(missing_headers) == 5
@@ -466,7 +444,7 @@ def test_trace_fail(zero_trust_page, harness):
         True,
         detail=(
             f"mcp_probe_ms={mcp_probe_ms}, missing_headers={len(missing_headers)}/5, "
-            f"a11y_rules={len(a11y_data['checked_rules'])}, "
+            f"a11y_violations={a11y_data['violation_count']}, "
             f"trace_zip_bytes={trace_zip_bytes} ({len(trace_members)} members), "
             f"trends_html_bytes={trends_html_bytes}, "
             f"s1_cost_delta_pct={s1_rec_trend.cost_delta_pct:.1f}%, "
@@ -475,11 +453,10 @@ def test_trace_fail(zero_trust_page, harness):
         actual={
             "mcp_tools_count": len(tool_names),
             "mcp_probe_ms": mcp_probe_ms,
-            "mcp_llm_calls": probe_payload["llm_calls"],
-            "mcp_cost_usd": probe_payload["cost_usd"],
+            "mcp_cost_usd": probe_payload["llm_cost_usd"],
             "mcp_missing_headers_count": len(missing_headers),
             "mcp_security_findings_count": sec_data["finding_count"],
-            "mcp_a11y_rules_checked": len(a11y_data["checked_rules"]),
+            "mcp_a11y_engine": a11y_data["engine"],
             "mcp_a11y_violations_count": a11y_data["violation_count"],
             "mcp_web_vitals_dom_nodes": probe_payload["web_vitals"].get("dom_nodes"),
             "mcp_web_vitals_lcp_ms": probe_payload["web_vitals"].get("lcp_ms"),

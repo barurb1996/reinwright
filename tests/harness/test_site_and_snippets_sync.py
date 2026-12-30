@@ -35,8 +35,10 @@ def test_site_v4_scope_and_honest_benchmark_disclosures() -> None:
     assert 'id="api-benchmark"' not in html
     assert "42.6" in html and "N=9" in html
     assert "mocked" in html.lower()
+    assert "Historical E2E Archive (v1.2.0 + v1.4.0; 6/19 retired, 0 live on v4.0.0)" in html
 
     app_js = (SITE_DIR / "app.js").read_text(encoding="utf-8")
+    assert "in-proc" in app_js
     match = re.search(r"const\s+CODE_SNIPPETS\s*=\s*\{(.*?)\n\};", app_js, re.DOTALL)
     assert match is not None
     assert "mobile:" not in match.group(1)
@@ -48,10 +50,12 @@ def test_site_v4_scope_and_honest_benchmark_disclosures() -> None:
 
     rw_site = next(c for c in site_data["e2e_contenders"] if "Reinwright" in c["name"])
     pw_site = next(c for c in site_data["e2e_contenders"] if "Playwright" in c["name"])
+    pure_ai_site = next(c for c in site_data["e2e_contenders"] if "Pure-AI" in c["name"])
     bu_site = next(c for c in site_data["e2e_contenders"] if "browser-use" in c["name"])
     assert rw_site["s1_replay_s"] == 6.51
     assert rw_site["s1_replay_inner_s"] == 1.54
     assert pw_site["s1_replay_s"] == 2.74
+    assert pure_ai_site["timing_mode"] == "in-process"
     assert bu_site["s3_heal"] is None
     assert site_data["s8_overhead"]["sd_ms"] == 42.56
     assert site_data["s8_overhead"]["n"] == 9

@@ -72,6 +72,7 @@ jobs:
 
       - name: Post or update Pull Request summary comment
         if: always() && github.event_name == 'pull_request' && hashFiles('.reinwright-report/summary.md') != ''
+        continue-on-error: true
         uses: actions/github-script@v9
         with:
           script: |
@@ -82,13 +83,13 @@ jobs:
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
 
-            const comments = await github.rest.issues.listComments({
+            const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
               repo,
               issue_number,
               per_page: 100,
             });
-            const existing = comments.data.find((c) => c.body && c.body.includes(marker));
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
             if (existing) {
               await github.rest.issues.updateComment({
                 owner,
@@ -107,6 +108,7 @@ jobs:
 
       - name: Upload SARIF 2.1.0 to GitHub Code Scanning
         if: always() && hashFiles('.reinwright-report/results.sarif') != ''
+        continue-on-error: true
         uses: github/codeql-action/upload-sarif@v4
         with:
           token: ${{ github.token }}
@@ -134,6 +136,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
        contains(github.event.pull_request.labels.*.name, 'reinwright:heal'))
     runs-on: ubuntu-latest
     permissions:
@@ -193,6 +196,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_REF: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ -z "$(git status --porcelain .reinwright-cache/)" ]; then
             echo "No replay cache changes detected."
@@ -201,7 +205,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .reinwright-cache/
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
             git commit -m "chore(reinwright): self-heal replay cache"
             git push
           else
@@ -218,6 +222,7 @@ jobs:
 
       - name: Post Self-Heal summary comment on Pull Request
         if: always() && github.event_name == 'pull_request' && hashFiles('.reinwright-report/summary.md') != ''
+        continue-on-error: true
         uses: actions/github-script@v9
         with:
           script: |
@@ -228,13 +233,13 @@ jobs:
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
 
-            const comments = await github.rest.issues.listComments({
+            const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
               repo,
               issue_number,
               per_page: 100,
             });
-            const existing = comments.data.find((c) => c.body && c.body.includes(marker));
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
             if (existing) {
               await github.rest.issues.updateComment({
                 owner,

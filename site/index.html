@@ -53,7 +53,7 @@
         <div class="kpi-grid">
           <div class="kpi-card">
             <div class="kpi-value green">100% (19/19)</div>
-            <div class="kpi-label">E2E Ground Truth Accuracy (v1.4.0)</div>
+            <div class="kpi-label">Historical E2E Archive (v1.2.0 + v1.4.0; 6/19 retired, 0 live on v4.0.0)</div>
             <div class="kpi-note">0% Silent FP · 100% S3 Self-Healing · $0.00 Turbo Replay in 6.51s wall (1.54s in-test)</div>
           </div>
           <div class="kpi-card">
@@ -78,7 +78,7 @@
     <section id="e2e-benchmark">
       <div class="container">
         <div class="section-head">
-          <h2>E2E &amp; AI Benchmark Highlights (S1–S8 &amp; vs browser-use — Historical v1.4.0)</h2>
+          <h2>E2E &amp; AI Benchmark Highlights — Historical E2E Archive (v1.2.0 + v1.4.0; 6/19 retired, 0 live on v4.0.0)</h2>
           <p>
             Historical E2E results from <code>reinwright.json</code> (mixed archive: <strong>12/19</strong> runs from <code>v1.2.0</code> + <strong>7/19</strong> from <code>v1.4.0</code>; <strong>6/19</strong> cover retired <code>S4</code> 8-rule minimal a11y / <code>S5</code> OpenAPI &amp; Load features; <strong>0 live LLM E2E runs on <code>v4.0.0</code></strong>) against public web apps (SauceDemo, The-Internet, JSONPlaceholder) with locked <code>claude-haiku-4-5-20251001</code>. Reinwright separates untrusted AI actuation from deterministic verification — eliminating silent false positives compared to happy-path Playwright scripts without custom listeners and LLM-as-Judge agents, while replaying CI flows at <code>$0.00</code>. (<code>browser-use</code> live <code>S3</code> was skipped under the budget cap and is recorded as <code>null</code>, not <code>0%</code>; <code>reinwright_v1_0_0.json</code> is the <code>v1.1.0</code> single-action archive, 19/19, <code>$0.48920</code> — raw Wave 2 <code>v1.0.0</code> JSON is not committed.)
           </p>
@@ -87,14 +87,14 @@
         <div class="tabs" role="tablist" aria-label="E2E benchmark metrics">
           <button type="button" class="tab-btn active" data-e2e-metric="gt">Ground Truth Accuracy (%)</button>
           <button type="button" class="tab-btn" data-e2e-metric="fp">Silent False Positive Rate (%)</button>
-          <button type="button" class="tab-btn" data-e2e-metric="replay">CI Replay Time (Wall) &amp; Cost</button>
+          <button type="button" class="tab-btn" data-e2e-metric="replay">CI Replay Time (Wall / In-Proc) &amp; Cost</button>
           <button type="button" class="tab-btn" data-e2e-metric="pkgs">Transitive Python Pkgs (1:1)</button>
         </div>
 
         <div class="panel">
           <div id="e2e-chart"></div>
           <p class="env-note">
-            <strong>E2E Wall-Clock &amp; Binary Footprint Disclosure:</strong> Replay timings compare apples-to-apples <strong>pytest subprocess wall-clock</strong> (Reinwright <code>v1.4.0</code>: <strong>6.51s wall</strong> / <code>1.54s in-test</code>; Playwright baseline: <strong>2.74s wall</strong>). All browser E2E stacks require a Chromium binary (<code>~210 MB</code> headless shell / <code>~630 MB</code> full Chromium on macOS arm64; <code>~200–400 MB</code> on Linux), plus Playwright's Node.js driver (<code>~52–155 MB</code>). Package bars show transitive runtime Python distributions measured in S1–S8 (Reinwright <code>v1.4.0</code>: 4 direct / 14 transitive; <code>v4.0.0</code> core: 2 direct / Playwright in <code>[web]</code>; Playwright: 1 direct / 2 transitive; Pure-AI: 3 direct / 10 transitive; <code>browser-use 1.0.12</code>: 65 transitive in isolated <code>uv</code> env).
+            <strong>E2E Wall-Clock &amp; Binary Footprint Disclosure:</strong> Replay timings compare <strong>pytest subprocess wall-clock</strong> (Reinwright <code>v1.4.0</code>: <strong>6.51s wall</strong> / <code>1.54s in-test</code>; Playwright baseline: <strong>2.74s wall</strong>); Pure-AI is reported as <strong>33.44s in-proc</strong>. All browser E2E stacks require a Chromium binary (<code>~210 MB</code> headless shell / <code>~630 MB</code> full Chromium on macOS arm64; <code>~200–400 MB</code> on Linux), plus Playwright's Node.js driver (<code>~52–155 MB</code>). Package bars show transitive runtime Python distributions measured in S1–S8 (Reinwright <code>v1.4.0</code>: 4 direct / 14 transitive; <code>v4.0.0</code> core: 2 direct / Playwright in <code>[web]</code>; Playwright: 1 direct / 2 transitive; Pure-AI: 3 direct / 10 transitive; <code>browser-use 1.0.12</code>: 65 transitive in isolated <code>uv</code> env).
             <br />
             <strong>Drop-In Playwright Zero-Trust (<code>harness.attach(page)</code>, S8 live paired runs on <code>v1.4.0</code>):</strong> mean <strong>+1.5 ms ± 42.6 ms SD, N=9</strong> (<code>+0.33%</code>; <code>436.1 ms</code> vs <code>434.7 ms</code> — well within network variance) · automatic detection of silent HTTP 500 &amp; uncaught JS <code>pageerror</code> at <strong>$0.00</strong>.
             <br />
