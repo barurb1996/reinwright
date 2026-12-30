@@ -47,7 +47,7 @@ _SHORT_UI_SPECS = (
     (_rx(_UNQ_SEL_PAT), "{prefix} {suffix}"),
 )
 _DIRECT_UI_CLICK_RE = _rx(_CLICK_PAT)
-_UI_CLAUSE_END = r"(?=\s*(?:$|[.!?,;)]|\d+\b|\b(?:and|then|before|on\s+step|in\s+(?:the\s+)?(?:inbox|email|app|modal|dialog|popup|form|sms)|from\s+(?:the\s+)?(?:inbox|email|sms|phone)|with\s+(?:the|your|a)\s+(?:code|otp|pin|link|token)|by\s+(?:clicking|pressing|entering|following)|using\s+(?:the|your|a)\s+(?:code|otp|pin|link|token)|to\s+(?:continue|proceed|complete|finish|unlock|activate|log|sign|access|enable|submit)|via\s+(?:email|sms|phone|text))\b))"
+_UI_CLAUSE_END = r"(?:(?:(?<=\bcode)|(?<=\bpin)|(?<=\botp)|(?<=\b2fa)|(?<=\bmfa)|(?<=\bsms))\s+\d{4,8}\b|\s+on\s+step\s+\d+\b)?(?=\s*(?:[.!?]?$|[.,;]?\s+(?:and|then|before)\s+(?:click|press|tap|continue|proceed|submit|enter|fill|type|open|close|dismiss|select|save|navigate|go|follow)\w*\b))"
 _SAFE_UI_STRIP_RES = tuple(
     _rx(p)
     for p in (

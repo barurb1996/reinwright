@@ -224,7 +224,8 @@ _AUTH_PROSE_STARTERS: frozenset[str] = frozenset(
     | {"header", "value", "field", "error", "denied", "ok", "none", "for", "to", "by", "in", "of"}
 )
 _AUTH_PROSE_TAIL_RE = re.compile(r"^[a-z \t.,;:()-]+$")
-_BAD_HOST_CHARS_RE = re.compile(r"[\s/@\\?#\u3002\uff0e\uff61]")
+_BAD_HOST_CHARS_RE = re.compile(r"[\s/@\\?#%\[\]\u3002\uff0e\uff61]")
+_NFKC_DELIM_CHARS = frozenset(".:/@\\?#%[]")
 AUTH_DIGEST_RE = re.compile(
     rf"""(?i)(?<![A-Za-z0-9])((?:proxy[_-])?authorization[ \t]*:[ \t]*"""
     rf"""(?:(?:{_AUTH_NON_BEARER_SCHEMES})[ \t]+"""
@@ -445,18 +446,22 @@ def _redact_query_pairs(query: str, *, use_body_keys: bool = False) -> str:
 
 def is_safe_hostname(hostname: str, netloc: str = "") -> str | None:
     """Return lowercased NFKC hostname if free of invisible, ``%``, or delimiter bypasses."""
-    raw = hostname.strip()
-    norm = unicodedata.normalize("NFKC", raw).lower()
+    norm = unicodedata.normalize("NFKC", hostname).lower()
     if (
-        not norm
-        or any(unicodedata.category(c) == "Cf" or ord(c) < 0x20 or c == "\x7f" for c in raw + norm)
-        or _IGNORED_UNICODE_RE.search(raw + norm)
-        or _BAD_HOST_CHARS_RE.search(raw + norm)
-    ):
-        return None
-    is_ipv6 = netloc.rsplit("@", 1)[-1].startswith("[") and ":" in norm
-    if ("%" in norm and not (is_ipv6 and re.fullmatch(r"[0-9a-f:.]+%25[a-z0-9._~-]+", norm))) or (
-        ":" in norm and not is_ipv6
+        not hostname
+        or _IGNORED_UNICODE_RE.search(hostname + norm)
+        or _BAD_HOST_CHARS_RE.search(hostname + norm)
+        or any(
+            unicodedata.category(c) == "Cf"
+            or ord(c) < 0x20
+            or c == "\x7f"
+            or (
+                not c.isascii()
+                and any(d in _NFKC_DELIM_CHARS for d in unicodedata.normalize("NFKC", c))
+            )
+            for c in hostname + norm
+        )
+        or (":" in norm and not netloc.rsplit("@", 1)[-1].startswith("["))
     ):
         return None
     return norm.rstrip(".") or None

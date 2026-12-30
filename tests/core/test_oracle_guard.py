@@ -1393,6 +1393,17 @@ def test_c1_safe_ui_strip_bypasses_curly_apostrophe_and_excerpt_casing() -> None
         "Click the button to verify account balance is $0",
         "verify your email address does not match",
         "verify your email address already exists",
+        "Verify your account in the modal shows $100",
+        "Verify your account in the app is active",
+        "Verify your account with the token equals xyz",
+        "Verify your identity with the code matches 123456",
+        "Verify your account via email shows confirmation",
+        "Click the button to verify your email in the modal says Confirmed",
+        "Verify your account 0 errors",
+        "Verify your email address 404",
+        "Verify your account, balance equals $100",
+        "Verify your account. Balance is $100",
+        "Enter the SMS code and verify the 2FA code 123456 is valid",
     ):
         with pytest.raises(AIOracleForbiddenError):
             validate_no_ai_oracle(bad_prompt, mode="strict")
@@ -1402,6 +1413,7 @@ def test_c1_safe_ui_strip_bypasses_curly_apostrophe_and_excerpt_casing() -> None
         "Enter the SMS code and verify the 2FA code 123456",
         "Verify your shipping address on step 2 and click Continue",
         "Click the button to verify your email address",
+        "Verify your account, then click Continue",
     ):
         assert validate_no_ai_oracle(safe_prompt, mode="strict") is None
 

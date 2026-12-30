@@ -2107,6 +2107,10 @@ class TestP0SdkAsyncAndToolFixes:
             "https://evil.com\u3002trusted.com/",
             "https://evil.com\uff0etrusted.com/",
             "https://evil.com\uff61trusted.com/",
+            "https://evil.com\u2024trusted.com/",
+            "https://evil.com\ufe52trusted.com/",
+            "https://evil.com\u2488trusted.com/",
+            "https://[::1%25eth0.trusted.com]/",
         ):
             with pytest.raises(ValueError):
                 validate_navigate_url(bad_url, allowed_domains=["trusted.com"])
@@ -2117,6 +2121,12 @@ class TestP0SdkAsyncAndToolFixes:
             == "https://app.trusted.com/ok"
         )
         assert _is_domain_allowed("https://app.trusted.com/ok", ["trusted.com"]) is True
+        from reinwright.redaction import is_safe_hostname
+
+        for raw_host in (" trusted.com", "trusted.com\t", "trusted.com\n", "evil.com\u2488trusted.com"):
+            assert is_safe_hostname(raw_host) is None, repr(raw_host)
+        assert is_safe_hostname("::1%25eth0.trusted.com", "[::1%25eth0.trusted.com]") is None
+        assert is_safe_hostname("::1", "[::1]") == "::1"
 
         # P0-3: malformed IPv6 URLs in _guard_route fail closed without raising ValueError
         handlers: dict[str, Any] = {}
