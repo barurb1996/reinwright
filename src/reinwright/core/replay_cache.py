@@ -1946,10 +1946,8 @@ def _sanitize_recipe_fields(value: Any, *, key: str = "") -> Any:
     if isinstance(value, list):
         return [_sanitize_recipe_fields(item, key=key) for item in value]
     if isinstance(value, str):
-        return (
-            redact_inline_secrets(value, include_kv=False)
-            if key == "selector"
-            else redact_inline_secrets(redact_url(value))
+        return redact_inline_secrets(
+            value, include_kv=not (key == "selector" or key.endswith("_selector"))
         )
     return value
 

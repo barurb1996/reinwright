@@ -1467,6 +1467,49 @@ def test_task2_replay_cache_file_paths_and_put_extraction_redacted(tmp_path: Any
     }
     assert gh_tok not in loaded["fields"]["x"]["dom"]["selector"]
 
+    # End-to-end: synthesize -> put_extraction -> get_extraction -> execute_extraction_recipe
+    from reinwright.core.extraction_recipes import (
+        execute_extraction_recipe,
+        synthesize_extraction_recipe,
+    )
+    from reinwright.types import PageSnapshot
+
+    snap = PageSnapshot(
+        url="https://shop.example.test/cart",
+        title="Cart",
+        text_excerpt="Total: $42.50\nItems: 3",
+    )
+    synthesized = synthesize_extraction_recipe(
+        validated_serializable={"total": 42.5, "items": 3},
+        wrapped=False,
+        page=None,
+        snapshot=snap,
+    )
+    assert synthesized is not None
+    synthesized["fields"]["items"]["dom"] = {
+        "selector": '[data-token="count"]',
+        "anchor": {
+            "container_selector": '[data-token="box"]',
+            "relative_selector": '[data-token="row"]',
+        },
+    }
+    synthesized["fields"]["ref_url"] = {
+        "kind": "str",
+        "text": {"prefix": "Total: https://user:pass@example.com/?api_key=secret123"},
+    }
+    store.put_extraction("test_recipe_roundtrip", "cart", synthesized)
+    reloaded = store.get_extraction("test_recipe_roundtrip", "cart")
+    assert reloaded is not None
+    assert reloaded["fields"]["items"]["dom"]["anchor"]["container_selector"] == '[data-token="box"]'
+    assert reloaded["fields"]["items"]["dom"]["anchor"]["relative_selector"] == '[data-token="row"]'
+    ref_prefix = reloaded["fields"]["ref_url"]["text"]["prefix"]
+    assert ref_prefix.startswith("Total: ")
+    assert "pass" not in ref_prefix
+    assert "secret123" not in ref_prefix
+    reloaded["fields"].pop("ref_url")
+    replayed = execute_extraction_recipe(reloaded, page=None, snapshot=snap)
+    assert replayed == {"total": 42.5, "items": 3}
+
 
 def test_task2_underscore_tokens_custom_auth_exceptions_denylist_and_trace_href(
     tmp_path: Any,
