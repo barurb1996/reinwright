@@ -55,7 +55,7 @@ Compile recorded `.reinwright-cache/*.json` sessions (or `TestEvidence` files) i
 # Sync Playwright tests with Zero-Trust AssertionHarness guards
 reinwright eject .reinwright-cache/ -o tests/test_ejected.py
 
-# Native async Playwright tests (`async def` + `await` + AsyncAssertionHarness)
+# Native async Playwright tests (`async_driver` fixture + `await async_harness.averify()` inside `async with`)
 reinwright eject .reinwright-cache/ --async -o tests/test_ejected_async.py
 
 # Pure Playwright tests with zero Reinwright imports at runtime

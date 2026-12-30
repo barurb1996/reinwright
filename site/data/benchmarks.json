@@ -4,8 +4,15 @@
   "eject_quality_measured_on_version": "3.0.0",
   "current_release": "4.0.0",
   "updated_at": "2026-12-29",
-  "environment": "Synthetic compiler conformance (EQ1–EQ5) measured offline for Reinwright v3.0.0 against a mocked/fake Playwright Page (10/10 AST, 10/10 Ruff, 10/10 zero secret leaks, 93.9% semantic locators, 10/10 offline sync+async mock pass — not live Chromium DOM) · Historical E2E (S1–S8) measured on v1.4.0 · Replay timings show apples-to-apples pytest subprocess wall-clock (6.51s vs 2.74s; Reinwright 1.54s in-test).",
-  "methodology_note": "Clearly separates synthetic compiler conformance metrics (reinwright eject quality suite EQ1–EQ5 in benchmarks/results/eject_quality_v3_0_0.json, executed offline against a mocked/fake Playwright Page to verify AST, Ruff, redaction, locator hygiene, and harness wiring — not live Chromium DOM) from historical live runs (S1–S8 E2E measured on v1.4.0; browser-use S2c_live scored as TN where agent returned is_successful=false; browser-use S3 skipped due to budget cap and recorded as null; S8 paired overhead +1.5 ms ± 42.6 ms SD, N=9).",
+  "environment": "Synthetic compiler conformance (EQ1–EQ5) measured offline for Reinwright v3.0.0 against a mocked/fake Playwright Page (10/10 AST, 10/10 Ruff, 10/10 zero secret leaks, 93.9% semantic locators, 10/10 offline sync+async mock pass — not live Chromium DOM) · Historical E2E (reinwright.json: 12/19 runs from v1.2.0 + 7/19 from v1.4.0; 6/19 cover retired S4/S5 features; 0 live LLM E2E runs on v4.0.0) · Replay timings show apples-to-apples pytest subprocess wall-clock (6.51s vs 2.74s; Reinwright 1.54s in-test).",
+  "methodology_note": "Clearly separates synthetic compiler conformance metrics (reinwright eject quality suite EQ1–EQ5 in benchmarks/results/eject_quality_v3_0_0.json, executed offline against a mocked/fake Playwright Page to verify AST, Ruff, redaction, locator hygiene, and harness wiring — not live Chromium DOM) from historical live runs (reinwright.json mixes 12/19 v1.2.0 runs [S2a–c, S4, S5] and 7/19 v1.4.0 runs [S1 record/replay, S3 heal], with 6/19 runs covering retired S4 8-rule minimal a11y / S5 OpenAPI & Load features and 0 live LLM E2E runs on v4.0.0; reinwright_v1_0_0.json is the v1.1.0 single-action archive [19/19, $0.48920], not raw Wave 2 v1.0.0 which is not committed; browser-use S2c_live scored as TN where agent returned is_successful=false; browser-use S3 skipped due to budget cap and recorded as null; S8 paired overhead +1.5 ms ± 42.6 ms SD, N=9).",
+  "e2e_provenance": {
+    "reinwright_json_composition": "12/19 v1.2.0 (2026-12-15T13:55–13:58 UTC: S2a–c, S4, S5) + 7/19 v1.4.0 (2026-12-15T16:34–16:36 UTC: S1 record/replay, S3 heal)",
+    "retired_feature_runs": 6,
+    "retired_feature_note": "S4 (3 runs) used the removed 8-rule minimal JS a11y engine; S5 (3 runs) used removed OpenAPI 3.0 conformance and LoadRunner SLA tooling.",
+    "live_llm_e2e_runs_on_v4_0_0": 0,
+    "reinwright_v1_0_0_archive": "v1.1.0 single-action mode archive (19/19, $0.48920 USD, 2026-12-15T10:43:00Z); raw Wave 2 v1.0.0 JSON is not committed."
+  },
   "s8_overhead": {
     "raw_mean_ms": 434.7,
     "dropin_mean_ms": 436.15,

@@ -41,7 +41,8 @@ from reinwright import AssertionHarness, AsyncAssertionHarness, __version__  # n
 from reinwright.core.compiler import EjectOptions, compile_cache_to_playwright  # noqa: E402
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
-DEFAULT_OUTPUT_PATH = REPO_ROOT / "benchmarks" / "results" / "eject_quality_v3_0_0.json"
+_VERSION_SLUG = re.sub(r"[^0-9A-Za-z]+", "_", __version__).strip("_")
+DEFAULT_OUTPUT_PATH = REPO_ROOT / "benchmarks" / "results" / f"eject_quality_v{_VERSION_SLUG}.json"
 
 SEMANTIC_STRATEGIES: frozenset[str] = frozenset(
     {
@@ -728,7 +729,7 @@ def run_benchmark(output_path: Path = DEFAULT_OUTPUT_PATH) -> dict[str, Any]:
 
     payload: dict[str, Any] = {
         "benchmark": "reinwright_eject_quality",
-        "release_target": "3.0.0",
+        "release_target": __version__,
         "measured_runtime_version": __version__,
         "measurement_type": "deterministic_offline",
         "llm_calls": 0,

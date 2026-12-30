@@ -29,12 +29,18 @@ SITE_DIR = REPO_ROOT / "site"
 BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
 
 _PERSONAL_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"C:\\Users\\barto", re.IGNORECASE),
-    re.compile(r"/home/bartosz\b"),
-    re.compile(r"/Users/bartosz\b"),
-    re.compile(r"wsl\.localhost\\Ubuntu\\home\\bartosz", re.IGNORECASE),
-    re.compile(r"\bbartosz\s+bartosz\b"),
+    re.compile(r"C:\\Users\\([A-Za-z0-9._-]+)", re.IGNORECASE),
+    re.compile(r"/Users/([A-Za-z0-9._-]+)"),
+    re.compile(r"/home/([A-Za-z0-9._-]+)"),
+    re.compile(r"wsl\.localhost\\[^\s`'\"\\]+\\home\\([A-Za-z0-9._-]+)", re.IGNORECASE),
 )
+# Generic CI/documentation placeholders and synthetic redaction test fixtures.
+_ALLOWED_GENERIC_USERS: frozenset[str] = frozenset({"runner", "user", "username"})
+_ALLOWED_TEST_FIXTURE_USERS: dict[str, frozenset[str]] = {
+    "tests/audits/test_security_redaction_mcp_hardening.py": frozenset(
+        {"alice", "private-dev-alice"}
+    ),
+}
 
 
 def _git_tracked_files(*patterns: str) -> list[Path]:
@@ -78,10 +84,15 @@ def _validate_no_personal_paths(errors: list[str]) -> None:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        allowed_users = _ALLOWED_GENERIC_USERS | _ALLOWED_TEST_FIXTURE_USERS.get(rel, frozenset())
         for pat in _PERSONAL_PATH_PATTERNS:
-            if pat.search(text):
+            for match in pat.finditer(text):
+                matched_user = match.group(1) if match.groups() else ""
+                if matched_user.lower() in allowed_users:
+                    continue
                 errors.append(
-                    f"Leaked personal path matching {pat.pattern!r} in {path.relative_to(REPO_ROOT)}"
+                    f"Leaked personal path matching {pat.pattern!r} ({match.group(0)!r}) in {rel}"
                 )
 
 
@@ -147,13 +158,84 @@ def _check_python_snippet(code: str, label: str, errors: list[str]) -> None:
                         )
 
 
+def _check_async_test_markers(code: str, label: str, errors: list[str]) -> None:
+    try:
+        tree = ast.parse(code, filename=label)
+    except SyntaxError:
+        return
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.AsyncFunctionDef) or not node.name.startswith("test_"):
+            continue
+        has_asyncio_mark = False
+        for dec in node.decorator_list:
+            dec_src = ast.unparse(dec)
+            if "pytest.mark.asyncio" in dec_src or dec_src == "mark.asyncio":
+                has_asyncio_mark = True
+                break
+        if not has_asyncio_mark:
+            errors.append(f"{label} async test {node.name!r} missing @pytest.mark.asyncio")
+
+
 def _validate_doc_code_blocks(errors: list[str]) -> None:
-    for doc_path in sorted((REPO_ROOT / "docs").glob("*.md")):
+    doc_paths = sorted((REPO_ROOT / "docs").glob("*.md")) + [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "MIGRATION.md",
+    ]
+    for doc_path in doc_paths:
+        if not doc_path.is_file():
+            continue
         text = doc_path.read_text(encoding="utf-8")
         rel = doc_path.relative_to(REPO_ROOT)
         for idx, match in enumerate(re.finditer(r"```python\n(.*?)```", text, re.DOTALL), 1):
             code = textwrap.dedent(match.group(1))
-            _check_python_snippet(code, f"{rel}:block-{idx}", errors)
+            label = f"{rel}:block-{idx}"
+            if doc_path.name == "MIGRATION.md" and "# Before (" in code and "# After (" in code:
+                # Validate syntax on the full migration snippet, and symbols/signatures on # After.
+                try:
+                    ast.parse(code, filename=label)
+                except SyntaxError as exc:
+                    errors.append(f"{label} syntax error: {exc}")
+                    continue
+                after_code = code.split("# After (", 1)[1]
+                after_body = after_code.split("\n", 1)[1] if "\n" in after_code else ""
+                _check_python_snippet(after_body, f"{label}:after", errors)
+                _check_async_test_markers(after_body, f"{label}:after", errors)
+            else:
+                _check_python_snippet(code, label, errors)
+                _check_async_test_markers(code, label, errors)
+
+
+def _validate_mkdocs_nav(errors: list[str]) -> None:
+    mkdocs_path = REPO_ROOT / "mkdocs.yml"
+    if not mkdocs_path.is_file():
+        errors.append("mkdocs.yml not found")
+        return
+    docs_dir = REPO_ROOT / "docs"
+    section: str | None = None
+    for raw_line in mkdocs_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw_line.startswith((" ", "\t")):
+            if stripped.startswith("not_in_nav:"):
+                section = "not_in_nav"
+            elif stripped.startswith("nav:"):
+                section = "nav"
+            else:
+                section = None
+            continue
+        if section == "not_in_nav":
+            target = stripped.split("#", 1)[0].strip()
+            if target and not (docs_dir / target).is_file():
+                errors.append(f"mkdocs.yml not_in_nav missing file: docs/{target}")
+        elif section == "nav":
+            if ":" not in stripped:
+                continue
+            target = stripped.split(":", 1)[1].strip().strip("'\"")
+            if not target or target.startswith(("http://", "https://")):
+                continue
+            if not (docs_dir / target).is_file():
+                errors.append(f"mkdocs.yml nav missing file: docs/{target}")
 
 
 def validate_all() -> list[str]:
@@ -310,6 +392,7 @@ def validate_all() -> list[str]:
             )
 
     _validate_doc_code_blocks(errors)
+    _validate_mkdocs_nav(errors)
     _validate_markdown_links(errors)
     _validate_no_personal_paths(errors)
     return errors

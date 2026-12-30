@@ -3,7 +3,7 @@
 > **Independent Audit & Synthesis (Wave 2: `v1.0.0` + Wave 3: `v1.2.0` + Wave 4: `v1.4.0` + S9/S10 API: `v1.5.0` + Eject Quality: `v3.0.0`)**  
 > **Measured On:**
 > - **Deterministic Offline `reinwright eject` Quality Suite (`EQ1–EQ5`, Sync + Async):** Measured locally for **`v3.0.0`** (`benchmarks/results/eject_quality_v3_0_0.json`, `0` LLM calls, `$0.00`).
-> - **Historical Live-LLM E2E (`S1–S8` & `browser-use` H2H):** Measured on `v1.0.0` -> `v1.2.0` -> `v1.4.0` (clearly distinguished below; no live-LLM numbers were fabricated for `v3.0.0`).
+> - **Historical Live-LLM E2E (`S1–S8` & `browser-use` H2H):** `reinwright.json` (`19/19`, `$0.31837 USD`) is a **mixed archive**: **`12/19` runs from `v1.2.0`** (`2026-12-15T13:55–13:58 UTC`: `S2a–c`, `S4`, `S5`) + **`7/19` runs from `v1.4.0`** (`2026-12-15T16:34–16:36 UTC`: `S1 record`, `S1 replay`, `S3 heal`). **`6/19` runs** cover retired features (`S4`×3 used the removed 8-rule `engine="minimal"` JS a11y audit; `S5`×3 used removed OpenAPI 3.0 & `LoadRunner` SLA). **`0` live-LLM E2E runs have been executed on `v4.0.0`**, and raw Wave 2 `v1.0.0` JSON (`17/19`, `$0.29253`) is **not committed** (`reinwright_v1_0_0.json` is the `v1.1.0` single-action archive, `19/19`, `$0.48920`).
 > - **Historical Browserless API H2H (`S9` & `S10`):** Measured on `v1.5.0` (`$0.00`, `0` browsers launched). *Current release: `v4.0.0` (2 core deps: `pydantic`, `httpx`; 4 acyclic pillars; lazy optional extras).*
 > **Historical Wave 4 Live Execution Date:** 2026-12-15 | **Environment:** Windows 11, Python 3.12.13, Playwright 1.66.0, pytest 9.2.0  
 > **Locked LLM Model (identical for Reinwright and Pure-AI in historical live runs):** `anthropic/claude-haiku-4-5-20251001` (`temperature=0.0`, pricing `$1.00 / 1M` input, `$5.00 / 1M` output)  
@@ -346,12 +346,12 @@ All raw logs are archived in [audit_verification.log](audit_verification.log).
 ## 7. Source Evidence & Artifacts
 
 - **Raw JSON Results (Pydantic-validated):**
-  - [reinwright.json](results/reinwright.json) (Reinwright **`v1.4.0`** S1–S5, 19 runs, **`19/19 = 100.0%` GT**, `$0.31837 USD`)
+  - [reinwright.json](results/reinwright.json) (mixed historical archive, 19 runs, **`19/19 = 100.0%` GT**, `$0.31837 USD`: **`12/19` from `v1.2.0`** [`2026-12-15T13:55–13:58 UTC`: `S2a–c`, `S4`, `S5`] + **`7/19` from `v1.4.0`** [`2026-12-15T16:34–16:36 UTC`: `S1 record/replay`, `S3 heal`]; **`6/19` cover retired `S4`/`S5` features** [`S4`×3: removed 8-rule minimal JS a11y audit; `S5`×3: removed OpenAPI 3.0 + `LoadRunner` SLA]; **`0` live LLM E2E runs on `v4.0.0`**)
   - [reinwright_v140_extended.json](results/reinwright_v140_extended.json) (Reinwright **`v1.4.0`** Extended S6–S8, 9 runs, **`9/9 = 100.0%` GT**, **`$0.00000 USD`**)
   - [backend_v150_h2h.json](results/backend_v150_h2h.json) (Reinwright **`v1.5.0`** vs `pytest + httpx` S9, `$0.00000 USD`)
   - [api_frameworks_h2h.json](results/api_frameworks_h2h.json) (Reinwright **`v1.5.0`** S10 7-framework API benchmark, `$0.00000 USD`)
   - [browser_use_v1_0_12.json](results/browser_use_v1_0_12.json) (`browser-use 1.0.12` live H2H)
-  - [reinwright_v1_0_0.json](results/reinwright_v1_0_0.json) (historical Wave 2 **`v1.0.0`** pre-Wave 3 baseline archive, 19 runs; provenance: frozen `v1.0.0` snapshot, not re-run on `v1.4.0` or `v4.0.0`)
+  - [reinwright_v1_0_0.json](results/reinwright_v1_0_0.json) (**`v1.1.0` single-action mode archive**, 19 runs, **`19/19`**, **`$0.48920 USD`**, `2026-12-15T10:43:00Z`, `S3` `2/2` at `19` LLM calls / `$0.09491` avg — see [audit_verification.log](audit_verification.log); **raw Wave 2 `v1.0.0` JSON [`17/19`, `$0.29253`] is not committed in this repository**)
   - [playwright.json](results/playwright.json) (21 runs) · [playwright_v140_extended.json](results/playwright_v140_extended.json) (9 runs)
   - [ai_stuff.json](results/ai_stuff.json) (14 runs)
 - **Unified Reinwright `v1.4.0` Reports (generated locally during Wave 4 runs, gitignored under `benchmarks/reports/reinwright/`):**

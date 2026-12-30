@@ -108,14 +108,14 @@ provider = OllamaProvider(
 pytest --reinwright-zero-trust --reinwright-trace=on-failure
 
 # 2. Eject recorded replay caches into standalone Playwright tests (sync or --async, --no-harness)
-reinwright eject .reinwright-cache/ -o tests/test_ejected.py --check
+reinwright eject .reinwright-cache/ --check
 
 # 3. Track flakiness & LLM cost regressions across runs (offline HTML5 + SVG dashboard)
 reinwright trends --history reports/*/evidence.json --format html -o trends.html --fail-on-flaky
 
 # 4. Emit GitHub PR Markdown summary & SARIF 2.1.0 Code Scanning report
 pytest --reinwright-sarif=results.sarif --reinwright-junit=junit.xml
-reinwright summary --format markdown --output "$GITHUB_STEP_SUMMARY"
+reinwright summary --format markdown --no-fail >> "$GITHUB_STEP_SUMMARY"
 
 # 5. Start MCP Verification Gate Server (official mcp SDK via reinwright[mcp]; 3 tools)
 reinwright mcp`

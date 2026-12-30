@@ -110,8 +110,10 @@ In v3.0.0, `AsyncAssertionHarness` aligns with `AssertionHarness` using standard
 ## Native Async Bounded API Exploration (`AsyncAIAPIExplorer`)
 
 ```python
+import pytest
 from reinwright.api import AsyncAIAPIExplorer, AsyncReinwrightAPIClient
 
+@pytest.mark.asyncio
 async def test_bounded_async_explore(fastapi_app, reinwright_provider, async_harness):
     async with AsyncReinwrightAPIClient.from_asgi(fastapi_app) as api:
         async_harness.attach_async_api(api)

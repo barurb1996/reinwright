@@ -19,10 +19,12 @@ Reinwright **`v4.0.0`** is a focused major release that trims non-core scope dow
    - **Relocated:** `web_vitals` (`evaluate_web_vitals`, `WebVitalsSLAResult`) moved to **`reinwright.audits`** (`reinwright.audits.web_vitals`). Use dedicated tools like k6 or Locust for sustained load testing.
 4. **Slim `__all__` and removed shims:**
    - Removed 150 `_COMPAT_LAZY_EXPORTS` from `reinwright.__init__` (`__all__` has **27** curated symbols). Import specialized types/helpers from their canonical submodules (e.g. `from reinwright.types import AuthMatrixCase`, `from reinwright.core.providers.ollama import OllamaProvider`).
-   - Removed the 12 deprecated `assert_*` aliases on `AsyncAssertionHarness` (`expect_*` is canonical), `AgentConfig.enable_batching`, and `TestEvidence._drop_legacy_fields`.
+   - Removed the 12 deprecated `assert_*` aliases on `AsyncAssertionHarness` (`expect_*` is canonical), the `reinwright.harness.mcp_server` compatibility shim (use `reinwright.harness.mcp` / `python -m reinwright.harness.mcp`), `AgentConfig.enable_batching`, and `TestEvidence._drop_legacy_fields`.
 5. **Unified Sync ↔ Async Harness & Security Audit Defaults:**
    - All shared `expect_*` methods on both `AssertionHarness` and `AsyncAssertionHarness` default to **`fail_fast=False`** (deferred to `verify()` / `averify()`; `afinalize()` is a thin alias).
-   - `audit_security(...)` defaults to `check_storage=False`, `min_severity=SecuritySeverity.MEDIUM`, `require_httponly_all=False`.
+   - `audit_security(...)` defaults to `check_storage=True` (consistent with `invariants(no_secret_leaks=True)`), `min_severity=SecuritySeverity.MEDIUM`, `require_httponly_all=False`.
+   - `reinwright eject --async` now uses Reinwright's built-in `async_driver` fixture (`await async_driver.start(); page = async_driver.page`) with `await async_harness.averify()` inside `async with`.
+   - `reinwright report --no-fail` exits `0` while still writing HTML5/SARIF/JUnit artifacts when tests fail (used by `action/action.yml` so `fail-on-error: "false"` works cleanly).
    - `expect_auth_matrix(client, cases=None, *, roles, body_predicate=None, name=None, fail_fast=False)` accepts `cases` positionally or by keyword and requires `roles=...`.
    - `require_security_headers=True` now fails closed when no HTTP responses were received.
 6. **Native `pytest-asyncio` required for async fixtures:**

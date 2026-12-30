@@ -74,7 +74,7 @@ Exposes 3 focused Verification Gate tools over the official `mcp` SDK: `verify_u
 - **Focused 4-Pillar Core (`core/`, `api/`, `audits/`, `reporter/`):** Removed native mobile (`packages/reinwright-mobile/`, `plugins.py`), `contracts/` (`[openapi]`/`[contracts]`, `diff_api_contract`), and `perf/` load/k6/Locust tooling; relocated `web_vitals` into `reinwright.audits` and `_sans_io.py` into Foundation. Playwright Mobile Web device presets (`DEVICE_PROFILES`, `--reinwright-device`) and Pydantic v2 schema validation remain in core.
 - **Slim Curated Public API:** Removed 150 `_COMPAT_LAZY_EXPORTS` shims (`reinwright.__all__` has 27 curated symbols), 12 deprecated `assert_*` aliases on `AsyncAssertionHarness`, `AgentConfig.enable_batching`, and `TestEvidence._drop_legacy_fields`.
 - **Drop-In Sync & Async Tracing + Core-Only `reinwright doctor`:** `pytest --reinwright-zero-trust --reinwright-trace=on-failure|all` records `.zip` traces linked in `evidence.jsonl` and `report.html` for unmodified sync & async `page` fixtures. `reinwright doctor` exits `0` on core-only installs (`pydantic` + `httpx` only), and CI's `core-only-install` job runs the full offline suite (`pytest -m "not browser"`).
-- **Security, Realism & Unified Async Harness:** All-sinks secret redaction, SSRF/browser-pool/oracle-guard hardening, fail-closed `require_security_headers` and security audit defaults (`check_storage=False`, `min_severity=SecuritySeverity.MEDIUM`, `require_httponly_all=False`), unified Sync↔Async `fail_fast=False` contract (`averify()` / `afinalize()`), native `pytest-asyncio` fixtures, and SPA grounding/replay fixes.
+- **Security, Realism & Unified Async Harness:** All-sinks secret redaction, SSRF/browser-pool/oracle-guard hardening, fail-closed `require_security_headers` and security audit defaults (`check_storage=True`, `min_severity=SecuritySeverity.MEDIUM`, `require_httponly_all=False`), unified Sync↔Async `fail_fast=False` contract (`averify()` / `afinalize()`), native `pytest-asyncio` fixtures, `reinwright report --no-fail`, `reinwright eject --async` on `async_driver`, canonical `reinwright.harness.mcp` (removed `mcp_server` shim), and SPA grounding/replay fixes.
 - **Zero Lock-In (`reinwright eject`) Synthetic Compiler Conformance (`v3.0.0`):** Offline compiler suite across 5 recorded fixtures × sync/`--async` (`10` modules, `$0.00` LLM, executed against a **mocked/fake Playwright `Page`**, not live Chromium DOM): **`10/10` AST valid**, **`10/10` Ruff clean**, **`10/10` zero secret leaks**, **`93.9%` semantic `get_by_*` locators**, **`10/10` mock pass-rate** ([results](benchmarks/results/eject_quality_v3_0_0.json)).
 
 ---
@@ -87,6 +87,8 @@ Exposes 3 focused Verification Gate tools over the official `mcp` SDK: `verify_u
   with:
     target: tests/
     extras: web
+    # Runs before `playwright install --with-deps chromium` so custom Playwright versions stay aligned:
+    install-command: "pip install -e . pytest-playwright pytest-asyncio"
     zero-trust: "true"
     trace: on-failure
     pytest-args: "--reinwright-cache=replay -q"

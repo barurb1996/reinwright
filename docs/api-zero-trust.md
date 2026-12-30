@@ -11,9 +11,11 @@ Test FastAPI, Starlette, Flask, Django, or raw ASGI/WSGI services in-process wit
 === "Async ASGI (`AsyncReinwrightAPIClient.from_asgi`)"
 
     ```python
+    import pytest
     from reinwright import AsyncAssertionHarness, AsyncReinwrightAPIClient
     from reinwright.api import bearer_auth
 
+    @pytest.mark.asyncio
     async def test_orders_asgi(fastapi_app):
         async with (
             AsyncAssertionHarness(test_name="test_orders_asgi") as harness,
@@ -139,12 +141,14 @@ await async_harness.expect_sql_row(
 Verify real outbound webhooks (with constant-time HMAC validation via `WebhookCall.verify_hmac()` and automatic secret-header redaction) and simulate flaky downstream HTTP dependencies using stdlib `UpstreamMockServer`:
 
 ```python
+import pytest
 from pydantic import BaseModel
 
 class OrderWebhook(BaseModel):
     event: str
     order_id: str
 
+@pytest.mark.asyncio
 async def test_upstream_chaos_and_webhooks(async_harness):
     async with (
         async_harness.mock_upstream(profile="flaky_503", seed=7, failure_rate=0.5) as up,

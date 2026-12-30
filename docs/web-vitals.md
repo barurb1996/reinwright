@@ -25,8 +25,9 @@ import pytest
 from reinwright.audits.web_vitals import evaluate_web_vitals
 
 @pytest.mark.asyncio
-async def test_async_web_vitals(async_harness):
-    async_harness.invariants(max_lcp_ms=2500.0, max_cls=0.1)
+async def test_async_web_vitals(async_driver, async_harness):
+    async_harness.attach_async_driver(async_driver).invariants(max_lcp_ms=2500.0, max_cls=0.1)
+    await async_driver.goto("https://your-app.example.com/checkout")
     vitals = await async_harness.collect_web_vitals()
     assert evaluate_web_vitals(vitals, max_lcp_ms=2500.0, max_cls=0.1).passed
 ```

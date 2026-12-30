@@ -24,7 +24,7 @@ inputs:
     required: false
     default: ""
   install-command:
-    description: "Optional shell command run before pytest to install your project and test dependencies (e.g. 'pip install -e . pytest-playwright pytest-asyncio' when tests use pytest-playwright's page fixture or async tests)."
+    description: "Optional shell command run after installing Reinwright and before 'playwright install --with-deps chromium' and pytest to install your project and test dependencies (e.g. 'pip install -e . pytest-playwright pytest-asyncio' when tests use pytest-playwright's page fixture or async tests)."
     required: false
     default: ""
   install-playwright:
