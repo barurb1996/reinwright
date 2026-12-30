@@ -42,7 +42,6 @@ from reinwright.types import ActionType, AgentAction, ElementMark
 logger = logging.getLogger(__name__)
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-_DIGITS_RE = re.compile(r"\d+")
 _CSS_SINGLE_PASS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f]))")
 _SELECTOR_ID_RE = re.compile(
     r"#((?:\\[0-9a-fA-F]{1,6}[ \t]?|\\.|:[rR][0-9a-zA-Z_-]+:|«[rR][0-9a-zA-Z_-]+»|[A-Za-z0-9_-])+)"
@@ -1560,9 +1559,6 @@ class ReplayCacheStore:
             with self._mem_cache_lock:
                 self._doc_cache[cache_key] = (stat_sig, doc)
         return doc
-
-    def _read_entries(self, path: Path) -> dict[str, Any]:
-        return dict(self._read_document(path)["entries"])
 
     def _write_document(self, path: Path, document: dict[str, Any]) -> Path:
         written = atomic_write_json(path, document, indent=2, sort_keys=True)

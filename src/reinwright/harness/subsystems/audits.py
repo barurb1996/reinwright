@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -295,8 +296,11 @@ class AuditsSubsystem:
         if cases is None:
             raise TypeError("expect_auth_matrix() requires 'cases'.")
         from reinwright.api.security_probes import run_auth_matrix
+        from reinwright.harness._harness_helpers import _auth_matrix_probe_patterns
 
-        with self._harness._negative_probe_scope():
+        with contextlib.ExitStack() as stack:
+            for pat in _auth_matrix_probe_patterns(client, cases):
+                stack.enter_context(self._harness._negative_probe_scope(url_pattern=pat))
             report = run_auth_matrix(
                 client, roles=roles, cases=cases, body_predicate=body_predicate
             )

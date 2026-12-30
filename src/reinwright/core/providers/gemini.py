@@ -39,11 +39,6 @@ def _normalize_gemini_model_name(model: str) -> str:
     return normalized
 
 
-def _is_gemini_25_model(model: str) -> bool:
-    """Return True for Gemini 2.5 series models supporting `thinkingConfig`."""
-    return _normalize_gemini_model_name(model).startswith("gemini-2.5-")
-
-
 def _default_thinking_budget(model: str) -> int | None:
     """Return a fast default `thinkingBudget` for `gemini-2.5-*` models, or `None` otherwise."""
     norm = _normalize_gemini_model_name(model)

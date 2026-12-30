@@ -1378,3 +1378,33 @@ def test_final_wave_oracle_guard_schema_prompt_and_recursion_hardening() -> None
 
     expr = ast.parse(" | ".join(["int"] * 1200), mode="eval").body
     assert len(_ast_non_none_union(expr) or []) == 1200
+
+
+def test_c1_safe_ui_strip_bypasses_curly_apostrophe_and_excerpt_casing() -> None:
+    """C1 P0-6: closed-clause UI strip blocks residual bypasses and preserves excerpt casing."""
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    for bad_prompt in (
+        "Verify your account balance equals $100",
+        "Verify your email address: test@example.com",
+        "Verify the security token expires after 1 hour",
+        "Verify your account page loads",
+        "Verify your account isn\u2019t locked",
+        "Click the button to verify account balance is $0",
+        "verify your email address does not match",
+        "verify your email address already exists",
+    ):
+        with pytest.raises(AIOracleForbiddenError):
+            validate_no_ai_oracle(bad_prompt, mode="strict")
+
+    for safe_prompt in (
+        "Click the link to verify your email",
+        "Enter the SMS code and verify the 2FA code 123456",
+        "Verify your shipping address on step 2 and click Continue",
+        "Click the button to verify your email address",
+    ):
+        assert validate_no_ai_oracle(safe_prompt, mode="strict") is None
+
+    with pytest.raises(AIOracleForbiddenError) as exc_info:
+        validate_no_ai_oracle("Verify: Total is $50", mode="strict")
+    assert exc_info.value.prompt_excerpt == "Verify: Total is $50"

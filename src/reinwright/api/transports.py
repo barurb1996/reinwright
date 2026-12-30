@@ -125,10 +125,6 @@ class SyncASGITransport(httpx.BaseTransport):
         self._thread = thread
         return self._loop
 
-    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
-        with self._lock:
-            return self._ensure_loop_locked()
-
     def _ensure_started(self) -> asyncio.AbstractEventLoop:
         with self._startup_lock:
             with self._lock:

@@ -59,10 +59,6 @@ def _step_asset_stem(
     return f"{slug}_{digest}_s{seq_idx}"
 
 
-def _redact_nested_strings(value: Any) -> Any:
-    return _redact_body(value)
-
-
 def _redact_header_map(headers: dict[str, str]) -> dict[str, str]:
     return _shared_redact_headers(headers, redact_values=True)
 

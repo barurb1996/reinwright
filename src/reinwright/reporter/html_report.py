@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from reinwright.protocols import EvidenceSink
+from reinwright.redaction import redact_inline_secrets as _redact_inline_secrets
 from reinwright.reporter.scripts import REPORT_JS
 from reinwright.reporter.sections import (
     _DEFAULT_JPEG_QUALITY,
@@ -73,6 +74,7 @@ def render_html_report(
         else ""
     )
     provider_info = _extract_provider_info(items)
+    safe_title = _redact_inline_secrets(title)
     generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     cards_html = (
@@ -108,7 +110,7 @@ def render_html_report(
         "<head>\n"
         '  <meta charset="utf-8" />\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1" />\n'
-        f"  <title>{esc(title)}</title>\n"
+        f"  <title>{esc(safe_title)}</title>\n"
         f"  <style>{REPORT_CSS}</style>\n"
         "</head>\n"
         "<body>\n"
@@ -116,7 +118,7 @@ def render_html_report(
         '    <div class="header-inner">\n'
         '      <div class="header-top">\n'
         '        <div class="brand-row">\n'
-        f'          <h1 class="brand-title">{esc(title)}</h1>\n'
+        f'          <h1 class="brand-title">{esc(safe_title)}</h1>\n'
         '          <span class="zt-pill">Zero-Trust · AI Drives, Human Judges</span>\n'
         "        </div>\n"
         '        <button type="button" id="theme-toggle" class="theme-btn">Dark Mode</button>\n'

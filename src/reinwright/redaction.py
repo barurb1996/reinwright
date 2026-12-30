@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 from urllib.parse import SplitResult, unquote, unquote_plus, urlsplit, urlunsplit
@@ -217,13 +218,20 @@ _MASKED_AFTER_SCHEME_RE = re.compile(
     r"^[ \t]+(?:\[REDACTED\]|[A-Za-z0-9._~+/=-]{2,4}\*{3}[A-Za-z0-9._~+/=-]{2,4})"
 )
 _LOWER_PROSE_AFTER_AUTH_RE = re.compile(r"^[ \t]+[a-z]+(?:[ \t]|$)")
+_AUTH_PROSE_STARTERS: frozenset[str] = frozenset(
+    {"please", "check", "see", "note", "is", "was", "are", "were", "has", "have", "must"}
+    | {"should", "can", "may", "will", "not", "no", "failed", "missing", "invalid", "required"}
+    | {"header", "value", "field", "error", "denied", "ok", "none", "for", "to", "by", "in", "of"}
+)
+_AUTH_PROSE_TAIL_RE = re.compile(r"^[a-z \t.,;:()-]+$")
+_BAD_HOST_CHARS_RE = re.compile(r"[\s/@\\?#\u3002\uff0e\uff61]")
 AUTH_DIGEST_RE = re.compile(
-    rf"""(?i)\b((?:proxy-)?authorization[ \t]*:[ \t]*"""
+    rf"""(?i)(?<![A-Za-z0-9])((?:proxy[_-])?authorization[ \t]*:[ \t]*"""
     rf"""(?:(?:{_AUTH_NON_BEARER_SCHEMES})[ \t]+"""
     rf"""|(?!(?:bearer|basic|token|apikey)[ \t])[A-Za-z0-9._+-]{{2,32}}[ \t]+"""
     r"""(?=\S*(?:[0-9=+/._-]|(?-i:[a-z][A-Z]|[A-Z]{2,})))"""
-    rf"""|(?!(?:bearer|basic|token|apikey)[ \t])(?-i:[A-Z][A-Za-z0-9._+-]{{1,31}})[ \t]+"""
-    r"""(?=\S{6,}[ \t]*(?:$|[\r\n"',;}])))"""
+    rf"""|(?!(?:bearer|basic|token|apikey)[ \t])[A-Za-z0-9._+-]{{2,32}}[ \t]+"""
+    r"""(?=\S{6,}))"""
     r"""|digest[ \t]+(?=username=|realm=|nonce=|uri=|response=|opaque=))([^\r\n]+)"""
 )
 AWS_KEY_INLINE_RE = re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16,})(?![A-Za-z0-9])")
@@ -435,6 +443,25 @@ def _redact_query_pairs(query: str, *, use_body_keys: bool = False) -> str:
     return "&".join(parts) if changed else query
 
 
+def is_safe_hostname(hostname: str, netloc: str = "") -> str | None:
+    """Return lowercased NFKC hostname if free of invisible, ``%``, or delimiter bypasses."""
+    raw = hostname.strip()
+    norm = unicodedata.normalize("NFKC", raw).lower()
+    if (
+        not norm
+        or any(unicodedata.category(c) == "Cf" or ord(c) < 0x20 or c == "\x7f" for c in raw + norm)
+        or _IGNORED_UNICODE_RE.search(raw + norm)
+        or _BAD_HOST_CHARS_RE.search(raw + norm)
+    ):
+        return None
+    is_ipv6 = netloc.rsplit("@", 1)[-1].startswith("[") and ":" in norm
+    if ("%" in norm and not (is_ipv6 and re.fullmatch(r"[0-9a-f:.]+%25[a-z0-9._~-]+", norm))) or (
+        ":" in norm and not is_ipv6
+    ):
+        return None
+    return norm.rstrip(".") or None
+
+
 def safe_urlsplit(url: str) -> SplitResult:
     """Split *url*, stripping brackets only from `[REDACTED]` userinfo tokens (Python 3.12)."""
     return urlsplit(
@@ -587,6 +614,15 @@ def _scrub_prefixed_header(
                 i += 1
         if skip_placeholders and is_placeholder_value(val):
             return m.group(0)
+        if pattern is AUTH_DIGEST_RE:
+            parts = prefix.split()
+            if (
+                len(parts) >= 2
+                and (scheme := parts[-1]).islower()
+                and scheme in _AUTH_PROSE_STARTERS
+                and _AUTH_PROSE_TAIL_RE.fullmatch(val)
+            ):
+                return m.group(0)
         return f"{prefix}{masker(val)}{tail}"
 
     return pattern.sub(_repl, text)

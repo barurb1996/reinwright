@@ -25,25 +25,12 @@ from reinwright.api.assertions import APIResponse
 from reinwright.api.transports import SyncASGITransport, build_wsgi_transport
 from reinwright.redaction import (
     SECRET_HEADER_NAMES,
-    SENSITIVE_BODY_KEY_SUBSTRINGS,
-    SENSITIVE_HEADER_KEYWORDS,
-    SENSITIVE_QUERY_EXACT,
-    SENSITIVE_QUERY_SUBSTRINGS,
-    is_sensitive_key,
-    is_sensitive_query_param,
     redact_body,
     redact_headers,
     redact_text,
     redact_url,
 )
 from reinwright.types import AssertionResult, NetworkRecord
-
-_SENSITIVE_HEADER_KEYWORDS = SENSITIVE_HEADER_KEYWORDS
-_SENSITIVE_QUERY_EXACT = SENSITIVE_QUERY_EXACT
-_SENSITIVE_QUERY_SUBSTRINGS = SENSITIVE_QUERY_SUBSTRINGS
-_SENSITIVE_BODY_KEY_SUBSTRINGS = SENSITIVE_BODY_KEY_SUBSTRINGS
-_is_sensitive_query_param = is_sensitive_query_param
-_is_sensitive_body_key = is_sensitive_key
 
 
 class _NonClosingTransport(httpx.BaseTransport):

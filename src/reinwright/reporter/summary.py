@@ -10,7 +10,6 @@ from typing import Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-from reinwright.redaction import SENSITIVE_FIELD_RE
 from reinwright.redaction import redact_inline_secrets as _redact_inline_secrets
 from reinwright.redaction import redact_url as _redact_url
 from reinwright.reporter._sanitize import (
@@ -21,8 +20,10 @@ from reinwright.reporter.sections import (
     _DEFAULT_JPEG_QUALITY,
     _DEFAULT_MAX_WIDTH,
     _drop_step_b64_screenshots,
+    _is_zero_trust_violation,
     _normalize_evidences,
 )
+from reinwright.reporter.sections.common import _dedup_models as _dedup_items
 from reinwright.types import (
     A11yReport,
     SecurityReport,
@@ -33,7 +34,6 @@ from reinwright.types import (
 
 _LOGGER = logging.getLogger(__name__)
 _EVIDENCE_LIST_ADAPTER: TypeAdapter[list[TestEvidence]] = TypeAdapter(list[TestEvidence])
-_SENSITIVE_STEP_RE = SENSITIVE_FIELD_RE
 
 
 def _format_duration(duration_ms: float) -> str:
@@ -44,23 +44,6 @@ def _format_duration(duration_ms: float) -> str:
         return f"{seconds:.2f}s"
     minutes, rem = divmod(seconds, 60.0)
     return f"{int(minutes)}m {rem:.1f}s"
-
-
-def _is_zero_trust_violation(ev: TestEvidence) -> bool:
-    if ev.verification is None:
-        return False
-    return not ev.verification.passed
-
-
-def _dedup_items(primary: Sequence[Any], secondary: Sequence[Any]) -> list[Any]:
-    seen: set[str] = set()
-    merged: list[Any] = []
-    for item in (*primary, *secondary):
-        key = item.model_dump_json() if hasattr(item, "model_dump_json") else repr(item)
-        if key not in seen:
-            seen.add(key)
-            merged.append(item)
-    return merged
 
 
 def _ev_token_usage(ev: TestEvidence) -> TokenUsage:

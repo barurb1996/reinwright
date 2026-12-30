@@ -267,3 +267,42 @@ class TestHTMLReportGenerator:
         sink_written = sink.write(evidences, sink_out)
         assert sink_written.exists()
         assert "data:image/png;base64," in sink_written.read_text(encoding="utf-8")
+
+    def test_c1_direct_render_html_report_redacts_all_fields(self, tmp_path: Path) -> None:
+        """C1 P0-4: direct render_html_report / generate_html_report never emit raw secrets."""
+        key_a = "sk-proj-1234567890abcdef1234567890"
+        key_b = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+        key_c = "sk-ant-api03-1234567890abcdef1234567890"
+        jwt = (
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            "eyJzdWIiOiJ1c2VyMSJ9."
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        )
+        ev = TestEvidence(
+            test_name="test_direct_html_redaction",
+            status=TestStatus.PASSED,
+            metadata={"platform": f"ios-{jwt}"},
+            network=[
+                NetworkRecord(
+                    method="POST",
+                    url="https://api.example.com/graphql",
+                    status=200,
+                    graphql_operation=f"GetOrder_{key_a}",
+                )
+            ],
+            network_expectations=[
+                NetworkExpectation(
+                    method="GET",
+                    url_pattern=f"https://api.example.com/items?api_key={key_c}",
+                    description=f"fetch items {key_b}",
+                )
+            ],
+        )
+        html_doc = render_html_report(ev, title=f"Report {key_a}")
+        for raw in (key_a, key_b, key_c, jwt):
+            assert raw not in html_doc
+        out = tmp_path / "direct.html"
+        generate_html_report(ev, out, title=f"Report {key_a}")
+        disk_html = out.read_text(encoding="utf-8")
+        for raw in (key_a, key_b, key_c, jwt):
+            assert raw not in disk_html

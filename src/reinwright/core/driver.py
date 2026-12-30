@@ -29,7 +29,6 @@ from reinwright.core._driver_common import (
 )
 from reinwright.core._driver_locators import (
     _call_locator_with_timeout,
-    _direct_child_frames_of,
     _gen_arm_spa_activity_tracker,
     _gen_disambiguate_locator_by_bbox,
     _gen_match_child_frame_in_tree,
@@ -292,17 +291,6 @@ class PlaywrightDriver(_PlaywrightObserverMixin):
         )
 
     # Direct helpers preserved for unit tests and internal callers
-    def _resolve_target(self, action: AgentAction, marks: Sequence[ElementMark]) -> Any:
-        return resolve_action_target(action, marks)
-
-    def _resolve_drag_destination(
-        self, action: AgentAction, marks: Sequence[ElementMark]
-    ) -> tuple[float, float]:
-        return resolve_drag_destination(action, marks)
-
-    def _direct_child_frames(self, parent_frame: Any) -> list[Any]:
-        return _direct_child_frames_of(self._page, parent_frame)
-
     def _match_child_frame_in_tree(self, parent_frame: Any, segment: str) -> Any | None:
         return run_sync(_gen_match_child_frame_in_tree(self, parent_frame, segment), self._dispatch)
 

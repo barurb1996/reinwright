@@ -8,7 +8,6 @@ zero new dependencies). All dynamic text rendered in HTML/SVG is strictly escape
 from __future__ import annotations
 
 import functools
-import html
 import importlib.resources
 import json
 import re
@@ -21,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from reinwright.redaction import redact_inline_secrets as _redact_inline_secrets
 from reinwright.reporter.summary import load_evidence
+from reinwright.reporter.svg_charts import _esc
 from reinwright.types import TestEvidence, TestStatus
 
 _WORKER_SHARD_RE = re.compile(r"^evidence\..+\.jsonl?$", re.IGNORECASE)
@@ -91,12 +91,6 @@ class TrendReport(BaseModel):
     latest_total_cost_usd: float = 0.0
     cost_delta_usd: float = 0.0
     cost_increase_pct: float | None = None
-
-
-def _esc(value: Any) -> str:
-    if value is None:
-        return ""
-    return html.escape(str(value), quote=True)
 
 
 def _truncate(text: str, max_len: int) -> str:

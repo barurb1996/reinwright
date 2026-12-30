@@ -66,11 +66,6 @@ def _safe_raw_headers(obj: Any) -> dict[str, str]:
     return {}
 
 
-def _safe_headers(obj: Any) -> dict[str, str]:
-    raw = _safe_raw_headers(obj)
-    return _redact_headers(raw) if raw else {}
-
-
 def _exceeds_byte_limit(raw: str | bytes | bytearray, max_bytes: int) -> bool:
     if max_bytes <= 0:
         return True

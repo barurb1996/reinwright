@@ -11,8 +11,8 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
+from reinwright.redaction import is_safe_hostname, safe_urlsplit
 from reinwright.types import ActionType, DeviceProfile
 
 DEVICE_PROFILES: dict[str, DeviceProfile] = {
@@ -398,28 +398,23 @@ def validate_upload_paths(
     return validated
 
 
-def _validate_upload_paths(
-    file_paths: Sequence[str], allowed_upload_dirs: Sequence[str | Path] | None
-) -> list[str]:
-    return validate_upload_paths(file_paths, allowed_upload_dirs)
-
-
 def _normalize_origin_tuple(raw: str) -> tuple[str, str, int] | None:
     if any(ch == "\\" or ord(ch) < 0x20 or ch == "\x7f" for ch in raw):
         return None
     cleaned = raw.strip()
     if not cleaned:
         return None
-    parsed = urlparse(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        return None
     try:
+        parsed = safe_urlsplit(cleaned)
         port = parsed.port
     except ValueError:
         return None
+    scheme = parsed.scheme.lower()
+    host = is_safe_hostname(parsed.hostname, parsed.netloc) if parsed.hostname else None
+    if scheme not in ("http", "https") or host is None:
+        return None
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
-    return (scheme, parsed.hostname.lower().rstrip("."), effective_port)
+    return (scheme, host, effective_port)
 
 
 def _domain_matches(host: str, raw_pattern: str) -> bool:
@@ -427,7 +422,10 @@ def _domain_matches(host: str, raw_pattern: str) -> bool:
     if not pat:
         return False
     if "://" in pat:
-        pat = (urlparse(pat).hostname or "").lower()
+        try:
+            pat = (safe_urlsplit(pat).hostname or "").lower()
+        except ValueError:
+            return False
     elif "/" in pat:
         pat = pat.split("/", 1)[0]
     if ":" in pat and not pat.startswith("["):
@@ -455,18 +453,17 @@ def validate_navigate_url(
     raw = raw_in.strip()
     if not raw:
         raise ValueError(f"invalid URL {url!r}")
-    parsed = urlparse(raw)
+    try:
+        parsed = safe_urlsplit(raw)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid URL {raw!r}") from exc
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise ValueError(f"scheme {scheme!r} is not allowed (only http/https)")
-    if not parsed.hostname:
+    host = is_safe_hostname(parsed.hostname, parsed.netloc) if parsed.hostname else None
+    if host is None:
         raise ValueError(f"URL {raw!r} is missing a valid hostname")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError(f"URL {raw!r} has an invalid port") from exc
-
-    host = parsed.hostname.lower().rstrip(".")
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
     target_origin = (scheme, host, effective_port)
 

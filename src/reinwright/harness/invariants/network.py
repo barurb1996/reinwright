@@ -11,7 +11,12 @@ from reinwright.harness.invariants._common import (
     _maybe_redact_value,
     matches_pattern,
 )
-from reinwright.redaction import redact_inline_secrets, redact_url, safe_urlsplit
+from reinwright.redaction import (
+    is_safe_hostname,
+    redact_inline_secrets,
+    redact_url,
+    safe_urlsplit,
+)
 from reinwright.types import (
     InvariantConfig,
     InvariantViolation,
@@ -52,7 +57,9 @@ def _is_domain_allowed(url: str, allowed_domains: Sequence[str]) -> bool:
         return scheme == "" or (scheme == "about" and parsed.path.lower() in {"blank", "srcdoc"})
     if scheme not in {"http", "https", "ws", "wss", ""}:
         return False
-    host = hostname.lower()
+    host = is_safe_hostname(hostname, parsed.netloc)
+    if host is None:
+        return False
     normalized = [d for d in (_normalize_domain(item) for item in allowed_domains) if d]
     return any(host == dom or host.endswith(f".{dom}") for dom in normalized)
 

@@ -294,7 +294,11 @@ def _render_oracle_section(ev: TestEvidence) -> str:
                 {
                     "status": "PENDING",
                     "category": "network",
-                    "name": exp.description or f"{exp.method or 'ANY'} {exp.url_pattern}",
+                    "name": (
+                        _redact_inline_secrets(exp.description)
+                        if exp.description
+                        else f"{exp.method or 'ANY'} {_redact_url(exp.url_pattern)}"
+                    ),
                     "expected": f"calls >= {exp.min_calls}, status={status_desc}",
                     "actual": "not evaluated",
                     "message": "Verification report was not attached.",

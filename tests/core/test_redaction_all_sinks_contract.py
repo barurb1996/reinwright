@@ -1902,3 +1902,59 @@ def test_final_wave_redos_multipart_auth_userinfo_underscore_and_cache_urlsplit(
         t0 = time.perf_counter()
         assert redact_inline_secrets(adv) == adv
         assert (time.perf_counter() - t0) * 1000.0 < 100.0
+
+
+def test_c1_residual_authorization_header_leaks_and_linear_perf() -> None:
+    """C1 P0-5: close residual Authorization boundary, lowercase, and trailing-token leaks."""
+    import time
+
+    from reinwright.redaction import AUTH_DIGEST_RE, redact_body
+
+    # 1. Underscore prefix (Proxy_Authorization) + AWS4 signature
+    proxy_auth = (
+        "Proxy_Authorization: AWS4-HMAC-SHA256 "
+        "SignedHeaders=host, Signature=deadbeef0123456789abcdef"
+    )
+    red_proxy = redact_inline_secrets(proxy_auth)
+    assert "deadbeef0123456789abcdef" not in red_proxy
+    assert "[REDACTED]" in red_proxy
+
+    # 2. Non-UTF8 byte prefix before Authorization: CustomScheme alllowercasepw
+    raw_bytes = b"\xff\xfeAuthorization: CustomScheme alllowercasepw\x80"
+    red_bytes = redact_body(raw_bytes)
+    assert b"alllowercasepw" not in red_bytes
+    assert b"[REDACTED]" in red_bytes
+
+    # 3. Lowercase custom scheme + lowercase secret
+    red_lower = redact_inline_secrets("Authorization: custom mysecretpassword")
+    assert "mysecretpassword" not in red_lower
+    assert "[REDACTED]" in red_lower
+
+    # 4. Trailing words and closing paren after secret
+    red_extra = redact_inline_secrets("Authorization: CustomScheme supersecret extra")
+    assert "supersecret" not in red_extra
+    assert "[REDACTED]" in red_extra
+    red_paren = redact_inline_secrets("(Authorization: Custom mysecretpassword) trailing prose")
+    assert "mysecretpassword" not in red_paren
+    assert "[REDACTED]" in red_paren
+
+    # Preserve prose non-secret note
+    assert (
+        redact_inline_secrets("Note: authorization: please check docs")
+        == "Note: authorization: please check docs"
+    )
+    assert (
+        redact_inline_secrets("Authorization: Negotiate\nX-Public: hello")
+        == "Authorization: Negotiate\nX-Public: hello"
+    )
+
+    # Strictly linear O(N) on 64 KB adversarial inputs
+    for adv in (
+        "Authorization: " + "a" * 64000,
+        "Authorization: " + "a " * 32000,
+        "Proxy_Authorization: " + "Custom " * 10000,
+        "Authorization: custom " + "x" * 64000,
+    ):
+        t0 = time.perf_counter()
+        AUTH_DIGEST_RE.search(adv)
+        assert (time.perf_counter() - t0) * 1000.0 < 50.0

@@ -25,6 +25,7 @@ from reinwright.redaction import (
     redact_url as _redact_url,
 )
 from reinwright.reporter.sections import _normalize_evidences
+from reinwright.reporter.sections.common import _dedup_models
 from reinwright.types import (
     A11yImpact,
     A11yReport,
@@ -198,17 +199,6 @@ def _compute_partial_fingerprints(
     payload = "\0".join((rule_id, artifact_uri, test_name, discriminator))
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     return {"primaryLocationLineHash": digest}
-
-
-def _dedup_models(primary: Sequence[Any], secondary: Sequence[Any]) -> list[Any]:
-    seen: set[str] = set()
-    merged: list[Any] = []
-    for item in (*primary, *secondary):
-        key = item.model_dump_json() if hasattr(item, "model_dump_json") else repr(item)
-        if key not in seen:
-            seen.add(key)
-            merged.append(item)
-    return merged
 
 
 def _a11y_level(impact: A11yImpact) -> str:

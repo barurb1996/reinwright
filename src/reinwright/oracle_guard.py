@@ -18,7 +18,7 @@ from pydantic import BaseModel, RootModel
 from pydantic.fields import FieldInfo
 
 from reinwright.exceptions import AIOracleForbiddenError
-from reinwright.redaction import _IGNORED_UNICODE_RE, redact_inline_secrets, redact_url
+from reinwright.redaction import _IGNORED_UNICODE_RE, redact_inline_secrets
 from reinwright.types import OracleGuardEvent
 
 OracleGuardMode = Literal["strict", "warn", "off"]
@@ -47,12 +47,12 @@ _SHORT_UI_SPECS = (
     (_rx(_UNQ_SEL_PAT), "{prefix} {suffix}"),
 )
 _DIRECT_UI_CLICK_RE = _rx(_CLICK_PAT)
-_UI_VERDICT_LOOKAHEAD = r"(?!(?:\s+(?:is|are|was|were|be|being|been|has|have|had|must|should|shall|will|would|can|could|may|might|(?:is|are|was|were|has|have|does|did|wo|ca|should|must)n't|actually|still|correctly|properly|truly|really|not|shows?|displays?|displayed|shown|visible|hidden|present|missing|empty|rejected|accepted|valid|invalid|matched|contains?|equals?|matches?|exists?|appears?|renders?|works?|worked|loads?|loaded|returns?|returned|succeed(?:s|ed)?|pass(?:es|ed)?|fail(?:s|ed)?|changed|updated)\b|\s*(?:==|!=|>=|<=|=|>|<)))"
+_UI_CLAUSE_END = r"(?=\s*(?:$|[.!?,;)]|\d+\b|\b(?:and|then|before|on\s+step|in\s+(?:the\s+)?(?:inbox|email|app|modal|dialog|popup|form|sms)|from\s+(?:the\s+)?(?:inbox|email|sms|phone)|with\s+(?:the|your|a)\s+(?:code|otp|pin|link|token)|by\s+(?:clicking|pressing|entering|following)|using\s+(?:the|your|a)\s+(?:code|otp|pin|link|token)|to\s+(?:continue|proceed|complete|finish|unlock|activate|log|sign|access|enable|submit)|via\s+(?:email|sms|phone|text))\b))"
 _SAFE_UI_STRIP_RES = tuple(
     _rx(p)
     for p in (
-        rf"\b(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|follow(?:ing)?|open(?:ing)?|select(?:ing)?)\s+(?:the|a|an)\s+(?:[A-Za-z0-9_-]+\s+){{0,2}}(?:link|button|btn|option|item|url|cta)\s+to\s+verif(?:y|ying)\s+(?:(?:your|my|the|their|user(?:'s)?)\s+)?(?>email(?:\s+address)?|phone(?:\s+number)?|account|identity|address|number|code|profile|registration|membership)\b{_UI_VERDICT_LOOKAHEAD}",
-        rf"\bverif(?:y|ying)\s+(?:(?:(?:the|your|my|this|that)\s+)?(?:(?:2fa|mfa|otp|sms|verification|email|phone|identity|account|security)\s+(?:code|token|pin|step|link)\b|(?:2fa|mfa|otp|sms)\b(?!\s+(?:code|token|pin|step|link)\b))|(?:your|my)\s+(?:(?:shipping|billing|mailing|delivery|home|work)\s+)?(?>email(?:\s+address)?|phone(?:\s+number)?|address|identity|account(?:\s+(?:details|info(?:rmation)?))?|profile(?:\s+(?:details|info(?:rmation)?))?|details|info(?:rmation)?)\b){_UI_VERDICT_LOOKAHEAD}",
+        rf"\b(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|follow(?:ing)?|open(?:ing)?|select(?:ing)?)\s+(?:the|a|an)\s+(?:[A-Za-z0-9_-]+\s+){{0,2}}(?:link|button|btn|option|item|url|cta)\s+to\s+verif(?:y|ying)\s+(?:(?:your|my|the|their|user(?:'s)?)\s+)?(?>email(?:\s+address)?|phone(?:\s+number)?|account|identity|address|number|code|profile|registration|membership)\b{_UI_CLAUSE_END}",
+        rf"\bverif(?:y|ying)\s+(?:(?:(?:the|your|my|this|that)\s+)?(?:(?:2fa|mfa|otp|sms|verification|email|phone|identity|account|security)\s+(?:code|token|pin|step|link)\b|(?:2fa|mfa|otp|sms)\b(?!\s+(?:code|token|pin|step|link)\b))|(?:your|my)\s+(?:(?:shipping|billing|mailing|delivery|home|work)\s+)?(?>email(?:\s+address)?|phone(?:\s+number)?|address|identity|account(?:\s+(?:details|info(?:rmation)?))?|profile(?:\s+(?:details|info(?:rmation)?))?|details|info(?:rmation)?)\b){_UI_CLAUSE_END}",
         r"\b(?:(?:check(?:ing|s)?\s+(?:if|whether)|ensur(?:e|ing|es)\s+that)\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:modal|dialog|popup|popover|banner|toast|cookie|overlay|alert|notice|drawer|prompt|tooltip|sidebar|menu|panel|accordion|section|dropdown|checkbox|toggle|switch|tab|form)\s+(?:(?:currently|already|still)\s+)?(?:is\s+(?:not\s+)?(?:open|closed|collapsed|expanded|visible|hidden|shown|checked|unchecked|enabled|disabled|selected|displayed|present|there|empty|filled|showing|gone|dismissed|removed|disappeared)|has\s+(?:closed|dismissed|disappeared)|appears?|pops?\s+up)\s+and\s+(?:close|dismiss|click|accept|reject|decline|skip|hide|cancel|expand|collapse|open|uncheck|toggle|select|enable|disable|submit|continue|proceed|save|fill|type)|confirm(?:ing|s)?\s+that\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:modal|dialog|popup|popover|banner|toast|cookie|overlay|alert|notice|drawer|prompt|tooltip|sidebar|menu|panel|accordion|section|dropdown|checkbox|toggle|switch|tab|form)\s+(?:is\s+|has\s+)?(?:gone|closed|dismissed|hidden|removed|disappeared)\s+before\s+(?:click(?:ing)?|press(?:ing)?|tap(?:ping)?|continu(?:e|ing)|submit(?:ting)?|open(?:ing)?|fill(?:ing)?))\b",
         r"https?://\S+",
         r"(?<!\w)/[A-Za-z0-9._~%-]+(?:/[A-Za-z0-9._~%-]*)*(?:\?[^\s)'\"]*)?(?:#[^\s)'\"]*)?",
@@ -135,7 +135,7 @@ def _verdict_field_names(names: Sequence[str]) -> frozenset[str]:
 def _match_prompt_verdict(text: str) -> str | None:
     if not text or not text.strip():
         return None
-    s = unicodedata.normalize("NFKC", text)
+    s = unicodedata.normalize("NFKC", text).replace("\u2019", "'").replace("\u2018", "'")
     cleaned = _IGNORED_UNICODE_RE.sub("", "".join(c for c in s if unicodedata.category(c) != "Cf"))
     for pat, tmpl in _SHORT_UI_SPECS:
 
@@ -728,7 +728,7 @@ def validate_no_ai_oracle(
         suggestion = _SCHEMA_SUGGESTION
     if rule is None:
         return None
-    excerpt = " ".join(redact_inline_secrets(redact_url(safe)).split())
+    excerpt = " ".join(redact_inline_secrets(safe).split())
     excerpt = excerpt if len(excerpt) <= 120 else f"{excerpt[:117]}..."
     kw: dict[str, Any] = {
         "entrypoint": entrypoint,

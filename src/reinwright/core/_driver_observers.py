@@ -468,11 +468,6 @@ class _PlaywrightObserverMixin:
         self._mocked_requests.clear()
         self._mocked_requests_fallback.clear()
 
-    def _mark_observed(
-        self, obj: Any, weak_set: weakref.WeakSet[Any], fallback: dict[int, Any]
-    ) -> bool:
-        return _mark_observed_obj(obj, weak_set, fallback)
-
     def _record_request_start(self, request: Any, ts: float) -> None:
         _record_weak_entry(
             request, ts, self._request_start_times, self._request_start_times_fallback

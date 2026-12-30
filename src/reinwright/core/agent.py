@@ -53,10 +53,6 @@ class AIDriver(_BaseAIDriver):
             allowed_navigate_domains=allowed_navigate_domains,
         )
 
-    def add_hook(self, hook: HarnessHook) -> None:
-        """Register an additional lifecycle hook."""
-        super().add_hook(hook)
-
     def _dispatch(self, op: tuple[Any, ...]) -> Any:
         kind = op[0]
         if kind == "snapshot":

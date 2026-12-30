@@ -73,12 +73,13 @@ def _cap_put(cache: dict[Any, Any], key: Any, val: Any, limit: int = 256) -> Non
 
 
 def _normalize_origin(url: str) -> tuple[str, str, int]:
-    parts = urlsplit(url)
-    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower().rstrip(".")
-    with contextlib.suppress(ValueError):
-        if parts.port is not None:
-            return (scheme, host, parts.port)
-    return (scheme, host, _DEFAULT_SCHEME_PORTS.get(scheme, 0))
+    try:
+        parts = urlsplit(url)
+        scheme, host = parts.scheme.lower(), (parts.hostname or "").lower().rstrip(".")
+        port = parts.port
+    except ValueError:
+        return ("", "", 0)
+    return (scheme, host, port if port is not None else _DEFAULT_SCHEME_PORTS.get(scheme, 0))
 
 
 def _normalize_redirect_url(url: str) -> str:
@@ -283,7 +284,15 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
     def _guard_route(route: Any, request: Any = None) -> None:
         req = request if request is not None else getattr(route, "request", None)
         req_url = str(getattr(req, "url", "") or "")
-        scheme = urlparse(req_url).scheme.lower()
+        try:
+            scheme = urlparse(req_url).scheme.lower()
+        except ValueError as exc:
+            _block(
+                req_url,
+                f"SSRF blocked malformed URL {_redact_text(req_url)}: {_redact_text(str(exc))}",
+                route,
+            )
+            return
         if scheme in _HTTP_SCHEMES or (
             not req_url.lower().startswith(("data:", "blob:", "about:"))
             and _has_forbidden_url_chars(req_url)
@@ -324,9 +333,17 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
         status = int(getattr(resp, "status", 0) or 0)
         location = _extract_location_header(resp) if status in _REDIRECT_STATUSES else None
         if location:
-            next_url = (
-                location if _has_forbidden_url_chars(location) else urljoin(req_url, location)
-            )
+            try:
+                next_url = (
+                    location if _has_forbidden_url_chars(location) else urljoin(req_url, location)
+                )
+            except ValueError as exc:
+                _block(
+                    location,
+                    f"SSRF blocked malformed redirect {_redact_text(location)}: {_redact_text(str(exc))}",
+                    route,
+                )
+                return
             if not _valid(next_url, "SSRF blocked redirect", route):
                 return
             if hop >= _MAX_REDIRECT_HOPS:

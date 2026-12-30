@@ -55,10 +55,6 @@ class AsyncAIDriver(_BaseAIDriver):
             allowed_navigate_domains=allowed_navigate_domains,
         )
 
-    def add_hook(self, hook: HarnessHook | Any) -> None:
-        """Register an additional lifecycle hook."""
-        super().add_hook(hook)
-
     async def _adispatch(self, op: tuple[Any, ...]) -> Any:
         kind = op[0]
         if kind == "snapshot":

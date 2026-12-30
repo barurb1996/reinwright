@@ -2090,3 +2090,80 @@ class TestP0SdkAsyncAndToolFixes:
         for bad in ("http://ß.safe.test/", "http://ẞ.safe.test/", "http://ς.safe.test/"):
             with pytest.raises(ValueError, match="IDNA-divergent"):
                 _validate_http_url(bad)
+
+    def test_c1_domain_allowlist_and_ssrf_guard_route_malformed_urls(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """C1 P0-1 & P0-3: reject encoded/invisible/dot-lookalike hosts and malformed URLs."""
+        from reinwright.core._driver_security import validate_navigate_url
+        from reinwright.harness.invariants.network import _is_domain_allowed
+        from reinwright.harness.mcp._ssrf_route import _install_ssrf_route_guard
+
+        for bad_url in (
+            "https://evil.com%2f.trusted.com/pwn",
+            "https://evil.com%23.trusted.com/pwn",
+            "https://evil.com\u3164.trusted.com/pwn",
+            "https://evil.com\u200b.trusted.com/",
+            "https://evil.com\u3002trusted.com/",
+            "https://evil.com\uff0etrusted.com/",
+            "https://evil.com\uff61trusted.com/",
+        ):
+            with pytest.raises(ValueError):
+                validate_navigate_url(bad_url, allowed_domains=["trusted.com"])
+            assert _is_domain_allowed(bad_url, ["trusted.com"]) is False, bad_url
+
+        assert (
+            validate_navigate_url("https://app.trusted.com/ok", allowed_domains=["trusted.com"])
+            == "https://app.trusted.com/ok"
+        )
+        assert _is_domain_allowed("https://app.trusted.com/ok", ["trusted.com"]) is True
+
+        # P0-3: malformed IPv6 URLs in _guard_route fail closed without raising ValueError
+        handlers: dict[str, Any] = {}
+
+        class _FakeContext:
+            def route(self, pattern: str, fn: Any) -> None:
+                handlers["http"] = fn
+
+        class _FakeDriver:
+            context = _FakeContext()
+
+        class _FakeResp:
+            status = 302
+            headers = {"location": "http://[::1"}
+
+        class _FakeRoute:
+            def __init__(self, url: str, *, fetch_resp: Any = None) -> None:
+                self.request = type(
+                    "_Req", (), {"url": url, "method": "GET", "redirected_from": None}
+                )()
+                self.aborted: list[str] = []
+                self._fetch_resp = fetch_resp
+
+            def abort(self, reason: str = "blockedbyclient") -> None:
+                self.aborted.append(reason)
+
+            def fetch(self, **kw: Any) -> Any:
+                return self._fetch_resp
+
+            def fulfill(self, **kw: Any) -> None:
+                raise AssertionError("malformed redirect must never fulfill")
+
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda h, p, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(p)))
+            ],
+        )
+        blocked = _install_ssrf_route_guard(_FakeDriver())
+
+        r1 = _FakeRoute("http://[invalid")
+        handlers["http"](r1)
+        assert r1.aborted == ["blockedbyclient"]
+        assert blocked
+
+        r2 = _FakeRoute("https://example.com/start", fetch_resp=_FakeResp())
+        handlers["http"](r2)
+        assert r2.aborted == ["blockedbyclient"]
+        assert len(blocked) == 2

@@ -64,12 +64,6 @@ def _parse_double_quoted_at(text: str, start_idx: int) -> tuple[str, int]:
     return "".join(chars), length
 
 
-def _parse_double_quoted(raw: str) -> str:
-    """Parse a double-quoted value, handling escapes and ignoring trailing comments."""
-    value, _ = _parse_double_quoted_at(raw, 0)
-    return value
-
-
 def _parse_single_quoted_at(text: str, start_idx: int) -> tuple[str, int]:
     """Parse a (possibly multiline) single-quoted literal value starting at ``'``.
 
@@ -80,12 +74,6 @@ def _parse_single_quoted_at(text: str, start_idx: int) -> tuple[str, int]:
     if end_idx == -1:
         return text[start_idx + 1 :], len(text)
     return text[start_idx + 1 : end_idx], end_idx + 1
-
-
-def _parse_single_quoted(raw: str) -> str:
-    """Parse a single-quoted literal value, ignoring trailing comments."""
-    value, _ = _parse_single_quoted_at(raw, 0)
-    return value
 
 
 def _parse_unquoted(raw: str) -> str:

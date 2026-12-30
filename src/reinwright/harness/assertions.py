@@ -349,24 +349,31 @@ class AssertionHarness:
         ignore_failure_patterns: Sequence[str] | None = None,
     ) -> AssertionHarness:
         """Configure background runtime invariants enforced during verification."""
-        updates: dict[str, Any] = {
-            k: v
-            for k, v in (
-                ("no_console_errors", no_console_errors),
-                ("no_page_errors", no_page_errors),
-                ("no_5xx", no_5xx),
-                ("no_4xx", no_4xx),
-                ("no_graphql_errors", no_graphql_errors),
-                ("no_a11y_violations", no_a11y_violations),
-                ("a11y_min_impact", a11y_min_impact),
-                ("require_security_headers", require_security_headers),
-                ("no_secret_leaks", no_secret_leaks),
-                ("https_only", https_only),
-                ("secure_cookies", secure_cookies),
-                ("ignore_aborted_requests", ignore_aborted_requests),
-            )
-            if v is not None
-        }
+        updates: dict[str, Any] = (
+            {"no_5xx": no_http_errors, "no_4xx": no_http_errors}
+            if no_http_errors is not None
+            else {}
+        )
+        updates.update(
+            {
+                k: v
+                for k, v in (
+                    ("no_console_errors", no_console_errors),
+                    ("no_page_errors", no_page_errors),
+                    ("no_5xx", no_5xx),
+                    ("no_4xx", no_4xx),
+                    ("no_graphql_errors", no_graphql_errors),
+                    ("no_a11y_violations", no_a11y_violations),
+                    ("a11y_min_impact", a11y_min_impact),
+                    ("require_security_headers", require_security_headers),
+                    ("no_secret_leaks", no_secret_leaks),
+                    ("https_only", https_only),
+                    ("secure_cookies", secure_cookies),
+                    ("ignore_aborted_requests", ignore_aborted_requests),
+                )
+                if v is not None
+            }
+        )
         for k_opt, v_opt in (
             ("max_failed_requests", max_failed_requests),
             ("max_step_duration_ms", max_step_duration_ms),
@@ -379,8 +386,6 @@ class AssertionHarness:
         ):
             if v_opt is not _UNSET:
                 updates[k_opt] = v_opt
-        if no_http_errors is not None:
-            updates["no_5xx"] = updates["no_4xx"] = no_http_errors
         if allowed_domains is not _UNSET:
             updates["allowed_domains"] = (
                 list(allowed_domains) if allowed_domains is not None else None

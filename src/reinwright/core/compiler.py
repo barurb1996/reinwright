@@ -373,12 +373,6 @@ def _extract_test_id_attr(meta: Mapping[str, Any]) -> tuple[str, str]:
     return attr_name, _unescape_css_ident(raw_val)
 
 
-def _extract_test_id(meta: Mapping[str, Any]) -> str:
-    """Extract an unescaped `data-testid` value when directly targeting the element."""
-    attr_name, val = _extract_test_id_attr(meta)
-    return val if attr_name == "data-testid" else ""
-
-
 def _extract_html_name_attr(meta: Mapping[str, Any]) -> str:
     """Extract an unescaped HTML `name="..."` attribute value when present on the target."""
     for direct_key in ("html_name", "attr_name"):

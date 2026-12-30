@@ -96,7 +96,7 @@ def _render_network_section(ev: TestEvidence) -> str:
                 contract_pills.append('<span class="badge badge-neutral">IGNORED</span>')
             if rec.graphql_operation:
                 contract_pills.append(
-                    f'<span class="cat-pill mono">gql:{esc(rec.graphql_operation)}</span>'
+                    f'<span class="cat-pill mono">gql:{esc(_redact_inline_secrets(rec.graphql_operation))}</span>'
                 )
             if rec.source and rec.source != "browser":
                 contract_pills.append(f'<span class="cat-pill">{esc(rec.source)}</span>')

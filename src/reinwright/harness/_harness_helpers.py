@@ -265,7 +265,6 @@ async def _read_page_title(page: Any) -> str:
 async def _read_page_text(page: Any) -> str:
     _ensure_page_open(page)
     last_exc: Exception | None = None
-    saw_none = False
     for attr, args in (
         ("evaluate", (_PAGE_TEXT_JS,)),
         ("page_text", ()),
@@ -277,14 +276,12 @@ async def _read_page_text(page: Any) -> str:
                 res = await maybe_await(fn(*args))
                 if isinstance(res, str):
                     return res
-                if res is None:
-                    saw_none = True
             except Exception as exc:
                 _ensure_page_open(page)
                 if type(exc).__name__ == "TargetClosedError" or "closed" in str(exc).lower():
                     raise
                 last_exc = exc
-    if last_exc is not None and not saw_none:
+    if last_exc is not None:
         raise last_exc
     return ""
 

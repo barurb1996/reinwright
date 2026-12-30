@@ -653,3 +653,73 @@ class TestClassCFailClosedOraclesAndTelemetry:
                 await ah_race.expect_title("", exact=True)
 
         asyncio.run(_run_async())
+
+
+def test_c1_invariants_override_order_and_sync_auth_matrix_scope() -> None:
+    """C1 P0-2: explicit no_5xx/no_4xx override no_http_errors; sync auth matrix scopes probe."""
+    import httpx
+
+    from reinwright.api.client import ReinwrightAPIClient
+    from reinwright.types import AuthMatrixCase
+
+    h1 = AssertionHarness(FakeBrowserDriver()).invariants(no_http_errors=False, no_5xx=True)
+    assert h1._invariants.no_5xx is True
+    assert h1._invariants.no_4xx is False
+
+    h2 = AssertionHarness(FakeBrowserDriver()).invariants(no_http_errors=True, no_4xx=False)
+    assert h2._invariants.no_5xx is True
+    assert h2._invariants.no_4xx is False
+
+    h3 = AssertionHarness(FakeBrowserDriver()).invariants(no_5xx=True, no_4xx=True)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/orders/1":
+            role = request.headers.get("X-Role")
+            return httpx.Response(200 if role == "owner" else 403, json={"id": 1})
+        if request.url.path == "/charge":
+            return httpx.Response(500, json={"error": "boom"})
+        return httpx.Response(404)
+
+    client = ReinwrightAPIClient(
+        base_url="https://api.example.com",
+        transport=httpx.MockTransport(_handler),
+        on_record=h3.record_network,
+    )
+
+    def _body_pred(resp: object) -> bool:
+        client.post("/charge", json={"amount": 100})
+        return True
+
+    h3.expect_auth_matrix(
+        client,
+        cases=[
+            AuthMatrixCase(
+                name="order_read",
+                method="GET",
+                path="/api/orders/1",
+                expected_statuses={"owner": [200], "other": [403]},
+            )
+        ],
+        roles={"owner": {"X-Role": "owner"}, "other": {"X-Role": "other"}},
+        body_predicate=_body_pred,
+    )
+    report = h3.evaluate()
+    assert report.passed is False
+    assert any(v.rule == "no_5xx" for v in report.invariant_violations)
+
+
+def test_c1_read_page_text_reraises_when_fallback_reader_errors() -> None:
+    """C1 P0-7: _read_page_text never masks last_exc behind saw_none."""
+    import asyncio
+
+    from reinwright.harness._harness_helpers import _read_page_text
+
+    class _FlakyAsyncPage:
+        async def evaluate(self, script: str) -> None:
+            return None
+
+        async def inner_text(self, selector: str) -> str:
+            raise RuntimeError("context destroyed")
+
+    with pytest.raises(RuntimeError, match="context destroyed"):
+        asyncio.run(_read_page_text(_FlakyAsyncPage()))
