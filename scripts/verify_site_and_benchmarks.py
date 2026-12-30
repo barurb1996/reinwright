@@ -29,10 +29,10 @@ SITE_DIR = REPO_ROOT / "site"
 BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
 
 _PERSONAL_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"C:\\Users\\([A-Za-z0-9._-]+)", re.IGNORECASE),
+    re.compile(r"C:[\\/]+Users[\\/]+([A-Za-z0-9._-]+)", re.IGNORECASE),
     re.compile(r"/Users/([A-Za-z0-9._-]+)"),
     re.compile(r"/home/([A-Za-z0-9._-]+)"),
-    re.compile(r"wsl\.localhost\\[^\s`'\"\\]+\\home\\([A-Za-z0-9._-]+)", re.IGNORECASE),
+    re.compile(r"wsl\.localhost[\\/]+[^\s`'\"\\/]+[\\/]+home[\\/]+([A-Za-z0-9._-]+)", re.IGNORECASE),
 )
 # Generic CI/documentation placeholders and synthetic redaction test fixtures.
 _ALLOWED_GENERIC_USERS: frozenset[str] = frozenset({"runner", "user", "username"})
@@ -121,11 +121,14 @@ def _check_python_snippet(code: str, label: str, errors: list[str]) -> None:
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name):
                         var_bindings[tgt.id] = cls
-        elif isinstance(node, ast.withitem) and isinstance(node.context_expr, ast.Call):
-            if isinstance(node.context_expr.func, ast.Name) and (
-                cls := harness_cls_map.get(node.context_expr.func.id)
-            ) is not None and isinstance(node.optional_vars, ast.Name):
-                var_bindings[node.optional_vars.id] = cls
+        elif (
+            isinstance(node, ast.withitem)
+            and isinstance(node.context_expr, ast.Call)
+            and isinstance(node.context_expr.func, ast.Name)
+            and (cls := harness_cls_map.get(node.context_expr.func.id)) is not None
+            and isinstance(node.optional_vars, ast.Name)
+        ):
+            var_bindings[node.optional_vars.id] = cls
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "reinwright":
             for alias in node.names:

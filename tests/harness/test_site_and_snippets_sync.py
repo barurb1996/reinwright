@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import sys
 from pathlib import Path
+
+import pytest
 
 import reinwright
 
@@ -15,15 +18,12 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from verify_site_and_benchmarks import (  # noqa: E402
-    _PERSONAL_PATH_PATTERNS,
-    validate_all,
-)
+import verify_site_and_benchmarks as verifier  # noqa: E402
 
 
 def test_site_and_benchmarks_verifier_passes_cleanly() -> None:
     """`scripts/verify_site_and_benchmarks.py` checks site, snippets, links, and personal paths."""
-    errors = validate_all()
+    errors = verifier.validate_all()
     assert not errors, "verify_site_and_benchmarks failed:\n" + "\n".join(errors)
 
 
@@ -68,21 +68,114 @@ def test_site_v4_scope_and_honest_benchmark_disclosures() -> None:
     assert "v1.1.0" in report and "$0.48920" in report
     assert "not committed" in report.lower()
 
-    eject_runner = (REPO_ROOT / "benchmarks" / "eject_quality" / "run_eject_benchmark.py").read_text(
-        encoding="utf-8"
-    )
-    assert '"release_target": "3.0.0"' not in eject_runner
-    assert "eject_quality_v3_0_0.json" not in eject_runner
-    assert '"release_target": __version__' in eject_runner
-
     verifier_src = (SCRIPTS_DIR / "verify_site_and_benchmarks.py").read_text(encoding="utf-8")
     assert "bart" + "osz" not in verifier_src.lower()
-    assert "_validate_mkdocs_nav" in verifier_src
-    assert "_check_async_test_markers" in verifier_src
-    for sample in (
+
+
+def test_eject_benchmark_runner_uses_dynamic_version(tmp_path: Path) -> None:
+    """Verify `run_eject_benchmark.py` derives default output path and `release_target` dynamically."""
+    runner_path = REPO_ROOT / "benchmarks" / "eject_quality" / "run_eject_benchmark.py"
+    spec = importlib.util.spec_from_file_location("_rw_eject_bench_test", runner_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        expected_slug = re.sub(r"[^0-9A-Za-z]+", "_", reinwright.__version__).strip("_")
+        assert mod.DEFAULT_OUTPUT_PATH.name == f"eject_quality_v{expected_slug}.json"
+        payload = mod.run_benchmark(tmp_path / "eject_smoke.json")
+        assert payload["release_target"] == reinwright.__version__
+        assert payload["measured_runtime_version"] == reinwright.__version__
+    finally:
+        sys.modules.pop(spec.name, None)
+
+
+def test_check_async_test_markers_behavior() -> None:
+    """`_check_async_test_markers` flags unmarked async tests and accepts decorator kwargs."""
+    errs: list[str] = []
+    verifier._check_async_test_markers("async def test_missing():\n    pass\n", "doc.md", errs)
+    assert len(errs) == 1
+    assert "test_missing" in errs[0] and "@pytest.mark.asyncio" in errs[0]
+
+    ok_errs: list[str] = []
+    verifier._check_async_test_markers(
+        "@pytest.mark.asyncio\n"
+        "async def test_plain():\n    pass\n\n"
+        '@pytest.mark.asyncio(loop_scope="function")\n'
+        "async def test_kwargs():\n    pass\n\n"
+        "@mark.asyncio\n"
+        "async def test_short():\n    pass\n",
+        "doc.md",
+        ok_errs,
+    )
+    assert ok_errs == []
+
+
+def test_validate_mkdocs_nav_behavior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`_validate_mkdocs_nav` validates local `nav:` and `not_in_nav:` targets and skips URLs."""
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "index.md").write_text("# Home\n", encoding="utf-8")
+    (tmp_path / "mkdocs.yml").write_text(
+        "not_in_nav: |\n"
+        "  orphan_missing.md\n"
+        "nav:\n"
+        "  - Home: index.md\n"
+        "  - Missing: missing_guide.md\n"
+        "  - External: https://example.com/benchmarks/\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(verifier, "REPO_ROOT", tmp_path)
+    errs: list[str] = []
+    verifier._validate_mkdocs_nav(errs)
+    assert errs == [
+        "mkdocs.yml not_in_nav missing file: docs/orphan_missing.md",
+        "mkdocs.yml nav missing file: docs/missing_guide.md",
+    ]
+
+
+def test_validate_no_personal_paths_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_validate_no_personal_paths` catches escaped/forward-slash Windows paths and scopes allowlist."""
+    allowed_doc = tmp_path / "docs" / "ci.md"
+    allowed_doc.parent.mkdir(parents=True)
+    allowed_doc.write_text(
+        "/Users/" + "runner/work\n/home/" + "user/app\nC:\\Users\\" + "username\\repo\n",
+        encoding="utf-8",
+    )
+
+    fixture_file = tmp_path / "tests" / "audits" / "test_security_redaction_mcp_hardening.py"
+    fixture_file.parent.mkdir(parents=True)
+    fixture_file.write_text("C:\\Users\\" + "alice\\baselines\n", encoding="utf-8")
+
+    # Non-allowlisted files containing personal paths across POSIX, single/double backslash, and forward slash.
+    bad_samples = [
         "/Users/" + "randomdev/project",
         "/home/" + "randomdev/project",
         "C:\\Users\\" + "randomdev\\project",
+        "C:\\\\Users\\\\" + "randomdev\\\\project",
+        "C:/Users/" + "randomdev/project",
         "\\\\wsl.localhost\\Ubuntu\\" + "home\\randomdev\\project",
-    ):
-        assert any(pat.search(sample) for pat in _PERSONAL_PATH_PATTERNS), sample
+        "\\\\wsl.localhost\\\\Ubuntu\\\\" + "home\\\\randomdev\\\\project",
+        "C:\\Users\\" + "alice\\repo",  # allowlisted only for the redaction test fixture path
+    ]
+    monkeypatch.setattr(verifier, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(
+        verifier,
+        "_git_tracked_files",
+        lambda *_args: [allowed_doc, fixture_file],
+    )
+    ok_errs: list[str] = []
+    verifier._validate_no_personal_paths(ok_errs)
+    assert ok_errs == []
+
+    # Check each non-allowlisted sample individually so overlapping regexes cannot mask a miss.
+    for idx, sample in enumerate(bad_samples):
+        bad_file = tmp_path / "docs" / f"leaked_{idx}.json"
+        bad_file.write_text(sample + "\n", encoding="utf-8")
+        monkeypatch.setattr(verifier, "_git_tracked_files", lambda *_args, f=bad_file: [f])
+        sample_errs: list[str] = []
+        verifier._validate_no_personal_paths(sample_errs)
+        assert sample_errs, f"Missed personal path sample: {sample!r}"
+        assert all(f"docs/leaked_{idx}.json" in err for err in sample_errs)
