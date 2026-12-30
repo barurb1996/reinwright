@@ -594,8 +594,15 @@ def _execute_ejected_module(
         if async_mode:
             namespace["expect"] = _AsyncFakeExpect
             fake_page = _AsyncFakePage(spec, trace)
+
+            class _FakeAsyncDriver:
+                page = fake_page
+
+                async def start(self) -> _FakeAsyncDriver:
+                    return self
+
             harness = AsyncAssertionHarness(test_name=f"{spec.scenario_id}_async")
-            asyncio.run(func(fake_page, harness))
+            asyncio.run(func(_FakeAsyncDriver(), harness))
         else:
             namespace["expect"] = _SyncFakeExpect
             fake_page = _SyncFakePage(spec, trace)

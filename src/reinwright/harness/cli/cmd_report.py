@@ -7,6 +7,7 @@ import json
 import sys
 import webbrowser
 from pathlib import Path
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -31,38 +32,47 @@ from reinwright.reporter.summary import (
 from reinwright.types import TestStatus
 
 
-def _locate_default_evidence() -> Path | None:
+def _locate_default_evidence(*, include_html: bool = True) -> Path | None:
     candidates = [
         Path(".reinwright-report") / "evidence.jsonl",
         Path(".reinwright-report") / "evidence.json",
         Path(".reinwright-report"),
-        Path("reinwright-report.html"),
     ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    return None
+    if include_html:
+        candidates.append(Path("reinwright-report.html"))
+    return next((candidate for candidate in candidates if candidate.exists()), None)
 
 
 def _locate_default_summary_evidence() -> Path | None:
-    candidates = [
-        Path(".reinwright-report") / "evidence.jsonl",
-        Path(".reinwright-report") / "evidence.json",
-        Path(".reinwright-report"),
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    return None
+    return _locate_default_evidence(include_html=False)
+
+
+def _emit_optional_reports(evidences: list[Any], args: argparse.Namespace) -> None:
+    if junit := getattr(args, "junit", None):
+        from reinwright.reporter.junit import generate_junit_report
+
+        print(f"JUnit XML   : {generate_junit_report(evidences, junit)}")
+    if sarif := getattr(args, "sarif", None):
+        from reinwright.reporter.sarif import generate_sarif_report
+
+        print(f"SARIF Report: {generate_sarif_report(evidences, sarif)}")
+
+
+def _evidences_exit_code(evidences: list[Any], args: argparse.Namespace) -> int:
+    from reinwright.reporter.summary import _is_zero_trust_violation
+
+    if getattr(args, "no_fail", False):
+        return 0
+    ok = all(
+        ev.status in (TestStatus.PASSED, TestStatus.SKIPPED) and not _is_zero_trust_violation(ev)
+        for ev in evidences
+    )
+    return 0 if ok else 1
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
     from reinwright.reporter.html_report import generate_html_report
-    from reinwright.reporter.summary import (
-        _is_zero_trust_violation,
-        format_terminal_summary,
-        load_evidence,
-    )
+    from reinwright.reporter.summary import format_terminal_summary, load_evidence
 
     if args.evidence_path:
         target = Path(args.evidence_path)
@@ -91,25 +101,8 @@ def _cmd_report(args: argparse.Namespace) -> int:
         if sibling.exists():
             evidences = load_evidence(sibling)
             print(format_terminal_summary(evidences))
-            if getattr(args, "junit", None):
-                from reinwright.reporter.junit import generate_junit_report
-
-                junit_written = generate_junit_report(evidences, args.junit)
-                print(f"JUnit XML   : {junit_written}")
-            if getattr(args, "sarif", None):
-                from reinwright.reporter.sarif import generate_sarif_report
-
-                sarif_written = generate_sarif_report(evidences, args.sarif)
-                print(f"SARIF Report: {sarif_written}")
-            exit_code = (
-                0
-                if all(
-                    ev.status in (TestStatus.PASSED, TestStatus.SKIPPED)
-                    and not _is_zero_trust_violation(ev)
-                    for ev in evidences
-                )
-                else 1
-            )
+            _emit_optional_reports(evidences, args)
+            exit_code = _evidences_exit_code(evidences, args)
         print(f"HTML Report: {target.resolve()}")
         if should_open:
             webbrowser.open(target.resolve().as_uri())
@@ -153,30 +146,14 @@ def _cmd_report(args: argparse.Namespace) -> int:
     print(format_terminal_summary(evidences))
     print(f"HTML Report : {written}")
 
-    if getattr(args, "junit", None):
-        from reinwright.reporter.junit import generate_junit_report
-
-        junit_written = generate_junit_report(evidences, args.junit)
-        print(f"JUnit XML   : {junit_written}")
-
-    if getattr(args, "sarif", None):
-        from reinwright.reporter.sarif import generate_sarif_report
-
-        sarif_written = generate_sarif_report(evidences, args.sarif)
-        print(f"SARIF Report: {sarif_written}")
-
+    _emit_optional_reports(evidences, args)
     if should_open:
         webbrowser.open(written.resolve().as_uri())
-
-    all_passed = all(
-        ev.status in (TestStatus.PASSED, TestStatus.SKIPPED) and not _is_zero_trust_violation(ev)
-        for ev in evidences
-    )
-    return 0 if all_passed else 1
+    return _evidences_exit_code(evidences, args)
 
 
 def _cmd_summary(args: argparse.Namespace) -> int:
-    from reinwright.reporter.summary import _is_zero_trust_violation, format_terminal_summary
+    from reinwright.reporter.summary import format_terminal_summary
 
     raw_path = getattr(args, "evidence_opt", None) or getattr(args, "evidence_path", None)
     if raw_path:
@@ -223,11 +200,4 @@ def _cmd_summary(args: argparse.Namespace) -> int:
 
     sys.stdout.write(rendered)
 
-    if getattr(args, "no_fail", False):
-        return 0
-
-    all_ok = all(
-        ev.status in (TestStatus.PASSED, TestStatus.SKIPPED) and not _is_zero_trust_violation(ev)
-        for ev in evidences
-    )
-    return 0 if all_ok else 1
+    return _evidences_exit_code(evidences, args)

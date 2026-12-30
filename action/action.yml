@@ -55,6 +55,10 @@ inputs:
     description: "Upload SARIF 2.1.0 results to GitHub Code Scanning ('true' or 'false')."
     required: false
     default: "true"
+  sarif-category:
+    description: "Category label passed to github/codeql-action/upload-sarif (useful for matrix jobs)."
+    required: false
+    default: "reinwright-zero-trust"
   fail-on-error:
     description: "Fail the workflow step when pytest or Zero-Trust verification fails ('true' or 'false')."
     required: false
@@ -124,6 +128,11 @@ runs:
             pkg = f"reinwright{version_spec}"
         subprocess.run([sys.executable, "-m", "pip", "install", pkg, "pytest"], check=True)
 
+        # Run user install-command before Chromium install so custom Playwright versions stay aligned.
+        install_cmd = os.environ.get("RW_INSTALL_COMMAND", "").strip()
+        if install_cmd:
+            subprocess.run(["bash", "-euo", "pipefail", "-c", install_cmd], check=True)
+
         install_pw = os.environ.get("RW_INSTALL_PLAYWRIGHT", "auto").strip().lower()
         if install_pw not in {"auto", "true", "false"}:
             raise SystemExit(f"Invalid install-playwright value: {install_pw!r}; expected auto, true, or false.")
@@ -133,9 +142,6 @@ runs:
         if needs_pw:
             subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"], check=True)
         PY
-        if [ -n "${RW_INSTALL_COMMAND}" ]; then
-          bash -euo pipefail -c "${RW_INSTALL_COMMAND}"
-        fi
 
     - name: Run pytest with Reinwright Zero-Trust
       id: run-pytest
@@ -249,6 +255,7 @@ runs:
                     "--sarif",
                     str(sarif_path),
                     "--no-open",
+                    "--no-fail",
                 ],
                 check=False,
             )
@@ -307,6 +314,8 @@ runs:
         inputs.comment-pr == 'true' &&
         github.event_name == 'pull_request' &&
         steps.generate-reports.outputs.summary-exists == 'true'
+      # Fork PRs receive a read-only GITHUB_TOKEN and return HTTP 403 on comments.
+      continue-on-error: true
       uses: actions/github-script@v9
       env:
         RW_SUMMARY_PATH: ${{ steps.generate-reports.outputs.summary-markdown }}
@@ -353,11 +362,13 @@ runs:
         always() &&
         inputs.upload-sarif == 'true' &&
         steps.generate-reports.outputs.sarif-exists == 'true'
+      # Fork PRs receive a read-only GITHUB_TOKEN and return HTTP 403 on Code Scanning uploads.
+      continue-on-error: true
       uses: github/codeql-action/upload-sarif@v4
       with:
         token: ${{ inputs.github-token }}
         sarif_file: ${{ steps.generate-reports.outputs.sarif-path }}
-        category: reinwright-zero-trust
+        category: ${{ inputs.sarif-category }}
 
     - name: Enforce Zero-Trust verification result
       if: always()

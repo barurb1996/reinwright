@@ -384,7 +384,13 @@ class TestCompilerReplayCacheAndSteps:
         assert 'expect(page).to_have_url("https://staging.example.com/dashboard")' in result.code
         assert "from reinwright import AssertionHarness" in result.code
         assert "attach_playwright_page(" in result.code
-        assert "harness.verify()" in result.code
+        assert "        harness.verify()" in result.code
+        tree = ast.parse(result.code)
+        with_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.With)]
+        assert with_nodes, "Expected sync harness `with` block"
+        assert any(
+            "verify" in ast.unparse(stmt) for stmt in with_nodes[0].body
+        ), "Expected `harness.verify()` inside the `with attach_playwright_page(...)` block"
 
         # Check exact chronological order of actions
         pos_user = result.code.index('name="Username"')
@@ -573,8 +579,14 @@ class TestCompilerReplayCacheAndSteps:
         assert async_res.ast_valid is True
         assert "import pytest" in async_res.code
         assert "@pytest.mark.asyncio" in async_res.code
-        assert "from playwright.async_api import Page, expect" in async_res.code
-        assert "async def test_all_actions(page: Page) -> None:" in async_res.code
+        assert "from playwright.async_api import expect" in async_res.code
+        assert "from reinwright.core.async_driver import AsyncPlaywrightDriver" in async_res.code
+        assert (
+            "async def test_all_actions(async_driver: AsyncPlaywrightDriver) -> None:"
+            in async_res.code
+        )
+        assert "await async_driver.start()" in async_res.code
+        assert "page = async_driver.page" in async_res.code
         assert 'await page.goto("https://app.example.com/home")' in async_res.code
         assert 'await expect(page).to_have_url("https://app.example.com/home")' in async_res.code
         assert 'await page.get_by_role("button", name="Open Modal", exact=True).click()' in async_res.code
@@ -757,8 +769,14 @@ class TestCLIEjectSubcommand:
         assert rc == 0
         captured = capsys.readouterr()
         ast.parse(captured.out)
-        assert "from playwright.async_api import Page, expect" in captured.out
-        assert "async def test_user_login(page: Page) -> None:" in captured.out
+        assert "from playwright.async_api import expect" in captured.out
+        assert "from reinwright.core.async_driver import AsyncPlaywrightDriver" in captured.out
+        assert (
+            "async def test_user_login(async_driver: AsyncPlaywrightDriver) -> None:"
+            in captured.out
+        )
+        assert "await async_driver.start()" in captured.out
+        assert "page = async_driver.page" in captured.out
         assert "AssertionHarness" not in captured.out
         assert '"super-secret-password"' in captured.out
 
@@ -956,22 +974,79 @@ def test_async_mode_with_harness_emits_async_zero_trust_bridge() -> None:
         options=EjectOptions(include_harness=True, async_mode=True),
     )
     assert res.ast_valid is True
-    assert "from playwright.async_api import Page, expect" in res.code
+    assert "from playwright.async_api import expect" in res.code
     assert "from reinwright import AsyncAssertionHarness" in res.code
+    assert "from reinwright.core.async_driver import AsyncPlaywrightDriver" in res.code
     assert (
         "from reinwright.harness.async_playwright_bridge import attach_async_playwright_page"
         in res.code
     )
     assert (
-        "async def test_async_login_flow(page: Page, async_harness: AsyncAssertionHarness) -> None:"
-        in res.code
+        "async def test_async_login_flow("
+        "async_driver: AsyncPlaywrightDriver, async_harness: AsyncAssertionHarness"
+        ") -> None:" in res.code
     )
+    assert "await async_driver.start()" in res.code
+    assert "page = async_driver.page" in res.code
     assert "async with attach_async_playwright_page(" in res.code
-    assert "await async_harness.averify()" in res.code
+    assert "        await async_harness.averify()" in res.code
     assert "attach_playwright_page(" not in res.code
     assert "import pytest" in res.code
     assert "@pytest.mark.asyncio" in res.code
-    ast.parse(res.code)
+    tree = ast.parse(res.code)
+    awith_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.AsyncWith)]
+    assert awith_nodes, "Expected async harness `async with` block"
+    assert any(
+        "averify" in ast.unparse(stmt) for stmt in awith_nodes[0].body
+    ), "Expected `await async_harness.averify()` inside the `async with` block"
+
+
+def test_shadow_dom_piercing_combinator_translated_to_playwright_syntax() -> None:
+    """Shadow DOM ` >>> ` combinators compile to Playwright ` >> ` with zero ` >>> ` remaining."""
+    expr, strat = resolve_playwright_locator(
+        _mark(1, tag="div", selector="my-widget >>> button")
+    )
+    assert strat == "locator"
+    assert expr == 'page.locator("my-widget >> button")'
+    assert " >>> " not in expr
+
+    nested_expr, nested_strat = resolve_playwright_locator(
+        _mark(2, tag="div", selector="outer-host >>> inner-host >>> button")
+    )
+    assert nested_strat == "locator"
+    assert nested_expr == 'page.locator("outer-host >> inner-host >> button")'
+    assert " >>> " not in nested_expr
+
+    scoped_expr, scoped_strat = resolve_playwright_locator(
+        {
+            "tag": "button",
+            "text": "Submit",
+            "context": "Billing Card",
+            "container_selector": "my-widget >>> .card",
+        }
+    )
+    assert scoped_strat == "get_by_role"
+    assert 'page.locator("my-widget >> .card")' in scoped_expr
+    assert " >>> " not in scoped_expr
+
+    steps = [
+        StepRecord(
+            step_index=1,
+            goal="Click shadow button",
+            url_before="https://app.example.com/shadow",
+            action=AgentAction(action=ActionType.CLICK, mark_id=1),
+            outcome=ActionOutcome(success=True),
+        )
+    ]
+    compiled = compile_steps_to_playwright(
+        steps,
+        test_name="shadow_click",
+        marks=[_mark(1, tag="div", selector="my-widget >>> button")],
+        options=EjectOptions(include_harness=True, async_mode=False),
+    )
+    assert compiled.ast_valid is True
+    assert 'page.locator("my-widget >> button").click()' in compiled.code
+    assert " >>> " not in compiled.code
 
 
 def test_p0_mark_lookup_uses_action_mark_id_not_step_index() -> None:

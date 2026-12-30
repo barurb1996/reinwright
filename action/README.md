@@ -53,15 +53,16 @@ jobs:
 | `python-version` | `3.12` | Python version passed to `actions/setup-python@v7`. |
 | `extras` | `web` | Reinwright extras (`web`, `a11y`, `mcp`, `all`, or empty for 2-dep core). |
 | `reinwright-version` | `""` | Optional PEP 440 version constraint for Reinwright (e.g. `==4.0.0` or `>=4.0.0,<5.0.0`). Empty installs latest. |
-| `install-command` | `""` | Optional shell command run before pytest to install your project and test dependencies (e.g. `pip install -e . pytest-playwright pytest-asyncio` when tests use `pytest-playwright`'s `page` fixture or async tests). |
+| `install-command` | `""` | Optional shell command run after installing Reinwright and **before** `playwright install --with-deps chromium` so custom Playwright versions stay aligned (e.g. `pip install -e . pytest-playwright pytest-asyncio`). |
 | `install-playwright` | `auto` | Install Chromium with OS dependencies (`playwright install --with-deps chromium`): `auto` (installs when `extras` includes `web`/`a11y`/`all`), `true`, or `false`. |
 | `zero-trust` | `true` | Pass `--reinwright-zero-trust` to auto-attach runtime invariants to Playwright `page` fixtures. |
 | `trace` | `on-failure` | Playwright trace recording mode (`off`, `on-failure`, `all`). |
 | `report-dir` | `.reinwright-report` | Directory for evidence, HTML5 report, SARIF, and Markdown summary. |
 | `pytest-args` | `""` | Additional pytest flags (safely parsed with Python `shlex.split`). |
-| `comment-pr` | `true` | Post or update a single PR comment tagged with `<!-- reinwright-zero-trust-summary -->`. |
-| `upload-sarif` | `true` | Upload `results.sarif` via `github/codeql-action/upload-sarif@v4` (authenticated with `token: ${{ inputs.github-token }}`). |
-| `fail-on-error` | `true` | Fail the step if pytest or Zero-Trust invariants fail. |
+| `comment-pr` | `true` | Post or update a single PR comment tagged with `<!-- reinwright-zero-trust-summary -->` (`continue-on-error: true` so read-only fork PR tokens do not fail the job). |
+| `upload-sarif` | `true` | Upload `results.sarif` via `github/codeql-action/upload-sarif@v4` (authenticated with `token: ${{ inputs.github-token }}`, `continue-on-error: true` for fork PR safety). |
+| `sarif-category` | `reinwright-zero-trust` | Category label passed to `github/codeql-action/upload-sarif@v4` (useful for matrix jobs). |
+| `fail-on-error` | `true` | Fail the step if pytest or Zero-Trust invariants fail (report generation passes `--no-fail` so `fail-on-error: "false"` succeeds while still producing HTML/SARIF/summary artifacts). |
 | `github-token` | `${{ github.token }}` | Token for PR comments and SARIF upload. |
 
 ## Outputs

@@ -11,9 +11,6 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("PIL", reason="optional pillow dependency not installed")
-from PIL import Image, ImageDraw
-
 from reinwright.reporter.html_report import (
     HTMLReportSink,
     generate_html_report,
@@ -37,10 +34,14 @@ from reinwright.types import (
     TokenUsage,
     VerificationReport,
 )
+from tests.conftest import make_png_bytes
 
 
 def _make_non_uniform_png(width: int = 1280, height: int = 720, seed: int = 42) -> bytes:
     """Create a deterministic non-uniform PNG representative of real browser screenshots."""
+    pytest.importorskip("PIL", reason="optional pillow dependency not installed")
+    from PIL import Image, ImageDraw
+
     rng = random.Random(seed)
     img = Image.new("RGB", (width, height))
     px = img.load()
@@ -67,6 +68,9 @@ def _make_non_uniform_png(width: int = 1280, height: int = 720, seed: int = 42) 
 
 
 def _make_small_png(width: int = 180, height: int = 110, mode: str = "RGB") -> bytes:
+    pytest.importorskip("PIL", reason="optional pillow dependency not installed")
+    from PIL import Image
+
     color: Any = (120, 180, 240, 128) if mode == "RGBA" else (120, 180, 240)
     img = Image.new(mode, (width, height), color=color)
     buf = io.BytesIO()
@@ -117,6 +121,7 @@ def _make_evidence_with_step(
 
 class TestImageCompressionHelper:
     def test_compress_1280x720_png_achieves_at_least_75_percent_reduction(self) -> None:
+        pil_image = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
         raw_png = _make_non_uniform_png(1280, 720)
         png_b64 = PageSnapshot.encode_png(raw_png)
         assert png_b64 is not None
@@ -125,7 +130,7 @@ class TestImageCompressionHelper:
         assert compressed_b64.startswith("/9j/")
 
         jpeg_bytes = base64.b64decode(compressed_b64)
-        with Image.open(io.BytesIO(jpeg_bytes)) as img:
+        with pil_image.open(io.BytesIO(jpeg_bytes)) as img:
             assert img.format == "JPEG"
             assert img.size == (960, 540)
 
@@ -133,6 +138,7 @@ class TestImageCompressionHelper:
         assert reduction >= 0.75, f"Expected >=75% reduction, got {reduction:.2%}"
 
     def test_passthrough_jpeg_webp_and_tiny_png_with_min_bytes(self) -> None:
+        pil_image = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
         raw_png = _make_non_uniform_png(1280, 720)
         png_b64 = PageSnapshot.encode_png(raw_png)
         assert png_b64 is not None
@@ -153,14 +159,14 @@ class TestImageCompressionHelper:
         assert rgba_b64 is not None
         rgba_jpeg = _compress_image_b64_to_jpeg(rgba_b64, min_bytes=0)
         assert rgba_jpeg.startswith("/9j/")
-        with Image.open(io.BytesIO(base64.b64decode(rgba_jpeg))) as img:
+        with pil_image.open(io.BytesIO(base64.b64decode(rgba_jpeg))) as img:
             assert img.format == "JPEG"
             assert img.mode == "RGB"
 
     def test_pillow_unavailable_falls_back_to_original_png(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        raw_png = _make_non_uniform_png(1280, 720)
+        raw_png = make_png_bytes(width=1280, height=720)
         png_b64 = PageSnapshot.encode_png(raw_png)
         assert png_b64 is not None
 

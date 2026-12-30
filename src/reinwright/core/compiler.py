@@ -421,9 +421,10 @@ def _apply_context_scope(
     raw_context = str(
         meta.get("context") or meta.get("row_text") or meta.get("container_text") or ""
     ).strip()
-    container_sel = str(meta.get("container_selector") or "").strip()
-    selector = str(meta.get("selector") or "").strip()
-    ancestor_part = selector.rsplit(">", 1)[0].strip() if ">" in selector else ""
+    container_sel = str(meta.get("container_selector") or "").strip().replace(" >>> ", " >> ")
+    selector = str(meta.get("selector") or "").strip().replace(" >>> ", " >> ")
+    sel_parts = re.split(r"(?<!>)>(?!>)", selector)
+    ancestor_part = ">".join(sel_parts[:-1]).strip() if len(sel_parts) > 1 else ""
 
     if raw_context:
         scope_text = _clean_context_scope_text(raw_context)
@@ -724,7 +725,7 @@ def resolve_playwright_locator(
     name = str(meta.get("name") or "").strip()
     text = str(meta.get("text") or "").strip()
     placeholder = str(meta.get("placeholder") or "").strip()
-    selector = str(meta.get("selector") or "").strip()
+    selector = str(meta.get("selector") or "").strip().replace(" >>> ", " >> ")
     html_name = _extract_html_name_attr(meta)
 
     def _with_nth(expr: str) -> str:
@@ -1947,22 +1948,25 @@ def _compile_single_test(
 
     # Assemble function definition
     def_kw = "async def" if options.async_mode else "def"
-    h_arg = (
-        ", async_harness: AsyncAssertionHarness"
-        if options.async_mode
-        else ", harness: AssertionHarness"
-    )
-    harness_param = h_arg if options.include_harness else ""
+    sig_params = ["async_driver: AsyncPlaywrightDriver"] if options.async_mode else ["page: Page"]
+    if options.include_harness:
+        sig_params.append(
+            "async_harness: AsyncAssertionHarness"
+            if options.async_mode
+            else "harness: AssertionHarness"
+        )
     func_lines: list[str] = []
     if options.async_mode:
         used_imports.add("pytest")
         func_lines.append("@pytest.mark.asyncio")
     func_lines.extend(
         [
-            f"{def_kw} {func_name}(page: Page{harness_param}) -> None:",
+            f"{def_kw} {func_name}({', '.join(sig_params)}) -> None:",
             f'    """Ejected Playwright test compiled from {_sanitize_docstring(_r_url(test_input.original_name))}."""',
         ]
     )
+    if options.async_mode:
+        func_lines.extend(["    await async_driver.start()", "    page = async_driver.page"])
 
     has_executable_stmt = any(line and not line.lstrip().startswith("#") for line in body_lines)
     indent = "        " if options.include_harness else "    "
@@ -1978,11 +1982,7 @@ def _compile_single_test(
                 f"    {ctx_open}",
                 "        page,",
                 f"        {h_var},",
-                "        invariants={",
-                '            "no_5xx": True,',
-                '            "no_console_errors": True,',
-                '            "no_page_errors": True,',
-                "        },",
+                '        invariants={"no_5xx": True, "no_console_errors": True, "no_page_errors": True},',
                 "    ):",
             ]
         )
@@ -1991,7 +1991,9 @@ def _compile_single_test(
         func_lines.append(f"{indent}pass")
     if options.include_harness:
         func_lines.append(
-            "    await async_harness.averify()" if options.async_mode else "    harness.verify()"
+            f"{indent}await async_harness.averify()"
+            if options.async_mode
+            else f"{indent}harness.verify()"
         )
 
     spec = CompiledTestSpec(
@@ -2056,24 +2058,30 @@ def _assemble_module(
     if "pytest" in used_imports:
         header_lines.append("import pytest")
 
-    pw_mod = "playwright.async_api" if options.async_mode else "playwright.sync_api"
-    pw_symbols = ["Page"]
-    if "expect" in used_imports:
-        pw_symbols.append("expect")
-    header_lines.append(f"from {pw_mod} import {', '.join(pw_symbols)}")
+    pw_symbols = ([] if options.async_mode else ["Page"]) + (
+        ["expect"] if "expect" in used_imports else []
+    )
+    if pw_symbols:
+        pw_mod = "playwright.async_api" if options.async_mode else "playwright.sync_api"
+        header_lines.append(f"from {pw_mod} import {', '.join(pw_symbols)}")
 
+    rw_imports: list[str] = []
     if options.include_harness:
-        header_lines.append("")
-        if options.async_mode:
-            header_lines.append("from reinwright import AsyncAssertionHarness")
-            header_lines.append(
-                "from reinwright.harness.async_playwright_bridge import attach_async_playwright_page"
-            )
-        else:
-            header_lines.append("from reinwright import AssertionHarness")
-            header_lines.append(
-                "from reinwright.harness.playwright_bridge import attach_playwright_page"
-            )
+        rw_imports.append(
+            "from reinwright import AsyncAssertionHarness"
+            if options.async_mode
+            else "from reinwright import AssertionHarness"
+        )
+    if options.async_mode:
+        rw_imports.append("from reinwright.core.async_driver import AsyncPlaywrightDriver")
+    if options.include_harness:
+        rw_imports.append(
+            "from reinwright.harness.async_playwright_bridge import attach_async_playwright_page"
+            if options.async_mode
+            else "from reinwright.harness.playwright_bridge import attach_playwright_page"
+        )
+    if rw_imports:
+        header_lines.extend(["", *rw_imports])
 
     parts: list[str] = ["\n".join(header_lines)]
     for block in func_blocks:

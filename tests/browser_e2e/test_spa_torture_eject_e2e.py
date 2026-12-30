@@ -139,8 +139,8 @@ def _run_ejected_pytest(
     async_mode: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Execute an ejected Playwright test file via subprocess pytest preserving Playwright env."""
-    conftest_src = _EJECTED_ASYNC_CONFTEST_PY if async_mode else _EJECTED_CONFTEST_PY
-    (test_dir / "conftest.py").write_text(conftest_src, encoding="utf-8")
+    if not async_mode:
+        (test_dir / "conftest.py").write_text(_EJECTED_CONFTEST_PY, encoding="utf-8")
 
     env = dict(os.environ)
     env["BASE_URL"] = base_url
@@ -629,10 +629,15 @@ def test_e2e_record_eject_async_cli_and_execute_pytest_asyncio_on_real_chromium(
     ast.parse(code)
     assert "@pytest.mark.asyncio" in code
     assert "async def test_" in code
+    assert "async_driver: AsyncPlaywrightDriver" in code
+    assert "await async_driver.start()" in code
+    assert "page = async_driver.page" in code
     assert "async with attach_async_playwright_page(" in code
-    assert "await async_harness.averify()" in code
+    assert "        await async_harness.averify()" in code
     assert "await expect(page).to_have_url(" in code
 
+    # Zero custom conftest.py — must run out-of-the-box with Reinwright's built-in async_driver!
+    assert not (ejected_dir / "conftest.py").exists()
     proc = _run_ejected_pytest(
         ejected_dir,
         ejected_file,
@@ -642,6 +647,97 @@ def test_e2e_record_eject_async_cli_and_execute_pytest_asyncio_on_real_chromium(
     assert proc.returncode == 0, (
         f"Async CLI-ejected Playwright test failed!\n"
         f"--- GENERATED CODE ---\n{code}\n"
+        f"--- STDOUT ---\n{proc.stdout}\n"
+        f"--- STDERR ---\n{proc.stderr}"
+    )
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_eject_shadow_dom_and_attached_verify_on_real_chromium(
+    spa_torture_server: str,
+    tmp_path: Path,
+    async_mode: bool,
+) -> None:
+    """Ejected Shadow DOM (`>>>` -> `>>`) sync and --async tests pass on real Chromium while attached."""
+    from reinwright.types import BoundingBox
+
+    url = f"{spa_torture_server}/shadow-dom"
+    bbox = BoundingBox(x=10.0, y=10.0, width=100.0, height=32.0)
+    marks = [
+        ElementMark(
+            mark_id=1,
+            tag="div",
+            selector="#shadow-controls-host >>> #shadow-btn",
+            bbox=bbox,
+        ),
+        ElementMark(
+            mark_id=2,
+            tag="div",
+            selector="#outer-shadow-host >>> #inner-shadow-host >>> #nested-shadow-btn",
+            bbox=bbox,
+        ),
+    ]
+    steps = [
+        StepRecord(
+            step_index=1,
+            goal="Click shadow buttons",
+            url_before=url,
+            url_after=url,
+            action=AgentAction(action=ActionType.CLICK, mark_id=1),
+            outcome=ActionOutcome(success=True, url_after=url),
+        ),
+        StepRecord(
+            step_index=2,
+            goal="Click nested shadow button",
+            url_before=url,
+            url_after=url,
+            action=AgentAction(action=ActionType.CLICK, mark_id=2),
+            outcome=ActionOutcome(success=True, url_after=url),
+        ),
+    ]
+
+    ejected_dir = tmp_path / ("shadow_async" if async_mode else "shadow_sync")
+    ejected_dir.mkdir(parents=True, exist_ok=True)
+    ejected_file = ejected_dir / "test_shadow_ejected.py"
+    eject_res = compile_steps_to_playwright(
+        steps,
+        test_name="shadow_dom_flow",
+        marks=marks,
+        options=EjectOptions(
+            include_harness=True,
+            async_mode=async_mode,
+            base_url=spa_torture_server,
+        ),
+        output_path=ejected_file,
+    )
+    assert eject_res.ast_valid is True
+    assert " >>> " not in eject_res.code
+    assert '#shadow-controls-host >> #shadow-btn' in eject_res.code
+    assert '#outer-shadow-host >> #inner-shadow-host >> #nested-shadow-btn' in eject_res.code
+
+    tree = ast.parse(eject_res.code)
+    if async_mode:
+        assert "async_driver: AsyncPlaywrightDriver" in eject_res.code
+        assert "page = async_driver.page" in eject_res.code
+        assert "        await async_harness.averify()" in eject_res.code
+        blocks = [n for n in ast.walk(tree) if isinstance(n, ast.AsyncWith)]
+        assert blocks and any("averify" in ast.unparse(s) for s in blocks[0].body)
+        assert not (ejected_dir / "conftest.py").exists()
+    else:
+        assert "        harness.verify()" in eject_res.code
+        blocks = [n for n in ast.walk(tree) if isinstance(n, ast.With)]
+        assert blocks and any("verify" in ast.unparse(s) for s in blocks[0].body)
+
+    proc = _run_ejected_pytest(
+        ejected_dir,
+        ejected_file,
+        base_url=spa_torture_server,
+        async_mode=async_mode,
+    )
+    assert proc.returncode == 0, (
+        f"Ejected Shadow DOM test (async_mode={async_mode}) failed!\n"
+        f"--- GENERATED CODE ---\n{eject_res.code}\n"
         f"--- STDOUT ---\n{proc.stdout}\n"
         f"--- STDERR ---\n{proc.stderr}"
     )

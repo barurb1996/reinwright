@@ -575,3 +575,48 @@ class TestGitHubActionsWorkflowTemplate:
         assert "SARIF 2.1.0" in content
         assert "zero_trust_page" in content
         assert "harness.attach(page)" in content
+
+    def test_action_yml_no_fail_install_order_fork_safety_and_sarif_category(self) -> None:
+        action_path = REPO_ROOT / "action" / "action.yml"
+        raw = action_path.read_text(encoding="utf-8")
+        assert '"--no-fail"' in raw
+        assert "sarif-category:" in raw
+        assert "category: ${{ inputs.sarif-category }}" in raw
+        assert raw.count("continue-on-error: true") >= 2
+        assert "actions/setup-python@v7" in raw
+        assert "actions/github-script@v9" in raw
+        assert "github/codeql-action/upload-sarif@v4" in raw
+
+        # RW_INSTALL_COMMAND must execute before `playwright install --with-deps chromium`
+        install_cmd_pos = raw.index('os.environ.get("RW_INSTALL_COMMAND"')
+        pw_install_pos = raw.index('"playwright", "install", "--with-deps", "chromium"')
+        assert install_cmd_pos < pw_install_pos
+
+        # `--no-fail` must appear inside the `reinwright report` invocation (not only `summary`)
+        report_idx = raw.index('"report",')
+        summary_idx = raw.index('"summary",')
+        assert '"--no-fail"' in raw[report_idx:summary_idx]
+
+    def test_release_yml_core_only_tag_lockstep_twine_and_wheel_smoke(self) -> None:
+        release_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+        raw = release_path.read_text(encoding="utf-8")
+        assert "core-only-install:" in raw
+        assert "reinwright doctor" in raw
+        assert 'pytest -m "not browser"' in raw
+        assert "needs: [verify, core-only-install, browser-integration]" in raw
+        assert "RELEASE_TAG" in raw
+        assert "reinwright.__version__" in raw
+        assert "twine check dist/*" in raw
+        for required_asset in (
+            "py.typed",
+            "core/assets/",
+            "audits/assets/",
+            "reporter/assets/",
+            "pricing.json",
+        ):
+            assert required_asset in raw, f"release.yml wheel smoke missing {required_asset}"
+        assert "actions/checkout@v7" in raw
+        assert "actions/setup-python@v7" in raw
+        assert "actions/upload-artifact@v7" in raw
+        assert "actions/download-artifact@v8" in raw
+        assert "^v4\\.[0-9]+\\.[0-9]+$" in raw

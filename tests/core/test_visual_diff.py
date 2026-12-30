@@ -8,9 +8,6 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("PIL", reason="optional pillow dependency not installed")
-from PIL import Image, ImageDraw
-
 from reinwright.core.visual import compare_screenshots
 from reinwright.types import MaskRegion
 from tests.conftest import make_png_bytes
@@ -24,6 +21,9 @@ def _draw_box_png(
     box: tuple[int, int, int, int] | None = None,
     box_color: tuple[int, int, int] = (20, 90, 220),
 ) -> bytes:
+    pytest.importorskip("PIL", reason="optional pillow dependency not installed")
+    from PIL import Image, ImageDraw
+
     img = Image.new("RGB", (width, height), color=bg)
     if box is not None:
         draw = ImageDraw.Draw(img)
@@ -34,9 +34,21 @@ def _draw_box_png(
 
 
 class TestVisualDiff:
-    def test_missing_baseline_fails_when_update_false(self, tmp_path: Path) -> None:
+    def test_missing_baseline_fails_when_update_false(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import builtins
+
+        real_import = builtins.__import__
+
+        def _block_pil(name: str, *args: object, **kwargs: object) -> object:
+            if name == "PIL" or name.startswith("PIL."):
+                raise ImportError("Simulated core-only install without Pillow")
+            return real_import(name, *args, **kwargs)
+
         actual = make_png_bytes(width=80, height=60)
         baseline_path = tmp_path / "missing.png"
+        monkeypatch.setattr(builtins, "__import__", _block_pil)
 
         result = compare_screenshots(actual, baseline_path, name="home")
         assert result.passed is False
@@ -44,6 +56,7 @@ class TestVisualDiff:
         assert "missing" in result.message.lower()
 
     def test_update_baseline_writes_file_and_passes(self, tmp_path: Path) -> None:
+        pytest.importorskip("PIL", reason="optional pillow dependency not installed")
         actual = make_png_bytes(width=80, height=60, color=(10, 20, 30))
         baseline_path = tmp_path / "baselines" / "home.png"
 
@@ -71,6 +84,7 @@ class TestVisualDiff:
         assert result.diff_image_b64 is None
 
     def test_diff_exceeding_threshold_fails_and_generates_diff_image(self, tmp_path: Path) -> None:
+        pil_image = pytest.importorskip("PIL.Image", reason="optional pillow dependency not installed")
         base_png = _draw_box_png(width=100, height=100)
         # 20x20 changed box = 400 / 10000 = 4% mismatch (> 1% threshold)
         actual_png = _draw_box_png(width=100, height=100, box=(10, 10, 29, 29))
@@ -85,7 +99,7 @@ class TestVisualDiff:
         assert result.diff_image_b64 is not None
 
         diff_bytes = base64.b64decode(result.diff_image_b64)
-        with Image.open(io.BytesIO(diff_bytes)) as diff_img:
+        with pil_image.open(io.BytesIO(diff_bytes)) as diff_img:
             assert diff_img.size == (100, 100)
 
     def test_mask_regions_ignore_dynamic_areas(self, tmp_path: Path) -> None:
@@ -121,6 +135,7 @@ class TestVisualDiff:
         assert masked.mismatch_ratio == 0.0
 
     def test_dimension_mismatch_fails_cleanly(self, tmp_path: Path) -> None:
+        pytest.importorskip("PIL", reason="optional pillow dependency not installed")
         base_png = make_png_bytes(width=100, height=100)
         actual_png = make_png_bytes(width=120, height=100)
         baseline_path = tmp_path / "resize.png"

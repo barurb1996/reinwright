@@ -123,8 +123,22 @@ def compare_screenshots(
     if channel_tolerance < 0 or channel_tolerance > 255:
         raise ValueError(f"channel_tolerance must be between 0 and 255, got {channel_tolerance}")
 
-    Image, ImageChops, _ = _require_pillow()
     baseline = Path(baseline_path)
+    if not update_baseline and not baseline.exists():
+        return VisualDiffResult(
+            name=name,
+            passed=False,
+            mismatch_ratio=1.0,
+            threshold=threshold,
+            diff_pixels=0,
+            total_pixels=0,
+            baseline_path=str(baseline),
+            diff_image_b64=None,
+            baseline_updated=False,
+            message=f"Baseline screenshot missing: {baseline}",
+        )
+
+    Image, ImageChops, _ = _require_pillow()
 
     with Image.open(io.BytesIO(actual_png)) as opened_actual:
         actual_img = opened_actual.convert("RGBA")
@@ -143,20 +157,6 @@ def compare_screenshots(
             diff_image_b64=None,
             baseline_updated=True,
             message=f"Baseline updated at {baseline}",
-        )
-
-    if not baseline.exists():
-        return VisualDiffResult(
-            name=name,
-            passed=False,
-            mismatch_ratio=1.0,
-            threshold=threshold,
-            diff_pixels=0,
-            total_pixels=actual_img.width * actual_img.height,
-            baseline_path=str(baseline),
-            diff_image_b64=None,
-            baseline_updated=False,
-            message=f"Baseline screenshot missing: {baseline}",
         )
 
     with Image.open(baseline) as opened_base:

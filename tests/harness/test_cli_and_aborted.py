@@ -460,3 +460,54 @@ class TestDoctorCoreOnly:
         assert "axe-playwright-python" in out and "optional" in out
         assert "mcp" in out and "optional" in out
 
+
+class TestReportNoFailFlag:
+    def test_report_no_fail_exits_zero_on_failing_evidence(
+        self, tmp_path: object, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from pathlib import Path
+
+        from reinwright.harness.cli import main as cli_main
+        from reinwright.reporter.summary import save_evidence
+        from reinwright.types import TestEvidence, TestStatus
+
+        report_dir = Path(str(tmp_path)) / "failing-report"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        ev = TestEvidence(
+            test_name="tests/test_fail.py::test_boom",
+            status=TestStatus.FAILED,
+            duration_ms=42.0,
+            error_message="boom",
+        )
+        save_evidence([ev], report_dir / "evidence.json")
+
+        # Default without --no-fail exits 1
+        rc_default = cli_main(["report", str(report_dir), "--no-open"])
+        assert rc_default == 1
+        assert (report_dir / "report.html").is_file()
+        capsys.readouterr()
+
+        # --no-fail exits 0 for directory target while generating reports
+        rc_no_fail = cli_main(
+            [
+                "report",
+                str(report_dir),
+                "--no-open",
+                "--no-fail",
+                "--sarif",
+                str(report_dir / "results.sarif"),
+            ]
+        )
+        assert rc_no_fail == 0
+        assert (report_dir / "report.html").is_file()
+        assert (report_dir / "results.sarif").is_file()
+        capsys.readouterr()
+
+        # --no-fail also exits 0 when targeting an existing HTML report with failing sibling evidence
+        rc_html_default = cli_main(["report", str(report_dir / "report.html"), "--no-open"])
+        assert rc_html_default == 1
+        rc_html_no_fail = cli_main(
+            ["report", str(report_dir / "report.html"), "--no-open", "--no-fail"]
+        )
+        assert rc_html_no_fail == 0
+

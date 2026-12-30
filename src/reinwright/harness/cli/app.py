@@ -172,6 +172,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "help": "Do not open the report in a web browser.",
                     },
                 ),
+                (
+                    ("--no-fail",),
+                    {
+                        "action": "store_true",
+                        "default": False,
+                        "help": "Exit 0 even when tests failed or violated Zero-Trust invariants.",
+                    },
+                ),
             ),
         ),
         (

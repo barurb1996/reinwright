@@ -40,6 +40,29 @@ jobs:
       - name: Run full offline test suite
         run: pytest -m "not browser"
 
+  core-only-install:
+    name: Release Gate (Core-Only Install)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install core package and dev tools only (no optional extras)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run core-only doctor and offline test suite
+        run: |
+          reinwright doctor
+          pytest -m "not browser" -q
+
   browser-integration:
     name: Release Gate (Headless Chromium E2E)
     runs-on: ubuntu-latest
@@ -68,7 +91,7 @@ jobs:
 
   build:
     name: Build sdist and wheel
-    needs: [verify, browser-integration]
+    needs: [verify, core-only-install, browser-integration]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -79,11 +102,49 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build distribution packages
+      - name: Verify release tag matches reinwright.__version__
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          EXPECTED="v$(PYTHONPATH=src python -c 'import reinwright; print(reinwright.__version__)')"
+          if [[ "${RELEASE_TAG}" != "${EXPECTED}" ]]; then
+            echo "Release tag mismatch: ${RELEASE_TAG} != ${EXPECTED}" >&2
+            exit 1
+          fi
+
+      - name: Build and validate distribution packages
         run: |
           python -m pip install --upgrade pip
-          pip install build
+          pip install build twine
           python -m build
+          twine check dist/*
+
+      - name: Smoke-test wheel in clean virtualenv
+        run: |
+          python -m venv /tmp/rw-wheel-smoke
+          /tmp/rw-wheel-smoke/bin/pip install --upgrade pip
+          /tmp/rw-wheel-smoke/bin/pip install dist/*.whl
+          /tmp/rw-wheel-smoke/bin/python - <<'PY'
+          from pathlib import Path
+          import reinwright
+
+          pkg_dir = Path(reinwright.__file__).resolve().parent
+          required = [
+              "py.typed",
+              "core/assets/",
+              "audits/assets/",
+              "reporter/assets/",
+              "core/providers/pricing.json",
+          ]
+          for rel in required:
+              target = pkg_dir / rel
+              if rel.endswith("/"):
+                  assert target.is_dir() and any(target.iterdir()), f"Missing wheel asset dir: {rel}"
+              else:
+                  assert target.is_file(), f"Missing wheel asset file: {rel}"
+          print(f"Wheel smoke OK: reinwright {reinwright.__version__} at {pkg_dir}")
+          PY
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
