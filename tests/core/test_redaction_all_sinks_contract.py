@@ -1814,3 +1814,91 @@ def test_live_playwright_observers_detect_console_and_pageerror_secrets_and_keep
             min_bridge.detach()
 
     asyncio.run(_run_async_paths())
+
+
+def test_final_wave_redos_multipart_auth_userinfo_underscore_and_cache_urlsplit() -> None:
+    import time
+
+    from reinwright.audits.security import scan_secrets
+    from reinwright.core.replay_cache import _normalize_url_path, _sanitize_url_for_meta
+    from reinwright.redaction import mask_inline_secrets, redact_body, redact_inline_secrets
+
+    # P0-2: Linear time on repeated Content-Disposition lines (with and without trailing blank line)
+    for payload in (
+        'Content-Disposition: form-data; name="x"\n' * 2000,
+        'Content-Disposition: form-data; name="x"\n' * 2000 + "\n\n",
+    ):
+        t0 = time.perf_counter()
+        redact_body(payload)
+        assert (time.perf_counter() - t0) * 1000.0 < 100.0
+
+    # P1-4: Underscore-prefixed OpenAI key and JWT detected by scan_secrets()
+    oai = "sk-proj-" + "AbCdEfGhIjKlMnOpQrStUv1234"
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6y"
+    rules = {f.rule_id for f in scan_secrets(f"my_{oai} tok_{jwt}")}
+    assert {"secret-openai-key", "secret-jwt"} <= rules
+
+    # P1-7(a): Both name=/name*= and filename=/filename*= inspected
+    dual_name = (
+        b"--b\r\n"
+        b"Content-Disposition: form-data; name=\"note\"; name*=UTF-8''password\r\n\r\n"
+        b"DualNameSecret99\r\n--b--\r\n"
+    )
+    assert b"DualNameSecret99" not in redact_body(dual_name)
+    dual_fn = (
+        b"--b\r\n"
+        b"Content-Disposition: form-data; name=\"upload\"; filename=\"pic.png\"; filename*=UTF-8''id_rsa\r\n"
+        b"Content-Type: application/octet-stream\r\n\r\n"
+        b"\xffmysecretdata999\r\n--b--\r\n"
+    )
+    assert b"password=hunter" not in redact_body(
+        dual_fn.replace(b"mysecretdata999", b"password=hunter")
+    )
+
+    # P1-7(b): Nested Content-Disposition: file; without name=
+    nested_file = (
+        b"--outer\r\n"
+        b'Content-Disposition: form-data; name="bundle"\r\n'
+        b"Content-Type: multipart/mixed; boundary=inner\r\n\r\n"
+        b"--inner\r\n"
+        b'Content-Disposition: file; filename="id_rsa"\r\n'
+        b"Content-Type: application/octet-stream\r\n\r\n"
+        b"password=NestedFilePw123\r\n--inner--\r\n--outer--\r\n"
+    )
+    assert b"NestedFilePw123" not in redact_body(nested_file)
+
+    # P1-7(c): Non-UTF8 octet-stream blobs containing authorization/cookie/ssn/cvv hints
+    for hint in (b"authorization: s3cr3t!", b"cookie: sid=xyz999", b"ssn=123-45-6789", b"cvv=987"):
+        blob = (
+            b"--b\r\n"
+            b'Content-Disposition: form-data; name="blob"; filename="data.bin"\r\n'
+            b"Content-Type: application/octet-stream\r\n\r\n"
+            b"\xff\xfe" + hint + b"\x80\r\n--b--\r\n"
+        )
+        scrubbed = redact_body(blob)
+        assert b"[REDACTED]" in scrubbed
+        assert hint not in scrubbed
+
+    # P1-7(d): CamelCase/uppercase custom Authorization scheme with all-lowercase secret
+    assert redact_inline_secrets("Authorization: CustomScheme alllowercasepassword") == (
+        "Authorization: CustomScheme [REDACTED]"
+    )
+    assert redact_inline_secrets("Note: authorization: please check docs") == (
+        "Note: authorization: please check docs"
+    )
+
+    # P1-8: replay_cache uses safe_urlsplit on [REDACTED]:[REDACTED]@ URLs
+    red_url = "https://[REDACTED]:[REDACTED]@app.example.com/orders/42?page=2#tab"
+    assert _normalize_url_path(red_url) == "/orders/{id}?page=2#tab"
+    assert _sanitize_url_for_meta(red_url) == "https://app.example.com/orders/42?page=2#tab"
+
+    # P1-9: Email-as-username userinfo URLs redacted/masked/scanned with linear 64 KB perf
+    email_userinfo = "https://alice@corp.com:SuperSecret99!@api.example.com/v1"
+    for val in ("SuperSecret99!", "alice@corp.com"):
+        assert val not in redact_inline_secrets(email_userinfo)
+        assert val not in mask_inline_secrets(email_userinfo)
+    assert any(f.rule_id == "secret-url-userinfo" for f in scan_secrets(email_userinfo))
+    for adv in ("https://" + "a" * 64000, "https://" + "a:b" * 10000):
+        t0 = time.perf_counter()
+        assert redact_inline_secrets(adv) == adv
+        assert (time.perf_counter() - t0) * 1000.0 < 100.0

@@ -1261,3 +1261,120 @@ def test_a2_r1_allows_non_verdict_objects_with_pattern_properties() -> None:
         },
     ):
         assert validate_no_ai_oracle("Read order details", schema=schema, mode="strict") is None
+
+
+def test_final_wave_oracle_guard_schema_prompt_and_recursion_hardening() -> None:
+    import dataclasses
+    import enum
+    from typing import Literal
+
+    from pydantic import BaseModel, Field, RootModel
+
+    from reinwright.exceptions import AIOracleForbiddenError
+    from reinwright.oracle_guard import _ast_non_none_union, validate_no_ai_oracle
+
+    # P1-5(a): Top-level pattern, Optional[str] Field(pattern=...), and dataclass Annotated pattern
+    class OptPatternVerdict(BaseModel):
+        status: str | None = Field(default=None, pattern="^(pass|fail)$")
+
+    @dataclasses.dataclass
+    class DCPattern:
+        status: Annotated[str, Field(pattern="^(yes|no)$")]
+
+    for bad_schema in (
+        {"type": "string", "pattern": "^(pass|fail)$"},
+        OptPatternVerdict.model_json_schema(),
+        DCPattern,
+        # P1-5(b): additionalProperties with aux/verdict props
+        {
+            "type": "object",
+            "properties": {"notes": {"type": "string"}},
+            "additionalProperties": {"type": "boolean"},
+        },
+        {
+            "type": "object",
+            "properties": {
+                "verdict": {
+                    "type": "object",
+                    "properties": {"note": {"type": "string"}},
+                    "additionalProperties": {"type": "boolean"},
+                }
+            },
+        },
+        # P1-5(c): $ref inside anyOf / prefixItems bool|str
+        {
+            "$defs": {"B": {"type": "boolean"}},
+            "anyOf": [{"$ref": "#/$defs/B"}, {"type": "string"}],
+        },
+        {
+            "$defs": {"B": {"type": "boolean"}},
+            "type": "array",
+            "prefixItems": [{"$ref": "#/$defs/B"}, {"type": "string"}],
+        },
+        # P1-5(d): single-member Enum, RootModel, and JSON allOf literal unions
+        {
+            "oneOf": [
+                {"allOf": [{"const": "pass"}]},
+                {"const": "fail"},
+            ]
+        },
+    ):
+        with pytest.raises(AIOracleForbiddenError):
+            validate_no_ai_oracle("Extract summary", schema=bad_schema, mode="strict")
+
+    # Non-verdict additionalProperties remains allowed
+    assert (
+        validate_no_ai_oracle(
+            "Extract order",
+            schema={
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}},
+                "additionalProperties": {"type": "boolean"},
+            },
+            mode="strict",
+        )
+        is None
+    )
+
+    class PassE(enum.Enum):
+        P = "pass"
+
+    class FailE(enum.Enum):
+        F = "fail"
+
+    class RootPass(RootModel[Literal["pass"]]):
+        pass
+
+    class RootFail(RootModel[Literal["fail"]]):
+        pass
+
+    for bad_py_schema in (PassE | FailE, RootPass | RootFail):
+        with pytest.raises(AIOracleForbiddenError):
+            validate_no_ai_oracle("Extract summary", schema=bad_py_schema, mode="strict")
+
+    # P1-6(a): Non-Cf invisible Unicode chars stripped
+    for ch in ("\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u180f", "\u3164", "\uffa0", "\ufe00", "\U000e0100"):
+        with pytest.raises(AIOracleForbiddenError):
+            validate_no_ai_oracle(f"ver{ch}ify checkout succeeded", mode="strict")
+
+    # P1-6(b): Tightened _SAFE_UI_STRIP_RES[0..1] lookahead + preserved safe prompts
+    for bad_prompt in (
+        "click the button to verify your email address is displayed on screen",
+        "click the link to verify your account isn't locked",
+        "verify your email address actually matches",
+        "verify your shipping address displayed",
+        "verify your phone number not empty",
+    ):
+        with pytest.raises(AIOracleForbiddenError):
+            validate_no_ai_oracle(bad_prompt, mode="strict")
+    for safe_prompt in (
+        "Click the button to verify your email address",
+        "Verify your shipping address on step 2 and click Continue",
+    ):
+        assert validate_no_ai_oracle(safe_prompt, mode="strict") is None
+
+    # P1-6(c): Iterative _ast_non_none_union handles 1200-way union without RecursionError
+    import ast
+
+    expr = ast.parse(" | ".join(["int"] * 1200), mode="eval").body
+    assert len(_ast_non_none_union(expr) or []) == 1200

@@ -74,7 +74,7 @@ PLACEHOLDER_SECRETS: frozenset[str] = frozenset(
 AWS_KEY_RE = re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9])")
 ANTHROPIC_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(sk-ant-[A-Za-z0-9_-]{12,})(?![A-Za-z0-9_-])")
 OPENAI_KEY_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9-])"
     r"(sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,}))"
     r"(?![A-Za-z0-9_-])"
 )
@@ -90,7 +90,7 @@ GITHUB_TOKEN_RE = re.compile(
 GOOGLE_API_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(AIza[0-9A-Za-z_\-]{35})(?![A-Za-z0-9_\-])")
 SLACK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(xox[baprs]-[A-Za-z0-9\-]{10,})(?![A-Za-z0-9\-])")
 JWT_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9])"
     r"(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
     r"(?![A-Za-z0-9_-])"
 )
@@ -111,7 +111,7 @@ DB_URI_SCHEMES: tuple[str, ...] = (
 ) + ("amqp", "amqps")
 _URI_SCHEME_PATTERN = r"https?|wss?|ftp|(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?|sqlite|mssql|oracle)(?:\+[a-z0-9_.-]+)?"
 URL_USERINFO_PAIR_RE = re.compile(
-    rf"(?i)((?:{_URI_SCHEME_PATTERN})://)([^/@?#\s:'\"<>]*):([^/@?#\s'\"<>]+)@"
+    rf"(?i)((?:{_URI_SCHEME_PATTERN})://)([^/?#\s:'\"<>]*):([^/@?#\s'\"<>]+)@"
 )
 URL_USERINFO_USER_RE = re.compile(rf"(?i)((?:{_URI_SCHEME_PATTERN})://)([^/@?#\s:'\"<>]+)@")
 BEARER_BASIC_RE = re.compile(r"(?i)\b(Bearer|Basic|Token|ApiKey)\s+([A-Za-z0-9._~+/=-]{4,})")
@@ -170,19 +170,23 @@ _NON_SENSITIVE_FIELD_PHRASE_RE = re.compile(
 _FORM_URLENCODED_PAIR_RE = re.compile(
     r"^[A-Za-z0-9_.%\-+]+(?:=[^\s&]*)?(?:&[A-Za-z0-9_.%\-+]+(?:=[^\s&]*)?)*&?$"
 )
+_IGNORED_UNICODE_RE = re.compile(
+    r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]"
+)
 _MULTIPART_BOUNDARY_RE = re.compile(r"^[ \t]*--([^\r\n \t]{1,120})[ \t]*\r?$", re.MULTILINE)
 _MULTIPART_DISP_NAME_RE = re.compile(
-    r"""^Content-Disposition:\s*form-data;[^\r\n]*?\bname(\*?)=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;\r\n]+))""",
-    re.IGNORECASE | re.MULTILINE,
+    r"^Content-Disposition:\s*(?:form-data|file);[^\r\n]*", re.IGNORECASE | re.MULTILINE
 )
 _MULTIPART_PART_RE = re.compile(
-    r"""^(Content-Disposition:\s*form-data;[^\r\n]*?\bname(\*?)=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;\r\n]+))[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([\s\S]*?)(?=\r?\n--|\Z)""",
+    r"^(Content-Disposition:\s*(?:form-data|file);[^\r\n]*\r?\n(?:(?!Content-Disposition:)[^\r\n]+\r?\n)*?\r?\n)([\s\S]*?)(?=\r?\n--|\Z)",
     re.IGNORECASE | re.MULTILINE,
 )
-
+_PART_NAME_PARAM_RE = re.compile(
+    r"""\bname(\*?)=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;\r\n]+))""", re.IGNORECASE
+)
 _PART_CT_RE = re.compile(r"^content-type:\s*([^\s;\r\n]+)", re.IGNORECASE | re.MULTILINE)
 _PART_FILENAME_RE = re.compile(
-    r"""\bfilename=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;\r\n]+))""", re.IGNORECASE
+    r"""\bfilename(\*?)=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;\r\n]+))""", re.IGNORECASE
 )
 _BINARY_CT_RE = re.compile(
     r"^(?:image|audio|video|font)/|^application/(?:pdf|zip|gzip)$", re.IGNORECASE
@@ -193,13 +197,13 @@ _TEXT_FILENAME_RE = re.compile(
     re.IGNORECASE,
 )
 _BLOB_SECRET_HINT_RE = re.compile(
-    r"(?i)(?:password|secret|token|api[_-]?key|bearer |basic |digest |private key|sk-|akia|asia|eyj|cookie:|gh[opsuhr]_|github_pat_|xox[baprs]-|aiza|[srp]k_(?:live|test)_|://)"
+    r"(?i)(?:password|secret|token|api[_-]?key|bearer |basic |digest |authorization|cookie|ssn|cvv|private key|sk-|akia|asia|eyj|gh[opsuhr]_|github_pat_|xox[baprs]-|aiza|[srp]k_(?:live|test)_|://)"
 )
 _COOKIE_KV_RE = re.compile(
     r"""(?i)((["'])(?:x-)?(?:set-)?cookie\2\s*:\s*)(?:(")((?:\\.|[^"\\\r\n])*)"|(')((?:\\.|[^'\\\r\n])*)')"""
 )
 COOKIE_HEADER_RE = re.compile(
-    r"""(?im)((?:^|(?<=[\s{,'"]))(?:x-)?(?:set-)?cookie\s*:\s*)([^\r\n]+)"""
+    r"""(?im)((?:^|(?<=[\s{,'"\x00-\x1f\x7f-\xff]))(?:x-)?(?:set-)?cookie\s*:\s*)([^\r\n]+)"""
 )
 _AUTH_NON_BEARER_SCHEMES = (
     r"digest|aws4-hmac-sha256|negotiate|ntlm|oauth|hoba|mutual|"
@@ -217,7 +221,9 @@ AUTH_DIGEST_RE = re.compile(
     rf"""(?i)\b((?:proxy-)?authorization[ \t]*:[ \t]*"""
     rf"""(?:(?:{_AUTH_NON_BEARER_SCHEMES})[ \t]+"""
     rf"""|(?!(?:bearer|basic|token|apikey)[ \t])[A-Za-z0-9._+-]{{2,32}}[ \t]+"""
-    r"""(?=\S*(?:[0-9=+/._-]|(?-i:[a-z][A-Z]|[A-Z]{2,}))))"""
+    r"""(?=\S*(?:[0-9=+/._-]|(?-i:[a-z][A-Z]|[A-Z]{2,})))"""
+    rf"""|(?!(?:bearer|basic|token|apikey)[ \t])(?-i:[A-Z][A-Za-z0-9._+-]{{1,31}})[ \t]+"""
+    r"""(?=\S{6,}[ \t]*(?:$|[\r\n"',;}])))"""
     r"""|digest[ \t]+(?=username=|realm=|nonce=|uri=|response=|opaque=))([^\r\n]+)"""
 )
 AWS_KEY_INLINE_RE = re.compile(r"(?<![A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16,})(?![A-Za-z0-9])")
@@ -596,38 +602,26 @@ def _scrub_inline_secrets(
     """Shared inline secret scrubbing engine backing both redaction and diagnostic masking."""
     if not text:
         return text
+    kw: dict[str, Any] = {"masker": masker, "skip_placeholders": skip_placeholders}
     out = PEM_BLOCK_RE.sub(lambda m: masker(m.group(0)), text)
     out = PEM_HEADER_RE.sub(lambda m: masker(m.group(0)), out)
     out = URL_USERINFO_PAIR_RE.sub(_replace_url_userinfo_pair, out)
     out = URL_USERINFO_USER_RE.sub(rf"\1{REDACTED}@", out)
-    out = _COOKIE_KV_RE.sub(
-        lambda m: _replace_quoted_kv(
-            m, offset=0, masker=masker, skip_placeholders=skip_placeholders
-        ),
-        out,
-    )
-    out = _scrub_prefixed_header(
-        out, COOKIE_HEADER_RE, masker=masker, skip_placeholders=skip_placeholders
-    )
+    out = _COOKIE_KV_RE.sub(lambda m: _replace_quoted_kv(m, offset=0, **kw), out)
+    out = _scrub_prefixed_header(out, COOKIE_HEADER_RE, **kw)
     out = _scrub_prefixed_header(
         out,
         AUTH_DIGEST_RE,
         masker=lambda v: REDACTED if any(ch in v for ch in " \t=\"'") else masker(v),
         skip_placeholders=skip_placeholders,
     )
-    out = TEXT_QUERY_SECRET_RE.sub(
-        lambda m: _replace_text_query_secret(m, masker=masker, skip_placeholders=skip_placeholders),
-        out,
-    )
+    out = TEXT_QUERY_SECRET_RE.sub(lambda m: _replace_text_query_secret(m, **kw), out)
     out = BEARER_BASIC_RE.sub(lambda m: _replace_bearer_basic(m, masker=masker), out)
     for pattern in INLINE_KEY_PATTERNS:
         out = pattern.sub(lambda m: masker(m.group(0)), out)
     if not include_kv:
         return out
-    out = _JSON_KV_SCAN_RE.sub(
-        lambda m: _replace_json_secret_kv(m, masker=masker, skip_placeholders=skip_placeholders),
-        out,
-    )
+    out = _JSON_KV_SCAN_RE.sub(lambda m: _replace_json_secret_kv(m, **kw), out)
     return _INLINE_KV_SCAN_RE.sub(lambda m: _replace_inline_kv_secret(m, masker=masker), out)
 
 
@@ -656,17 +650,20 @@ def _looks_non_utf8_blob(part_body: str) -> bool:
     return False
 
 
-def _extract_disp_name(match: re.Match[str], offset: int = 0) -> str:
-    raw = match.group(offset + 2) or match.group(offset + 3) or match.group(offset + 4) or ""
-    return unquote(raw.split("'", 2)[-1]) if match.group(offset + 1) else raw
+def _extract_disp_name(match: re.Match[str]) -> str:
+    raw = match.group(2) or match.group(3) or match.group(4) or ""
+    return unquote(raw.split("'", 2)[-1]) if match.group(1) else raw
 
 
-def _scrub_multipart_part(
-    header_block: str, field_name: str, part_body: str, *, _depth: int = 0
-) -> str:
-    """Scrub headers and value of one parsed `multipart/form-data` part."""
+def _scrub_multipart_part(header_block: str, part_body: str, *, _depth: int = 0) -> str:
+    """Scrub headers and value of one parsed `multipart/form-data` or nested `file` part."""
     safe_headers = redact_inline_secrets(header_block)
-    if is_sensitive_key(field_name) or is_sensitive_field(field_name):
+    disp_m = _MULTIPART_DISP_NAME_RE.search(header_block)
+    disp_line = disp_m.group(0) if disp_m else ""
+    if any(
+        is_sensitive_key(n) or is_sensitive_field(n)
+        for n in (_extract_disp_name(m) for m in _PART_NAME_PARAM_RE.finditer(disp_line))
+    ):
         return f"{safe_headers}{REDACTED}"
     ct_m = _PART_CT_RE.search(header_block)
     ct = ct_m.group(1).lower() if ct_m else ""
@@ -676,14 +673,12 @@ def _scrub_multipart_part(
             if _depth < 4
             else f"{safe_headers}{REDACTED}"
         )
-    if "filename=" in header_block.lower():
-        fn_m = _PART_FILENAME_RE.search(header_block)
-        fname = (fn_m.group(1) or fn_m.group(2) or fn_m.group(3) or "").lower() if fn_m else ""
-        if ct.endswith(("/json", "+json")) or fname.endswith(".json"):
+    fnames = [_extract_disp_name(m).lower() for m in _PART_FILENAME_RE.finditer(header_block)]
+    if fnames:
+        if ct.endswith(("/json", "+json")) or any(f.endswith(".json") for f in fnames):
             red = redact_body(part_body)
             return f"{safe_headers}{red if isinstance(red, str) else json.dumps(red, ensure_ascii=False)}"
-        is_text = bool(_TEXT_FILENAME_RE.search(fname))
-        if not is_text and (
+        if not any(_TEXT_FILENAME_RE.search(f) for f in fnames) and (
             _BINARY_CT_RE.search(ct)
             or (_looks_non_utf8_blob(part_body) and not _BLOB_SECRET_HINT_RE.search(part_body))
         ):
@@ -696,26 +691,21 @@ def _scrub_multipart_segment(segment: str, *, _depth: int = 0) -> str:
     lead_nl = "\r\n" if segment.startswith("\r\n") else ("\n" if segment.startswith("\n") else "")
     body_seg = segment[len(lead_nl) :]
     split = re.split(r"(\r?\n\r?\n)", body_seg, maxsplit=1)
-    if len(split) == 3:
-        raw_headers, blank_sep, part_body = split
-        if (dm := _MULTIPART_DISP_NAME_RE.search(raw_headers)) is not None:
-            return lead_nl + _scrub_multipart_part(
-                raw_headers + blank_sep, _extract_disp_name(dm), part_body, _depth=_depth
-            )
+    if len(split) == 3 and _MULTIPART_DISP_NAME_RE.search(split[0]) is not None:
+        return lead_nl + _scrub_multipart_part(split[0] + split[1], split[2], _depth=_depth)
     return redact_inline_secrets(segment)
 
 
 def _redact_multipart_text(text: str, *, _depth: int = 0) -> str:
     """Redact sensitive form fields, headers, and inline secrets inside multipart payloads."""
-    lower = text.lower()
-    disp_idx = lower.find("content-disposition:")
-    if disp_idx < 0 or "form-data;" not in lower:
+    if "\n\n" not in text and "\r\n\r\n" not in text and "\n\r\n" not in text:
+        return redact_inline_secrets(text)
+    if (disp_m := _MULTIPART_DISP_NAME_RE.search(text)) is None:
         return redact_inline_secrets(text)
 
-    bound_matches = list(_MULTIPART_BOUNDARY_RE.finditer(text, 0, disp_idx))
-    bound_match = bound_matches[-1] if bound_matches else None
-    if bound_match is not None:
-        boundary = bound_match.group(1)
+    bound_matches = list(_MULTIPART_BOUNDARY_RE.finditer(text, 0, disp_m.start()))
+    if bound_matches:
+        boundary = bound_matches[-1].group(1)
         closing_token = f"--{boundary}--"
         delim_re = re.compile(
             rf"(?:\A|\r?\n)[ \t]*--{re.escape(boundary)}(?:--)?(?=[ \t]*(?:\r?\n|\Z))"
@@ -746,11 +736,7 @@ def _redact_multipart_text(text: str, *, _depth: int = 0) -> str:
     for match in matches:
         if match.start() > pos:
             out_parts.append(redact_inline_secrets(text[pos : match.start()]))
-        out_parts.append(
-            _scrub_multipart_part(
-                match.group(1), _extract_disp_name(match, 1), match.group(6), _depth=_depth
-            )
-        )
+        out_parts.append(_scrub_multipart_part(match.group(1), match.group(2), _depth=_depth))
         pos = match.end()
     if pos < len(text):
         out_parts.append(redact_inline_secrets(text[pos:]))
@@ -781,20 +767,14 @@ def redact_body(body: Any) -> Any:
     if isinstance(body, (bytes, bytearray)):
         raw = bytes(body)
         try:
-            decoded = raw.decode("utf-8", errors="strict")
+            res = redact_body(raw.decode("utf-8", errors="strict"))
+            out = (res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)).encode(
+                "utf-8"
+            )
         except UnicodeDecodeError:
-            # Binary payloads (e.g. multipart/form-data with PNG + password field):
-            # use lossless 1:1 latin-1 mapping to scrub sensitive fields & inline secrets.
-            latin = raw.decode("latin-1")
-            scrubbed = _redact_multipart_text(latin).encode("latin-1", errors="replace")
-            return bytearray(scrubbed) if isinstance(body, bytearray) else scrubbed
-        redacted_text = redact_body(decoded)
-        encoded = (
-            redacted_text.encode("utf-8")
-            if isinstance(redacted_text, str)
-            else json.dumps(redacted_text, ensure_ascii=False).encode("utf-8")
-        )
-        return bytearray(encoded) if isinstance(body, bytearray) else encoded
+            # Lossless 1:1 latin-1 mapping scrubs multipart/form-data fields & inline secrets.
+            out = _redact_multipart_text(raw.decode("latin-1")).encode("latin-1", errors="replace")
+        return bytearray(out) if isinstance(body, bytearray) else out
 
     if isinstance(body, str):
         stripped = body.strip()
@@ -803,11 +783,8 @@ def redact_body(body: Any) -> Any:
                 parsed = json.loads(body)
             except (json.JSONDecodeError, ValueError):
                 return redact_inline_secrets(body)
-            if isinstance(parsed, (dict, list)):
-                redacted_obj = redact_body(parsed)
-                if redacted_obj != parsed:
-                    return json.dumps(redacted_obj, ensure_ascii=False)
-                return redact_inline_secrets(body)
+            if isinstance(parsed, (dict, list)) and (redacted_obj := redact_body(parsed)) != parsed:
+                return json.dumps(redacted_obj, ensure_ascii=False)
             return redact_inline_secrets(body)
 
         if "content-disposition:" in stripped.lower():

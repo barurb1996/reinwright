@@ -21,7 +21,7 @@ import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlunsplit
 
 from pydantic import ValidationError
 
@@ -34,6 +34,7 @@ from reinwright.redaction import (
     redact_body,
     redact_inline_secrets,
     redact_url,
+    safe_urlsplit,
     scrub_secret_values,
 )
 from reinwright.types import ActionType, AgentAction, ElementMark
@@ -977,7 +978,7 @@ def _normalize_url_path(url: str) -> str:
     if not raw:
         return "/"
     try:
-        parsed = urlsplit(raw)
+        parsed = safe_urlsplit(raw)
     except ValueError:
         cleaned = redact_inline_secrets(raw)
         path_only = cleaned.split("?", 1)[0].split("#", 1)[0]
@@ -1043,7 +1044,7 @@ def _sanitize_url_for_meta(url: str) -> str:
     if not raw:
         return ""
     try:
-        parsed = urlsplit(raw)
+        parsed = safe_urlsplit(raw)
         safe_netloc = _strip_netloc_userinfo(parsed.netloc)
         safe_path = redact_inline_secrets(
             parsed.path or ("/" if parsed.scheme and safe_netloc else "")

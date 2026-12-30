@@ -2016,3 +2016,77 @@ class TestP0SdkAsyncAndToolFixes:
             "test_checkout and not test_slow",
         ]
         assert _validate_extra_args(["-m", "smoke-test"]) == ["-m", "smoke-test"]
+
+    @pytest.mark.parametrize(
+        "invisible_url",
+        [
+            "http://127.0.0.1\u034f/",
+            "http://127.0.0.1\u115f/",
+            "http://127.0.0.1\u1160/",
+            "http://127.0.0.1\u17b4/",
+            "http://127.0.0.1\u17b5/",
+            "http://127.0.0.1\u180f/",
+            "http://127.0.0.1\u3164/",
+            "http://127.0.0.1\uffa0/",
+            "http://127.0.0.1\ufe00/",
+            "http://127.0.0.1\U000e0100/",
+            "http://127.0.0.1\U000e01ef/",
+        ],
+    )
+    def test_ssrf_blocks_uts46_ignored_non_cf_chars_pre_dns(
+        self, monkeypatch: pytest.MonkeyPatch, invisible_url: str
+    ) -> None:
+        from reinwright.harness.mcp.ssrf import _validate_http_url
+
+        dns_calls: list[str] = []
+        monkeypatch.setattr(socket, "getaddrinfo", lambda h, p, *a, **kw: dns_calls.append(h))
+        with pytest.raises(ValueError, match="invisible/control"):
+            _validate_http_url(invisible_url)
+        assert dns_calls == []
+
+    def test_ssrf_idna2008_uts46_alignment_and_canonical_host_rewrite(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from urllib.parse import urlsplit
+
+        import httpx
+
+        from reinwright.harness.mcp.ssrf import _validate_extra_args, _validate_http_url
+
+        dns_calls: list[str] = []
+
+        def _split_brain_dns(host: str, port: int, *a: Any, **kw: Any) -> list[Any]:
+            dns_calls.append(host)
+            ip = "169.254.169.254" if host == "xn--zca.evil.com" else "93.184.216.34"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, int(port)))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _split_brain_dns)
+        # Must resolve UTS#46/IDNA 2008 host (xn--zca.evil.com), NOT IDNA 2003 (ss.evil.com)
+        with pytest.raises(ValueError, match="169.254.169.254"):
+            _validate_http_url("http://ß.evil.com/")
+        assert dns_calls == ["xn--zca.evil.com"]
+
+        # Safe target returns exact canonical ASCII host matching httpx.URL
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda h, p, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(p)))
+            ],
+        )
+        ret = _validate_http_url("https://user:pass@ß.safe.test:8443/v1?a=1#frag")
+        assert ret == "https://user:pass@xn--zca.safe.test:8443/v1?a=1#frag"
+        assert urlsplit(ret).hostname == "xn--zca.safe.test" == httpx.URL(ret).raw_host.decode()
+        assert _validate_http_url("https://münchen.de/") == "https://xn--mnchen-3ya.de/"
+        assert _validate_http_url("http://ς.safe.test/") == "http://xn--3xa.safe.test/"
+        assert _validate_extra_args(["--reinwright-api-base-url=http://ß.safe.test/api"]) == [
+            "--reinwright-api-base-url=http://xn--zca.safe.test/api"
+        ]
+
+        # Defensive fallback when `idna` is unavailable rejects divergent chars pre-DNS
+        import sys
+
+        monkeypatch.setitem(sys.modules, "idna", None)
+        for bad in ("http://ß.safe.test/", "http://ẞ.safe.test/", "http://ς.safe.test/"):
+            with pytest.raises(ValueError, match="IDNA-divergent"):
+                _validate_http_url(bad)

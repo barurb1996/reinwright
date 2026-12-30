@@ -396,3 +396,34 @@ def test_p1_action_yml_validates_extras_and_uses_heredoc_outputs() -> None:
     for step in parsed["runs"]["steps"]:
         run_block = step.get("run", "")
         assert "${{ inputs." not in run_block
+
+
+def test_p0_async_read_page_text_reraises_when_all_readers_fail() -> None:
+    from reinwright.harness.async_harness import AsyncAssertionHarness
+
+    class _FailingPage:
+        def on(self, *_a: Any) -> None:
+            pass
+
+        def remove_listener(self, *_a: Any) -> None:
+            pass
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def evaluate(self, _js: str) -> str:
+            raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
+
+        async def inner_text(self, _sel: str) -> str:
+            raise RuntimeError("Timeout 30000ms exceeded")
+
+        async def content(self) -> str:
+            raise RuntimeError("ProtocolError: Target context gone")
+
+    async def _run() -> None:
+        h = AsyncAssertionHarness(test_name="nav_race")
+        h.attach_async_page(_FailingPage())
+        with pytest.raises(RuntimeError, match="Target context gone"):
+            await h.expect_text("Internal Server Error", present=False)
+
+    asyncio.run(_run())

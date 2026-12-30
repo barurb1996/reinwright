@@ -12,9 +12,10 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlsplit, urlunsplit
 
 from reinwright.redaction import (
+    _IGNORED_UNICODE_RE,
     REDACTED,
     is_sensitive_header_name,
     is_sensitive_key,
@@ -64,14 +65,8 @@ _BLOCKED_IPV4_NETWORKS = tuple(
 )
 _BLOCKED_PRIVATE_IPV4_NETWORKS = tuple(
     ipaddress.IPv4Network(n)
-    for n in (
-        "127.0.0.0/8",
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "0.0.0.0/8",
-        "100.64.0.0/10",
-    )
+    for n in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    + ("0.0.0.0/8", "100.64.0.0/10")
 )
 _BLOCKED_IPV6_NETWORKS = tuple(
     ipaddress.IPv6Network(n) for n in ("fe80::/10", "fd00:ec2::254/128", "ff00::/8")
@@ -180,13 +175,11 @@ def _ensure_within_workspace(raw_path: str, *, field_name: str) -> Path:
     if _has_path_traversal(raw_path):
         raise ValueError(f"Path traversal ('..') is forbidden in {field_name}: {raw_path!r}")
     root = _get_workspace_root()
-    if os.name != "nt" and _WINDOWS_ABS_PATH_RE.match(raw_path):
-        raise ValueError(
-            f"{field_name} {raw_path!r} resolves outside workspace root {str(root)!r}."
-        )
     candidate = Path(raw_path)
     resolved = (candidate if candidate.is_absolute() else root / candidate).resolve()
-    if not resolved.is_relative_to(root):
+    if (os.name != "nt" and _WINDOWS_ABS_PATH_RE.match(raw_path)) or not resolved.is_relative_to(
+        root
+    ):
         raise ValueError(
             f"{field_name} {raw_path!r} resolves outside workspace root {str(root)!r}."
         )
@@ -283,24 +276,36 @@ def _resolve_allow_private_network(
     *, allow_private_hosts: bool | None = None, allow_private_network: bool | None = None
 ) -> bool:
     """Resolve private-network flags consistently with fail-closed semantics."""
-    if allow_private_hosts is None and allow_private_network is None:
-        return False
-    if allow_private_hosts is not None and allow_private_network is not None:
-        return bool(allow_private_hosts) and bool(allow_private_network)
-    return (
-        bool(allow_private_hosts)
-        if allow_private_hosts is not None
-        else bool(allow_private_network)
-    )
+    flags = [bool(f) for f in (allow_private_hosts, allow_private_network) if f is not None]
+    return bool(flags) and all(flags)
+
+
+_IDNA_DIVERGENT_CHARS = frozenset({"ß", "ẞ", "ς"})
+
+
+def _encode_idna_uts46(norm: str, raw_hostname: str) -> str:
+    """Encode non-ASCII hostnames via UTS#46/IDNA 2008 to match httpx and Chromium."""
+    try:
+        import idna
+    except ImportError:
+        if any(ch in _IDNA_DIVERGENT_CHARS for ch in norm):
+            raise ValueError(
+                f"Blocked IDNA-divergent hostname {raw_hostname!r} without `idna` (SSRF protection)."
+            ) from None
+        return norm.encode("idna").decode("ascii")
+    return idna.encode(norm, uts46=True, transitional=False).decode("ascii")
 
 
 def _normalize_hostname(
     hostname: str, *, allow_ipv6_zone: bool = False, raw_host_part: str = ""
 ) -> str:
-    """Normalize Unicode/IDNA hostnames and reject ``%``, control/``Cf``, or delimiter tricks."""
+    """Normalize Unicode/IDNA hostnames and reject ``%``, control/invisible, or delimiter tricks."""
     raw = hostname.strip()
     norm = unicodedata.normalize("NFKC", raw).translate(_IDNA_DOT_MAP).lower()
-    if any(unicodedata.category(c) == "Cf" or ord(c) < 0x20 or c == "\x7f" for c in raw + norm):
+    if (
+        any(unicodedata.category(c) == "Cf" or ord(c) < 0x20 or c == "\x7f" for c in raw + norm)
+        or _IGNORED_UNICODE_RE.search(raw + norm) is not None
+    ):
         raise ValueError(f"Blocked invisible/control chars in {hostname!r} (SSRF protection).")
     if "%" in norm:
         if not (
@@ -314,7 +319,7 @@ def _normalize_hostname(
     if norm.isascii():
         return norm
     try:
-        return norm.encode("idna").decode("ascii")
+        return _encode_idna_uts46(norm, hostname)
     except UnicodeError as exc:
         raise ValueError(f"Blocked invalid IDNA hostname {hostname!r} (SSRF protection).") from exc
 
@@ -451,7 +456,7 @@ def _validate_network_url(
     if _has_forbidden_url_chars(url):
         raise ValueError("URL must not contain backslashes or control characters.")
     cleaned = url.strip()
-    parsed = urlparse(cleaned)
+    parsed = urlsplit(cleaned)
     scheme = parsed.scheme.lower()
     if scheme not in allowed_schemes:
         names = " and ".join(f"'{s}'" for s in sorted(allowed_schemes))
@@ -461,10 +466,14 @@ def _validate_network_url(
     hostname = parsed.hostname
     if not parsed.netloc or not hostname:
         raise ValueError(f"URL must include a hostname: {cleaned!r}")
-    raw_host_part = parsed.netloc.rsplit("@", 1)[-1]
+    raw_userinfo, sep, raw_host_part = parsed.netloc.rpartition("@")
     norm_host = _normalize_hostname(hostname, allow_ipv6_zone=True, raw_host_part=raw_host_part)
     if _is_blocked_metadata_hostname(norm_host):
         raise ValueError(f"Blocked cloud metadata hostname {hostname!r} (SSRF protection).")
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in URL {cleaned!r}: {exc}") from exc
     parsed_ip = _parse_ip_address(norm_host)
     if parsed_ip is not None:
         if _is_blocked_ssrf_ip(parsed_ip, allow_private_network=allow_private_network):
@@ -472,12 +481,16 @@ def _validate_network_url(
                 f"Blocked link-local, private network, or cloud metadata IP address {hostname!r} (SSRF protection)."
             )
     else:
-        try:
-            port = parsed.port or _DEFAULT_SCHEME_PORTS[scheme]
-        except ValueError as exc:
-            raise ValueError(f"Invalid port in URL {cleaned!r}: {exc}") from exc
-        _validate_resolved_dns(norm_host, port, allow_private_network=allow_private_network)
-    return cleaned
+        _validate_resolved_dns(
+            norm_host,
+            parsed_port or _DEFAULT_SCHEME_PORTS[scheme],
+            allow_private_network=allow_private_network,
+        )
+    host_tok = f"[{norm_host}]" if ":" in norm_host else norm_host
+    new_hostport = f"{host_tok}:{parsed_port}" if parsed_port is not None else host_tok
+    return urlunsplit(
+        (scheme, f"{raw_userinfo}{sep}{new_hostport}", parsed.path, parsed.query, parsed.fragment)
+    )
 
 
 def _validate_http_url(url: str, *, allow_private_network: bool = False) -> str:

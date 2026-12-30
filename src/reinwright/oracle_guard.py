@@ -18,7 +18,7 @@ from pydantic import BaseModel, RootModel
 from pydantic.fields import FieldInfo
 
 from reinwright.exceptions import AIOracleForbiddenError
-from reinwright.redaction import redact_inline_secrets, redact_url
+from reinwright.redaction import _IGNORED_UNICODE_RE, redact_inline_secrets, redact_url
 from reinwright.types import OracleGuardEvent
 
 OracleGuardMode = Literal["strict", "warn", "off"]
@@ -47,11 +47,12 @@ _SHORT_UI_SPECS = (
     (_rx(_UNQ_SEL_PAT), "{prefix} {suffix}"),
 )
 _DIRECT_UI_CLICK_RE = _rx(_CLICK_PAT)
+_UI_VERDICT_LOOKAHEAD = r"(?!(?:\s+(?:is|are|was|were|be|being|been|has|have|had|must|should|shall|will|would|can|could|may|might|(?:is|are|was|were|has|have|does|did|wo|ca|should|must)n't|actually|still|correctly|properly|truly|really|not|shows?|displays?|displayed|shown|visible|hidden|present|missing|empty|rejected|accepted|valid|invalid|matched|contains?|equals?|matches?|exists?|appears?|renders?|works?|worked|loads?|loaded|returns?|returned|succeed(?:s|ed)?|pass(?:es|ed)?|fail(?:s|ed)?|changed|updated)\b|\s*(?:==|!=|>=|<=|=|>|<)))"
 _SAFE_UI_STRIP_RES = tuple(
     _rx(p)
     for p in (
-        r"\b(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|follow(?:ing)?|open(?:ing)?|select(?:ing)?)\s+(?:the|a|an)\s+(?:[A-Za-z0-9_-]+\s+){0,2}(?:link|button|btn|option|item|url|cta)\s+to\s+verif(?:y|ying)\s+(?:(?:your|my|the|their|user(?:'s)?)\s+)?(?:account|email(?:\s+address)?|phone(?:\s+number)?|identity|address|number|code|profile|registration|membership)\b",
-        r"\bverif(?:y|ying)\s+(?:(?:(?:the|your|my|this|that)\s+)?(?:(?:2fa|mfa|otp|sms|verification|email|phone|identity|account|security)\s+(?:code|token|pin|step|link)\b|(?:2fa|mfa|otp|sms)\b(?!\s+(?:code|token|pin|step|link)\b))|(?:your|my)\s+(?:(?:shipping|billing|mailing|delivery|home|work)\s+)?(?>email(?:\s+address)?|phone(?:\s+number)?|address|identity|account(?:\s+(?:details|info(?:rmation)?))?|profile(?:\s+(?:details|info(?:rmation)?))?|details|info(?:rmation)?)\b)(?!(?:\s+(?:is|are|was|were|be|being|been|has|have|had|must|should|shall|will|would|can|could|may|might|shows?|displays?|contains?|equals?|matches?|exists?|appears?|renders?|works?|worked|loads?|loaded|returns?|returned|succeed(?:s|ed)?|pass(?:es|ed)?|fail(?:s|ed)?|changed|updated)\b|\s*(?:==|!=|>=|<=|=|>|<)))",
+        rf"\b(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|follow(?:ing)?|open(?:ing)?|select(?:ing)?)\s+(?:the|a|an)\s+(?:[A-Za-z0-9_-]+\s+){{0,2}}(?:link|button|btn|option|item|url|cta)\s+to\s+verif(?:y|ying)\s+(?:(?:your|my|the|their|user(?:'s)?)\s+)?(?>email(?:\s+address)?|phone(?:\s+number)?|account|identity|address|number|code|profile|registration|membership)\b{_UI_VERDICT_LOOKAHEAD}",
+        rf"\bverif(?:y|ying)\s+(?:(?:(?:the|your|my|this|that)\s+)?(?:(?:2fa|mfa|otp|sms|verification|email|phone|identity|account|security)\s+(?:code|token|pin|step|link)\b|(?:2fa|mfa|otp|sms)\b(?!\s+(?:code|token|pin|step|link)\b))|(?:your|my)\s+(?:(?:shipping|billing|mailing|delivery|home|work)\s+)?(?>email(?:\s+address)?|phone(?:\s+number)?|address|identity|account(?:\s+(?:details|info(?:rmation)?))?|profile(?:\s+(?:details|info(?:rmation)?))?|details|info(?:rmation)?)\b){_UI_VERDICT_LOOKAHEAD}",
         r"\b(?:(?:check(?:ing|s)?\s+(?:if|whether)|ensur(?:e|ing|es)\s+that)\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:modal|dialog|popup|popover|banner|toast|cookie|overlay|alert|notice|drawer|prompt|tooltip|sidebar|menu|panel|accordion|section|dropdown|checkbox|toggle|switch|tab|form)\s+(?:(?:currently|already|still)\s+)?(?:is\s+(?:not\s+)?(?:open|closed|collapsed|expanded|visible|hidden|shown|checked|unchecked|enabled|disabled|selected|displayed|present|there|empty|filled|showing|gone|dismissed|removed|disappeared)|has\s+(?:closed|dismissed|disappeared)|appears?|pops?\s+up)\s+and\s+(?:close|dismiss|click|accept|reject|decline|skip|hide|cancel|expand|collapse|open|uncheck|toggle|select|enable|disable|submit|continue|proceed|save|fill|type)|confirm(?:ing|s)?\s+that\s+(?:(?:a|an|the|any)\s+)?(?:[A-Za-z0-9_-]+\s+){0,3}(?:modal|dialog|popup|popover|banner|toast|cookie|overlay|alert|notice|drawer|prompt|tooltip|sidebar|menu|panel|accordion|section|dropdown|checkbox|toggle|switch|tab|form)\s+(?:is\s+|has\s+)?(?:gone|closed|dismissed|hidden|removed|disappeared)\s+before\s+(?:click(?:ing)?|press(?:ing)?|tap(?:ping)?|continu(?:e|ing)|submit(?:ting)?|open(?:ing)?|fill(?:ing)?))\b",
         r"https?://\S+",
         r"(?<!\w)/[A-Za-z0-9._~%-]+(?:/[A-Za-z0-9._~%-]*)*(?:\?[^\s)'\"]*)?(?:#[^\s)'\"]*)?",
@@ -122,38 +123,27 @@ _SCHEMA_SUGGESTION = "Do not ask the AI to return a pass/fail boolean or verdict
 
 
 def _norm(name: str) -> str:
-    return re.sub(
-        r"([a-z0-9])([A-Z])", r"\1_\2", re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
-    ).lower()
+    s = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s).lower()
 
 
 def _verdict_field_names(names: Sequence[str]) -> frozenset[str]:
-    return (
-        _ALL_VERDICT_BOOLS
-        if len(names) <= 1 or all(_norm(r) in _AUX_OR_V for r in names)
-        else _EXPLICIT_VERDICT_BOOLS
-    )
+    ok = len(names) <= 1 or all(_norm(r) in _AUX_OR_V for r in names)
+    return _ALL_VERDICT_BOOLS if ok else _EXPLICIT_VERDICT_BOOLS
 
 
 def _match_prompt_verdict(text: str) -> str | None:
     if not text or not text.strip():
         return None
-    cleaned = "".join(
-        ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf"
-    )
-
-    def _sub(pat: re.Pattern[str], t: str, s: str) -> str:
-        return pat.sub(
-            lambda m: (
-                t.format(**m.groupdict())
-                if len(m.group("inner").strip()) <= _MAX_UI_LABEL_LEN
-                else m.group(0)
-            ),
-            s,
-        )
-
+    s = unicodedata.normalize("NFKC", text)
+    cleaned = _IGNORED_UNICODE_RE.sub("", "".join(c for c in s if unicodedata.category(c) != "Cf"))
     for pat, tmpl in _SHORT_UI_SPECS:
-        cleaned = _sub(pat, tmpl, cleaned)
+
+        def _fmt(m: re.Match[str], _t: str = tmpl) -> str:
+            ok = len(m.group("inner").strip()) <= _MAX_UI_LABEL_LEN
+            return _t.format(**m.groupdict()) if ok else m.group(0)
+
+        cleaned = pat.sub(_fmt, cleaned)
     cleaned = _DIRECT_UI_CLICK_RE.sub(_strip_direct_click, cleaned)
     for pat in _SAFE_UI_STRIP_RES:
         cleaned = pat.sub(" ", cleaned)
@@ -179,20 +169,30 @@ def _lit_union(items: Sequence[Any], fn: Callable[[Any], list[Any] | None], mode
     )
 
 
+def _nn(b: Any) -> list[Any]:
+    return (
+        [x for x in b if isinstance(x, Mapping) and x.get("type") != "null"]
+        if isinstance(b, list)
+        else []
+    )
+
+
 def _lit_vals(tp: Any, seen: frozenset[int] = frozenset(), root: Any = None) -> list[Any] | None:
     if isinstance(tp, Mapping):
         if id(tp) in seen:
             return None
+        ns = seen | {id(tp)}
         if t := _deref(tp, root):
-            return _lit_vals(t, seen | {id(tp)}, root)
+            return _lit_vals(t, ns, root)
         if "const" in tp or isinstance(tp.get("enum"), list):
             return [tp["const"]] if "const" in tp else tp["enum"]
-        if not isinstance((br := tp.get("anyOf") or tp.get("oneOf")), list):
+        if (ao := _nn(tp.get("allOf"))) and (
+            ap := [p for b in ao if (p := _lit_vals(b, ns, root)) is not None]
+        ):
+            return [v for v in ap[0] if all(v in p for p in ap[1:])] or None
+        if not (br := _nn(tp.get("anyOf") or tp.get("oneOf"))):
             return None
-        ns = seen | {id(tp)}
-        parts = [
-            _lit_vals(b, ns, root) for b in br if isinstance(b, Mapping) and b.get("type") != "null"
-        ]
+        parts = [_lit_vals(b, ns, root) for b in br]
     elif isinstance(tp, ast.AST):
         if (ps := _ast_non_none_union(tp)) is not None:
             parts = [_lit_vals(p) for p in ps]
@@ -212,6 +212,11 @@ def _lit_vals(tp: Any, seen: frozenset[int] = frozenset(), root: Any = None) -> 
             return _lit_vals(ast.parse(tp, mode="eval").body) if tp.strip() else None
         except SyntaxError:
             return None
+    elif isinstance(tp, type) and issubclass(tp, enum.Enum):
+        return [m.value for m in tp]
+    elif isinstance(tp, type) and issubclass(tp, RootModel) and tp is not RootModel:
+        rf = None if id(tp) in seen else tp.model_fields.get("root")
+        return _lit_vals(rf.annotation, seen | {id(tp)}) if rf is not None else None
     elif (o := get_origin(tp)) in _WRAPPER_ORIGINS:
         return _lit_vals(a[0], seen) if (a := get_args(tp)) else None
     elif o is Literal:
@@ -248,12 +253,19 @@ def _ast_subscript(node: ast.Subscript) -> tuple[str, list[ast.AST]]:
 
 
 def _ast_non_none_union(node: ast.AST) -> list[ast.AST] | None:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        raw: list[ast.AST] = []
-        for s in (node.left, node.right):
-            raw.extend([s] if (u := _ast_non_none_union(s)) is None else u)
-    elif isinstance(node, ast.Subscript) and (sub := _ast_subscript(node))[0] == "Union":
+    raw: list[ast.AST] = []
+    if isinstance(node, ast.Subscript) and (sub := _ast_subscript(node))[0] == "Union":
         raw = sub[1]
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        stack: list[ast.AST] = [node]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.BitOr):
+                stack.extend((cur.right, cur.left))
+            elif isinstance(cur, ast.Subscript) and (s := _ast_subscript(cur))[0] == "Union":
+                stack.extend(reversed(s[1]))
+            else:
+                raw.append(cur)
     else:
         return None
     return [
@@ -278,11 +290,8 @@ def _unwrap_alias(tp: Any) -> Any | None:
 def _strip_direct_click(m: re.Match[str]) -> str:
     inner = m.group("inner").strip()
     ws = inner.lower().split()
-    return (
-        m.group(0)
-        if len(inner) > _MAX_UI_LABEL_LEN or (len(ws) > 1 and _DIRECT_CLICK_FORBIDDEN & set(ws))
-        else m.group("prefix")
-    )
+    bad = len(inner) > _MAX_UI_LABEL_LEN or (len(ws) > 1 and _DIRECT_CLICK_FORBIDDEN & set(ws))
+    return m.group(0) if bad else m.group("prefix")
 
 
 def _pattern_is_verdict(pat: str) -> bool:
@@ -393,11 +402,8 @@ def _first(items: _abc.Iterable[Any], fn: Callable[[Any], str | None]) -> str | 
 def _meta_hit(text: Any, kind: str = "description") -> str | None:
     if isinstance(text, Mapping):
         return _meta_hit(text.get("description")) or _meta_hit(text.get("title"), "title")
-    return (
-        f"schema_verdict_{kind}:{r}"
-        if isinstance(text, str) and (r := _match_prompt_verdict(text))
-        else None
-    )
+    r = _match_prompt_verdict(text) if isinstance(text, str) else None
+    return f"schema_verdict_{kind}:{r}" if r else None
 
 
 def _inspect_meta(obj: Any, visited: set[int]) -> str | None:
@@ -424,90 +430,83 @@ def _deref(sub: Mapping[str, Any], root: Mapping[str, Any] | None) -> Mapping[st
         return None
     cur: Any = root
     for raw in () if ref == "#" else ref[2:].split("/"):
-        if (
-            not isinstance(cur, Mapping)
-            or (part := raw.replace("~1", "/").replace("~0", "~")) not in cur
-        ):
+        part = raw.replace("~1", "/").replace("~0", "~")
+        if not isinstance(cur, Mapping) or part not in cur:
             return None
         cur = cur[part]
     return cur if isinstance(cur, Mapping) else None
 
 
-def _json_is_scalar(sub: Mapping[str, Any], target: str) -> bool:
-    target = "boolean" if target == "bool" else ("string" if target == "str" else target)
+def _json_is_scalar(sub: Mapping[str, Any], target: str, root: Any = None, _seen: Any = ()) -> bool:
+    if id(sub) in _seen:
+        return False
+    seen, tgt = (*_seen, id(sub)), {"bool": "boolean", "str": "string"}.get(target, target)
+    if t := _deref(sub, root):
+        return _json_is_scalar(t, tgt, root, seen)
     rt, el = sub.get("type"), sub.get("enum")
-    if rt == target or (
-        isinstance(rt, list)
-        and bool(nn := [t for t in rt if t != "null"])
-        and all(t == target for t in nn)
-    ):
-        return True
-    if target == "boolean" and (
+    ok_rt = rt == tgt or (
+        isinstance(rt, list) and (n := [x for x in rt if x != "null"]) and all(x == tgt for x in n)
+    )
+    ok_b = tgt == "boolean" and (
         isinstance(sub.get("const"), bool)
-        or (isinstance(el, list) and bool(el) and all(isinstance(v, bool) for v in el))
-    ):
-        return True
-    return any(
-        isinstance((br := sub.get(k)), list)
-        and bool(nn := [b for b in br if isinstance(b, Mapping) and b.get("type") != "null"])
-        and all(_json_is_scalar(b, target) for b in nn)
+        or (el and isinstance(el, list) and all(isinstance(v, bool) for v in el))
+    )
+    return bool(ok_rt or ok_b) or any(
+        (n := _nn(sub.get(k))) and all(_json_is_scalar(b, tgt, root, seen) for b in n)
         for k in ("anyOf", "oneOf")
     )
 
 
 def _json_is_verdict(
     sub: Mapping[str, Any],
-    root: Mapping[str, Any] | None = None,
-    _seen: frozenset[int] = frozenset(),
+    root: Any = None,
+    _seen: Any = (),
     *,
     allow_top: bool = False,
     in_verdict: bool = False,
 ) -> bool:
     if id(sub) in _seen:
         return False
-    seen = _seen | {id(sub)}
+    seen = (*_seen, id(sub))
     if t := _deref(sub, root):
         return _json_is_verdict(t, root, seen, allow_top=allow_top, in_verdict=in_verdict)
-    ev, rt, it, ps = sub.get("enum"), sub.get("type"), sub.get("items"), sub.get("properties")
-    if _json_is_scalar(sub, "boolean") or (isinstance(ev, list) and _is_verdict_literal_values(ev)):
+    ev, rt, it, ps, pat = (sub.get(k) for k in ("enum", "type", "items", "properties", "pattern"))
+    sc = lambda m, k: _json_is_scalar(m, k, root, seen)  # noqa: E731
+    jv = lambda m: _json_is_verdict(m, root, seen)  # noqa: E731
+    if (
+        _json_is_scalar(sub, "boolean", root, _seen)
+        or (isinstance(ev, list) and _is_verdict_literal_values(ev))
+        or (isinstance(pat, str) and _pattern_is_verdict(pat))
+    ):
         return True
-    pm = ps if isinstance(ps, Mapping) else {}
-    ap, pp = sub.get("additionalProperties"), sub.get("patternProperties")
-    if not pm and isinstance(ap, Mapping) and _json_is_verdict(ap, root, seen):
-        return True
-    pp_ok = in_verdict or all(_norm(str(k)) in _AUX_OR_V for k in pm)
-    vs = pp.values() if pp_ok and isinstance(pp, Mapping) else ()
-    if any(isinstance(v, Mapping) and _json_is_verdict(v, root, seen) for v in vs):
+    pm, pp = (ps if isinstance(ps, Mapping) else {}), sub.get("patternProperties")
+    ap_ok = in_verdict or all(_norm(str(k)) in _AUX_OR_V for k in pm)
+    extra = (*(pp.values() if isinstance(pp, Mapping) else ()), sub.get("additionalProperties"))
+    if ap_ok and any(isinstance(v, Mapping) and jv(v) for v in extra):
         return True
     if allow_top and (
         (isinstance(rt, list) and {x for x in rt if x != "null"} == {"boolean", "string"})
-        or (isinstance(it, Mapping) and _json_is_verdict(it, root, seen))
-        or any(
-            isinstance((lv := sub.get(lk)), list)
-            and all(isinstance(i, Mapping) for i in lv)
-            and _is_pair_or_all_verdict(
-                lv,
-                lambda m, k: (
-                    _json_is_verdict(m, root, seen) if k == "verdict" else _json_is_scalar(m, k)
-                ),
-            )
-            for lk in ("prefixItems", "items")
-        )
+        or (isinstance(it, Mapping) and jv(it))
+    ):
+        return True
+    if allow_top and any(
+        isinstance((lv := sub.get(lk)), list)
+        and all(isinstance(i, Mapping) for i in lv)
+        and _is_pair_or_all_verdict(lv, lambda m, k: jv(m) if k == "verdict" else sc(m, k))
+        for lk in ("prefixItems", "items")
     ):
         return True
     for k in ("anyOf", "oneOf", "allOf"):
-        if isinstance((br := sub.get(k)), list) and (
-            nn := [b for b in br if isinstance(b, Mapping) and b.get("type") != "null"]
-        ):
+        if n := _nn(sub.get(k)):
             ok = [
                 _json_is_verdict(b, root, seen, allow_top=allow_top, in_verdict=in_verdict)
-                for b in nn
+                for b in n
             ]
             if (any(ok) if k == "allOf" else all(ok)) or (
                 k != "allOf"
                 and (
-                    _lit_union(nn, lambda b: _lit_vals(b, seen, root), "verdict")
-                    or (allow_top and _is_bool_str_pair(nn, _json_is_scalar))
+                    _lit_union(n, lambda b: _lit_vals(b, frozenset(seen), root), "verdict")
+                    or (allow_top and _is_bool_str_pair(n, sc))
                 )
             ):
                 return True
@@ -550,7 +549,7 @@ def _inspect_json(
             pat = prop.get("pattern")
             v_ok = _json_is_verdict(prop, root, allow_top=True, in_verdict=n in v_names)
             e_ok = (isinstance(pat, str) and _pattern_is_verdict(pat)) or (
-                v_ok and not _json_is_scalar(prop, "boolean")
+                v_ok and not _json_is_scalar(prop, "boolean", root)
             )
             if (n in v_names and v_ok) or (n in (v_names | _VERDICT_ENUM_FIELDS) and e_ok):
                 return f"schema_verdict_field:{name}"
@@ -565,11 +564,10 @@ def _inspect_json(
         ):
             return found
     for k in ("anyOf", "oneOf", "allOf"):
-        if isinstance((br := schema.get(k)), list):
-            nn = [b for b in br if isinstance(b, Mapping) and b.get("type") != "null"]
-            for b in nn:
-                if found := scan(b, is_top_level and len(nn) == 1):
-                    return found
+        if (br := _nn(schema.get(k))) and (
+            found := _first(br, lambda b: scan(b, is_top_level and len(br) == 1))
+        ):
+            return found
     return None
 
 
@@ -586,14 +584,27 @@ def _alias_names(obj: Any) -> list[str]:
     return []
 
 
+def _has_verdict_pattern(items: _abc.Iterable[Any]) -> bool:
+    return any(
+        (isinstance(p := getattr(m, "pattern", None), str) and _pattern_is_verdict(p))
+        or (isinstance(d := getattr(m, "metadata", None), list) and _has_verdict_pattern(d))
+        for m in items
+    )
+
+
 def _field_hit(
     name: str, ann: Any, v_names: frozenset[str], *, has_ann: bool = True, has_pat: bool = False
 ) -> bool:
     n = _norm(name)
     if n in v_names and (not has_ann or _type_matches(ann, "top")):
         return True
-    non_bool = has_ann and _type_matches(ann, "top") and not _type_matches(ann, "bool")
-    return n in (v_names | _VERDICT_ENUM_FIELDS) and (has_pat or non_bool)
+    if n not in (v_names | _VERDICT_ENUM_FIELDS):
+        return False
+    uw = get_args(ann) if get_origin(ann) in (Union, types.UnionType) else (ann,)
+    hp = has_pat or any(
+        get_origin(a) is Annotated and _has_verdict_pattern(get_args(a)[1:]) for a in uw
+    )
+    return hp or (has_ann and _type_matches(ann, "top") and not _type_matches(ann, "bool"))
 
 
 def _inspect_model(tp: type[BaseModel], visited: set[int], *, is_top_level: bool) -> str | None:
@@ -628,10 +639,7 @@ def _inspect_model(tp: type[BaseModel], visited: set[int], *, is_top_level: bool
     for fn, fi in tp.model_fields.items():
         if found := _inspect_meta(fi, visited):
             return found
-        hp = any(
-            isinstance((p := getattr(m, "pattern", None)), str) and _pattern_is_verdict(p)
-            for m in (getattr(fi, "metadata", ()) or ())
-        )
+        hp = _has_verdict_pattern(fi.metadata or ())
         if hit := next(
             (c for c in names_map[fn] if _field_hit(c, fi.annotation, v_names, has_pat=hp)), None
         ):
@@ -655,16 +663,13 @@ def _inspect_schema(tp: Any, visited: set[int], *, is_top_level: bool = False) -
         return "schema_bare_bool"
     if isinstance(tp, (str, ForwardRef)):
         return None
-    if not (is_t := isinstance(tp, type)):
-        pass
-    elif issubclass(tp, BaseModel):
+    if (is_t := isinstance(tp, type)) and issubclass(tp, BaseModel):
         return _inspect_model(tp, visited, is_top_level=is_top_level)
     is_dc = is_t and dataclasses.is_dataclass(tp)
     is_nt = is_t and issubclass(tp, tuple) and isinstance(getattr(tp, "_fields", None), tuple)
     is_td = typing.is_typeddict(tp) or (
         is_t
         and issubclass(tp, dict)
-        and isinstance(getattr(tp, "__total__", None), bool)
         and isinstance(getattr(tp, "__required_keys__", None), frozenset)
     )
     if is_td or is_dc or is_nt:
@@ -734,12 +739,12 @@ def validate_no_ai_oracle(
     event = OracleGuardEvent(**kw, mode="warn" if mode == "warn" else "strict")
     if on_violation is not None:
         on_violation(event)
-    if mode == "warn":
-        ex = f" Prompt excerpt: {excerpt!r}." if excerpt else ""
-        warnings.warn(
-            f"Zero-Trust Oracle Guard warning on `{entrypoint}` (rule={rule}).{ex} Suggestion: {suggestion}",
-            UserWarning,
-            stacklevel=3,
-        )
-        return event
-    raise AIOracleForbiddenError(**kw)
+    if mode != "warn":
+        raise AIOracleForbiddenError(**kw)
+    warnings.warn(
+        f"Zero-Trust Oracle Guard warning on `{entrypoint}` (rule={rule})."
+        f"{f' Prompt excerpt: {excerpt!r}.' if excerpt else ''} Suggestion: {suggestion}",
+        UserWarning,
+        stacklevel=3,
+    )
+    return event
