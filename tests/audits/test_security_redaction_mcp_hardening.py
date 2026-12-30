@@ -853,3 +853,27 @@ class TestCliMcpAllowPrivateNetworkFlag:
         assert cli_main(["mcp", "--no-dotenv"]) == 0
         assert cli_main(["mcp", "--no-dotenv", "--allow-private-network"]) == 0
         assert recorded == [False, True]
+
+
+def test_task2_scan_secrets_linear_pem_underscore_tokens_and_redacted_url() -> None:
+    import time
+
+    from reinwright.audits.security import run_security_audit, scan_secrets
+
+    t0 = time.perf_counter()
+    scan_secrets("-----BEGIN PRIVATE KEY----- " * 2000)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 100.0, f"scan_secrets PEM ReDoS regression: {elapsed_ms:.1f} ms"
+
+    gh = "ghp_" + "1234567890abcdefghijklmnop"
+    aws = "AKIA" + "IOSFODNN7EXAMPLE"
+    ant = "sk-ant-" + "api03-1234567890abcdef"
+    found_rules = {f.rule_id for f in scan_secrets(f"opt_{gh} key_{aws} my_{ant}")}
+    assert {"secret-github-token", "secret-aws-key", "secret-anthropic-key"} <= found_rules
+
+    report = run_security_audit(
+        url="https://[REDACTED]:[REDACTED]@example.com/api",
+        network_records=[],
+        check_headers=False,
+    )
+    assert report.passed is True

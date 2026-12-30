@@ -1276,3 +1276,240 @@ def test_final_review_async_body_capture_not_orphaned_on_redaction_clone() -> No
         _assert_no_canaries(rep2.model_dump_json(), label="async driver clone evaluate")
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Phase A2 Task 2: ReDoS, Python 3.12 safe_urlsplit, multipart, cache, exceptions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "payload"),
+    [
+        ("json_kv", '"' + "password" * 6000 + "x"),
+        ("inline_kv", "password" * 6000 + " "),
+        ("pem_unclosed", "-----BEGIN PRIVATE KEY----- " * 2000),
+        ("pem_unclosed_then_end", "-----BEGIN PRIVATE KEY----- " * 2000 + "-----END PRIVATE KEY-----"),
+    ],
+)
+def test_task2_redact_inline_secrets_linear_time_no_redos(label: str, payload: str) -> None:
+    import time
+
+    t0 = time.perf_counter()
+    redact_inline_secrets(payload)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 100.0, f"ReDoS regression on {label}: {elapsed_ms:.1f} ms"
+
+
+def test_task2_safe_urlsplit_and_all_url_consumers() -> None:
+    from reinwright.core.compiler import _rewrite_url
+    from reinwright.core.loop_guard import _normalize_url_for_loop
+    from reinwright.harness.invariants.network import _is_domain_allowed
+    from reinwright.redaction import safe_urlsplit
+
+    cases = [
+        ("https://[REDACTED]:[REDACTED]@example.com/api", "https", "example.com", None, "/api"),
+        ("https://:[REDACTED]@cache.example:6379/0", "https", "cache.example", 6379, "/0"),
+        ("https://[REDACTED]:[REDACTED]@[::1]:8443/v1", "https", "::1", 8443, "/v1"),
+        ("//[REDACTED]:[REDACTED]@host/x", "", "host", None, "/x"),
+    ]
+    for raw, exp_scheme, exp_host, exp_port, exp_path in cases:
+        parsed = safe_urlsplit(raw)
+        assert parsed.scheme == exp_scheme
+        assert parsed.hostname == exp_host
+        assert parsed.port == exp_port
+        assert parsed.path == exp_path
+
+    preserved = safe_urlsplit("https://example.com/[REDACTED]?k=[REDACTED]#[REDACTED]")
+    assert preserved.path == "/[REDACTED]"
+    assert preserved.query == "k=[REDACTED]"
+    assert preserved.fragment == "[REDACTED]"
+
+    # redact_url wire output remains unchanged
+    from reinwright.redaction import redact_url
+
+    assert redact_url("https://user:pass@example.com/api") == (
+        "https://[REDACTED]:[REDACTED]@example.com/api"
+    )
+    assert redact_url("https://[REDACTED]:[REDACTED]@example.com/api") == (
+        "https://[REDACTED]:[REDACTED]@example.com/api"
+    )
+
+    # AssertionHarness evaluate() + audit_security() with userinfo URL
+    h = AssertionHarness(test_name="py312_urlsplit")
+    h.invariants(https_only=True, allowed_domains=["example.com"])
+    h.record_network(NetworkRecord(method="GET", url="https://user:pass@example.com/api", status=200))
+    assert h.evaluate().passed is True
+
+    # file:// scheme with allowed hostname MUST be rejected
+    assert _is_domain_allowed("file://example.com/etc/passwd", ["example.com"]) is False
+    assert _is_domain_allowed("https://[REDACTED]:[REDACTED]@example.com/api", ["example.com"]) is True
+
+    # UpstreamRequest, compiler._rewrite_url, loop_guard._normalize_url_for_loop
+    req = UpstreamRequest(method="GET", path="http://user:pass@host/x?api_key=abc")
+    assert req.path == "/x"
+    assert req.query == "api_key=[REDACTED]"
+    assert (
+        _rewrite_url("https://[REDACTED]:[REDACTED]@old.test/items?a=1", "https://new.test")
+        == "https://new.test/items?a=1"
+    )
+    assert "app.test/items" in _normalize_url_for_loop(
+        "https://[REDACTED]:[REDACTED]@app.test/items?utm_source=x"
+    )
+
+
+def test_task2_multipart_blobs_nested_and_rfc5987_name_star() -> None:
+    from reinwright.redaction import redact_body
+
+    tokens = [
+        "ghp_" + "A1b2C3d4E5f6G7h8I9j0",
+        "github_pat_" + "1234567890abcdefghijKL",
+        "xoxb-" + "123456789012-abcdef123456",
+        "AIza" + "SyD1234567890abcdefghijklmnopqrstuv",
+        "sk_" + "live_51AbCdEfGhIjKlMnOp",
+        "rk_" + "test_51AbCdEfGhIjKlMnOp",
+        "pk_" + "live_51AbCdEfGhIjKlMnOp",
+        "postgres://admin:BlobPw99!@db.internal:5432/app",
+    ]
+    for tok in tokens:
+        raw = (
+            b"--bnd\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="data.bin"\r\n'
+            b"Content-Type: application/octet-stream\r\n\r\n"
+            b"\xff\xfe" + tok.encode("ascii") + b"\x80\r\n--bnd--\r\n"
+        )
+        scrubbed = redact_body(raw)
+        assert isinstance(scrubbed, bytes)
+        assert tok.encode("ascii") not in scrubbed
+        assert b"BlobPw99!" not in scrubbed
+        assert b"[REDACTED]" in scrubbed
+
+    # Nested multipart/mixed + RFC 5987 name*=
+    nested = (
+        b"--outer\r\n"
+        b'Content-Disposition: form-data; name="bundle"\r\n'
+        b"Content-Type: multipart/mixed; boundary=inner\r\n\r\n"
+        b"--inner\r\n"
+        b"Content-Disposition: form-data; name*=utf-8''%70assword\r\n\r\n"
+        b"NestedSecretVal777\r\n"
+        b"--inner--\r\n"
+        b"--outer--\r\n"
+    )
+    red_nested = redact_body(nested)
+    assert b"NestedSecretVal777" not in red_nested
+    assert b"[REDACTED]" in red_nested
+
+    # Excessive nesting depth (>4) stays bounded and still scrubs inline secrets
+    deep = b"sk_" + b"live_51AbCdEfGhIjKlMnOp"
+    for idx in range(7, 0, -1):
+        bname = f"b{idx}".encode()
+        deep = (
+            b"--" + bname + b"\r\n"
+            b'Content-Disposition: form-data; name="wrap"\r\n'
+            b"Content-Type: multipart/mixed; boundary=b" + str(idx + 1).encode() + b"\r\n\r\n"
+            + deep
+            + b"\r\n--" + bname + b"--\r\n"
+        )
+    red_deep = redact_body(deep)
+    assert b"live_51AbCdEfGhIjKlMnOp" not in red_deep
+
+
+def test_task2_replay_cache_file_paths_and_put_extraction_redacted(tmp_path: Any) -> None:
+    from reinwright.core.replay_cache import ReplayCacheStore
+
+    action = AgentAction(
+        action=ActionType.UPLOAD_FILE,
+        mark_id=1,
+        file_paths=[f"/tmp/upload_{CANARY_OPENAI}.txt", f"https://u:{CANARY_DB_PASS}@h/f.csv"],
+        reason="upload",
+    )
+    sanitized, _meta = sanitize_action_for_cache(action)
+    assert sanitized.file_paths is not None
+    _assert_no_canaries(" ".join(sanitized.file_paths), label="sanitize_action_for_cache.file_paths")
+
+    store = ReplayCacheStore(tmp_path / "cache")
+    cache_path = store.put_extraction(
+        "test_extract_secret",
+        "k1",
+        {
+            "type": "css",
+            "selector": "#price",
+            "password": "RecipeSecretPassword",
+            "nested": [{"url": f"https://u:{CANARY_DB_PASS}@h/x?api_key={CANARY_API_KEY}"}],
+        },
+    )
+    raw_disk = cache_path.read_text(encoding="utf-8")
+    assert "RecipeSecretPassword" not in raw_disk
+    _assert_no_canaries(raw_disk, label="put_extraction on disk")
+
+
+def test_task2_underscore_tokens_custom_auth_exceptions_denylist_and_trace_href(
+    tmp_path: Any,
+) -> None:
+    from reinwright.core._agent_core import _BaseAIDriver
+    from reinwright.core._driver_security import _is_sensitive_default_upload_path
+    from reinwright.exceptions import (
+        ActionExecutionError,
+        GoalTimeoutError,
+        MaxStepsExceededError,
+    )
+
+    gh = "ghp_" + "1234567890abcdefghijklmnop"
+    aws = "AKIA" + "IOSFODNN7EXAMPLE"
+    ant = "sk-ant-" + "api03-1234567890abcdef"
+    for prefixed in (f"opt_{gh}", f"key_{aws}", f"my_{ant}"):
+        red = redact_inline_secrets(prefixed)
+        for raw in (gh, aws, ant):
+            assert raw not in red
+
+    for header_line in (
+        "Authorization: CustomScheme MySecretVal999",
+        "Authorization: AWS4-HMAC-SHA256 Credential=AKIA123/us-east-1/s3/aws4_request, Signature=deadbeef",
+        "Authorization: Negotiate YIIVeryLongSecretToken",
+        "Authorization: NTLM TlRMTVNTUAABAAAAB4IIog",
+        'Authorization: OAuth oauth_token="OAuthSecret888"',
+    ):
+        red_auth = redact_inline_secrets(header_line)
+        for leak in ("MySecretVal999", "deadbeef", "YIIVeryLongSecretToken", "TlRMTVNTUAABAAAAB4IIog", "OAuthSecret888"):
+            assert leak not in red_auth
+
+    mixed_bearer = "Authorization: Bearer tokSecret12345 status=ok"
+    red_mixed = redact_inline_secrets(mixed_bearer)
+    assert "Bearer [REDACTED]" in red_mixed
+    assert "status=ok" in red_mixed
+    assert "tokSecret12345" not in red_mixed
+
+    # Agent exceptions redact goal / reason unconditionally
+    e1 = MaxStepsExceededError(f"Login {CANARY_BLOB}", 5)
+    e2 = GoalTimeoutError(f"Checkout {CANARY_BLOB}", 10.0)
+    e3 = ActionExecutionError(f"Failed {CANARY_BLOB}")
+    for exc in (e1, e2, e3):
+        _assert_no_canaries(str(exc), label=type(exc).__name__)
+    _assert_no_canaries(e1.goal, label="MaxStepsExceededError.goal")
+    _assert_no_canaries(e2.goal, label="GoalTimeoutError.goal")
+
+    # ReplayCacheError in _agent_flows redacts test_name and url_before
+    from reinwright.core.agent import AIDriver
+    from reinwright.core.providers.mock import MockProvider
+    from reinwright.exceptions import ReplayCacheError
+    from reinwright.types import AgentConfig, CacheMode
+
+    ai = AIDriver(
+        FakeBrowserDriver(url=f"https://u:{CANARY_DB_PASS}@app.test/login?api_key={CANARY_API_KEY}"),
+        MockProvider(),
+        config=AgentConfig(cache_mode=CacheMode.REPLAY, cache_dir=str(tmp_path / "rc")),
+        test_name=f"test_miss_{CANARY_OPENAI}",
+    )
+    assert isinstance(ai, _BaseAIDriver)
+    with pytest.raises(ReplayCacheError) as rc_exc:
+        ai.achieve("go", max_steps=1)
+    _assert_no_canaries(str(rc_exc.value), label="ReplayCacheError miss")
+
+    # Upload denylist covers .envrc, .netrc, .npmrc, .pgpass
+    for name in (".envrc", ".netrc", ".npmrc", ".pgpass"):
+        assert _is_sensitive_default_upload_path(tmp_path / name) is True
+
+    # Multi-pass unquote in _safe_trace_href
+    assert _safe_trace_href("traces/%252e%252e/secret.zip") is None
+    assert _safe_trace_href("traces/%2525252525252e%2525252525252e/secret.zip") is None
+    assert _safe_trace_href("traces/run%201/trace.zip") == "traces/run%201/trace.zip"

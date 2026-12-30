@@ -657,3 +657,40 @@ def test_run_idempotency_probe_concurrency_16_isolates_cookies_and_records_safel
         after = client.get("/confirm", params={"req_id": "post"})
         assert after.status_code == 200
         assert len(client.records) == concurrency + 1
+
+
+def test_task2_ai_api_explorer_rejects_userinfo_external_url_gracefully() -> None:
+    from reinwright.api.explorer import AIAPIExplorer
+
+    class _ProposalProvider:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def decide_action(self, **_kwargs: Any) -> Any:
+            return None
+
+        def decide_actions(self, **_kwargs: Any) -> list[Any]:
+            return []
+
+        def extract(self, **_kwargs: Any) -> dict[str, Any]:
+            self._calls += 1
+            if self._calls == 1:
+                return {"method": "GET", "path": "https://user:secretpass@evil.com/steal"}
+            return {"done": True, "reason": "done"}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("Disallowed external URL must never be sent")
+
+    with ReinwrightAPIClient(
+        base_url="https://api.example.test",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        explorer = AIAPIExplorer(client, _ProposalProvider())  # type: ignore[arg-type]
+        report = explorer.explore(
+            "Probe users",
+            allowed_methods=["GET"],
+            allowed_paths=["/**"],
+            max_requests=2,
+        )
+    assert report.requests_sent == 0
+    assert "secretpass" not in report.model_dump_json()

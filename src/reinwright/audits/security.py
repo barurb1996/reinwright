@@ -11,7 +11,6 @@ import json
 import re
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
-from urllib.parse import urlparse
 
 from reinwright.redaction import (
     ANTHROPIC_KEY_RE,
@@ -34,6 +33,7 @@ from reinwright.redaction import (
     mask_inline_secrets,
     mask_secret_match,
     redact_inline_secrets,
+    safe_urlsplit,
 )
 from reinwright.types import NetworkRecord, SecurityFinding, SecurityReport, SecuritySeverity
 
@@ -158,7 +158,7 @@ def _is_auth_request(rec: NetworkRecord) -> bool:
     """Return True if *rec* is a standard outbound authentication request."""
     if (rec.method or "").upper() not in _AUTH_REQUEST_METHODS:
         return False
-    path = urlparse(rec.url or "").path
+    path = safe_urlsplit(rec.url or "").path
     return bool(_AUTH_ENDPOINT_PATH_RE.search(path))
 
 
@@ -169,7 +169,7 @@ def _is_auth_token_response(
     """Return True if *rec* is a successful response from an auth-token issuance endpoint."""
     if rec.status is not None and not (200 <= rec.status < 300):
         return False
-    raw_path = urlparse(rec.url or "").path
+    raw_path = safe_urlsplit(rec.url or "").path
     if not raw_path:
         return False
     if auth_token_response_paths is not None:
@@ -206,12 +206,7 @@ def _is_httponly_exempt_cookie(
 
 def _mask_snippet(text: str) -> str:
     """Mask inline secrets (including Stripe, Google, and Slack tokens) in diagnostic snippets."""
-    if not text:
-        return text
-    out = mask_inline_secrets(text)
-    for pattern in (STRIPE_KEY_RE, GOOGLE_API_KEY_RE, SLACK_TOKEN_RE):
-        out = pattern.sub(lambda m: mask_secret_match(m.group(1)), out)
-    return out
+    return mask_inline_secrets(text) if text else text
 
 
 def scan_secrets(
@@ -448,7 +443,7 @@ def _is_local_http_url(url: str) -> bool:
     """Return True if *url* is an HTTP local-dev loopback origin where HSTS does not apply."""
     if not url:
         return False
-    parsed = urlparse(url)
+    parsed = safe_urlsplit(url)
     if parsed.scheme.lower() != "http":
         return False
     host = (parsed.hostname or "").lower()
@@ -460,7 +455,7 @@ def _normalize_origin(raw: str) -> str:
     val = (raw or "").strip()
     if not val:
         return ""
-    parsed = urlparse(val)
+    parsed = safe_urlsplit(val)
     scheme = parsed.scheme.lower()
     if not scheme or not parsed.hostname:
         return ""
@@ -482,50 +477,36 @@ def _parse_csp_directives(raw_csp: str) -> dict[str, list[str]]:
         if not part:
             continue
         tokens = part.split()
-        if not tokens:
-            continue
-        name = tokens[0].lower()
-        sources = [tok.lower() for tok in tokens[1:]]
-        directives.setdefault(name, sources)
+        directives.setdefault(tokens[0].lower(), [tok.lower() for tok in tokens[1:]])
     return directives
 
 
 def _csp_has_safe_frame_ancestors(directives: dict[str, list[str]]) -> bool:
     """Return True if CSP ``frame-ancestors`` provides modern clickjacking protection."""
     sources = directives.get("frame-ancestors")
-    if not sources:
-        return False
-    if sources == ["'none'"]:
-        return True
-    for src in sources:
-        if src == "'self'":
-            continue
-        if src.startswith("https://") and "*" not in src and len(src) > len("https://"):
-            continue
-        return False
-    return True
+    return bool(
+        sources
+        and (
+            sources == ["'none'"]
+            or all(
+                src == "'self'" or (src.startswith("https://") and "*" not in src and len(src) > 8)
+                for src in sources
+            )
+        )
+    )
 
 
 def _audit_referrer_policy(raw_val: str) -> str | None:
     """Return a deterministic weakness reason for an unsafe/invalid Referrer-Policy value."""
     recognized = _SAFE_REFERRER_POLICIES | _UNSAFE_REFERRER_POLICIES
-    tokens = [tok.strip().lower() for tok in raw_val.split(",") if tok.strip()]
-    effective: str | None = None
-    for tok in tokens:
-        if tok in recognized:
-            effective = tok
+    matched = [tok for item in raw_val.split(",") if (tok := item.strip().lower()) in recognized]
+    effective = matched[-1] if matched else None
     if effective is None:
         return f"Invalid/unrecognized referrer-policy value: {raw_val}"
     if effective == "unsafe-url":
-        return (
-            "Insecure referrer-policy value ('unsafe-url' leaks full URL including query "
-            "parameters across origins and HTTP downgrades)"
-        )
+        return "Insecure referrer-policy value ('unsafe-url' leaks full URL including query parameters across origins and HTTP downgrades)"
     if effective == "no-referrer-when-downgrade":
-        return (
-            "Weak referrer-policy value ('no-referrer-when-downgrade' leaks full URL and "
-            "query parameters to cross-origin HTTPS destinations)"
-        )
+        return "Weak referrer-policy value ('no-referrer-when-downgrade' leaks full URL and query parameters to cross-origin HTTPS destinations)"
     return None
 
 
@@ -538,16 +519,13 @@ def _audit_csp_policy(raw_csp: str) -> list[str]:
     if default_sources is not None and "*" in default_sources:
         issues.append("default-src allows wildcard '*'")
 
-    has_script_src = "script-src" in directives
-    has_default_src = "default-src" in directives
+    has_script_src, has_default_src = "script-src" in directives, "default-src" in directives
     if not has_script_src and not has_default_src:
         issues.append("missing script-src and default-src fallback directive")
         script_targets: list[tuple[str, list[str]]] = []
-    elif has_script_src:
-        script_targets = [("script-src", directives["script-src"])]
     else:
-        script_targets = [("default-src", directives["default-src"])]
-
+        tgt = "script-src" if has_script_src else "default-src"
+        script_targets = [(tgt, directives[tgt])]
     if "script-src-elem" in directives:
         script_targets.append(("script-src-elem", directives["script-src-elem"]))
 
@@ -595,7 +573,7 @@ def audit_cors_headers(
 
     safe_url = mask_inline_secrets(url) if url else ""
 
-    def _cors_finding(
+    def _emit(
         rule_id: str, severity: SecuritySeverity, msg: str, val: str
     ) -> list[SecurityFinding]:
         return [
@@ -610,14 +588,14 @@ def audit_cors_headers(
         ]
 
     if acao == "*":
-        return _cors_finding(
+        return _emit(
             "cors-wildcard-credentials",
             SecuritySeverity.CRITICAL,
             "Access-Control-Allow-Origin: * combined with Access-Control-Allow-Credentials: true.",
             "*",
         )
     if acao.lower() == "null":
-        return _cors_finding(
+        return _emit(
             "cors-null-origin-credentials",
             SecuritySeverity.HIGH,
             "Access-Control-Allow-Origin: null combined with Access-Control-Allow-Credentials: true.",
@@ -639,14 +617,14 @@ def audit_cors_headers(
         "",
     )
     if acao_origin and req_origin and acao_origin == req_origin and acao_origin not in trusted_set:
-        return _cors_finding(
+        return _emit(
             "cors-reflected-origin-credentials",
             SecuritySeverity.HIGH,
             f"untrusted request Origin ({acao_origin}) is reflected in Access-Control-Allow-Origin with Access-Control-Allow-Credentials: true.",
             acao_origin,
         )
     if acao_origin and acao_origin not in trusted_set:
-        return _cors_finding(
+        return _emit(
             "cors-untrusted-origin-credentials",
             SecuritySeverity.HIGH,
             f"untrusted origin ({acao_origin}) allowed in Access-Control-Allow-Origin with Access-Control-Allow-Credentials: true.",
@@ -689,13 +667,10 @@ def audit_security_headers(
                         f"Weak {header} value (max-age={m_age.group(1)} must be >= "
                         f"{_HSTS_MIN_MAX_AGE} seconds): {safe_val}"
                     )
-            elif header == "x-content-type-options":
-                if val_lower != "nosniff":
-                    weak_reason = f"Weak {header} value (expected 'nosniff'): {safe_val}"
-            elif header == "content-security-policy":
-                csp_issues = _audit_csp_policy(raw_val)
-                if csp_issues:
-                    weak_reason = f"Weak {header} policy ({'; '.join(csp_issues)}): {safe_val}"
+            elif header == "x-content-type-options" and val_lower != "nosniff":
+                weak_reason = f"Weak {header} value (expected 'nosniff'): {safe_val}"
+            elif header == "content-security-policy" and (csp_issues := _audit_csp_policy(raw_val)):
+                weak_reason = f"Weak {header} policy ({'; '.join(csp_issues)}): {safe_val}"
             elif header == "x-frame-options":
                 if val_lower == "allowall":
                     weak_reason = (
@@ -713,14 +688,9 @@ def audit_security_headers(
             elif header == "referrer-policy":
                 weak_reason = _audit_referrer_policy(safe_val)
 
-        if not present and header == "strict-transport-security" and _is_local_http_url(url):
-            checked[header] = True
-            continue
-
-        if (
-            not present
-            and header == "x-frame-options"
-            and _csp_has_safe_frame_ancestors(csp_directives)
+        if not present and (
+            (header == "strict-transport-security" and _is_local_http_url(url))
+            or (header == "x-frame-options" and _csp_has_safe_frame_ancestors(csp_directives))
         ):
             checked[header] = True
             continue
@@ -742,16 +712,11 @@ def audit_security_headers(
                     redacted_evidence=ev,
                 )
             )
-
     findings.extend(
         audit_cors_headers(
-            headers,
-            url=url,
-            request_headers=request_headers,
-            trusted_origins=trusted_origins,
+            headers, url=url, request_headers=request_headers, trusted_origins=trusted_origins
         )
     )
-
     return checked, findings
 
 
@@ -765,16 +730,16 @@ def audit_cookies(
     """Audit browser cookies for Secure, HttpOnly, and SameSite attributes."""
     findings: list[SecurityFinding] = []
 
-    def _cookie_finding(
-        rule_id: str, severity: SecuritySeverity, name: str, msg: str, ev: str
-    ) -> SecurityFinding:
-        return SecurityFinding(
-            rule_id=rule_id,
-            category="cookies",
-            severity=severity,
-            location=f"cookie:{name}",
-            message=msg,
-            redacted_evidence=ev,
+    def _add(rule_id: str, severity: SecuritySeverity, name: str, msg: str, ev: str) -> None:
+        findings.append(
+            SecurityFinding(
+                rule_id=rule_id,
+                category="cookies",
+                severity=severity,
+                location=f"cookie:{name}",
+                message=msg,
+                redacted_evidence=ev,
+            )
         )
 
     for cookie in cookies:
@@ -784,14 +749,12 @@ def audit_cookies(
         same_site = str(cookie.get("sameSite", cookie.get("samesite", "")) or "").strip()
         same_site_lower = same_site.lower()
         if (is_https or same_site_lower == "none") and not secure:
-            findings.append(
-                _cookie_finding(
-                    "cookie-missing-secure",
-                    SecuritySeverity.HIGH,
-                    name,
-                    f"Cookie {name!r} is missing the Secure flag.",
-                    f"cookie={name}; secure=False",
-                )
+            _add(
+                "cookie-missing-secure",
+                SecuritySeverity.HIGH,
+                name,
+                f"Cookie {name!r} is missing the Secure flag.",
+                f"cookie={name}; secure=False",
             )
         check_httponly = (
             require_httponly_all
@@ -803,24 +766,20 @@ def audit_cookies(
             and check_httponly
             and not _is_httponly_exempt_cookie(name, httponly_exempt_cookies)
         ):
-            findings.append(
-                _cookie_finding(
-                    "cookie-missing-httponly",
-                    SecuritySeverity.MEDIUM,
-                    name,
-                    f"Cookie {name!r} is missing the HttpOnly flag.",
-                    f"cookie={name}; httpOnly=False",
-                )
+            _add(
+                "cookie-missing-httponly",
+                SecuritySeverity.MEDIUM,
+                name,
+                f"Cookie {name!r} is missing the HttpOnly flag.",
+                f"cookie={name}; httpOnly=False",
             )
         if same_site_lower not in ("strict", "lax", "none"):
-            findings.append(
-                _cookie_finding(
-                    "cookie-missing-samesite",
-                    SecuritySeverity.LOW,
-                    name,
-                    f"Cookie {name!r} is missing a valid SameSite attribute.",
-                    f"cookie={name}; sameSite={same_site or 'unset'}",
-                )
+            _add(
+                "cookie-missing-samesite",
+                SecuritySeverity.LOW,
+                name,
+                f"Cookie {name!r} is missing a valid SameSite attribute.",
+                f"cookie={name}; sameSite={same_site or 'unset'}",
             )
     return findings
 
@@ -830,12 +789,12 @@ def audit_mixed_content(
     network_records: Sequence[NetworkRecord],
 ) -> list[SecurityFinding]:
     """Detect insecure `http://` network requests issued from an `https://` page."""
-    if urlparse(page_url).scheme.lower() != "https":
+    if safe_urlsplit(page_url).scheme.lower() != "https":
         return []
 
     findings: list[SecurityFinding] = []
     for rec in network_records:
-        if urlparse(rec.url).scheme.lower() in ("http", "ws"):
+        if safe_urlsplit(rec.url).scheme.lower() in ("http", "ws"):
             safe_url = _mask_snippet(rec.url)
             findings.append(
                 SecurityFinding(
@@ -936,7 +895,7 @@ def run_security_audit(
             resolved_url = doc_rec.url
 
     safe_resolved_url = _mask_snippet(resolved_url) if resolved_url else ""
-    scheme = urlparse(resolved_url).scheme.lower() if resolved_url else ""
+    scheme = safe_urlsplit(resolved_url).scheme.lower() if resolved_url else ""
     is_https = scheme == "https" if scheme else True
 
     effective_trusted_origins: list[str] = list(trusted_origins) if trusted_origins else []
@@ -989,16 +948,15 @@ def run_security_audit(
 
         # Also check CORS misconfigurations across all other network responses (e.g. XHR/fetch APIs)
         for rec in network_records:
-            if rec is audited_header_rec or not rec.response_headers:
-                continue
-            findings.extend(
-                audit_cors_headers(
-                    rec.response_headers,
-                    url=rec.url or resolved_url,
-                    request_headers=rec.request_headers,
-                    trusted_origins=effective_trusted_origins,
+            if rec is not audited_header_rec and rec.response_headers:
+                findings.extend(
+                    audit_cors_headers(
+                        rec.response_headers,
+                        url=rec.url or resolved_url,
+                        request_headers=rec.request_headers,
+                        trusted_origins=effective_trusted_origins,
+                    )
                 )
-            )
 
     if check_cookies and cookies:
         findings.extend(

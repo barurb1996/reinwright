@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
 
 from reinwright.harness.invariants._common import (
     _is_ignored,
@@ -12,7 +11,7 @@ from reinwright.harness.invariants._common import (
     _maybe_redact_value,
     matches_pattern,
 )
-from reinwright.redaction import redact_inline_secrets, redact_url
+from reinwright.redaction import redact_inline_secrets, redact_url, safe_urlsplit
 from reinwright.types import (
     InvariantConfig,
     InvariantViolation,
@@ -33,7 +32,7 @@ _ABORTED_FAILURE_MARKERS = (
 def _normalize_domain(domain: str) -> str:
     cleaned = domain.strip().lower()
     if "://" in cleaned:
-        parsed = urlparse(cleaned)
+        parsed = safe_urlsplit(cleaned)
         cleaned = (parsed.hostname or "").lower()
     else:
         cleaned = cleaned.split("/", 1)[0].split(":", 1)[0]
@@ -44,13 +43,15 @@ def _is_domain_allowed(url: str, allowed_domains: Sequence[str]) -> bool:
     if any(ch == "\\" or ord(ch) < 0x20 or ch == "\x7f" for ch in url):
         return False
     try:
-        parsed = urlparse(url.strip())
+        parsed = safe_urlsplit(url.strip())
         hostname = parsed.hostname
     except ValueError:
         return False
+    scheme = parsed.scheme.lower()
     if not hostname:
-        scheme = parsed.scheme.lower()
         return scheme == "" or (scheme == "about" and parsed.path.lower() in {"blank", "srcdoc"})
+    if scheme not in {"http", "https", "ws", "wss", ""}:
+        return False
     host = hostname.lower()
     normalized = [d for d in (_normalize_domain(item) for item in allowed_domains) if d]
     return any(host == dom or host.endswith(f".{dom}") for dom in normalized)

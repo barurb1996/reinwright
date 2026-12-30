@@ -125,9 +125,15 @@ def _safe_trace_href(trace_path: str) -> str | None:
     ):
         return None
     parsed = urlsplit(cleaned)
-    decoded_path = unquote(parsed.path)
+    decoded_path = parsed.path
+    for _ in range(5):
+        nxt = unquote(decoded_path)
+        if nxt == decoded_path:
+            break
+        decoded_path = nxt
     if (
-        decoded_path.startswith("/")
+        unquote(decoded_path) != decoded_path
+        or decoded_path.startswith("/")
         or "\\" in decoded_path
         or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_path)
         or any(seg == ".." for seg in parsed.path.split("/"))

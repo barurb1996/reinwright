@@ -7,7 +7,7 @@ import fnmatch
 import inspect
 from collections.abc import Mapping, Sequence
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 from reinwright._sans_io import maybe_await
 from reinwright.exceptions import (
@@ -24,6 +24,7 @@ from reinwright.redaction import (
     redact_headers,
     redact_inline_secrets,
     redact_url,
+    safe_urlsplit,
 )
 from reinwright.types import (
     InvariantConfig,
@@ -168,7 +169,7 @@ def _matches_probe_url(record: NetworkRecord, pattern: str | None) -> bool:
         if not candidate:
             continue
         url_no_query = candidate.split("?", 1)[0]
-        path = urlparse(candidate).path
+        path = safe_urlsplit(candidate).path
         if has_glob:
             if (
                 fnmatch.fnmatchcase(candidate, pattern)

@@ -30,6 +30,7 @@ from reinwright.exceptions import (
     ReplayCacheError,
     SensorValidationError,
 )
+from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import (
     ActionType,
     AgentAction,
@@ -191,7 +192,8 @@ def _gen_try_replay_step(
                 healed_steps=state.healed_steps,
             )
             raise ReplayCacheError(
-                f"Replay cache miss for test={agent._test_name!r}, step={step_index}, url={url_before!r}"
+                f"Replay cache miss for test={redact_inline_secrets(redact_url(agent._test_name))!r}, "
+                f"step={step_index}, url={redact_inline_secrets(redact_url(url_before))!r}"
             )
 
         resolved_action, secret_err = resolve_cached_action_secrets(
@@ -710,7 +712,8 @@ def _gen_read(
 
         if cache_mode == CacheMode.REPLAY and not found:
             raise ReplayCacheError(
-                f"Replay extraction cache miss for test={agent._test_name!r}, url={snapshot.url!r}"
+                f"Replay extraction cache miss for test={redact_inline_secrets(redact_url(agent._test_name))!r}, "
+                f"url={redact_inline_secrets(redact_url(snapshot.url))!r}"
             )
         if found and (
             cache_mode == CacheMode.REPLAY or (replay_err is None and val_cached is not None)

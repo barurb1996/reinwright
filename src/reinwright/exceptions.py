@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from reinwright.redaction import redact_inline_secrets, redact_url
+
 if TYPE_CHECKING:
     from reinwright.types import AssertionResult, InvariantViolation, VerificationReport
 
@@ -101,10 +103,10 @@ class MaxStepsExceededError(ReinwrightError):
     """Raised when `ai.achieve()` exhausts its step budget without completing."""
 
     def __init__(self, goal: str, max_steps: int) -> None:
+        self.goal = redact_inline_secrets(redact_url(goal))
         super().__init__(
-            f"AI driver exceeded max_steps={max_steps} while attempting goal: {goal!r}"
+            f"AI driver exceeded max_steps={max_steps} while attempting goal: {self.goal!r}"
         )
-        self.goal = goal
         self.max_steps = max_steps
 
 
@@ -112,15 +114,18 @@ class GoalTimeoutError(ReinwrightError):
     """Raised when `ai.achieve()` exceeds its wall-clock timeout budget."""
 
     def __init__(self, goal: str, timeout_s: float) -> None:
+        self.goal = redact_inline_secrets(redact_url(goal))
         super().__init__(
-            f"AI driver exceeded timeout_s={timeout_s:.1f}s while attempting goal: {goal!r}"
+            f"AI driver exceeded timeout_s={timeout_s:.1f}s while attempting goal: {self.goal!r}"
         )
-        self.goal = goal
         self.timeout_s = timeout_s
 
 
 class ActionExecutionError(ReinwrightError):
     """Raised when the AI proposes an invalid/unexecutable action or marks itself failed."""
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(redact_inline_secrets(redact_url(message)))
 
 
 class SensorValidationError(ReinwrightError):
@@ -192,3 +197,6 @@ class VisualRegressionError(ZeroTrustViolationError):
 
 class ReplayCacheError(ReinwrightError):
     """Raised when the deterministic replay cache is missing or corrupt in strict mode."""
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(redact_inline_secrets(redact_url(message)))

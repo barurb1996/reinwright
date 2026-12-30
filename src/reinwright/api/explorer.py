@@ -15,7 +15,7 @@ import json
 import posixpath
 from collections.abc import Callable, Generator, Sequence
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import parse_qsl, unquote
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -26,7 +26,7 @@ from reinwright.api.client import ReinwrightAPIClient
 from reinwright.exceptions import ProviderError
 from reinwright.oracle_guard import OracleGuardMode, validate_no_ai_oracle
 from reinwright.protocols import LLMProvider
-from reinwright.redaction import redact_body, redact_text, redact_url
+from reinwright.redaction import redact_body, redact_text, redact_url, safe_urlsplit
 from reinwright.types import (
     APIExploreConfig,
     APIExploreReport,
@@ -65,7 +65,7 @@ def _has_unsafe_path_syntax(raw_path: str) -> bool:
         return True
     stripped = raw_path.strip()
     try:
-        decoded_path = _unquote_fully(urlparse(stripped).path)
+        decoded_path = _unquote_fully(safe_urlsplit(stripped).path)
         decoded_raw = _unquote_fully(stripped)
     except ValueError:
         return True
@@ -77,11 +77,11 @@ def _has_unsafe_path_syntax(raw_path: str) -> bool:
         return True
     if "\\" in decoded_raw or "\x00" in decoded_raw:
         return True
-    return any(seg == ".." for seg in urlparse(decoded_raw).path.split("/"))
+    return any(seg == ".." for seg in safe_urlsplit(decoded_raw).path.split("/"))
 
 
 def _normalize_path(raw_path: str) -> str:
-    decoded = _unquote_fully(urlparse(raw_path.strip()).path) or "/"
+    decoded = _unquote_fully(safe_urlsplit(raw_path.strip()).path) or "/"
     if not decoded.startswith("/"):
         decoded = f"/{decoded}"
     return f"/{posixpath.normpath(decoded).lstrip('/')}"
@@ -241,7 +241,7 @@ class _BaseAPIExplorer:
         )
         allowed_methods_set = set(config.allowed_methods)
         base_url = getattr(self._client, "base_url", "") or ""
-        parsed_base = urlparse(base_url) if base_url else None
+        parsed_base = safe_urlsplit(base_url) if base_url else None
         base_netloc = parsed_base.netloc if parsed_base else ""
         base_scheme = parsed_base.scheme.lower() if parsed_base else ""
 
@@ -343,10 +343,10 @@ class _BaseAPIExplorer:
                     break
                 continue
 
-            parsed_target = urlparse(raw_path)
+            parsed_target = safe_urlsplit(raw_path)
             if parsed_target.scheme or parsed_target.netloc:
                 if not base_netloc or parsed_target.netloc != base_netloc:
-                    safe_host = urlparse(safe_path).netloc or redact_url(
+                    safe_host = safe_urlsplit(safe_path).netloc or redact_url(
                         parsed_target.netloc or raw_path
                     )
                     if _handle_rejection(

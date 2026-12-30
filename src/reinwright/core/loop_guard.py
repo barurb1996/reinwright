@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import Any
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlunsplit
 
 from reinwright.core.replay_cache import (
     _normalize_fragment,
     _normalize_query_string,
 )
+from reinwright.redaction import safe_urlsplit
 from reinwright.types import ActionType, StepRecord
 
 _NON_TEXT_ACTIONS: frozenset[ActionType] = frozenset(
@@ -36,16 +37,15 @@ def _normalize_url_for_loop(url: str) -> str:
     cleaned = str(url or "").strip()
     if not cleaned:
         return ""
-    parsed = urlparse(cleaned)
+    parsed = safe_urlsplit(cleaned)
     norm_query = _normalize_query_string(parsed.query)
     norm_frag = _normalize_fragment(parsed.fragment)
     if parsed.scheme and parsed.netloc:
-        return urlunparse(
+        return urlunsplit(
             (
                 parsed.scheme.lower(),
                 parsed.netloc.lower(),
                 parsed.path or "/",
-                "",
                 norm_query,
                 norm_frag,
             )
@@ -120,39 +120,37 @@ def build_loop_warning(
         return None
     if repeat_count >= critical_threshold:
         return (
-            f"CRITICAL LOOP WARNING ({repeat_count} repeats): The last "
-            f"{repeat_count} consecutive steps repeated the identical action "
-            f"({last_step.action.action.value}, mark_id={last_step.action.mark_id}, "
-            f"text={last_step.action.text!r}) on {url_before!r} without changing "
-            "the URL. CORRECTIVE STRATEGY REQUIRED: DO NOT repeat this action or "
-            f"target mark_id={last_step.action.mark_id} again. Choose a different "
-            "element/mark_id, scroll to reveal hidden controls, use "
-            "action='select' for <select> dropdowns, or return action='done' if "
-            "the goal is already satisfied."
+            f"CRITICAL LOOP WARNING ({repeat_count} repeats): The last {repeat_count} consecutive "
+            f"steps repeated the identical action ({last_step.action.action.value}, "
+            f"mark_id={last_step.action.mark_id}, text={last_step.action.text!r}) on "
+            f"{url_before!r} without changing the URL. CORRECTIVE STRATEGY REQUIRED: DO NOT repeat "
+            f"this action or target mark_id={last_step.action.mark_id} again. Choose a different "
+            "element/mark_id, scroll to reveal hidden controls, use action='select' for <select> "
+            "dropdowns, or return action='done' if the goal is already satisfied."
         )
     return (
         f"LOOP WARNING: The last {repeat_count} consecutive steps repeated the identical action "
         f"({last_step.action.action.value}, mark_id={last_step.action.mark_id}, "
-        f"text={last_step.action.text!r}) on {url_before!r} without changing the URL. "
-        "Switch strategy immediately (e.g., use action='select' with mark_id and "
-        "an option label/value on <select> elements instead of 'click', or return "
-        "action='done' if the goal is already complete)."
+        f"text={last_step.action.text!r}) on {url_before!r} without changing the URL. Switch "
+        "strategy immediately (e.g., use action='select' with mark_id and an option label/value "
+        "on <select> elements instead of 'click', or return action='done' if the goal is already complete)."
+    )
+
+
+def _annotate_step(last_step: StepRecord, hint_suffix: str) -> StepRecord:
+    reason = f"{last_step.action.reason or ''}{hint_suffix}".strip()
+    return last_step.model_copy(
+        update={"action": last_step.action.model_copy(update={"reason": reason})}
     )
 
 
 def annotate_loop_step(last_step: StepRecord, repeat_count: int) -> StepRecord:
     """Return a copy of `last_step` annotated with an inline loop-breaker hint."""
-    last_reason = last_step.action.reason or ""
-    hint_suffix = (
-        f" [LOOP DETECTED x{repeat_count}: DO NOT repeat "
-        f"{last_step.action.action.value} on "
-        f"mark_id={last_step.action.mark_id}; try a different control/"
-        "strategy or return done]"
+    return _annotate_step(
+        last_step,
+        f" [LOOP DETECTED x{repeat_count}: DO NOT repeat {last_step.action.action.value} on "
+        f"mark_id={last_step.action.mark_id}; try a different control/strategy or return done]",
     )
-    annotated_action = last_step.action.model_copy(
-        update={"reason": f"{last_reason}{hint_suffix}".strip()}
-    )
-    return last_step.model_copy(update={"action": annotated_action})
 
 
 def count_oscillation_cycles(steps: Sequence[StepRecord], url_before: str) -> int:
@@ -231,15 +229,11 @@ def build_oscillation_warning(
 
 def annotate_oscillation_step(last_step: StepRecord, cycle_count: int) -> StepRecord:
     """Return a copy of `last_step` annotated with an inline oscillation-breaker hint."""
-    last_reason = last_step.action.reason or ""
-    hint_suffix = (
+    return _annotate_step(
+        last_step,
         f" [OSCILLATION LOOP DETECTED x{cycle_count}: DO NOT alternate back to the "
-        "previous action; try a different control/strategy or return done]"
+        "previous action; try a different control/strategy or return done]",
     )
-    annotated_action = last_step.action.model_copy(
-        update={"reason": f"{last_reason}{hint_suffix}".strip()}
-    )
-    return last_step.model_copy(update={"action": annotated_action})
 
 
 def apply_loop_guard(
@@ -249,8 +243,7 @@ def apply_loop_guard(
     context: str | None,
 ) -> tuple[str | None, list[StepRecord]]:
     """Inspect `steps` for consecutive stalls or 2-step oscillations and enrich prompt state."""
-    step_context = context
-    step_history: list[StepRecord] = list(steps)
+    step_context, step_history = context, list(steps)
     repeat_count = count_consecutive_repeats(steps, url_before)
     if repeat_count >= 2:
         last_step = steps[-1]
@@ -258,22 +251,15 @@ def apply_loop_guard(
         warn_threshold = _SCROLL_WARN_THRESHOLD if is_scroll else 2
         critical_threshold = _SCROLL_CRITICAL_THRESHOLD if is_scroll else 3
         if repeat_count >= warn_threshold:
-            loop_warning = build_loop_warning(last_step, url_before, repeat_count)
-            if loop_warning:
+            if loop_warning := build_loop_warning(last_step, url_before, repeat_count):
                 step_context = f"{step_context}\n\n{loop_warning}" if step_context else loop_warning
             if repeat_count >= critical_threshold:
                 step_history[-1] = annotate_loop_step(last_step, repeat_count)
-            return step_context, step_history
         return step_context, step_history
-
-    osc_cycles = count_oscillation_cycles(steps, url_before)
-    if osc_cycles >= 2:
-        step_a = steps[-2]
-        step_b = steps[-1]
-        osc_warning = build_oscillation_warning(step_a, step_b, url_before, osc_cycles)
-        if osc_warning:
+    if (osc_cycles := count_oscillation_cycles(steps, url_before)) >= 2:
+        if osc_warning := build_oscillation_warning(steps[-2], steps[-1], url_before, osc_cycles):
             step_context = f"{step_context}\n\n{osc_warning}" if step_context else osc_warning
-        step_history[-1] = annotate_oscillation_step(step_b, osc_cycles)
+        step_history[-1] = annotate_oscillation_step(steps[-1], osc_cycles)
     return step_context, step_history
 
 

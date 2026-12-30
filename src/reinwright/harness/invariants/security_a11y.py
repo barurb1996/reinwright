@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from typing import Any
-from urllib.parse import urlparse
 
 from reinwright.audits.security import (
     audit_cookies,
@@ -13,6 +12,7 @@ from reinwright.audits.security import (
 )
 from reinwright.harness.invariants._common import _maybe_redact
 from reinwright.redaction import mask_inline_secrets as _redact_inline_secrets
+from reinwright.redaction import safe_urlsplit
 from reinwright.types import (
     A11yImpact,
     A11yReport,
@@ -235,7 +235,7 @@ def _check_https_only(
             candidate_urls.append(rec.url)
 
     for url in candidate_urls:
-        if urlparse(url).scheme.lower() in ("http", "ws") and url not in insecure_urls:
+        if safe_urlsplit(url).scheme.lower() in ("http", "ws") and url not in insecure_urls:
             insecure_urls.append(url)
 
     if insecure_urls:

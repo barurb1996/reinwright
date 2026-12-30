@@ -279,7 +279,7 @@ _PAGE_TEXT_JS = "() => (document.body && document.body.innerText) ? document.bod
 
 _SENSITIVE_UPLOAD_PARTS: frozenset[str] = frozenset({".ssh", ".aws", ".gnupg", ".kube"})
 _SENSITIVE_UPLOAD_FILENAMES: frozenset[str] = frozenset(
-    {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
+    {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".envrc", ".netrc", ".npmrc", ".pgpass"}
 )
 _DEFAULT_BLOCKED_UPLOAD_EXTENSIONS: frozenset[str] = frozenset(
     {".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks"}

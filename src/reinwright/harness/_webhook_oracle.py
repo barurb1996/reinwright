@@ -15,7 +15,6 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from http.server import ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError
 
@@ -39,7 +38,7 @@ from reinwright.harness._http_server_common import (
 from reinwright.harness._http_server_common import (
     redact_http_headers as _redact_webhook_headers,
 )
-from reinwright.redaction import redact_body, redact_inline_secrets, redact_url
+from reinwright.redaction import redact_body, redact_inline_secrets, redact_url, safe_urlsplit
 from reinwright.types import AssertionResult, utc_now
 
 _REGEX_ONLY_TOKENS = (".*", ".+", "\\", "^", "$", "(", ")", "{", "}", "|", "+")
@@ -285,7 +284,7 @@ class WebhookCaptureServer:
                         )
                     else:
                         safe_raw = ""
-                    safe_parsed = urlsplit(redact_inline_secrets(redact_url(self.path)))
+                    safe_parsed = safe_urlsplit(redact_inline_secrets(redact_url(self.path)))
                     call = WebhookCall(
                         method=self.command.upper(),
                         path=safe_parsed.path,

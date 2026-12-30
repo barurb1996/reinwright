@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from http.server import ThreadingHTTPServer
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -42,7 +41,13 @@ from reinwright.harness._http_server_common import (
 from reinwright.harness._http_server_common import (
     redact_http_headers as _redact_headers,
 )
-from reinwright.redaction import redact_body, redact_headers, redact_inline_secrets, redact_url
+from reinwright.redaction import (
+    redact_body,
+    redact_headers,
+    redact_inline_secrets,
+    redact_url,
+    safe_urlsplit,
+)
 from reinwright.types import utc_now
 
 __all__ = [
@@ -93,7 +98,7 @@ class UpstreamRequest(BaseModel):
     @model_validator(mode="after")
     def _redact_sensitive_fields(self) -> UpstreamRequest:
         raw_target = f"{self.path}?{self.query}" if self.query else self.path
-        safe_parsed = urlsplit(redact_inline_secrets(redact_url(raw_target)))
+        safe_parsed = safe_urlsplit(redact_inline_secrets(redact_url(raw_target)))
         self.path = safe_parsed.path
         self.query = safe_parsed.query
         self.headers = redact_headers(self.headers)
@@ -418,7 +423,7 @@ class UpstreamMockServer:
                 timeout = owner._socket_timeout
 
                 def _handle_request(self) -> None:
-                    parsed = urlsplit(self.path)
+                    parsed = safe_urlsplit(self.path)
                     try:
                         raw_bytes = read_http_request_body(
                             self.rfile, self.headers, owner._max_body_bytes

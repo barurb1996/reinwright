@@ -21,7 +21,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlunsplit
 
 from pydantic import ValidationError
 
@@ -33,6 +33,7 @@ from reinwright.redaction import (
     redact_body,
     redact_inline_secrets,
     redact_url,
+    safe_urlsplit,
 )
 from reinwright.types import ActionType, AgentAction, ElementMark, StepRecord, TestEvidence
 
@@ -649,7 +650,7 @@ def _format_frame_selector(raw_frame: str) -> str | None:
     if sel.lower().startswith(("about:", "data:", "blob:", "javascript:")):
         return "iframe >> nth=0"
     if "://" in sel or sel.startswith(("/", "//")):
-        parsed = urlsplit(sel)
+        parsed = safe_urlsplit(sel)
         raw_part = (
             parsed.path if parsed.path and parsed.path != "/" else parsed.netloc.rsplit("@", 1)[-1]
         )
@@ -844,8 +845,8 @@ def _rewrite_url(url: str, base_url: str | None) -> str:
         return raw
 
     base = base_url.strip().rstrip("/")
-    parsed_raw = urlsplit(raw)
-    parsed_base = urlsplit(base)
+    parsed_raw = safe_urlsplit(raw)
+    parsed_base = safe_urlsplit(base)
 
     if not parsed_raw.scheme and not parsed_raw.netloc:
         rel_path = raw if raw.startswith("/") else f"/{raw}"
@@ -872,7 +873,7 @@ def _rewrite_url(url: str, base_url: str | None) -> str:
 
 
 def _is_full_http_url(url: str) -> bool:
-    parsed = urlsplit(url)
+    parsed = safe_urlsplit(url)
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
@@ -884,8 +885,8 @@ def _urls_represent_same_location(url_a: str, url_b: str) -> bool:
         return True
     if not a or not b:
         return False
-    pa = urlsplit(a)
-    pb = urlsplit(b)
+    pa = safe_urlsplit(a)
+    pb = safe_urlsplit(b)
     loc_a = (pa.path or "/", pa.query, pa.fragment)
     loc_b = (pb.path or "/", pb.query, pb.fragment)
     if bool(pa.netloc) != bool(pb.netloc):
@@ -969,7 +970,7 @@ def _extract_url_path_only(url: str) -> str:
     if not raw:
         return "/"
     try:
-        parsed = urlsplit(raw)
+        parsed = safe_urlsplit(raw)
         path = parsed.path or "/"
     except ValueError:
         cleaned = redact_inline_secrets(raw)

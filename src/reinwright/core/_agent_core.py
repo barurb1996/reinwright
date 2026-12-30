@@ -19,6 +19,7 @@ from reinwright.core._agent_helpers import (
 from reinwright.core.replay_cache import ReplayCacheStore
 from reinwright.exceptions import ActionExecutionError, GoalTimeoutError, ProviderError
 from reinwright.oracle_guard import validate_no_ai_oracle
+from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import (
     ActionOutcome,
     ActionType,
@@ -752,7 +753,11 @@ class _BaseAIDriver:
                 )
             )
         step_duration_ms = (time.perf_counter() - step_start) * 1000.0
-        reason = plan.action.reason or "AI reported failure"
+        reason = (
+            redact_inline_secrets(redact_url(plan.action.reason))
+            if plan.action.reason
+            else "AI reported failure"
+        )
         outcome = ActionOutcome(
             success=False,
             error=reason,

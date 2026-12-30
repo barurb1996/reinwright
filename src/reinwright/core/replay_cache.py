@@ -31,6 +31,7 @@ from reinwright.redaction import (
     is_sensitive_field,
     is_sensitive_key,
     is_sensitive_query_param,
+    redact_body,
     redact_inline_secrets,
     redact_url,
     scrub_secret_values,
@@ -793,6 +794,10 @@ def sanitize_action_for_cache(
 
     if action.url and (safe_url := redact_inline_secrets(redact_url(action.url))) != action.url:
         updates["url"] = safe_url
+    if action.file_paths and (
+        safe_paths := [redact_inline_secrets(redact_url(p)) for p in action.file_paths]
+    ) != list(action.file_paths):
+        updates["file_paths"] = safe_paths
     if action.dialog_prompt_text:
         sens = is_sensitive_action_text(
             action.dialog_prompt_text, target_fp=target_fp, target_mark=target_mark
@@ -1666,26 +1671,24 @@ class ReplayCacheStore:
         )
 
         meta: dict[str, Any] = {}
-        if resolved_target_fp is not None:
-            meta["target_fingerprint"] = resolved_target_fp
-        if resolved_dest_fp is not None:
-            meta["destination_fingerprint"] = resolved_dest_fp
-        if goal is not None:
-            meta["goal"] = _normalize_goal(goal)
-        if url is not None:
-            meta["path"] = _normalize_url_path(url)
-        if url_after is not None and str(url_after).strip():
-            sanitized_url_after = _sanitize_url_for_meta(url_after)
-            if sanitized_url_after:
-                meta["url_after"] = sanitized_url_after
-        if step_index is not None:
-            meta["step_index"] = int(step_index)
-        ctx_hash = _compute_context_hash(context=context, data=data)
-        if ctx_hash is not None:
-            meta["context_hash"] = ctx_hash
-        ctx_vals_hash = _compute_context_hash(context=context, data=data, include_data_values=True)
-        if ctx_vals_hash is not None:
-            meta["context_values_hash"] = ctx_vals_hash
+        for mk, mv in (
+            ("target_fingerprint", resolved_target_fp),
+            ("destination_fingerprint", resolved_dest_fp),
+            ("goal", None if goal is None else _normalize_goal(goal)),
+            ("path", None if url is None else _normalize_url_path(url)),
+            (
+                "url_after",
+                _sanitize_url_for_meta(url_after) if url_after and str(url_after).strip() else None,
+            ),
+            ("step_index", None if step_index is None else int(step_index)),
+            ("context_hash", _compute_context_hash(context=context, data=data)),
+            (
+                "context_values_hash",
+                _compute_context_hash(context=context, data=data, include_data_values=True),
+            ),
+        ):
+            if mv is not None and (mv != "" or mk in {"goal", "path"}):
+                meta[mk] = mv
         if marks is not None and action.mark_id is None:
             meta["page_fingerprints"] = [element_fingerprint(m) for m in marks[:60]]
         if secret_meta:
@@ -1720,16 +1723,26 @@ class ReplayCacheStore:
             if meta:
                 entry_meta[key] = meta
 
-            doc["version"] = doc.get("version", 2)
-            doc["test_name"] = redact_inline_secrets(redact_url(test_name))
-            doc["entries"] = entries
-            if entry_meta:
-                doc["entry_meta"] = entry_meta
-            else:
-                doc.pop("entry_meta", None)
-            if not doc.get("extractions"):
-                doc.pop("extractions", None)
+            self._stamp_doc(doc, test_name, entries, entry_meta)
             return self._write_document(path, doc)
+
+    @staticmethod
+    def _stamp_doc(
+        doc: dict[str, Any],
+        test_name: str,
+        entries: dict[str, Any],
+        entry_meta: dict[str, Any] | None = None,
+        extractions: dict[str, Any] | None = None,
+    ) -> None:
+        doc["version"] = doc.get("version", 2)
+        doc["test_name"] = redact_inline_secrets(redact_url(test_name))
+        doc["entries"] = entries
+        ext_val = extractions if extractions is not None else doc.get("extractions")
+        for field, val in (("entry_meta", entry_meta), ("extractions", ext_val)):
+            if val:
+                doc[field] = val
+            else:
+                doc.pop(field, None)
 
     def find_fuzzy_action_with_meta(
         self,
@@ -1910,14 +1923,11 @@ class ReplayCacheStore:
         with self._file_lock(path):
             doc = self._read_document_for_write(path)
             extractions = dict(doc.get("extractions") or {})
-            extractions[key] = dict(recipe)
-
-            doc["version"] = doc.get("version", 2)
-            doc["test_name"] = redact_inline_secrets(redact_url(test_name))
-            doc["entries"] = dict(doc.get("entries") or {})
-            doc["extractions"] = extractions
-            if not doc.get("entry_meta"):
-                doc.pop("entry_meta", None)
+            safe_recipe = redact_body(recipe)
+            extractions[key] = dict(safe_recipe) if isinstance(safe_recipe, Mapping) else {}
+            self._stamp_doc(
+                doc, test_name, dict(doc.get("entries") or {}), doc.get("entry_meta"), extractions
+            )
             return self._write_document(path, doc)
 
     def invalidate(self, test_name: str) -> None:
