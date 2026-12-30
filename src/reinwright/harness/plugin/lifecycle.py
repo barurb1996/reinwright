@@ -35,10 +35,7 @@ def _is_collect_only(config: pytest.Config) -> bool:
     option = getattr(config, "option", None)
     if option is not None and hasattr(option, "collectonly"):
         return bool(option.collectonly)
-    try:
-        return bool(config.getoption("--collect-only"))
-    except (ValueError, KeyError, AttributeError):
-        return False
+    return _o._get_bool_opt(config, "--collect-only")
 
 
 def _has_reinwright_config_options(config: pytest.Config) -> bool:
@@ -50,12 +47,18 @@ def _has_reinwright_config_options(config: pytest.Config) -> bool:
             continue
         if val not in (None, False, ""):
             return True
-    for ini in _o._REINWRIGHT_INI_OPTIONS:
-        if _o._get_ini_str(config, ini):
-            return True
+    if any(
+        (v := _o._get_ini_str(config, ini))
+        and not (ini == "reinwright_zero_trust" and v.lower() in _o._FALSY)
+        for ini in _o._REINWRIGHT_INI_OPTIONS
+    ):
+        return True
     return any(
-        key.startswith("REINWRIGHT_") and key != "REINWRIGHT_NO_DOTENV" and bool(val.strip())
-        for key, val in os.environ.items()
+        k.startswith("REINWRIGHT_")
+        and k != "REINWRIGHT_NO_DOTENV"
+        and bool(c := v.strip().lower())
+        and not (k == "REINWRIGHT_ZERO_TRUST" and c in _o._FALSY)
+        for k, v in os.environ.items()
     )
 
 
@@ -78,10 +81,7 @@ def _ensure_reinwright_session_initialized(config: pytest.Config) -> None:
 
     from reinwright.harness.dotenv import auto_load_dotenv
 
-    try:
-        no_dotenv = bool(config.getoption("--reinwright-no-dotenv"))
-    except (ValueError, KeyError, AttributeError):
-        no_dotenv = False
+    no_dotenv = _o._get_bool_opt(config, "--reinwright-no-dotenv")
     search_dirs: list[Path] = [Path.cwd()]
     if (rootpath := getattr(config, "rootpath", None)) is not None:
         search_dirs.append(Path(rootpath))

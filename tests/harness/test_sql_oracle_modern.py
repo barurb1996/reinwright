@@ -533,3 +533,55 @@ def test_async_oracle_accepts_sync_handles_sqlite_path_fail_fast_and_secret_reda
         assert sync_engine.checked_out[0].closed is True
 
     asyncio.run(_run())
+
+
+def test_sql_oracle_close_never_masks_db_errors_and_closes_unused_connection() -> None:
+    class _BrokenCursor:
+        def execute(self, _q: str, _p: Any = None) -> None:
+            raise RuntimeError("deadlock detected")
+
+        def close(self) -> None:
+            raise OSError("broken pipe on close")
+
+    class _BrokenConn:
+        def cursor(self) -> _BrokenCursor:
+            return _BrokenCursor()
+
+    with pytest.raises(RuntimeError, match="deadlock detected"):
+        SQLOracle.query_rows(_BrokenConn(), "SELECT 1")
+
+    class _BrokenAsyncCursor:
+        async def execute(self, _q: str, _p: Any = None) -> None:
+            raise RuntimeError("async deadlock detected")
+
+        async def close(self) -> None:
+            raise OSError("async broken pipe on close")
+
+    class _BrokenAsyncConn:
+        def cursor(self) -> _BrokenAsyncCursor:
+            return _BrokenAsyncCursor()
+
+    with pytest.raises(RuntimeError, match="async deadlock detected"):
+        asyncio.run(SQLOracle.aquery_rows(_BrokenAsyncConn(), "SELECT 1"))
+
+    class _UnusedConn:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _SessionWithoutExecDriver:
+        def __init__(self) -> None:
+            self.conn = _UnusedConn()
+
+        def connection(self) -> _UnusedConn:
+            return self.conn
+
+        def execute(self, _query: str) -> _FakeSAResultMappings:
+            return _FakeSAResultMappings([{"id": 1}])
+
+    sess = _SessionWithoutExecDriver()
+    rows = SQLOracle.query_rows(sess, "SELECT 1")
+    assert rows == [{"id": 1}]
+    assert sess.conn.closed is True

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
-import inspect
 from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urljoin
@@ -66,28 +65,11 @@ def _redact_network_record(record: NetworkRecord) -> NetworkRecord:
     return redacted
 
 
-_LOCAL_STORAGE_JS = (
-    "() => { const out = {}; try { for (let i = 0; i < window.localStorage.length; i++) "
-    "{ const k = window.localStorage.key(i); if (k !== null) out[k] = window.localStorage.getItem(k) ?? ''; } } "
-    "catch (e) {} return out; }"
-)
-_SESSION_STORAGE_JS = _LOCAL_STORAGE_JS.replace("localStorage", "sessionStorage")
-_PAGE_TEXT_JS = "() => (document.body && document.body.innerText) ? document.body.innerText : ''"
 _SELECTOR_VISIBLE_JS = (
     "(selector) => { const el = document.querySelector(selector); if (!el) return false; "
     "const s = window.getComputedStyle(el); if (!s || s.display === 'none' || s.visibility === 'hidden') return false; "
     "const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }"
 )
-
-
-def _ensure_page_open(page: Any) -> None:
-    is_closed = getattr(page, "is_closed", None)
-    if callable(is_closed) and not inspect.iscoroutinefunction(is_closed) and is_closed() is True:
-        raise RuntimeError("Page is closed")
-
-
-def _normalize_storage_dict(result: Any) -> dict[str, str]:
-    return {str(k): str(v) for k, v in result.items()} if isinstance(result, Mapping) else {}
 
 
 def _auth_matrix_probe_patterns(client: Any, cases: Sequence[Any]) -> tuple[str, ...]:
@@ -187,6 +169,144 @@ def _matches_probe_url(record: NetworkRecord, pattern: str | None) -> bool:
     return False
 
 
+def _strip_unfired_network_results(report: VerificationReport) -> VerificationReport:
+    """Exclude unfired deferred expect_network (call_count == 0, min_calls > 0) on mid-test fail-fast."""
+    kept = [
+        r
+        for r in report.network_results
+        if r.passed
+        or not (
+            isinstance(r.actual, Mapping)
+            and r.actual.get("call_count") == 0
+            and isinstance(r.expected, Mapping)
+            and int(r.expected.get("min_calls", 0) or 0) > 0
+        )
+    ]
+    return (
+        report
+        if len(kept) == len(report.network_results)
+        else report.model_copy(update={"network_results": kept})
+    )
+
+
+async def _aexpect_webhook_target(
+    calls_or_server: Any,
+    path_pattern: str,
+    record_assertion: Any,
+    *,
+    method: str | None = "POST",
+    schema: Any | None = None,
+    predicate: Any = None,
+    min_calls: int = 1,
+    max_calls: int | None = None,
+    name: str | None = None,
+    timeout_s: float = 0.0,
+    poll_interval_ms: int = 50,
+) -> Any:
+    import asyncio
+
+    aexp = getattr(calls_or_server, "aexpect_webhook", None)
+    if callable(aexp):
+        result = await aexp(
+            path_pattern,
+            method=method,
+            schema=schema,
+            predicate=predicate,
+            min_calls=min_calls,
+            max_calls=max_calls,
+            name=name,
+            timeout_s=timeout_s,
+            poll_interval_ms=poll_interval_ms,
+        )
+    else:
+        from reinwright.harness.oracles import expect_webhook as _expect_webhook
+
+        result = await asyncio.to_thread(
+            _expect_webhook,
+            calls_or_server,
+            path_pattern,
+            method=method,
+            schema=schema,
+            predicate=predicate,
+            min_calls=min_calls,
+            max_calls=max_calls,
+            name=name,
+        )
+    if getattr(calls_or_server, "_on_assertion", None) != record_assertion:
+        record_assertion(result)
+    return result
+
+
+async def _poll_async(
+    check_fn: Any, *, timeout_s: float = 0.0, interval_s: float = 0.05
+) -> tuple[bool, Any]:
+    import asyncio
+    import time
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    sleep_step = max(0.005, float(interval_s))
+    while True:
+        ok, actual = await maybe_await(check_fn())
+        if ok or (remaining := deadline - time.monotonic()) <= 0.0:
+            return bool(ok), actual
+        await asyncio.sleep(min(sleep_step, remaining))
+
+
+async def _aexpect_kv_check(
+    *,
+    kind: str,
+    key: str,
+    reader: Any,
+    value: str | None,
+    exists: bool,
+    timeout_s: float,
+) -> tuple[bool, str, Any, Any]:
+    from reinwright.harness.subsystems.oracles import _eval_kv_verdict
+
+    async def _check() -> tuple[bool, tuple[bool, Any]]:
+        found, actual_val = await reader()
+        ok = (not found) if not exists else (found and (value is None or actual_val == value))
+        return ok, (found, actual_val)
+
+    _, (found, actual_val) = await _poll_async(_check, timeout_s=timeout_s)
+    return _eval_kv_verdict(
+        kind=kind,
+        key=key,
+        present=found,
+        raw_actual=str(actual_val) if actual_val is not None else None,
+        value=value,
+        exists=exists,
+    )
+
+
+async def _wait_until_async(
+    predicate: Any, *, timeout_s: float, interval_s: float, description: str
+) -> Any:
+    import asyncio
+    import time
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    sleep_step = max(0.005, float(interval_s))
+    last_exc: Exception | None = None
+    while True:
+        try:
+            if result := await maybe_await(predicate()):
+                return result
+            last_exc = None
+        except Exception as exc:
+            last_exc = exc
+        if (remaining := deadline - time.monotonic()) <= 0.0:
+            detail = (
+                f" (last error: {type(last_exc).__name__}: {_format_exc_chain(last_exc)})"
+                if last_exc is not None
+                else ""
+            )
+            raise TimeoutError(
+                f"Timed out after {timeout_s:.2f}s waiting for {description}{detail}."
+            )
+        await asyncio.sleep(min(sleep_step, remaining))
+
+
 def _raise_for_failed_report(test_name: str, report: VerificationReport) -> VerificationReport:
     """Raise the appropriate typed Zero-Trust exception when *report* failed."""
     if report.passed:
@@ -249,6 +369,8 @@ def _raise_for_failed_report(test_name: str, report: VerificationReport) -> Veri
 
 
 async def _read_page_url(page: Any) -> str:
+    from reinwright.core._driver_common import _ensure_page_open
+
     _ensure_page_open(page)
     if callable(fn := getattr(page, "current_url", None)):
         return str(await maybe_await(fn()) or "")
@@ -257,12 +379,17 @@ async def _read_page_url(page: Any) -> str:
 
 
 async def _read_page_title(page: Any) -> str:
+    from reinwright.core._driver_common import _ensure_page_open
+
     _ensure_page_open(page)
     raw = getattr(page, "title", "")
     return str((await maybe_await(raw()) if callable(raw) else raw) or "")
 
 
 async def _read_page_text(page: Any) -> str:
+    from reinwright.core._driver_common import _ensure_page_open
+    from reinwright.core._driver_security import _PAGE_TEXT_JS
+
     _ensure_page_open(page)
     last_exc: Exception | None = None
     for attr, args in (
@@ -302,6 +429,8 @@ async def _check_selector_visible(page: Any, selector: str) -> bool:
 
 
 async def _read_cookies(page: Any) -> list[dict[str, Any]]:
+    from reinwright.core._driver_common import _ensure_page_open
+
     _ensure_page_open(page)
     ctx = getattr(page, "context", None)
     fn = (getattr(ctx, "cookies", None) if ctx is not None else None) or getattr(
@@ -311,6 +440,8 @@ async def _read_cookies(page: Any) -> list[dict[str, Any]]:
 
 
 async def _read_storage(page: Any, js: str, attr: str) -> dict[str, str]:
+    from reinwright.core._driver_common import _ensure_page_open, _normalize_storage_dict
+
     _ensure_page_open(page)
     if callable(eval_fn := getattr(page, "evaluate", None)) and isinstance(
         raw := await maybe_await(eval_fn(js)), Mapping
@@ -322,8 +453,17 @@ async def _read_storage(page: Any, js: str, attr: str) -> dict[str, str]:
 
 
 async def _read_local_storage(page: Any) -> dict[str, str]:
+    from reinwright.core._driver_security import _LOCAL_STORAGE_JS
+
     return await _read_storage(page, _LOCAL_STORAGE_JS, "local_storage")
 
 
 async def _read_session_storage(page: Any) -> dict[str, str]:
+    from reinwright.core._driver_security import _SESSION_STORAGE_JS
+
     return await _read_storage(page, _SESSION_STORAGE_JS, "session_storage")
+
+
+async def _read_kv_storage(page: Any, js: str, attr: str, key: str) -> tuple[bool, str | None]:
+    storage = await _read_storage(page, js, attr)
+    return (key in storage), storage.get(key)

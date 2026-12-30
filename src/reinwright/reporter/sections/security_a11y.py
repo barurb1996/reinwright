@@ -17,6 +17,8 @@ from reinwright.types import (
     TestEvidence,
 )
 
+_SEVERITY_RANK: dict[str, int] = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+
 
 def _collect_a11y_reports(ev: TestEvidence) -> list[A11yReport]:
     extra = ev.verification.a11y_reports if ev.verification is not None else ()
@@ -126,15 +128,27 @@ def _render_a11y_security_section(ev: TestEvidence) -> str:
                 else ""
             )
             if sec_rep.findings:
-                rows = "".join(
-                    '<tr class="row-fail">'
-                    f'<td><span class="badge badge-fail">{esc(f.severity.value.upper())}</span></td>'
-                    f'<td class="mono">{esc(f.rule_id)}</td><td><span class="cat-pill">{esc(f.category)}</span></td>'
-                    f'<td class="mono small cell-wrap">{esc(_redact_inline_secrets(f.location) if f.location else "—")}</td>'
-                    f'<td class="cell-wrap">{esc(_redact_inline_secrets(f.message))}</td>'
-                    f'<td class="mono small cell-wrap"><code>{esc(_redact_inline_secrets(f.redacted_evidence) if f.redacted_evidence else "—")}</code></td></tr>'
-                    for f in sec_rep.findings
+                min_rank = (
+                    _SEVERITY_RANK.get(sec_rep.min_severity.value, 0)
+                    if sec_rep.min_severity is not None
+                    else None
                 )
+                row_parts = []
+                for f in sec_rep.findings:
+                    non_failing = sec_rep.passed or (
+                        min_rank is not None and _SEVERITY_RANK.get(f.severity.value, 0) < min_rank
+                    )
+                    row_cls = "" if non_failing else "row-fail"
+                    badge_cls = "badge-neutral" if non_failing else "badge-fail"
+                    row_parts.append(
+                        f'<tr class="{row_cls}">'
+                        f'<td><span class="badge {badge_cls}">{esc(f.severity.value.upper())}</span></td>'
+                        f'<td class="mono">{esc(f.rule_id)}</td><td><span class="cat-pill">{esc(f.category)}</span></td>'
+                        f'<td class="mono small cell-wrap">{esc(_redact_inline_secrets(f.location) if f.location else "—")}</td>'
+                        f'<td class="cell-wrap">{esc(_redact_inline_secrets(f.message))}</td>'
+                        f'<td class="mono small cell-wrap"><code>{esc(_redact_inline_secrets(f.redacted_evidence) if f.redacted_evidence else "—")}</code></td></tr>'
+                    )
+                rows = "".join(row_parts)
                 body = _render_table(
                     ("Severity", "Rule", "Category", "Location", "Message", "Redacted Evidence"),
                     rows,

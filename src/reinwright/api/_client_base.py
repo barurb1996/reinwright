@@ -212,6 +212,35 @@ class _BaseAPIClient:
             return res
         return record
 
+    def _prepare_request(
+        self,
+        method: str,
+        *,
+        params: Mapping[str, Any] | None,
+        headers: Mapping[str, str] | None,
+        json_body: Any,
+        data: Any,
+        content: bytes | str | None,
+        timeout: float | None,
+        extra: Mapping[str, Any],
+    ) -> tuple[str, dict[str, Any], Any, float, float]:
+        start = time.perf_counter()
+        return (
+            method.upper(),
+            _build_req_kwargs(
+                params=params,
+                headers=headers,
+                json_body=json_body,
+                data=data,
+                content=content,
+                timeout=timeout,
+                extra=extra,
+            ),
+            _extract_request_body(json_body=json_body, data=data, content=content),
+            start,
+            max(0.0, (start - self._session_start) * 1000.0),
+        )
+
     def _make_api_record(
         self,
         *,

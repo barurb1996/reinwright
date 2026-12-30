@@ -306,3 +306,62 @@ class TestHTMLReportGenerator:
         disk_html = out.read_text(encoding="utf-8")
         for raw in (key_a, key_b, key_c, jwt):
             assert raw not in disk_html
+
+    def test_security_pass_card_does_not_render_low_findings_as_red_failures(self) -> None:
+        from reinwright.types import SecurityFinding, SecurityReport, SecuritySeverity
+
+        ev_pass = TestEvidence(
+            test_name="test_sec_pass_with_low",
+            status=TestStatus.PASSED,
+            security_reports=[
+                SecurityReport(
+                    url="https://app.example.com",
+                    passed=True,
+                    min_severity=SecuritySeverity.MEDIUM,
+                    findings=[
+                        SecurityFinding(
+                            rule_id="missing-header-referrer-policy",
+                            category="headers",
+                            severity=SecuritySeverity.LOW,
+                            location="https://app.example.com",
+                            message="Referrer-Policy missing",
+                        )
+                    ],
+                )
+            ],
+        )
+        html_pass = render_html_report(ev_pass)
+        assert "SECURITY PASS" in html_pass
+        assert "missing-header-referrer-policy" in html_pass
+        assert 'class="row-fail"' not in html_pass
+        assert "badge badge-fail\">LOW" not in html_pass
+
+        ev_mixed = TestEvidence(
+            test_name="test_sec_fail_with_low_and_high",
+            status=TestStatus.FAILED,
+            security_reports=[
+                SecurityReport(
+                    url="https://app.example.com",
+                    passed=False,
+                    min_severity=SecuritySeverity.MEDIUM,
+                    findings=[
+                        SecurityFinding(
+                            rule_id="low-note",
+                            category="headers",
+                            severity=SecuritySeverity.LOW,
+                            message="Informational low",
+                        ),
+                        SecurityFinding(
+                            rule_id="high-bug",
+                            category="headers",
+                            severity=SecuritySeverity.HIGH,
+                            message="Critical header missing",
+                        ),
+                    ],
+                )
+            ],
+        )
+        html_mixed = render_html_report(ev_mixed)
+        assert "SECURITY FAIL" in html_mixed
+        assert "badge badge-neutral\">LOW" in html_mixed
+        assert "badge badge-fail\">HIGH" in html_mixed

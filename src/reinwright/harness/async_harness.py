@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from reinwright._sans_io import maybe_await
+from reinwright.core._driver_actions import _register_async_route_mock
+from reinwright.core._driver_security import MAX_RESPONSE_BODY_BYTES
 from reinwright.core.chaos import AsyncNetworkChaosController
 from reinwright.exceptions import (
     ReinwrightError,
@@ -24,30 +26,31 @@ from reinwright.exceptions import (
     ZeroTrustViolationError,
 )
 from reinwright.harness._harness_helpers import (
-    _LOCAL_STORAGE_JS,
-    _SESSION_STORAGE_JS,
     _active_url_rules,
+    _aexpect_kv_check,
+    _aexpect_webhook_target,
     _auth_matrix_probe_patterns,
     _check_selector_visible,
     _format_failure_report,
     _has_active_page_invariants,
+    _poll_async,
     _read_cookies,
+    _read_kv_storage,
     _read_local_storage,
     _read_page_text,
     _read_page_title,
     _read_page_url,
     _read_session_storage,
-    _read_storage,
     _record_probe_failure,
+    _strip_unfired_network_results,
+    _wait_until_async,
 )
 from reinwright.harness.assertions import _UNSET, AssertionHarness
 from reinwright.harness.async_playwright_bridge import (
     AsyncPlaywrightZeroTrustBridge,
     attach_async_playwright_page,
 )
-from reinwright.harness.evaluator import _format_exc_chain
 from reinwright.harness.subsystems.oracles import (
-    _eval_kv_verdict,
     _eval_match_verdict,
     _eval_text_verdict,
 )
@@ -145,6 +148,8 @@ class AsyncAssertionHarness:
         self._async_bridge: AsyncPlaywrightZeroTrustBridge | None = None
         self._async_driver: Any | None = None
         self._attached_api_clients: list[Any] = []
+        self._page_route_handlers: list[tuple[Any, Any]] = []
+        self._session_start = time.perf_counter()
         self._last_async_report: VerificationReport | None = None
         self._last_async_report_state: tuple[Any, ...] | None = None
 
@@ -392,7 +397,7 @@ class AsyncAssertionHarness:
         return report
 
     async def _raise_fail_fast(self, exc_cls: type[ZeroTrustViolationError], **kw: Any) -> None:
-        ver_report = await self.aevaluate()
+        ver_report = _strip_unfired_network_results(await self.aevaluate())
         raise exc_cls(_format_failure_report(self.test_name, ver_report), report=ver_report, **kw)
 
     async def audit_security(
@@ -673,6 +678,52 @@ class AsyncAssertionHarness:
             fail_fast=fail_fast,
         )
 
+    async def aexpect_webhook(
+        self,
+        calls_or_server: WebhookCaptureServer | Sequence[WebhookCall],
+        path_pattern: str,
+        *,
+        method: str | None = "POST",
+        schema: Any | None = None,
+        predicate: Callable[[WebhookCall], bool] | None = None,
+        min_calls: int = 1,
+        max_calls: int | None = None,
+        name: str | None = None,
+        timeout_s: float = 0.0,
+        poll_interval_ms: int = 50,
+        fail_fast: bool = False,
+    ) -> AssertionResult:
+        result = await _aexpect_webhook_target(
+            calls_or_server,
+            path_pattern,
+            self._sync.record_assertion_result,
+            method=method,
+            schema=schema,
+            predicate=predicate,
+            min_calls=min_calls,
+            max_calls=max_calls,
+            name=name,
+            timeout_s=timeout_s,
+            poll_interval_ms=poll_interval_ms,
+        )
+        if fail_fast and not result.passed:
+            await self._raise_fail_fast(ZeroTrustViolationError)
+        return result
+
+    async def aassert_that(
+        self,
+        name: str,
+        condition: bool,
+        detail: str = "",
+        *,
+        expected: Any = None,
+        actual: Any = None,
+    ) -> AssertionResult:
+        result = self._sync.check(name, condition, detail, expected=expected, actual=actual)
+        if not result.passed:
+            await self._raise_fail_fast(ZeroTrustViolationError)
+        return result
+
     def mock_upstream(
         self,
         *,
@@ -719,15 +770,6 @@ class AsyncAssertionHarness:
         abort: bool = False,
     ) -> AsyncAssertionHarness:
         driver = self._async_driver
-        if driver is None:
-            raise ReinwrightError(
-                "mock_network() requires an attached async driver via attach_async_driver(driver)."
-            )
-        mock_fn = getattr(driver, "mock_route", None)
-        if not callable(mock_fn):
-            raise ReinwrightError(
-                f"Attached async driver ({type(driver).__name__}) does not support mock_route()."
-            )
         cfg = MockRouteConfig(
             url_pattern=url_pattern,
             method=method.upper() if method else None,
@@ -738,17 +780,46 @@ class AsyncAssertionHarness:
             delay_ms=delay_ms,
             abort=abort,
         )
-        await maybe_await(mock_fn(cfg))
-        return self
+        if driver is not None:
+            mock_fn = getattr(driver, "mock_route", None)
+            if not callable(mock_fn):
+                raise ReinwrightError(
+                    f"Attached async driver ({type(driver).__name__}) does not support mock_route()."
+                )
+            await maybe_await(mock_fn(cfg))
+            return self
+        if (page := self._resolve_active_page()) is not None:
+            if not callable(getattr(page, "route", None)):
+                raise ReinwrightError(
+                    f"Attached async page ({type(page).__name__}) does not support route()."
+                )
+            pat, handler = await _register_async_route_mock(
+                page,
+                cfg,
+                on_record=self.record_network,
+                session_start=self._session_start,
+                max_bytes=MAX_RESPONSE_BODY_BYTES,
+            )
+            self._page_route_handlers.append((pat, handler))
+            return self
+        raise ReinwrightError(
+            "mock_network() requires an attached async page or driver via attach_async_page(page) or attach_async_driver(driver)."
+        )
 
     async def clear_network_mocks(self) -> AsyncAssertionHarness:
-        driver = self._async_driver
-        if driver is None:
+        driver, page = self._async_driver, self._resolve_active_page()
+        if driver is None and page is None:
             raise ReinwrightError(
-                "clear_network_mocks() requires an attached async driver via attach_async_driver(driver)."
+                "clear_network_mocks() requires an attached async page or driver via attach_async_page(page) or attach_async_driver(driver)."
             )
-        if callable(clear_fn := getattr(driver, "clear_routes", None)):
+        if driver is not None and callable(clear_fn := getattr(driver, "clear_routes", None)):
             await maybe_await(clear_fn())
+        if self._page_route_handlers:
+            pending, self._page_route_handlers = list(self._page_route_handlers), []
+            if page is not None and callable(unroute_fn := getattr(page, "unroute", None)):
+                for pat, handler in pending:
+                    with contextlib.suppress(Exception):
+                        await maybe_await(unroute_fn(pat, handler))
         return self
 
     def simulate_network(
@@ -1221,18 +1292,7 @@ class AsyncAssertionHarness:
     async def _poll(
         self, check_fn: Callable[[], Any], *, timeout_s: float = 0.0, interval_s: float = 0.05
     ) -> tuple[bool, Any]:
-        deadline, sleep_step = (
-            time.monotonic() + max(0.0, float(timeout_s)),
-            max(0.005, float(interval_s)),
-        )
-        while True:
-            ok, actual = await maybe_await(check_fn())
-            if ok:
-                return True, actual
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                return False, actual
-            await asyncio.sleep(min(sleep_step, remaining))
+        return await _poll_async(check_fn, timeout_s=timeout_s, interval_s=interval_s)
 
     async def _arecord_and_raise_if_failed(
         self,
@@ -1254,10 +1314,7 @@ class AsyncAssertionHarness:
             category=category,
         )
         if fail_fast and not passed:
-            report = await self.aevaluate()
-            raise ZeroTrustViolationError(
-                _format_failure_report(self.test_name, report), report=report
-            )
+            await self._raise_fail_fast(ZeroTrustViolationError)
         return result
 
     async def expect_url(
@@ -1275,22 +1332,20 @@ class AsyncAssertionHarness:
         page = self._require_page()
 
         async def _check() -> tuple[bool, Any]:
-            actual = await _read_page_url(page)
             res = _eval_match_verdict(
-                "url", pattern, actual, regex=regex, exact=exact, contains=contains, name=name
+                "url",
+                pattern,
+                await _read_page_url(page),
+                regex=regex,
+                exact=exact,
+                contains=contains,
+                name=name,
             )
             return res[0], res
 
-        _, (passed, label, msg, safe_expected, safe_actual) = await self._poll(
-            _check, timeout_s=timeout_s
-        )
+        _, (p, lbl, msg, exp, act) = await self._poll(_check, timeout_s=timeout_s)
         return await self._arecord_and_raise_if_failed(
-            name=label,
-            passed=passed,
-            message=msg,
-            expected=safe_expected,
-            actual=safe_actual,
-            fail_fast=fail_fast,
+            name=lbl, passed=p, message=msg, expected=exp, actual=act, fail_fast=fail_fast
         )
 
     async def require_url(
@@ -1328,22 +1383,19 @@ class AsyncAssertionHarness:
         page = self._require_page()
 
         async def _check() -> tuple[bool, Any]:
-            actual = await _read_page_title(page)
             res = _eval_match_verdict(
-                "title", expected, actual, exact=exact, contains=contains, name=name
+                "title",
+                expected,
+                await _read_page_title(page),
+                exact=exact,
+                contains=contains,
+                name=name,
             )
             return res[0], res
 
-        _, (passed, label, msg, safe_expected, safe_actual) = await self._poll(
-            _check, timeout_s=timeout_s
-        )
+        _, (p, lbl, msg, exp, act) = await self._poll(_check, timeout_s=timeout_s)
         return await self._arecord_and_raise_if_failed(
-            name=label,
-            passed=passed,
-            message=msg,
-            expected=safe_expected,
-            actual=safe_actual,
-            fail_fast=fail_fast,
+            name=lbl, passed=p, message=msg, expected=exp, actual=act, fail_fast=fail_fast
         )
 
     async def expect_text(
@@ -1409,19 +1461,8 @@ class AsyncAssertionHarness:
         fail_fast: bool,
         timeout_s: float,
     ) -> AssertionResult:
-        async def _check() -> tuple[bool, tuple[bool, Any]]:
-            found, actual_val = await reader()
-            ok = (not found) if not exists else (found and (value is None or actual_val == value))
-            return ok, (found, actual_val)
-
-        passed, (found, actual_val) = await self._poll(_check, timeout_s=timeout_s)
-        passed, msg, expected_desc, safe_actual = _eval_kv_verdict(
-            kind=kind,
-            key=key,
-            present=found,
-            raw_actual=str(actual_val) if actual_val is not None else None,
-            value=value,
-            exists=exists,
+        passed, msg, expected_desc, safe_actual = await _aexpect_kv_check(
+            kind=kind, key=key, reader=reader, value=value, exists=exists, timeout_s=timeout_s
         )
         return await self._arecord_and_raise_if_failed(
             name=f"{kind}:{key}",
@@ -1461,7 +1502,6 @@ class AsyncAssertionHarness:
         self,
         kind: str,
         js: str,
-        attr: str,
         key: str,
         value: str | None,
         exists: bool,
@@ -1469,15 +1509,10 @@ class AsyncAssertionHarness:
         timeout_s: float,
     ) -> AssertionResult:
         page = self._require_page()
-
-        async def _read() -> tuple[bool, str | None]:
-            storage = await _read_storage(page, js, attr)
-            return (key in storage), storage.get(key)
-
         return await self._aexpect_kv(
             kind=kind,
             key=key,
-            reader=_read,
+            reader=lambda: _read_kv_storage(page, js, kind, key),
             value=value,
             exists=exists,
             fail_fast=fail_fast,
@@ -1493,15 +1528,10 @@ class AsyncAssertionHarness:
         fail_fast: bool = False,
         timeout_s: float = 0.0,
     ) -> AssertionResult:
+        from reinwright.core._driver_security import _LOCAL_STORAGE_JS
+
         return await self._aexpect_storage_key(
-            "local_storage",
-            _LOCAL_STORAGE_JS,
-            "local_storage",
-            key,
-            value,
-            exists,
-            fail_fast,
-            timeout_s,
+            "local_storage", _LOCAL_STORAGE_JS, key, value, exists, fail_fast, timeout_s
         )
 
     async def expect_session_storage(
@@ -1513,15 +1543,10 @@ class AsyncAssertionHarness:
         fail_fast: bool = False,
         timeout_s: float = 0.0,
     ) -> AssertionResult:
+        from reinwright.core._driver_security import _SESSION_STORAGE_JS
+
         return await self._aexpect_storage_key(
-            "session_storage",
-            _SESSION_STORAGE_JS,
-            "session_storage",
-            key,
-            value,
-            exists,
-            fail_fast,
-            timeout_s,
+            "session_storage", _SESSION_STORAGE_JS, key, value, exists, fail_fast, timeout_s
         )
 
     async def wait_until(
@@ -1532,29 +1557,9 @@ class AsyncAssertionHarness:
         interval_s: float = 0.05,
         description: str = "condition",
     ) -> Any:
-        deadline, sleep_step, last_exc = (
-            time.monotonic() + max(0.0, float(timeout_s)),
-            max(0.005, float(interval_s)),
-            None,
+        return await _wait_until_async(
+            predicate, timeout_s=timeout_s, interval_s=interval_s, description=description
         )
-        while True:
-            try:
-                if result := await maybe_await(predicate()):
-                    return result
-                last_exc = None
-            except Exception as exc:
-                last_exc = exc
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                detail = (
-                    f" (last error: {type(last_exc).__name__}: {_format_exc_chain(last_exc)})"
-                    if last_exc is not None
-                    else ""
-                )
-                raise TimeoutError(
-                    f"Timed out after {timeout_s:.2f}s waiting for {description}{detail}."
-                )
-            await asyncio.sleep(min(sleep_step, remaining))
 
 
 __all__ = ["AsyncAssertionHarness", "AsyncNetworkChaosController"]

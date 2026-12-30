@@ -330,11 +330,7 @@ class StepRecord(BaseModel):
 
 
 class GoalResult(BaseModel):
-    """Return value of `ai.achieve(...)`.
-
-    NOTE: `completed=True` only indicates the AI actuator stopped and believes
-    it finished driving. Under Zero-Trust, it NEVER implies a test passed.
-    """
+    """Return value of `ai.achieve(...)` (never implies Zero-Trust PASS)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -406,11 +402,7 @@ class NetworkRecord(BaseModel):
         has_response_body: bool = False,
         has_failure_text: bool = False,
     ) -> NetworkRecord:
-        """Attach an in-memory-only unredacted snapshot for deterministic verification.
-
-        Stored in a Pydantic ``PrivateAttr`` so it is NEVER serialized by
-        ``model_dump()``, ``model_dump_json()``, ``repr()``, or persisted reports.
-        """
+        """Attach an in-memory-only unredacted snapshot (PrivateAttr, never serialized)."""
         snap: dict[str, Any] = {}
         if url is not None:
             snap["url"] = url
@@ -428,11 +420,7 @@ class NetworkRecord(BaseModel):
         return self
 
     def unredacted_record(self, *, keep_redacted_headers: bool = False) -> NetworkRecord:
-        """Return an in-memory view with unredacted payload data when captured.
-
-        Intended strictly for in-memory deterministic verification (schema validation,
-        OpenAPI conformance, secret-leak scanning). Never persist or export this view.
-        """
+        """Return an in-memory view with unredacted payload data (never persist or export)."""
         raw = self._raw_snapshot
         if not raw:
             return self
@@ -655,6 +643,7 @@ class SecurityReport(BaseModel):
     headers_checked: dict[str, bool] = Field(default_factory=dict)
     cookies_checked: int = 0
     secrets_scanned: int = 0
+    min_severity: SecuritySeverity | None = None
 
 
 class AuthMatrixCase(BaseModel):
@@ -812,12 +801,23 @@ class VerificationReport(BaseModel):
 
     @property
     def all_failures(self) -> list[str]:
+        auth_fails = [r for r in self.auth_matrix_reports if not r.passed]
+        auth_fkeys = {
+            (f.rule_id, f.location, f.message) for r in auth_fails for f in r.security_findings
+        }
         failures = [f"[invariant:{v.rule}] {v.message}" for v in self.invariant_violations]
         failures += [
             f"[network:{r.name}] {r.message}" for r in self.network_results if not r.passed
         ]
         failures += [
-            f"[{r.category}:{r.name}] {r.message}" for r in self.assertion_results if not r.passed
+            f"[{r.category}:{r.name}] {r.message}"
+            for r in self.assertion_results
+            if not r.passed
+            and not (
+                auth_fails
+                and r.category == "security"
+                and r.message.startswith(("Auth matrix detected ", "Auth matrix executed 0 checks"))
+            )
         ]
         failures += [
             f"[visual:{v.name}] {v.message or f'mismatch {v.mismatch_ratio:.2%}'}"
@@ -835,19 +835,18 @@ class VerificationReport(BaseModel):
             for rep in self.security_reports
             if not rep.passed
             for f in rep.findings
+            if (f.rule_id, f.location, f.message) not in auth_fkeys
         ]
-        for rep in (r for r in self.auth_matrix_reports if not r.passed):
+        for rep in auth_fails:
             findings = rep.violations or [r for r in rep.results if not r.passed]
-            failures += (
-                [
-                    f"[auth_matrix:{f.role}:{f.method} {f.path}] {f.message or f'expected {f.expected_statuses}, got {f.actual_status}'}"
-                    for f in findings
-                ]
-                if findings
-                else [
-                    f"[auth_matrix] {rep.failed_checks}/{rep.total_checks} authorization check(s) failed"
-                ]
-            )
+            failures += [
+                f"[auth_matrix:{f.role}:{f.method} {f.path}] {f.message or f'expected {f.expected_statuses}, got {f.actual_status}'}"
+                for f in findings
+            ] or [
+                "[auth_matrix] 0 checks executed; failing closed."
+                if not rep.total_checks
+                else f"[auth_matrix] {rep.failed_checks}/{rep.total_checks} authorization check(s) failed"
+            ]
         failures += [
             f"[idempotency:{r.method} {r.path}] {r.message or f'duplicate_ids={r.duplicate_ids_detected}, state_check_passed={r.state_check_passed}, statuses={r.statuses}'}"
             for r in self.idempotency_reports

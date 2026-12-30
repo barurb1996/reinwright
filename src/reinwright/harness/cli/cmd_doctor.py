@@ -21,6 +21,7 @@ _DOCTOR_ENV_VARS: tuple[str, ...] = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
     "OLLAMA_HOST",
 )
 

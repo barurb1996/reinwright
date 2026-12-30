@@ -25,6 +25,7 @@ from urllib.parse import urlunsplit
 
 from pydantic import ValidationError
 
+from reinwright.core.replay_cache import _unescape_css_ident as _unescape_css_ident
 from reinwright.exceptions import ReplayCacheError
 from reinwright.redaction import (
     REDACTED,
@@ -320,26 +321,6 @@ def _extract_coords_from_meta(
         if math.isfinite(fx) and math.isfinite(fy):
             return (float(fx), float(fy))
     return None
-
-
-_CSS_SINGLE_PASS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f]))")
-
-
-def _unescape_css_ident(value: str) -> str:
-    """Reverse `CSS.escape()` sequences in a single pass (e.g. `user\\.email` -> `user.email`, `\\31 23` -> `123`)."""
-    if "\\" not in value:
-        return value
-
-    def _replace_escape(match: re.Match[str]) -> str:
-        hex_digits = match.group(1)
-        if hex_digits is not None:
-            code = int(hex_digits, 16)
-            if code == 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
-                return "\ufffd"
-            return chr(code)
-        return match.group(2)
-
-    return _CSS_SINGLE_PASS_ESCAPE_RE.sub(_replace_escape, value)
 
 
 def _extract_test_id_attr(meta: Mapping[str, Any]) -> tuple[str, str]:

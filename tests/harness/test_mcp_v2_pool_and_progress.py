@@ -882,3 +882,95 @@ class TestMCPBrowserPoolRealChromium:
             server.close()
             httpd.shutdown()
             httpd.server_close()
+
+
+def test_browser_pool_terminates_transport_proc_when_off_thread_close_raises_greenlet() -> None:
+    terminated: list[str] = []
+
+    def _make_proc(label: str) -> Any:
+        return type("_Proc", (), {"terminate": lambda _self: terminated.append(label)})()
+
+    class _GreenletError(Exception):
+        pass
+
+    stale_browser = type(
+        "_Browser",
+        (),
+        {
+            "close": lambda _self: (_ for _ in ()).throw(
+                _GreenletError("Cannot switch to a different thread")
+            ),
+            "_impl_obj": type(
+                "_Impl",
+                (),
+                {
+                    "_connection": type(
+                        "_Conn",
+                        (),
+                        {"_transport": type("_Tr", (), {"_proc": _make_proc("browser")})()},
+                    )()
+                },
+            )(),
+        },
+    )()
+    stale_pw = type(
+        "_PW",
+        (),
+        {
+            "stop": lambda _self: (_ for _ in ()).throw(
+                _GreenletError("Cannot switch to a different thread")
+            ),
+            "_impl_obj": type(
+                "_Impl",
+                (),
+                {
+                    "_connection": type(
+                        "_Conn",
+                        (),
+                        {"_transport": type("_Tr", (), {"_proc": _make_proc("pw")})()},
+                    )()
+                },
+            )(),
+        },
+    )()
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = MCPBrowserPool()
+    fake_exec = ThreadPoolExecutor(max_workers=1)
+    pool._executor = fake_exec
+    pool._browser = stale_browser
+    pool._playwright = stale_pw
+    pool._reset_hung_executor(fake_exec)
+    assert "browser" in terminated
+    assert "pw" in terminated
+
+
+def test_run_pytest_subprocess_terminates_group_on_base_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reinwright.harness.mcp import tools_verify
+
+    killed: list[int] = []
+    orig_kill = tools_verify._terminate_process_group
+
+    def _spy_kill(proc: Any) -> None:
+        killed.append(proc.pid)
+        orig_kill(proc)
+
+    monkeypatch.setattr(tools_verify, "_terminate_process_group", _spy_kill)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> None:
+        raise KeyboardInterrupt("aborted")
+
+    with pytest.raises(KeyboardInterrupt, match="aborted"):
+        _run_pytest_subprocess(
+            [sys.executable, "-c", "import time; print('hello', flush=True); time.sleep(10)"],
+            cwd=tmp_path,
+            timeout_s=10.0,
+            label="pytest",
+            target="test_interrupt.py",
+            progress_callback=_boom,
+            heartbeat_interval_s=0.05,
+        )
+    assert len(killed) == 1

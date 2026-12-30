@@ -723,3 +723,70 @@ def test_c1_read_page_text_reraises_when_fallback_reader_errors() -> None:
 
     with pytest.raises(RuntimeError, match="context destroyed"):
         asyncio.run(_read_page_text(_FlakyAsyncPage()))
+
+
+def test_mid_test_assert_that_and_fail_fast_exclude_unfired_expect_network() -> None:
+    driver = FakeBrowserDriver(url="https://app.example.com/cart")
+    harness = AssertionHarness(driver, test_name="mid_test_noise")
+    harness.expect_network("/api/checkout", method="POST", status=201)
+
+    with pytest.raises(ZeroTrustViolationError) as exc_info:
+        harness.assert_that("cart rendered", False, "bad subtotal")
+    assert exc_info.value.report is not None
+    assert any(a.name == "cart rendered" for a in exc_info.value.report.assertion_results)
+    assert not any("/api/checkout" in r.name for r in exc_info.value.report.network_results)
+    assert "captured 0" not in str(exc_info.value)
+
+    with pytest.raises(ZeroTrustViolationError) as url_exc:
+        harness.expect_url("/checkout/complete", fail_fast=True)
+    assert url_exc.value.report is not None
+    assert not any("/api/checkout" in r.name for r in url_exc.value.report.network_results)
+
+    # Full evaluate()/verify() MUST still fail on unfired expect_network (captured 0)
+    full_rep = harness.evaluate()
+    assert any(
+        "/api/checkout" in r.name and not r.passed and "captured 0" in r.message
+        for r in full_rep.network_results
+    )
+
+
+def test_expect_auth_matrix_single_bola_failure_not_triple_counted_in_all_failures() -> None:
+    import httpx
+
+    from reinwright.api.client import ReinwrightAPIClient
+    from reinwright.reporter.sarif import render_sarif_report
+    from reinwright.types import AuthMatrixCase
+
+    def _bola_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"order_id": 1})
+
+    harness = AssertionHarness(test_name="bola_dedup")
+    with ReinwrightAPIClient(
+        base_url="https://api.example.test",
+        transport=httpx.MockTransport(_bola_handler),
+        on_record=harness.record_network,
+    ) as client:
+        harness.expect_auth_matrix(
+            client,
+            roles={"user_a": {"X-Role": "a"}, "user_b": {"X-Role": "b"}},
+            cases=[
+                AuthMatrixCase(
+                    name="get_order_1",
+                    method="GET",
+                    path="/orders/1",
+                    expected_statuses={"user_a": {200}, "user_b": {403}},
+                )
+            ],
+        )
+
+    report = harness.evaluate()
+    assert report.passed is False
+    assert len(report.all_failures) == 1
+    assert "[auth_matrix:user_b:GET /orders/1]" in report.all_failures[0]
+    # SARIF & HTML evidence remain fully populated
+    assert report.security_reports
+    assert report.auth_matrix_reports
+    ev = harness.build_evidence(report=report)
+    sarif = render_sarif_report(ev)
+    rule_ids = {r["ruleId"] for r in sarif["runs"][0]["results"]}
+    assert "security/bola-idor-access-violation" in rule_ids

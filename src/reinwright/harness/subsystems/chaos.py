@@ -224,7 +224,9 @@ class ChaosSubsystem:
             report, method=method, path=path, concurrency=concurrency, name=name
         )
         if fail_fast and not safe_report.passed:
-            ver_report = self._harness.evaluate()
+            from reinwright.harness._harness_helpers import _strip_unfired_network_results
+
+            ver_report = _strip_unfired_network_results(self._harness.evaluate())
             raise ZeroTrustViolationError(
                 self._harness._format_failure_report(ver_report), report=ver_report
             )

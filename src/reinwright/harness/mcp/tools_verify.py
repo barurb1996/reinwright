@@ -613,6 +613,8 @@ def _run_pytest_subprocess(
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         "bufsize": 1,
     }
     if os.name != "nt":
@@ -687,6 +689,11 @@ def _run_pytest_subprocess(
         raise RuntimeError(
             f"{label} timed out after {timeout_s}s for target {safe_target!r}."
         ) from exc
+    except BaseException:
+        _terminate_process_group(proc)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        raise
 
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)

@@ -132,7 +132,9 @@ class OraclesSubsystem:
 
     def _raise_if_fail_fast(self, result: AssertionResult, fail_fast: bool) -> AssertionResult:
         if fail_fast and not result.passed:
-            report = self._harness.evaluate()
+            from reinwright.harness._harness_helpers import _strip_unfired_network_results
+
+            report = _strip_unfired_network_results(self._harness.evaluate())
             raise ZeroTrustViolationError(
                 self._harness._format_failure_report(report), report=report
             )

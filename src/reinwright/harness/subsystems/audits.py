@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from reinwright.exceptions import ReinwrightError, SecurityViolationError, VisualRegressionError
+from reinwright.harness._harness_helpers import _strip_unfired_network_results
 from reinwright.redaction import redact_inline_secrets, redact_url
 from reinwright.types import (
     A11yImpact,
@@ -111,7 +112,7 @@ class AuditsSubsystem:
         with self._harness._lock:
             self._harness._visual_diffs.append(result)
         if fail_fast and not result.passed:
-            ver_report = self._harness.evaluate()
+            ver_report = _strip_unfired_network_results(self._harness.evaluate())
             raise VisualRegressionError(
                 self._harness._format_failure_report(ver_report), diffs=[result], report=ver_report
             )
@@ -230,7 +231,7 @@ class AuditsSubsystem:
             require_httponly_all=require_httponly_all,
         )
         if triggered:
-            ver_report = self._harness.evaluate()
+            ver_report = _strip_unfired_network_results(self._harness.evaluate())
             raise SecurityViolationError(
                 self._harness._format_failure_report(ver_report),
                 findings=triggered,
@@ -306,7 +307,7 @@ class AuditsSubsystem:
             )
         self._record_auth_matrix_report(report, client=client, cases=cases, roles=roles, name=name)
         if fail_fast and not report.passed:
-            ver_report = self._harness.evaluate()
+            ver_report = _strip_unfired_network_results(self._harness.evaluate())
             raise SecurityViolationError(
                 self._harness._format_failure_report(ver_report),
                 findings=list(report.security_findings),

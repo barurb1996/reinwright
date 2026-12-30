@@ -12,7 +12,6 @@ import httpx
 
 from reinwright.api._client_base import (
     _BaseAPIClient,
-    _build_req_kwargs,
     _extract_headers,
     _extract_request_body,
     _infer_graphql_operation,
@@ -263,8 +262,8 @@ class ReinwrightAPIClient(_BaseAPIClient):
         graphql_operation: str | None = None,
         **kwargs: Any,
     ) -> APIResponse:
-        upper_method = method.upper()
-        req_kwargs = _build_req_kwargs(
+        upper_method, req_kwargs, req_body, start, started_offset_ms = self._prepare_request(
+            method,
             params=params,
             headers=headers,
             json_body=json,
@@ -273,9 +272,6 @@ class ReinwrightAPIClient(_BaseAPIClient):
             timeout=timeout,
             extra=kwargs,
         )
-        req_body = _extract_request_body(json_body=json, data=data, content=content)
-        start = time.perf_counter()
-        started_offset_ms = max(0.0, (start - self._session_start) * 1000.0)
 
         try:
             response = self._client.request(upper_method, path, **req_kwargs)

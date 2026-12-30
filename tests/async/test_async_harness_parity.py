@@ -865,3 +865,90 @@ def test_expect_sql_row_webhooks_upstream_mock_and_simulate_network() -> None:
             conn.close()
 
     asyncio.run(_run())
+
+
+def test_async_page_mock_network_aexpect_webhook_and_aassert_that() -> None:
+    async def _run() -> None:
+        page = _FakeAsyncPage()
+        harness = AsyncAssertionHarness(test_name="async_dx_fixes")
+        harness.attach_async_page(page)
+
+        # 1. mock_network() and clear_network_mocks() work on attach_async_page(page)
+        await harness.mock_network(
+            "**/api/orders", method="POST", status=201, json_body={"id": "ord-99"}
+        )
+        assert len(page.routes) == 1
+        _, route_handler = page.routes[0]
+        matching = _FakeAsyncRoute("https://app.example.test/api/orders")
+        matching.request = SimpleNamespace(
+            url="https://app.example.test/api/orders",
+            method="POST",
+            headers={},
+            resource_type="fetch",
+        )
+        await route_handler(matching)
+        assert matching.fulfilled[0]["status"] == 201
+        assert json.loads(matching.fulfilled[0]["body"]) == {"id": "ord-99"}
+        assert any(r.source == "mock" and r.status == 201 for r in harness.network_records)
+
+        non_matching = _FakeAsyncRoute("https://app.example.test/api/orders")
+        non_matching.request = SimpleNamespace(
+            url="https://app.example.test/api/orders",
+            method="GET",
+            headers={},
+            resource_type="fetch",
+        )
+        await route_handler(non_matching)
+        assert non_matching.continued == 1
+
+        await harness.clear_network_mocks()
+        assert len(page.unrouted) == 1
+
+        # 2. aexpect_webhook() works with pre-captured calls and WebhookCaptureServer
+        calls = [WebhookCall(method="POST", path="/hooks/paid", body={"ok": True})]
+        wh_ok = await harness.aexpect_webhook(calls, "/hooks/paid", min_calls=1)
+        assert wh_ok.passed is True
+
+        class _FakeWebhookServer:
+            def __init__(self) -> None:
+                self._on_assertion = None
+                self.called = False
+
+            async def aexpect_webhook(self, path_pattern: str, **kwargs: Any) -> Any:
+                self.called = True
+                return expect_webhook_ok
+
+        from reinwright.types import AssertionResult
+
+        expect_webhook_ok = AssertionResult(
+            name="webhook:POST /hooks/async", category="webhook", passed=True, message="ok"
+        )
+        fake_srv = _FakeWebhookServer()
+        wh_srv_res = await harness.aexpect_webhook(fake_srv, "/hooks/async", timeout_s=0.1)  # type: ignore[arg-type]
+        assert fake_srv.called is True
+        assert wh_srv_res.passed is True
+
+        # 3. aassert_that() and mid-test fail_fast exclude unfired expect_network (captured 0)
+        h_mid = AsyncAssertionHarness(test_name="async_mid_test_fail_fast")
+        h_mid.attach_async_page(page)
+        h_mid.expect_network("/api/checkout", method="POST", status=201)
+        with pytest.raises(ZeroTrustViolationError) as exc_info:
+            await h_mid.aassert_that("cart rendered", False, "bad subtotal")
+        assert exc_info.value.report is not None
+        assert any(a.name == "cart rendered" for a in exc_info.value.report.assertion_results)
+        assert not any(
+            "/api/checkout" in r.name for r in exc_info.value.report.network_results
+        )
+        # Full averify() still enforces unfired expect_network contract!
+        full_rep = await h_mid.aevaluate()
+        assert any(
+            "/api/checkout" in r.name and not r.passed for r in full_rep.network_results
+        )
+
+        # Mid-test expect_url(fail_fast=True) also excludes unfired expect_network
+        with pytest.raises(ZeroTrustViolationError) as url_exc:
+            await h_mid.expect_url("/wrong-page", fail_fast=True)
+        assert url_exc.value.report is not None
+        assert not any("/api/checkout" in r.name for r in url_exc.value.report.network_results)
+
+    asyncio.run(_run())

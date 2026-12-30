@@ -263,41 +263,35 @@ def _image_dimensions(
     return default
 
 
-def _compress_image_b64_to_jpeg(
+def _compress_image_b64(
     b64_data: str,
     *,
+    fmt: Literal["JPEG", "WEBP"],
+    skip_prefixes: tuple[str, ...],
     quality: int = _DEFAULT_JPEG_QUALITY,
     max_width: int = _DEFAULT_MAX_WIDTH,
     min_bytes: int = 0,
 ) -> str:
-    """Compress a base64-encoded PNG image to JPEG, falling back to original PNG.
-
-    - Returns ``b64_data`` unchanged if already JPEG (``/9j/``) or WebP (``UklGR``).
-    - If ``min_bytes > 0`` and decoded size is ``< min_bytes`` with width ``<= max_width``,
-      returns ``b64_data`` unchanged so tiny synthetic PNG fixtures stay untouched.
-    - Imports Pillow lazily so missing Pillow gracefully falls back to the original PNG.
-    """
     if not b64_data:
         return b64_data
     stripped = b64_data.lstrip()
-    if stripped.startswith(("/9j/", "UklGR")):
+    if stripped.startswith(skip_prefixes):
         return b64_data
-
     try:
         raw = base64.b64decode(stripped, validate=False)
     except Exception:
         return b64_data
     if not raw:
         return b64_data
-
     if min_bytes > 0 and len(raw) < min_bytes:
         w, _ = _png_dimensions(stripped, default=(0, 0))
         if w > 0 and (max_width <= 0 or w <= max_width):
             return b64_data
-
     try:
-        from PIL import Image
+        from PIL import Image, features
 
+        if fmt == "WEBP" and not features.check("webp"):
+            return b64_data
         with Image.open(io.BytesIO(raw)) as img:
             if (
                 min_bytes > 0
@@ -305,30 +299,51 @@ def _compress_image_b64_to_jpeg(
                 and (max_width <= 0 or img.width <= max_width)
             ):
                 return b64_data
-
             work: Image.Image = img
             if max_width > 0 and work.width > max_width:
-                scale = max_width / float(work.width)
-                new_h = max(1, round(work.height * scale))
-                resampling = getattr(Image, "Resampling", Image).LANCZOS
-                work = work.resize((max_width, new_h), resampling)
-
-            if work.mode in ("RGBA", "LA") or (work.mode == "P" and "transparency" in work.info):
-                rgba = work.convert("RGBA")
-                bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                bg.paste(rgba, mask=rgba.split()[3])
-                rgb_img = bg
-            elif work.mode != "RGB":
-                rgb_img = work.convert("RGB")
+                new_h = max(1, round(work.height * (max_width / float(work.width))))
+                work = work.resize((max_width, new_h), getattr(Image, "Resampling", Image).LANCZOS)
+            has_alpha = work.mode in ("RGBA", "LA") or (
+                work.mode == "P" and "transparency" in work.info
+            )
+            if fmt == "JPEG":
+                if has_alpha:
+                    rgba = work.convert("RGBA")
+                    out_img = Image.new("RGB", rgba.size, (255, 255, 255))
+                    out_img.paste(rgba, mask=rgba.split()[3])
+                else:
+                    out_img = work.convert("RGB") if work.mode != "RGB" else work
+                save_kw: dict[str, Any] = {"optimize": True}
             else:
-                rgb_img = work
-
+                out_img = (
+                    work
+                    if work.mode in ("RGB", "RGBA")
+                    else work.convert("RGBA" if has_alpha else "RGB")
+                )
+                save_kw = {"method": 4}
             buf = io.BytesIO()
-            clamped_quality = max(1, min(100, int(quality)))
-            rgb_img.save(buf, format="JPEG", quality=clamped_quality, optimize=True)
+            out_img.save(buf, format=fmt, quality=max(1, min(100, int(quality))), **save_kw)
             return base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception:
         return b64_data
+
+
+def _compress_image_b64_to_jpeg(
+    b64_data: str,
+    *,
+    quality: int = _DEFAULT_JPEG_QUALITY,
+    max_width: int = _DEFAULT_MAX_WIDTH,
+    min_bytes: int = 0,
+) -> str:
+    """Compress base64 PNG to JPEG, falling back to original data."""
+    return _compress_image_b64(
+        b64_data,
+        fmt="JPEG",
+        skip_prefixes=("/9j/", "UklGR"),
+        quality=quality,
+        max_width=max_width,
+        min_bytes=min_bytes,
+    )
 
 
 def _compress_image_b64_to_webp(
@@ -338,55 +353,15 @@ def _compress_image_b64_to_webp(
     max_width: int = _DEFAULT_MAX_WIDTH,
     min_bytes: int = 0,
 ) -> str:
-    """Compress a base64-encoded PNG/JPEG image to WebP, falling back to original data."""
-    if not b64_data:
-        return b64_data
-    stripped = b64_data.lstrip()
-    if stripped.startswith("UklGR"):
-        return b64_data
-
-    try:
-        raw = base64.b64decode(stripped, validate=False)
-    except Exception:
-        return b64_data
-    if not raw:
-        return b64_data
-
-    if min_bytes > 0 and len(raw) < min_bytes:
-        w, _ = _png_dimensions(stripped, default=(0, 0))
-        if w > 0 and (max_width <= 0 or w <= max_width):
-            return b64_data
-
-    try:
-        from PIL import Image, features
-
-        if not features.check("webp"):
-            return b64_data
-
-        with Image.open(io.BytesIO(raw)) as img:
-            if (
-                min_bytes > 0
-                and len(raw) < min_bytes
-                and (max_width <= 0 or img.width <= max_width)
-            ):
-                return b64_data
-
-            work: Image.Image = img
-            if max_width > 0 and work.width > max_width:
-                scale = max_width / float(work.width)
-                new_h = max(1, round(work.height * scale))
-                resampling = getattr(Image, "Resampling", Image).LANCZOS
-                work = work.resize((max_width, new_h), resampling)
-
-            if work.mode not in ("RGB", "RGBA"):
-                work = work.convert("RGBA" if "transparency" in work.info else "RGB")
-
-            buf = io.BytesIO()
-            clamped_quality = max(1, min(100, int(quality)))
-            work.save(buf, format="WEBP", quality=clamped_quality, method=4)
-            return base64.b64encode(buf.getvalue()).decode("ascii")
-    except Exception:
-        return b64_data
+    """Compress base64 PNG/JPEG to WebP, falling back to original data."""
+    return _compress_image_b64(
+        b64_data,
+        fmt="WEBP",
+        skip_prefixes=("UklGR",),
+        quality=quality,
+        max_width=max_width,
+        min_bytes=min_bytes,
+    )
 
 
 def _compress_image_b64_for_external(

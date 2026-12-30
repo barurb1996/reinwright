@@ -18,11 +18,9 @@ from reinwright.core._driver_actions import (
     _gen_execute_action,
     _gen_start_tracing,
     _gen_stop_tracing,
+    _register_async_route_mock,
 )
 from reinwright.core._driver_common import (
-    _build_mock_route_fulfillment,
-    _build_mock_route_record,
-    _compile_route_pattern,
     _ensure_page_open,
     _normalize_storage_dict,
     _should_capture_body,
@@ -52,7 +50,6 @@ from reinwright.core._driver_security import (
     _PAGE_TEXT_JS,
     _SESSION_STORAGE_JS,
     MAX_RESPONSE_BODY_BYTES,
-    MAX_ROUTE_DELAY_MS,
     _context_kwargs_for_profile,
     resolve_device_profile,
 )
@@ -512,46 +509,21 @@ class AsyncPlaywrightDriver(_PlaywrightObserverMixin):
     async def mock_route(self, config: MockRouteConfig) -> None:
         """Register a deterministic async Playwright route mock or abort rule."""
         page = await self._ensure_started()
-        pattern = _compile_route_pattern(config.url_pattern)
-        desired_method = config.method.upper() if config.method else None
 
-        async def _handle_route(route: Any, request: Any = None) -> None:
-            req = request if request is not None else getattr(route, "request", None)
-            req_method = str(getattr(req, "method", "") or "").upper()
-            if desired_method and req_method and req_method != desired_method:
-                fallback = getattr(route, "fallback", None)
-                await maybe_await(fallback() if callable(fallback) else route.continue_())
-                return
-            if config.delay_ms > 0:
-                await asyncio.sleep(min(int(config.delay_ms), MAX_ROUTE_DELAY_MS) / 1000.0)
-            self._mark_request_mocked(req)
-            if config.abort:
-                await maybe_await(route.abort())
-                raw_resp_headers: dict[str, str] | None = None
-                resp_body: Any = None
-            else:
-                resp_headers, body_str, resp_body, _ = _build_mock_route_fulfillment(config)
-                await maybe_await(
-                    route.fulfill(status=config.status, headers=resp_headers, body=body_str)
-                )
-                raw_resp_headers = {str(k).lower(): str(v) for k, v in resp_headers.items()}
-            record = _build_mock_route_record(
-                config,
-                req=req,
-                req_method=req_method,
-                desired_method=desired_method,
-                session_start=self._session_start,
-                now=time.perf_counter(),
-                max_bytes=self._max_response_body_bytes,
-                raw_resp_headers=raw_resp_headers,
-                resp_body=resp_body,
-            )
+        def _emit(record: NetworkRecord) -> None:
             for cb in list(self._network_callbacks):
                 cb(record)
 
-        await maybe_await(page.route(pattern, _handle_route))
-        self._registered_routes.append((pattern, _handle_route))
-        self._registered_route_targets.append((page, pattern, _handle_route))
+        pattern, handler = await _register_async_route_mock(
+            page,
+            config,
+            on_record=_emit,
+            session_start=self._session_start,
+            max_bytes=self._max_response_body_bytes,
+            mark_mocked=self._mark_request_mocked,
+        )
+        self._registered_routes.append((pattern, handler))
+        self._registered_route_targets.append((page, pattern, handler))
 
     async def clear_routes(self) -> None:
         await run_async(_gen_clear_routes(self), self._adispatch)

@@ -1001,6 +1001,7 @@ def run_security_audit(
         headers_checked=headers_checked,
         cookies_checked=len(cookies) if check_cookies else 0,
         secrets_scanned=secrets_scanned,
+        min_severity=threshold,
     )
 
 

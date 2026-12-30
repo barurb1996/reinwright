@@ -12,6 +12,9 @@ from typing import Any
 from reinwright.core._agent_helpers import _RAF_SETTLE_JS
 from reinwright.core._driver_common import (
     _ActionContext,
+    _build_mock_route_fulfillment,
+    _build_mock_route_record,
+    _compile_route_pattern,
     compute_scroll_delta,
     resolve_action_target,
     resolve_drag_destination,
@@ -456,6 +459,59 @@ def _gen_execute_action(
         duration_ms=(time.perf_counter() - start) * 1000.0,
         screenshot_b64=shot,
     )
+
+
+async def _register_async_route_mock(
+    page: Any,
+    config: Any,
+    *,
+    on_record: Callable[[Any], Any],
+    session_start: float,
+    max_bytes: int,
+    mark_mocked: Callable[[Any], None] | None = None,
+) -> tuple[Any, Any]:
+    import asyncio
+
+    from reinwright._sans_io import maybe_await
+    from reinwright.core._driver_security import MAX_ROUTE_DELAY_MS
+
+    pattern = _compile_route_pattern(config.url_pattern)
+    desired_method = config.method.upper() if config.method else None
+
+    async def _handle_route(route: Any, request: Any = None) -> None:
+        req = request if request is not None else getattr(route, "request", None)
+        req_method = str(getattr(req, "method", "") or "").upper()
+        if desired_method and req_method and req_method != desired_method:
+            fb = getattr(route, "fallback", None)
+            await maybe_await(fb() if callable(fb) else route.continue_())
+            return
+        if config.delay_ms > 0:
+            await asyncio.sleep(min(int(config.delay_ms), MAX_ROUTE_DELAY_MS) / 1000.0)
+        if mark_mocked is not None:
+            mark_mocked(req)
+        if config.abort:
+            await maybe_await(route.abort())
+            raw_hdrs, resp_body = None, None
+        else:
+            resp_hdrs, body_str, resp_body, _ = _build_mock_route_fulfillment(config)
+            await maybe_await(route.fulfill(status=config.status, headers=resp_hdrs, body=body_str))
+            raw_hdrs = {str(k).lower(): str(v) for k, v in resp_hdrs.items()}
+        on_record(
+            _build_mock_route_record(
+                config,
+                req=req,
+                req_method=req_method,
+                desired_method=desired_method,
+                session_start=session_start,
+                now=time.perf_counter(),
+                max_bytes=max_bytes,
+                raw_resp_headers=raw_hdrs,
+                resp_body=resp_body,
+            )
+        )
+
+    await maybe_await(page.route(pattern, _handle_route))
+    return pattern, _handle_route
 
 
 def _gen_clear_routes(driver: Any) -> Generator[Any, Any, None]:

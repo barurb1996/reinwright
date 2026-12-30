@@ -27,6 +27,7 @@ from reinwright.harness._harness_helpers import (
     _raise_for_failed_report,
     _record_probe_failure,
     _redact_network_record,
+    _strip_unfired_network_results,
 )
 from reinwright.harness.evaluator import ZeroTrustEvaluator
 from reinwright.protocols import BrowserDriver
@@ -1014,7 +1015,7 @@ class AssertionHarness:
         """Record a deterministic human check and raise immediately if it fails."""
         result = self.check(name, condition, detail, expected=expected, actual=actual)
         if not result.passed:
-            report = self.evaluate()
+            report = _strip_unfired_network_results(self.evaluate())
             raise ZeroTrustViolationError(
                 _format_failure_report(self.test_name, report),
                 report=report,

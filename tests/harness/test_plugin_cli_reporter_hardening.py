@@ -780,3 +780,155 @@ class TestReporterInvariantsAndScriptsStage1Hardening:
                 page.locator("#zoom-close").click()
             finally:
                 browser.close()
+
+
+class TestPluginDXFixes:
+    def test_provider_autodetection_browser_env_and_doctor_google_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from reinwright.harness.cli.cmd_doctor import _DOCTOR_ENV_VARS
+        from reinwright.harness.plugin import options as _o
+        from reinwright.types import ProviderName
+
+        assert "GOOGLE_API_KEY" in _DOCTOR_ENV_VARS
+
+        class _Cfg:
+            def __init__(self, opts: dict[str, Any] | None = None, ini: dict[str, str] | None = None):
+                self._opts = opts or {}
+                self._ini = ini or {}
+
+            def getoption(self, name: str) -> Any:
+                return self._opts.get(name)
+
+            def getini(self, name: str) -> str:
+                return self._ini.get(name, "")
+
+        for var in (
+            "REINWRIGHT_PROVIDER",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OLLAMA_HOST",
+            "REINWRIGHT_BROWSER",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+        assert _o._resolve_provider_name(_Cfg()) == ProviderName.ANTHROPIC  # type: ignore[arg-type]
+        monkeypatch.delenv("ANTHROPIC_API_KEY")
+        monkeypatch.setenv("GOOGLE_API_KEY", "goog-test")
+        assert _o._resolve_provider_name(_Cfg()) == ProviderName.GEMINI  # type: ignore[arg-type]
+        monkeypatch.setenv("REINWRIGHT_BROWSER", "firefox")
+        assert _o._resolve_browser(_Cfg()) == "firefox"  # type: ignore[arg-type]
+
+    def test_zero_trust_falsy_env_and_no_zero_trust_flag_and_lifecycle_activation(
+        self, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from reinwright.harness.plugin import lifecycle as _lc
+        from reinwright.harness.plugin import options as _o
+
+        assert "--reinwright-no-zero-trust" in _o._REINWRIGHT_CLI_OPTIONS
+        assert "--reinwright-no-dotenv" in _o._REINWRIGHT_CLI_OPTIONS
+
+        class _Cfg:
+            def __init__(self, opts: dict[str, Any] | None = None, ini: dict[str, str] | None = None):
+                self._opts = opts or {}
+                self._ini = ini or {}
+
+            def getoption(self, name: str) -> Any:
+                return self._opts.get(name)
+
+            def getini(self, name: str) -> str:
+                return self._ini.get(name, "")
+
+        for var in ("REINWRIGHT_ZERO_TRUST", "REINWRIGHT_PROVIDER", "REINWRIGHT_BROWSER"):
+            monkeypatch.delenv(var, raising=False)
+
+        ini_on = {"reinwright_zero_trust": "true"}
+        for falsy in ("0", "false", "no", "off"):
+            monkeypatch.setenv("REINWRIGHT_ZERO_TRUST", falsy)
+            assert _o._resolve_zero_trust_enabled(_Cfg(ini=ini_on)) is False  # type: ignore[arg-type]
+            assert _lc._has_reinwright_config_options(_Cfg()) is False  # type: ignore[arg-type]
+
+        monkeypatch.setenv("REINWRIGHT_ZERO_TRUST", "1")
+        assert _o._resolve_zero_trust_enabled(
+            _Cfg(opts={"--reinwright-no-zero-trust": True}, ini=ini_on)  # type: ignore[arg-type]
+        ) is False
+
+        pytester.makeini("[pytest]\nreinwright_zero_trust = true\n")
+        pytester.makepyfile(
+            test_zt_override="""
+            from reinwright.harness.plugin import options as _o
+
+            def test_flag_disables_ini(request):
+                assert _o._resolve_zero_trust_enabled(request.config) is False
+            """
+        )
+        monkeypatch.delenv("REINWRIGHT_ZERO_TRUST", raising=False)
+        pytester.runpytest("--reinwright-no-zero-trust").assert_outcomes(passed=1)
+
+    def test_zero_trust_page_launches_configured_browser_when_explicit_flags_set(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest.importorskip("playwright.sync_api", reason="optional web extra not installed")
+        import playwright.sync_api as pw_sync
+
+        from tests.fakes import FakeContext
+
+        launched: list[tuple[str, bool, dict[str, Any]]] = []
+
+        class _FakeBrowser:
+            def new_context(self, **kwargs: Any) -> FakeContext:
+                launched[-1] = (launched[-1][0], launched[-1][1], kwargs)
+                return FakeContext()
+
+            def close(self) -> None:
+                return None
+
+        class _FakeLauncher:
+            def __init__(self, name: str) -> None:
+                self._name = name
+
+            def launch(self, *, headless: bool = True, **_kw: Any) -> _FakeBrowser:
+                launched.append((self._name, headless, {}))
+                return _FakeBrowser()
+
+        class _FakePW:
+            chromium = _FakeLauncher("chromium")
+            firefox = _FakeLauncher("firefox")
+            webkit = _FakeLauncher("webkit")
+
+            def stop(self) -> None:
+                return None
+
+        class _FakePWManager:
+            def start(self) -> _FakePW:
+                return _FakePW()
+
+        monkeypatch.setattr(pw_sync, "sync_playwright", lambda: _FakePWManager())
+
+        from reinwright.harness.assertions import AssertionHarness
+
+        class _FakeReq:
+            fixturenames = ("zero_trust_page", "harness", "page")
+            node = SimpleNamespace(nodeid="test_explicit_browser", stash={})
+
+            class _Cfg:
+                def getoption(self, name: str) -> Any:
+                    return {"--reinwright-browser": "firefox", "--reinwright-headed": True}.get(name)
+
+                def getini(self, name: str) -> str:
+                    return ""
+
+            config = _Cfg()
+
+            def getfixturevalue(self, name: str) -> Any:
+                raise AssertionError(f"must not reuse unconfigured pytest-playwright {name!r}")
+
+        h = AssertionHarness(test_name="explicit_browser_zt")
+        gen = plugin.zero_trust_page.__wrapped__(_FakeReq(), h)  # type: ignore[attr-defined]
+        next(gen)
+        assert launched and launched[0][0] == "firefox" and launched[0][1] is False
+        with pytest.raises(StopIteration):
+            next(gen)

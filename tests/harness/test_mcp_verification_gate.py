@@ -2177,3 +2177,23 @@ class TestP0SdkAsyncAndToolFixes:
         handlers["http"](r2)
         assert r2.aborted == ["blockedbyclient"]
         assert len(blocked) == 2
+
+
+def test_run_pytest_subprocess_replaces_invalid_utf8_bytes(tmp_path: Path) -> None:
+    from reinwright.harness.mcp.tools_verify import _run_pytest_subprocess
+
+    completed = _run_pytest_subprocess(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'before\\xffafter\\n'); sys.stdout.flush()",
+        ],
+        cwd=tmp_path,
+        timeout_s=5.0,
+        label="pytest",
+        target="test_non_utf8.py",
+    )
+    assert completed.returncode == 0
+    assert "before" in completed.stdout
+    assert "after" in completed.stdout
+    assert "\ufffd" in completed.stdout

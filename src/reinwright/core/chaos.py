@@ -20,6 +20,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from reinwright._sans_io import maybe_await
+from reinwright.core._driver_common import _compile_route_pattern
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,17 +59,6 @@ class ChaosConfig(BaseModel):
                 f"max_ms ({self.max_ms}) must be greater than or equal to min_ms ({self.min_ms})"
             )
         return self
-
-
-def _compile_route_pattern(url_pattern: str) -> str | re.Pattern[str]:
-    """Convert substring/regex/glob URL pattern into a Playwright ``page.route`` matcher."""
-    if url_pattern.startswith("regex:"):
-        return re.compile(url_pattern[6:])
-    if any(ch in url_pattern for ch in ("*", "?", "://")):
-        return url_pattern
-    if url_pattern.startswith("/"):
-        return f"**{url_pattern}*"
-    return f"**/*{url_pattern}*"
 
 
 def _resolve_playwright_page(target: Any) -> Any:
@@ -474,14 +464,17 @@ class AsyncNetworkChaosController(_BaseChaosController):
         self._push_probe_rule()
         return self
 
-    async def adeactivate(self) -> None:
-        """Asynchronously remove chaos route handlers and restore normal network conditions."""
-        if (
+    def _is_inactive(self) -> bool:
+        return (
             not self.active
             and self._handler is None
             and self._cdp_session is None
             and self._probe_rule_token is None
-        ):
+        )
+
+    async def adeactivate(self) -> None:
+        """Asynchronously remove chaos route handlers and restore normal network conditions."""
+        if self._is_inactive():
             return
         self.active = False
         handler, self._handler = self._handler, None
@@ -530,12 +523,7 @@ class AsyncNetworkChaosController(_BaseChaosController):
 
     def deactivate(self) -> None:
         """Synchronously deactivate chaos installed via :meth:`activate`."""
-        if (
-            not self.active
-            and self._handler is None
-            and self._cdp_session is None
-            and self._probe_rule_token is None
-        ):
+        if self._is_inactive():
             return
         self.active = False
         handler, self._handler = self._handler, None

@@ -16,9 +16,7 @@ import httpx
 from reinwright.api._asgi_lifespan import _ASGILifespanManager
 from reinwright.api._client_base import (
     _BaseAPIClient,
-    _build_req_kwargs,
     _extract_headers,
-    _extract_request_body,
 )
 from reinwright.api.assertions import APIResponse
 from reinwright.types import AssertionResult, NetworkRecord
@@ -330,8 +328,8 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
         **kwargs: Any,
     ) -> APIResponse:
         await self._ensure_started()
-        upper_method = method.upper()
-        req_kwargs = _build_req_kwargs(
+        upper_method, req_kwargs, req_body, start, started_offset_ms = self._prepare_request(
+            method,
             params=params,
             headers=headers,
             json_body=json,
@@ -340,9 +338,6 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
             timeout=timeout,
             extra=kwargs,
         )
-        req_body = _extract_request_body(json_body=json, data=data, content=content)
-        start = time.perf_counter()
-        started_offset_ms = max(0.0, (start - self._session_start) * 1000.0)
 
         try:
             response = await self._client.request(upper_method, path, **req_kwargs)
@@ -427,8 +422,8 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
     ) -> AsyncIterator[AsyncStreamingResponse]:
         """Open a streaming HTTP response and record redacted telemetry on completion."""
         await self._ensure_started()
-        upper_method = method.upper()
-        req_kwargs = _build_req_kwargs(
+        upper_method, req_kwargs, req_body, start, started_offset_ms = self._prepare_request(
+            method,
             params=params,
             headers=headers,
             json_body=json,
@@ -437,9 +432,6 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
             timeout=timeout,
             extra=kwargs,
         )
-        req_body = _extract_request_body(json_body=json, data=data, content=content)
-        start = time.perf_counter()
-        started_offset_ms = max(0.0, (start - self._session_start) * 1000.0)
         recorded = False
         try:
             async with self._client.stream(upper_method, path, **req_kwargs) as response:
@@ -456,33 +448,35 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
                     stream_exc = exc
                     raise
                 finally:
-                    with contextlib.suppress(Exception):
-                        await streaming.aclose()
-                    is_http_err = isinstance(stream_exc, httpx.HTTPError)
-                    failure_text = str(stream_exc) if is_http_err else None
-                    record = self._make_api_record(
-                        method=upper_method,
-                        raw_url=raw_url,
-                        status=response.status_code,
-                        resource_type=(
-                            "eventsource"
-                            if "text/event-stream"
-                            in response.headers.get("content-type", "").lower()
-                            else "fetch"
-                        ),
-                        raw_req_headers=raw_req_headers,
-                        raw_resp_headers=raw_resp_headers,
-                        req_body=req_body,
-                        failed=is_http_err,
-                        failure_text=failure_text,
-                        duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
-                        started_offset_ms=started_offset_ms,
-                        is_negative_probe=self._negative_probe_depth > 0,
-                        has_failure_text=is_http_err,
-                    )
-                    streaming.record = record
-                    recorded = True
-                    await self._emit_record(record)
+                    try:
+                        with contextlib.suppress(Exception):
+                            await streaming.aclose()
+                    finally:
+                        is_http_err = isinstance(stream_exc, httpx.HTTPError)
+                        failure_text = str(stream_exc) if is_http_err else None
+                        record = self._make_api_record(
+                            method=upper_method,
+                            raw_url=raw_url,
+                            status=response.status_code,
+                            resource_type=(
+                                "eventsource"
+                                if "text/event-stream"
+                                in response.headers.get("content-type", "").lower()
+                                else "fetch"
+                            ),
+                            raw_req_headers=raw_req_headers,
+                            raw_resp_headers=raw_resp_headers,
+                            req_body=req_body,
+                            failed=is_http_err,
+                            failure_text=failure_text,
+                            duration_ms=max(0.0, (time.perf_counter() - start) * 1000.0),
+                            started_offset_ms=started_offset_ms,
+                            is_negative_probe=self._negative_probe_depth > 0,
+                            has_failure_text=is_http_err,
+                        )
+                        streaming.record = record
+                        recorded = True
+                        await self._emit_record(record)
         except httpx.HTTPError as exc:
             if not recorded:
                 await self._emit_record(
@@ -537,12 +531,16 @@ class AsyncReinwrightAPIClient(_BaseAPIClient):
             exc_info = (type(exc), exc, exc.__traceback__)
             raise
         finally:
-            if callable(aclose_iter := getattr(sse_iter, "aclose", None)):
-                with contextlib.suppress(Exception):
-                    await aclose_iter()
-            with contextlib.suppress(Exception):
-                await resp.aclose()
-            await stream_cm.__aexit__(*exc_info)
+            try:
+                if callable(aclose_iter := getattr(sse_iter, "aclose", None)):
+                    with contextlib.suppress(Exception):
+                        await aclose_iter()
+            finally:
+                try:
+                    with contextlib.suppress(Exception):
+                        await resp.aclose()
+                finally:
+                    await stream_cm.__aexit__(*exc_info)
 
 
 __all__ = [

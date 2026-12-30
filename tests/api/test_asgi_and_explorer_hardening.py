@@ -432,3 +432,63 @@ def test_ai_api_explorer_stops_after_max_consecutive_rejections() -> None:
     assert len(provider.extract_calls) == 3
 
 
+def test_stream_sse_cancelled_during_aclose_still_exits_stream_cm_and_records_telemetry() -> None:
+    from reinwright.api.async_client import AsyncReinwrightAPIClient
+
+    recorded: list[NetworkRecord] = []
+
+    class _SSEStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> Any:
+            yield b"event: tick\ndata: {\"n\": 1}\n\n"
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_SSEStream(),
+        )
+
+    async def _run() -> None:
+        exited = False
+        async with AsyncReinwrightAPIClient(
+            base_url="https://api.example.test",
+            transport=httpx.MockTransport(_handler),
+            on_record=recorded.append,
+        ) as client:
+            orig_stream = client.stream
+
+            def _wrapped_stream(*args: Any, **kwargs: Any) -> Any:
+                cm = orig_stream(*args, **kwargs)
+
+                class _CM:
+                    async def __aenter__(self) -> Any:
+                        resp = await cm.__aenter__()
+                        orig_aclose = resp.aclose
+
+                        async def _cancelling_aclose() -> None:
+                            await orig_aclose()
+                            raise asyncio.CancelledError("cancelled during resp.aclose")
+
+                        resp.aclose = _cancelling_aclose  # type: ignore[method-assign]
+                        return resp
+
+                    async def __aexit__(self, *exc_info: Any) -> Any:
+                        nonlocal exited
+                        exited = True
+                        return await cm.__aexit__(*exc_info)
+
+                return _CM()
+
+            client.stream = _wrapped_stream  # type: ignore[method-assign]
+            gen = client.stream_sse("/events")
+            event = await gen.__anext__()
+            assert event.event == "tick"
+            with pytest.raises(asyncio.CancelledError):
+                await gen.aclose()
+            assert exited is True
+            assert len(recorded) == 1
+            assert recorded[0].status == 200
+
+    asyncio.run(_run())
+
+

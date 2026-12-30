@@ -370,7 +370,12 @@ def zero_trust_page(
             yield page
             return
 
-        if _has_fixture(request, "page"):
+        explicit_browser_cfg = bool(
+            _o._resolve_str_opt(request.config, "browser")
+            or _o._resolve_device(request.config)
+            or _o._get_bool_opt(request.config, "--reinwright-headed")
+        )
+        if _has_fixture(request, "page") and not explicit_browser_cfg:
             page = request.getfixturevalue("page")
         else:
             try:

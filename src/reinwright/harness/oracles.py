@@ -165,21 +165,40 @@ def _gen_extract_sqlalchemy_result(
             yield ("close_result", close_fn)
 
 
+def _safe_close(obj: Any) -> None:
+    if (
+        obj is not None
+        and callable(fn := getattr(obj, "close", None))
+        and not inspect.iscoroutinefunction(fn)
+    ):
+        with contextlib.suppress(Exception):
+            fn()
+
+
+async def _asafe_close(obj: Any) -> None:
+    if obj is not None and callable(fn := getattr(obj, "close", None)):
+        with contextlib.suppress(Exception):
+            await maybe_await(fn())
+
+
 def _gen_query_sqlalchemy(
     target: Any, query: str, params: Sequence[Any] | Mapping[str, Any]
 ) -> Generator[Any, Any, list[dict[str, Any]]]:
     args: tuple[Any, ...] = (query,) if _is_empty_params(params) else (query, params)
-    if callable(exec_driver := getattr(target, "exec_driver_sql", None)):
-        result = yield ("call", exec_driver, args)
-        return (yield from _gen_extract_sqlalchemy_result(result, target))
-    if callable(conn_fn := getattr(target, "connection", None)):
-        conn = yield ("call", conn_fn, ())
-        if callable(conn_exec := getattr(conn, "exec_driver_sql", None)):
-            result = yield ("call", conn_exec, args)
-            return (yield from _gen_extract_sqlalchemy_result(result, conn))
-    if callable(exec_fn := getattr(target, "execute", None)):
-        result = yield ("call", exec_fn, args)
-        return (yield from _gen_extract_sqlalchemy_result(result, target))
+    for attr in ("exec_driver_sql", "execute"):
+        if attr == "execute" and callable(conn_fn := getattr(target, "connection", None)):
+            conn, used = (yield ("call", conn_fn, ())), False
+            try:
+                if callable(ce := getattr(conn, "exec_driver_sql", None)):
+                    used = True
+                    return (
+                        yield from _gen_extract_sqlalchemy_result((yield ("call", ce, args)), conn)
+                    )
+            finally:
+                if not used and conn is not target and callable(cc := getattr(conn, "close", None)):
+                    yield ("close_result", cc)
+        if callable(fn := getattr(target, attr, None)):
+            return (yield from _gen_extract_sqlalchemy_result((yield ("call", fn, args)), target))
     raise TypeError(f"Unsupported SQL connection/session type: {type(target).__name__}")
 
 
@@ -206,6 +225,18 @@ async def _async_sa_dispatch(effect: tuple[Any, ...]) -> Any:
     raise AssertionError(f"Unknown async SQL effect: {kind!r}")  # pragma: no cover
 
 
+def _exec_with_sync_resource(
+    cm: Any, fn: Callable[[Any], list[dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    if hasattr(cm, "__enter__") and hasattr(cm, "__exit__"):
+        with cm as checked_out:
+            return fn(checked_out)
+    try:
+        return fn(cm)
+    finally:
+        _safe_close(cm)
+
+
 def _query_dbapi_cursor_sync(
     conn: Any, query: str, params: Sequence[Any] | Mapping[str, Any]
 ) -> list[dict[str, Any]]:
@@ -222,16 +253,13 @@ def _query_dbapi_cursor_sync(
             cursor.execute(query) if _is_empty_params(params) else cursor.execute(query, params)
         )
         reject_awaitable(exec_res, name="cursor.execute", hint=_ASYNC_SQL_HINT)
-        if not (description := getattr(cursor, "description", None)):
-            return []
-        return _rows_to_dicts([_column_name(col) for col in description], cursor.fetchall())
+        return (
+            _rows_to_dicts([_column_name(c) for c in desc], cursor.fetchall())
+            if (desc := getattr(cursor, "description", None))
+            else []
+        )
     finally:
-        if (
-            cursor is not None
-            and callable(close_cur := getattr(cursor, "close", None))
-            and not inspect.iscoroutinefunction(close_cur)
-        ):
-            close_cur()
+        _safe_close(cursor)
 
 
 def _query_sqlalchemy_conn_or_session_sync(
@@ -297,8 +325,7 @@ async def _aquery_async_cursor_obj(
         await maybe_await(cur.execute(query) if empty else cur.execute(query, params))
         return await _aextract_cursor_rows(cur)
     finally:
-        if callable(close_fn := getattr(cur, "close", None)):
-            await maybe_await(close_fn())
+        await _asafe_close(cur)
 
 
 def _is_async_handle(obj: Any) -> bool:
@@ -333,6 +360,11 @@ async def _run_sync_with_thread_fallback(fn: Callable[..., Any], *args: Any) -> 
         ):
             return fn(*args)
         raise
+
+
+def _validate_query(query: str) -> None:
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("SQL query must be a non-empty string.")
 
 
 class SQLOracle:
@@ -373,8 +405,7 @@ class SQLOracle:
         connection_or_path: Any, query: str, params: Sequence[Any] | Mapping[str, Any] = ()
     ) -> list[dict[str, Any]]:
         """Execute a parameterized SQL *query* and return rows as dictionaries."""
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("SQL query must be a non-empty string.")
+        _validate_query(query)
         if isinstance(connection_or_path, (str, Path)):
             resolved = Path(connection_or_path).expanduser().resolve()
             if not resolved.exists():
@@ -385,7 +416,7 @@ class SQLOracle:
             try:
                 return _query_dbapi_cursor_sync(conn, query, params)
             finally:
-                conn.close()
+                _safe_close(conn)
         if isinstance(connection_or_path, sqlite3.Connection) or callable(
             getattr(connection_or_path, "cursor", None)
         ):
@@ -399,14 +430,9 @@ class SQLOracle:
             reject_awaitable(cm, name="engine.connect", hint=_ASYNC_SQL_HINT)
             if hasattr(cm, "__aenter__") and not hasattr(cm, "__enter__"):
                 raise TypeError(f"Async SQL engine requires {_ASYNC_SQL_HINT}")
-            if hasattr(cm, "__enter__") and hasattr(cm, "__exit__"):
-                with cm as checked_out:
-                    return SQLOracle._query_checked_out_sync(checked_out, query, params)
-            try:
-                return SQLOracle._query_checked_out_sync(cm, query, params)
-            finally:
-                if callable(close_fn := getattr(cm, "close", None)):
-                    close_fn()
+            return _exec_with_sync_resource(
+                cm, lambda conn: SQLOracle._query_checked_out_sync(conn, query, params)
+            )
         if callable(getattr(connection_or_path, "acquire", None)) or callable(
             getattr(connection_or_path, "fetch", None)
         ):
@@ -423,8 +449,7 @@ class SQLOracle:
         connection_or_path: Any, query: str, params: Sequence[Any] | Mapping[str, Any] = ()
     ) -> list[dict[str, Any]]:
         """Asynchronously execute a parameterized SQL *query* and return rows as dictionaries."""
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("SQL query must be a non-empty string.")
+        _validate_query(query)
         if isinstance(connection_or_path, (str, Path)):
             return await asyncio.to_thread(SQLOracle.query_rows, connection_or_path, query, params)
         if isinstance(connection_or_path, sqlite3.Connection):
@@ -467,12 +492,14 @@ class SQLOracle:
                     return ("__async_cursor__", cur)
                 try:
                     cur.execute(query) if _is_empty_params(params) else cur.execute(query, params)
-                    if not (desc := getattr(cur, "description", None)):
-                        return []
-                    return _rows_to_dicts([_column_name(col) for col in desc], cur.fetchall())
+                    desc = getattr(cur, "description", None)
+                    return (
+                        _rows_to_dicts([_column_name(c) for c in desc], cur.fetchall())
+                        if desc
+                        else []
+                    )
                 finally:
-                    if callable(close_cur := getattr(cur, "close", None)):
-                        close_cur()
+                    _safe_close(cur)
 
             outcome = await _run_sync_with_thread_fallback(_exec_sync_conn)
             if isinstance(outcome, tuple) and len(outcome) == 2:
@@ -513,20 +540,12 @@ class SQLOracle:
                         return ("__async_cm__", opened)
                     if inspect.isawaitable(opened):
                         return ("__awaitable__", opened)
-                    if hasattr(opened, "__enter__") and hasattr(opened, "__exit__"):
-                        with opened as checked_out:
-                            return (
-                                "__rows__",
-                                SQLOracle._query_checked_out_sync(checked_out, query, params),
-                            )
-                    try:
-                        return (
-                            "__rows__",
-                            SQLOracle._query_checked_out_sync(opened, query, params),
-                        )
-                    finally:
-                        if callable(close_fn := getattr(opened, "close", None)):
-                            close_fn()
+                    return (
+                        "__rows__",
+                        _exec_with_sync_resource(
+                            opened, lambda c: SQLOracle._query_checked_out_sync(c, query, params)
+                        ),
+                    )
 
                 tag, payload = await _run_sync_with_thread_fallback(_open_and_query_sync)
                 if tag == "__rows__":
@@ -541,24 +560,12 @@ class SQLOracle:
                 try:
                     return await SQLOracle._aquery_checked_out(conn, query, params)
                 finally:
-                    if callable(close_fn := getattr(conn, "close", None)):
-                        await maybe_await(close_fn())
-            if hasattr(cm, "__enter__") and hasattr(cm, "__exit__"):
-
-                def _run_sync_cm() -> list[dict[str, Any]]:
-                    with cm as checked_out:
-                        return SQLOracle._query_checked_out_sync(checked_out, query, params)
-
-                return await _run_sync_with_thread_fallback(_run_sync_cm)
-
-            def _run_sync_direct() -> list[dict[str, Any]]:
-                try:
-                    return SQLOracle._query_checked_out_sync(cm, query, params)
-                finally:
-                    if callable(close_fn := getattr(cm, "close", None)):
-                        close_fn()
-
-            return await _run_sync_with_thread_fallback(_run_sync_direct)
+                    await _asafe_close(conn)
+            return await _run_sync_with_thread_fallback(
+                _exec_with_sync_resource,
+                cm,
+                lambda c: SQLOracle._query_checked_out_sync(c, query, params),
+            )
         raise TypeError(
             f"connection_or_path must be a supported sync or async SQL handle; got {type(connection_or_path).__name__}"
         )

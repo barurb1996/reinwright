@@ -130,11 +130,25 @@ class MCPBrowserPool:
         return self._browser is not None and not self._closed
 
     @staticmethod
-    def _close_resources(browser: Any, pw: Any) -> None:
+    def _terminate_transport_proc(obj: Any) -> None:
+        impl = getattr(obj, "_impl_obj", obj)
+        proc = getattr(
+            getattr(getattr(impl, "_connection", None), "_transport", None), "_proc", None
+        )
+        terminate = getattr(proc, "terminate", None)
+        if callable(terminate):
+            with contextlib.suppress(Exception):
+                terminate()
+
+    @classmethod
+    def _close_resources(cls, browser: Any, pw: Any) -> None:
         for obj, method in ((browser, "close"), (pw, "stop")):
-            if obj is not None:
-                with contextlib.suppress(Exception):
-                    getattr(obj, method)()
+            if obj is None:
+                continue
+            try:
+                getattr(obj, method)()
+            except Exception:
+                cls._terminate_transport_proc(obj)
 
     @staticmethod
     def _close_page_and_context(page: Any, context: Any) -> None:
@@ -187,6 +201,10 @@ class MCPBrowserPool:
             )
             teardown_thread.start()
             teardown_thread.join(timeout=_HUNG_TEARDOWN_JOIN_S)
+            if teardown_thread.is_alive():
+                for obj in (stale_browser, stale_pw):
+                    if obj is not None:
+                        self._terminate_transport_proc(obj)
 
     def _ensure_browser_on_thread(self, generation: int | None = None) -> Any:
         """Return a live connected Chromium browser, launching lazily or recovering if dead."""
@@ -347,6 +365,11 @@ class MCPBrowserPool:
             except Exception as exc:
                 timed_out = True
                 _stderr_log(f"browser pool shutdown warning: {_redact_text(str(exc))}")
+                with self._lock:
+                    stale_b, stale_p = self._browser, self._playwright
+                for obj in (stale_b, stale_p):
+                    if obj is not None:
+                        self._terminate_transport_proc(obj)
             finally:
                 executor.shutdown(wait=not timed_out, cancel_futures=True)
 
