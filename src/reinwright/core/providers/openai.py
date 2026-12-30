@@ -135,6 +135,8 @@ def _convert_openai_strict_node(
         const_val = node["const"]
         if const_val is None:
             return {"type": "null"}
+        if not isinstance(const_val, (str, int, float, bool)):
+            return None
         node = {**node, "enum": [const_val]}
         if "type" not in node:
             node["type"] = (

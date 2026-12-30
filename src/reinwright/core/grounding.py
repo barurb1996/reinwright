@@ -883,6 +883,7 @@ def _gen_extract_page_snapshot(
         frame_remaining = max(0, iframe_mark_cap - len(iframe_marks))
         offset_x = offset_y = 0.0
         frame_visible = True
+        frame_hidden = False
         with contextlib.suppress(Exception):
             frame_el = yield ("call", frame.frame_element, ())
             if frame_el is not None:
@@ -892,14 +893,16 @@ def _gen_extract_page_snapshot(
                         fbox, viewport_width, viewport_height
                     )
                 else:
-                    frame_visible = False
-                if frame_visible and check_iframe_occlusion:
+                    frame_hidden = True
+                if not frame_hidden and frame_visible and check_iframe_occlusion:
                     owner = getattr(frame, "parent_frame", None) or page
                     owner_eval = getattr(owner, "evaluate", None)
                     if callable(owner_eval):
                         frame_visible = (
                             yield ("call", owner_eval, (_DOM_IFRAME_VISIBLE_JS, frame_el))
                         ) is not False
+        if frame_hidden:
+            continue
 
         frame_eval_arg: dict[str, Any] = {
             "maxElements": frame_remaining if frame_visible else 0,

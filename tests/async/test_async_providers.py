@@ -417,7 +417,7 @@ class TestAsyncProvidersParity:
             async with GeminiProvider(
                 cfg, async_transport=httpx.MockTransport(_handler), max_retries=0
             ) as provider:
-                with provider_timeout_budget(0.25):
+                with provider_timeout_budget(0.50):
                     action = await provider.adecide_action(
                         goal="Done", snapshot=snapshot, history=[]
                     )
@@ -425,8 +425,8 @@ class TestAsyncProvidersParity:
 
         asyncio.run(_run())
         assert len(timeouts_seen) == 2
-        assert timeouts_seen[0] <= 0.25
-        assert timeouts_seen[1] <= 0.12
+        assert timeouts_seen[0] <= 0.50
+        assert timeouts_seen[1] <= timeouts_seen[0] - 0.10
 
     def test_gemini_async_decide_batch_extract_and_schema_fallback(self) -> None:
         snapshot = _make_snapshot()

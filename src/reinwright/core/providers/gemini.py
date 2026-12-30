@@ -79,6 +79,13 @@ def _resolve_schema_ref(
     return None
 
 
+_SCALAR_TYPE_MAP = ((bool, "boolean"), (int, "integer"), (float, "number"), (str, "string"))
+
+
+def _infer_json_scalar_type(val: Any) -> str | None:
+    return next((t for cls, t in _SCALAR_TYPE_MAP if isinstance(val, cls)), None)
+
+
 def _convert_gemini_schema_node(
     node: Any,
     defs: dict[str, Any],
@@ -137,22 +144,18 @@ def _convert_gemini_schema_node(
         if isinstance(const_val, str):
             out["enum"] = [const_val]
         if raw_type is None:
-            if isinstance(const_val, bool):
-                raw_type = "boolean"
-            elif isinstance(const_val, int):
-                raw_type = "integer"
-            elif isinstance(const_val, float):
-                raw_type = "number"
-            elif isinstance(const_val, str):
-                raw_type = "string"
+            raw_type = _infer_json_scalar_type(const_val)
 
     if raw_type is None:
         if "properties" in node:
             raw_type = "object"
         elif "items" in node:
             raw_type = "array"
-        elif "enum" in node:
-            raw_type = "string"
+        elif "enum" in node and isinstance(node["enum"], list):
+            inferred = [_infer_json_scalar_type(v) for v in node["enum"] if v is not None]
+            if not inferred or None in inferred or len(set(inferred)) != 1:
+                return None
+            raw_type = inferred[0]
         else:
             return None
 

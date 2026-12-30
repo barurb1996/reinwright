@@ -644,13 +644,15 @@ class TestProviderEdgeCasesAndTaskIsolation:
         assert converted["properties"]["sub"]["type"] == "object"
         assert converted["properties"]["sub"]["description"] == "Wrapped invoice details"
         assert converted["properties"]["sub"]["properties"]["code"] == {"type": "string"}
-        # Multi-element allOf stays rejected
+        # Multi-element allOf and non-scalar const stay rejected
         assert (
             to_openai_json_schema(
                 {"type": "object", "properties": {"x": {"allOf": [{"type": "string"}, {"minLength": 1}]}}}
             )
             is None
         )
+        assert to_openai_json_schema({"type": "object", "properties": {"x": {"const": {"a": 1}}}}) is None
+        assert to_openai_json_schema({"type": "object", "properties": {"x": {"const": [1, 2]}}}) is None
 
     def test_gemini_google_api_key_fallback_and_env_detection(
         self, monkeypatch: pytest.MonkeyPatch
@@ -703,12 +705,37 @@ class TestProviderEdgeCasesAndTaskIsolation:
             transport=httpx.MockTransport(handler),
             max_retries=0,
         )
-        with provider_timeout_budget(0.25):
+        with provider_timeout_budget(0.50):
             action = provider.decide_action(goal="Done", snapshot=sample_snapshot, history=[])
         assert action.action == ActionType.DONE
         assert len(timeouts_seen) == 2
-        assert timeouts_seen[0] <= 0.25
-        assert timeouts_seen[1] <= 0.12
+        assert timeouts_seen[0] <= 0.50
+        assert timeouts_seen[1] <= timeouts_seen[0] - 0.10
+
+        # Nested provider_timeout_budget and per-call timeout_s / NaN never extend outer deadline
+        nested_seen: list[float] = []
+
+        def nested_handler(request: httpx.Request) -> httpx.Response:
+            ext_timeout = request.extensions.get("timeout", {})
+            read_t = ext_timeout.get("read") if isinstance(ext_timeout, dict) else ext_timeout
+            assert isinstance(read_t, (int, float))
+            nested_seen.append(float(read_t))
+            return httpx.Response(200, json={"ok": True})
+
+        provider_clamp = OpenAIProvider(
+            ProviderConfig(provider=ProviderName.OPENAI, api_key="sk-budget-sync", timeout_s=5.0),
+            transport=httpx.MockTransport(nested_handler),
+            max_retries=0,
+        )
+        with provider_timeout_budget(0.25), provider_timeout_budget(10.0):
+            provider_clamp._post_json(
+                "https://api.openai.com/v1/test", headers={}, payload={}, timeout_s=5.0
+            )
+        assert len(nested_seen) == 1 and nested_seen[0] <= 0.25
+        with pytest.raises(ProviderError, match="timeout budget"):
+            provider_clamp._post_json(
+                "https://api.openai.com/v1/test", headers={}, payload={}, timeout_s=float("nan")
+            )
 
         # Exhausted deadline prevents fallback call altogether
         calls = 0

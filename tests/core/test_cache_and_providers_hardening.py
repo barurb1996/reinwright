@@ -1010,6 +1010,11 @@ class TestProviderConfigPricingOverrides:
 
         const_int = to_gemini_response_schema({"const": 7, "type": "integer"})
         assert const_int == {"type": "integer"}
+        assert to_gemini_response_schema({"enum": [1, 2, 3]}) == {"type": "integer"}
+        assert to_gemini_response_schema({"enum": [True, False]}) == {"type": "boolean"}
+        assert to_gemini_response_schema({"enum": [1, "a"]}) is None
+        assert to_gemini_response_schema({"enum": [True, 1]}) is None
+        assert to_gemini_response_schema({"enum": [{"a": 1}]}) is None
 
         err = ProviderError(
             "Gemini API returned HTTP 400: enum is only allowed for STRING type",

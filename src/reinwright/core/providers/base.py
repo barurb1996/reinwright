@@ -225,13 +225,18 @@ _PROVIDER_LAST_USAGE_CTX: contextvars.ContextVar[
 ] = contextvars.ContextVar("reinwright_provider_last_usage_map", default=None)
 
 
+def _clamp_timeout_deadline(timeout_s: float) -> float:
+    new_dl = time.monotonic() + max(0.0, float(timeout_s))
+    return min(prev, new_dl) if (prev := _PROVIDER_TIMEOUT_BUDGET_S.get()) is not None else new_dl
+
+
 @contextlib.contextmanager
 def provider_timeout_budget(timeout_s: float | None) -> Iterator[None]:
     """Scope a remaining wall-clock timeout budget (seconds) for provider HTTP calls."""
     if timeout_s is None:
         yield
         return
-    token = _PROVIDER_TIMEOUT_BUDGET_S.set(time.monotonic() + max(0.0, float(timeout_s)))
+    token = _PROVIDER_TIMEOUT_BUDGET_S.set(_clamp_timeout_deadline(timeout_s))
     try:
         yield
     finally:
@@ -1074,15 +1079,11 @@ class _ProviderCore:
             self._backoff_base_s if backoff_base_s is None else max(0.0, float(backoff_base_s))
         )
         max_delay = self._backoff_max_s if backoff_max_s is None else max(0.0, float(backoff_max_s))
-        deadline = _PROVIDER_TIMEOUT_BUDGET_S.get()
-        if timeout_s is not None:
-            deadline = time.monotonic() + float(timeout_s)
-        if deadline is not None and deadline - time.monotonic() <= 0.0:
-            raise ProviderError(
-                f"{self.provider_name} request timed out: timeout budget exhausted",
-                provider=self.provider_name,
-                retryable=False,
-            )
+        deadline = (
+            _clamp_timeout_deadline(timeout_s)
+            if timeout_s is not None
+            else _PROVIDER_TIMEOUT_BUDGET_S.get()
+        )
 
         def _within_deadline(delay: float) -> bool:
             if deadline is None:

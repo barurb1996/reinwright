@@ -271,7 +271,9 @@ class TestOffscreenPromptFormatting:
         )
         page = _Page([hidden, visible])
         snap = extract_page_snapshot(page, include_screenshot=False, pierce_iframes=True)
-        assert hidden.eval_args[-1]["maxElements"] == 0
+        assert hidden.eval_args == []
+        assert "hidden_frame text" not in snap.text_excerpt
+        assert "visible_frame text" in snap.text_excerpt
         assert [m.text for m in snap.marks] == ["Visible Btn"]
         assert snap.marks[0].bbox.x == 15.0 and snap.marks[0].bbox.y == 25.0
 
