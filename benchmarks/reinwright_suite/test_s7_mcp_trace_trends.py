@@ -301,6 +301,7 @@ def test_s7_mcp_trace_and_historical_trends(
 
     a11y_data = probe_payload["a11y"]
     assert a11y_data is not None
+    assert "error" not in a11y_data
     assert a11y_data["engine"] == "axe"
     assert isinstance(a11y_data["violation_count"], int)
 
