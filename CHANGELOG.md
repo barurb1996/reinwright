@@ -5,7 +5,7 @@ All notable changes to **Reinwright** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [4.0.0] - 2026-12-30
+## [4.0.0] - 2027-01-01
 
 ### Focused 4-Pillar Reset, Drop-In Sync/Async Tracing, Security Hardening & Core-Only CI
 
