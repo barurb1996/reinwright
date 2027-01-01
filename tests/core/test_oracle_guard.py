@@ -766,7 +766,8 @@ def test_strict_mode_blocks_enum_mapping_ref_and_stringified_literal_bypasses(
 # ---------------------------------------------------------------------------
 
 
-VerdictAlias = typing.TypeAliasType("VerdictAlias", bool)
+_TYPE_ALIAS_TYPE = getattr(typing, "TypeAliasType", None)
+VerdictAlias = _TYPE_ALIAS_TYPE("VerdictAlias", bool) if _TYPE_ALIAS_TYPE is not None else None
 VerdictNewType = NewType("VerdictNewType", bool)
 
 
@@ -805,7 +806,14 @@ class PatternVerdictModel(BaseModel):
 @pytest.mark.parametrize(
     ("blocked_schema", "expected_rule"),
     [
-        (VerdictAlias, "schema_bare_bool"),
+        pytest.param(
+            VerdictAlias,
+            "schema_bare_bool",
+            marks=pytest.mark.skipif(
+                VerdictAlias is None,
+                reason="typing.TypeAliasType requires Python 3.12+",
+            ),
+        ),
         (VerdictNewType, "schema_bare_bool"),
         (OptionalVerdictEnumModel, "schema_verdict_field:passed"),
         (OptionalVerdictEnumModel.model_json_schema(), "schema_verdict_field:passed"),
