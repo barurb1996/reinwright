@@ -654,6 +654,39 @@ class TestProviderEdgeCasesAndTaskIsolation:
         assert to_openai_json_schema({"type": "object", "properties": {"x": {"const": {"a": 1}}}}) is None
         assert to_openai_json_schema({"type": "object", "properties": {"x": {"const": [1, 2]}}}) is None
 
+    def test_openai_strict_schema_rejects_allof_siblings_and_preserves_null_const_desc(self) -> None:
+        from reinwright.core.providers.openai import to_openai_json_schema
+
+        base_inner = {"type": "object", "properties": {"a": {"type": "string"}}}
+        siblings = {
+            "properties": {"b": {"type": "integer"}},
+            "required": ["b"],
+            "items": {"type": "string"},
+            "enum": ["x"],
+            "const": "x",
+            "type": "object",
+            "anyOf": [{"type": "string"}],
+            "oneOf": [{"type": "string"}],
+            "additionalProperties": False,
+            "$ref": "#/$defs/Other",
+        }
+        for key, val in siblings.items():
+            schema = {
+                "$defs": {"Other": base_inner},
+                "type": "object",
+                "properties": {"x": {"allOf": [base_inner], key: val}},
+            }
+            assert to_openai_json_schema(schema) is None, f"allOf with sibling {key!r} must fail"
+
+        null_const = to_openai_json_schema(
+            {
+                "type": "object",
+                "properties": {"n": {"const": None, "description": "Always null"}},
+            }
+        )
+        assert null_const is not None
+        assert null_const["properties"]["n"] == {"type": "null", "description": "Always null"}
+
     def test_gemini_google_api_key_fallback_and_env_detection(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

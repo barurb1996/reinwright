@@ -75,10 +75,7 @@ def _cap_put(cache: dict[Any, Any], key: Any, val: Any, limit: int = 256) -> Non
 def _normalize_origin(url: str) -> tuple[str, str, int]:
     parts = urlsplit(url)
     scheme, host = parts.scheme.lower(), (parts.hostname or "").lower().rstrip(".")
-    try:
-        port = parts.port
-    except ValueError:
-        port = None
+    port = parts.port
     return (scheme, host, port if port is not None else _DEFAULT_SCHEME_PORTS.get(scheme, 0))
 
 
@@ -315,6 +312,9 @@ def _install_ssrf_route_guard(driver: Any, *, allow_private_network: bool = Fals
                 route.continue_()
             return
         hop, origin0 = _inspect_redirect_chain(req, req_url)
+        if hop > _MAX_REDIRECT_HOPS:
+            _block(req_url, f"SSRF blocked too many redirects: {_redact_text(req_url)}", route)
+            return
         cur_norm = _normalize_redirect_url(req_url)
         rf = getattr(req, "redirected_from", None)
         prev_norm = _normalize_redirect_url(str(getattr(rf, "url", "") or "")) if rf else ""

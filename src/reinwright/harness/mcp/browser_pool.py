@@ -132,15 +132,14 @@ class MCPBrowserPool:
     @staticmethod
     def _terminate_transport_proc(*objs: Any) -> None:
         for obj in objs:
-            if obj is None:
-                continue
-            impl = getattr(obj, "_impl_obj", obj)
-            proc = getattr(
-                getattr(getattr(impl, "_connection", None), "_transport", None), "_proc", None
-            )
-            if callable(terminate := getattr(proc, "terminate", None)):
-                with contextlib.suppress(Exception):
-                    terminate()
+            for holder in (
+                getattr(getattr(obj, "_impl_obj", obj), "_connection", None),
+                getattr(getattr(getattr(obj, "stop", None), "__self__", None), "_client", None),
+            ):
+                proc = getattr(getattr(holder, "_transport", None), "_proc", None)
+                if callable(terminate := getattr(proc, "terminate", None)):
+                    with contextlib.suppress(Exception):
+                        terminate()
 
     @classmethod
     def _close_resources(cls, browser: Any, pw: Any) -> None:

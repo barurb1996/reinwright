@@ -456,6 +456,15 @@ class TestClassCFailClosedOraclesAndTelemetry:
         assert len(hits) == 1
         assert secret_tok not in report.model_dump_json()
 
+    def test_normalize_domain_handles_malformed_trailing_dot_and_ipv6(self) -> None:
+        from reinwright.harness.invariants.network import _is_domain_allowed
+
+        assert _is_domain_allowed("https://example.com/a", ["http://[::1"]) is False
+        assert _is_domain_allowed("https://example.com/a", ["example.com."]) is True
+        assert _is_domain_allowed("https://evil.com/a", ["example.com."]) is False
+        assert _is_domain_allowed("http://[::1]/", ["[::1]"]) is True
+        assert _is_domain_allowed("http://[::1]:8080/a", ["[::1]:8080"]) is True
+
     def test_missing_telemetry_fails_closed_for_a11y_and_security_headers(self) -> None:
         # Bare harness (no driver, zero reports, zero network records)
         h_a11y = AssertionHarness(test_name="test_missing_a11y")

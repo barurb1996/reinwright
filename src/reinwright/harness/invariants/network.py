@@ -36,12 +36,12 @@ _ABORTED_FAILURE_MARKERS = (
 
 def _normalize_domain(domain: str) -> str:
     cleaned = domain.strip().lower()
-    if "://" in cleaned:
-        parsed = safe_urlsplit(cleaned)
-        cleaned = (parsed.hostname or "").lower()
-    else:
-        cleaned = cleaned.split("/", 1)[0].split(":", 1)[0]
-    return cleaned.lstrip(".")
+    try:
+        return (
+            safe_urlsplit(cleaned if "://" in cleaned else f"//{cleaned}").hostname or ""
+        ).strip(".")
+    except ValueError:
+        return ""
 
 
 def _is_domain_allowed(url: str, allowed_domains: Sequence[str]) -> bool:

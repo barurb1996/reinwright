@@ -50,7 +50,7 @@ def _render_llm_cost_section(ev: TestEvidence) -> str:
         f'<div class="vital-tile"><div class="vital-label">Total Tokens</div><div class="vital-val mono">{agg.total_tokens}</div></div>'
         f'<div class="vital-tile"><div class="vital-label">Prompt / Completion</div><div class="vital-val mono">{agg.prompt_tokens} / {agg.completion_tokens}</div></div>'
         f'<div class="vital-tile"><div class="vital-label">Cache Hits / Healed</div><div class="vital-val mono">{cache_hits} / {healed_steps}</div></div>'
-        f'<div class="vital-tile"><div class="vital-label">Provider / Model</div><div class="vital-val mono small">{esc(agg.provider or "—")} / {esc(agg.model or "—")}</div></div>'
+        f'<div class="vital-tile"><div class="vital-label">Provider / Model</div><div class="vital-val mono small">{esc(_redact_inline_secrets(agg.provider or "—"))} / {esc(_redact_inline_secrets(agg.model or "—"))}</div></div>'
         "</div>"
     )
 
@@ -64,7 +64,7 @@ def _render_llm_cost_section(ev: TestEvidence) -> str:
             "<tr>"
             f'<td class="mono">Step #{step.step_index}</td>'
             f'<td><span class="cat-pill">{mode}</span></td>'
-            f'<td class="mono">{esc(tu.model if tu else "—")}</td>'
+            f'<td class="mono">{esc(_redact_inline_secrets(tu.model) if tu else "—")}</td>'
             f'<td class="mono">{tu.prompt_tokens if tu else 0}</td>'
             f'<td class="mono">{tu.completion_tokens if tu else 0}</td>'
             f'<td class="mono">{tu.total_tokens if tu else 0}</td>'
@@ -79,7 +79,7 @@ def _render_llm_cost_section(ev: TestEvidence) -> str:
             "<tr>"
             f'<td class="mono">ai.read #{idx} ({esc(ext.schema_name)})</td>'
             '<td><span class="cat-pill">SENSOR</span></td>'
-            f'<td class="mono">{esc(tu.model or "—")}</td>'
+            f'<td class="mono">{esc(_redact_inline_secrets(tu.model or "—"))}</td>'
             f'<td class="mono">{tu.prompt_tokens}</td>'
             f'<td class="mono">{tu.completion_tokens}</td>'
             f'<td class="mono">{tu.total_tokens}</td>'

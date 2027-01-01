@@ -71,6 +71,11 @@ def _make_nullable_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return {"anyOf": [node, {"type": "null"}]}
 
 
+_ALLOF_SIBLING_KEYS = frozenset({"properties", "required", "items", "enum", "const"}) | frozenset(
+    {"type", "anyOf", "oneOf", "additionalProperties", "$ref"}
+)
+
+
 def _convert_openai_strict_node(
     node: Any,
     defs: dict[str, Any],
@@ -80,6 +85,20 @@ def _convert_openai_strict_node(
     """Recursively convert a JSON Schema node into an OpenAI strict-mode subset."""
     if not isinstance(node, dict):
         return None
+    if "allOf" in node:
+        parts = node["allOf"]
+        if (
+            not isinstance(parts, list)
+            or len(parts) != 1
+            or any(k in node for k in _ALLOF_SIBLING_KEYS)
+        ):
+            return None
+        conv_all = _convert_openai_strict_node(parts[0], defs, seen_refs=seen_refs)
+        if conv_all is None:
+            return None
+        if isinstance(node.get("description"), str) and "description" not in conv_all:
+            conv_all = {**conv_all, "description": node["description"]}
+        return conv_all
 
     ref = node.get("$ref")
     if isinstance(ref, str):
@@ -120,21 +139,11 @@ def _convert_openai_strict_node(
                 out_union["description"] = node["description"]
             return out_union
 
-    if "allOf" in node:
-        parts = node["allOf"]
-        if not isinstance(parts, list) or len(parts) != 1:
-            return None
-        conv_all = _convert_openai_strict_node(parts[0], defs, seen_refs=seen_refs)
-        if conv_all is None:
-            return None
-        if isinstance(node.get("description"), str) and "description" not in conv_all:
-            conv_all = {**conv_all, "description": node["description"]}
-        return conv_all
-
     if "const" in node and "enum" not in node:
         const_val = node["const"]
         if const_val is None:
-            return {"type": "null"}
+            desc = {"description": d} if isinstance(d := node.get("description"), str) else {}
+            return {"type": "null", **desc}
         if not isinstance(const_val, (str, int, float, bool)):
             return None
         node = {**node, "enum": [const_val]}

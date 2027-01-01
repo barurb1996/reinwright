@@ -1420,3 +1420,38 @@ def test_c1_safe_ui_strip_bypasses_curly_apostrophe_and_excerpt_casing() -> None
     with pytest.raises(AIOracleForbiddenError) as exc_info:
         validate_no_ai_oracle("Verify: Total is $50", mode="strict")
     assert exc_info.value.prompt_excerpt == "Verify: Total is $50"
+
+
+def test_final_fix_ui_clause_end_bypasses_and_quoted_redos() -> None:
+    import time
+
+    from reinwright.oracle_guard import validate_no_ai_oracle
+
+    for bad_prompt in (
+        "Verify your account and got 200 OK",
+        "Verify your email address and good status",
+        "Verify your account and saved correctly",
+        "Verify your account and typed value is 123",
+        "Verify your account and goal is met",
+        "Verify your account and selected item is $50",
+        "Verify your account before going bankrupt",
+        "Click the button to verify your account and got 200",
+    ):
+        with pytest.raises(AIOracleForbiddenError):
+            validate_no_ai_oracle(bad_prompt, mode="strict")
+
+    for safe_prompt in (
+        "Verify your email address and then go to dashboard",
+        "Verify your shipping address before continuing to checkout",
+        "Verify your account before going to settings",
+    ):
+        assert validate_no_ai_oracle(safe_prompt, mode="strict") is None
+
+    for payload in (
+        'click "' + 'a\\"' * 33000,
+        "click '" + "a\\'" * 33000,
+    ):
+        start = time.perf_counter()
+        assert validate_no_ai_oracle(payload, mode="strict") is None
+        elapsed = time.perf_counter() - start
+        assert elapsed < 0.5, f"ReDoS regression: {elapsed:.3f}s on {len(payload)} bytes"

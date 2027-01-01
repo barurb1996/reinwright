@@ -742,3 +742,57 @@ def test_cdp_redirect_guard_order_fail_closed_popups_eviction_and_peer_ip(
         {"response": {"url": "https://ok.example.org/", "remoteIPAddress": "93.184.216.34"}},
     )
     assert ("Page.stopLoading", {}) not in cdp.sent
+
+
+def test_cdp_invalid_port_and_guard_route_pre_fetch_hop_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from reinwright.harness.mcp.ssrf import _MAX_REDIRECT_HOPS
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))
+        ],
+    )
+    ctx = _FakeCDPContext()
+    p1 = ctx.add_page()
+    driver = type("_Drv", (), {"context": ctx, "page": p1})()
+    blocked = _install_ssrf_route_guard(driver, allow_private_network=False)
+    cdp = ctx.sessions[id(p1)]
+
+    # (a) Invalid port in CDP _on_paused emits Fetch.failRequest instead of continueRequest
+    for idx, bad_url in enumerate(("http://example.com:99999/foo", "http://example.com:abc/foo")):
+        cdp.sent.clear()
+        cdp.emit("Fetch.requestPaused", {"requestId": f"bad-port-{idx}", "request": {"url": bad_url}})
+        assert cdp.sent[-1] == (
+            "Fetch.failRequest",
+            {"requestId": f"bad-port-{idx}", "errorReason": "BlockedByClient"},
+        )
+        assert any(bad_url in entry for entry in blocked)
+
+    # (b) _guard_route fails closed BEFORE fetch() when hop > _MAX_REDIRECT_HOPS (even on 200)
+    http_guard = ctx.routes[0][1]
+    node: Any = None
+    for idx in range(_MAX_REDIRECT_HOPS + 1):
+        node = type("_ReqNode", (), {"url": f"https://hop-{idx}.example.org/", "redirected_from": node})()
+    route_too_many = _FetchableFakeRoute(
+        "https://final.example.org/ok",
+        {"https://final.example.org/ok": FakeResponse(status=200)},
+        redirected_from=node,
+    )
+    http_guard(route_too_many)
+    assert route_too_many.fetch_calls == []
+    assert route_too_many.aborted is True
+
+    # (c) _guard_route fails closed BEFORE fetch() when redirected_from.url is malformed
+    bad_prev = type("_ReqNode", (), {"url": "http://example.com:99999/", "redirected_from": None})()
+    route_bad_prev = _FetchableFakeRoute(
+        "https://final.example.org/ok",
+        {"https://final.example.org/ok": FakeResponse(status=200)},
+        redirected_from=bad_prev,
+    )
+    http_guard(route_bad_prev)
+    assert route_bad_prev.fetch_calls == []
+    assert route_bad_prev.aborted is True

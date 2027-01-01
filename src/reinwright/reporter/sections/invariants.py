@@ -141,13 +141,13 @@ def _build_invariant_rows(ev: TestEvidence) -> list[dict[str, str]]:
     _add_rule(
         "allowed_domains",
         cfg.allowed_domains is not None,
-        f"domains in {cfg.allowed_domains}",
+        f"domains in {[_redact_inline_secrets(_redact_url(d)) for d in (cfg.allowed_domains or ())]}",
         "all visited domains allowed",
     )
     _add_rule(
         "forbidden_url_patterns",
         bool(cfg.forbidden_url_patterns),
-        f"no URL matching {cfg.forbidden_url_patterns}",
+        f"no URL matching {[_redact_inline_secrets(_redact_url(p)) for p in cfg.forbidden_url_patterns]}",
         "0 forbidden URLs matched",
     )
     max_observed_step = max((s.duration_ms for s in ev.steps), default=0.0)

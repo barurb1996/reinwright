@@ -148,7 +148,7 @@ class AsyncAssertionHarness:
         self._async_bridge: AsyncPlaywrightZeroTrustBridge | None = None
         self._async_driver: Any | None = None
         self._attached_api_clients: list[Any] = []
-        self._page_route_handlers: list[tuple[Any, Any]] = []
+        self._page_route_handlers: list[tuple[Any, Any, Any]] = []
         self._session_start = time.perf_counter()
         self._last_async_report: VerificationReport | None = None
         self._last_async_report_state: tuple[Any, ...] | None = None
@@ -805,7 +805,7 @@ class AsyncAssertionHarness:
                 max_bytes=MAX_RESPONSE_BODY_BYTES,
                 mark_mocked=mark_mocked if callable(mark_mocked) else None,
             )
-            self._page_route_handlers.append((pat, handler))
+            self._page_route_handlers.append((page, pat, handler))
             return self
         raise ReinwrightError(
             "mock_network() requires an attached async page or driver via attach_async_page(page) or attach_async_driver(driver)."
@@ -821,8 +821,8 @@ class AsyncAssertionHarness:
             await maybe_await(clear_fn())
         if self._page_route_handlers:
             pending, self._page_route_handlers = list(self._page_route_handlers), []
-            if page is not None and callable(unroute_fn := getattr(page, "unroute", None)):
-                for pat, handler in pending:
+            for target_page, pat, handler in pending:
+                if callable(unroute_fn := getattr(target_page, "unroute", None)):
                     with contextlib.suppress(Exception):
                         await maybe_await(unroute_fn(pat, handler))
         return self

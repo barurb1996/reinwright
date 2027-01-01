@@ -2197,3 +2197,36 @@ def test_run_pytest_subprocess_replaces_invalid_utf8_bytes(tmp_path: Path) -> No
     assert "before" in completed.stdout
     assert "after" in completed.stdout
     assert "\ufffd" in completed.stdout
+
+
+@pytest.mark.parametrize("exc_cls", [RuntimeError, KeyboardInterrupt])
+def test_run_pytest_subprocess_terminates_group_if_thread_start_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc_cls: type[BaseException]
+) -> None:
+    import threading
+
+    from reinwright.harness.mcp import tools_verify
+
+    killed: list[int] = []
+    orig_kill = tools_verify._terminate_process_group
+
+    def _spy_kill(proc: Any) -> None:
+        killed.append(proc.pid)
+        orig_kill(proc)
+
+    monkeypatch.setattr(tools_verify, "_terminate_process_group", _spy_kill)
+    monkeypatch.setattr(
+        threading.Thread,
+        "start",
+        lambda _self: (_ for _ in ()).throw(exc_cls("thread start boom")),
+    )
+
+    with pytest.raises(exc_cls, match="thread start boom"):
+        tools_verify._run_pytest_subprocess(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            cwd=tmp_path,
+            timeout_s=5.0,
+            label="pytest",
+            target="test_thread_start.py",
+        )
+    assert len(killed) == 1

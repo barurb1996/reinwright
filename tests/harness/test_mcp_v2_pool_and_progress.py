@@ -1041,3 +1041,26 @@ def test_run_pytest_subprocess_terminates_group_on_base_exception(
             heartbeat_interval_s=0.05,
         )
     assert len(killed) == 1
+
+
+def test_browser_pool_terminates_playwright_166_client_transport_proc() -> None:
+    terminated: list[str] = []
+
+    class _FakeProc:
+        def terminate(self) -> None:
+            terminated.append("pw166")
+
+    class _FakeCtxManager:
+        def __init__(self) -> None:
+            self._client = type(
+                "_Client", (), {"_transport": type("_Tr", (), {"_proc": _FakeProc()})()}
+            )()
+
+        def __exit__(self, *_args: Any) -> None:
+            raise RuntimeError("stop failed")
+
+    mgr = _FakeCtxManager()
+    pw = type("_PW166", (), {"stop": mgr.__exit__, "_impl_obj": object()})()
+
+    MCPBrowserPool._close_resources(None, pw)
+    assert terminated == ["pw166"]

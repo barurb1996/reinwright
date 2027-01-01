@@ -32,8 +32,8 @@ def _rx(pattern: str, flags: int = re.IGNORECASE) -> re.Pattern[str]:
 _UI_NOUN = r"(?:button|btn|link|tab|label(?:ed|led)?|option|menu(?:item)?|field|input|checkbox|radio|switch|icon|item|heading|header|text|badge|chip|pill|tooltip|placeholder|banner|toast|modal|dialog|alert|notice|card|section|panel|message|title|page|screen|popup|popover|dropdown|combobox|listbox|select|filter|picker|control|przycisk|baner|komunikat|etykiet[aęy])"
 _UI_ACTION = r"(?:click(?:ing|ed)?|press(?:ing)?|tap(?:ping)?|select(?:ing)?|choose|choosing|pick(?:ing)?|hover(?:ing)?|focus(?:ing)?|open(?:ing)?|read(?:ing)?|dismiss(?:ing)?|close|closing|locate|locating|find(?:ing)?|uncheck(?:ing)?|toggle|toggling|fill(?:ing)?(?:\s+(?:in|out))?|typ(?:e|ing)(?:\s+in(?:to)?)?|enter(?:ing)?(?:\s+in(?:to)?)?|navigat(?:e|ing)(?:\s+to)?|go(?:ing)?\s+to|visit(?:ing)?|scroll(?:ing)?(?:\s+to)?|follow(?:ing)?|switch(?:ing)?(?:\s+to)?|kliknij|naci[śs]nij|wybierz)"
 _NON_VERDICT_MOD = r"(?!(?:verif(?:y|ying|ies)|assert(?:ing|s)?|check(?:ing|s)?|confirm(?:ing|s)?|validat(?:e|ing|es)|ensur(?:e|ing|es)|determin(?:e|ing|es)|judg(?:e|ing|es)|sprawd[źz]|potwierd[źz]|zweryfikuj|oce[ńn])\b)[A-Za-z0-9_-]+"
-_Q1 = r'"(?P<inner>(?:\\.|[^"\\])*)"'
-_Q2 = r"(?<!\w)'(?P<inner>(?:\\.|(?<=\w)'(?=\w)|[^'\\])*)'(?!\w)"
+_Q1 = r'"(?P<inner>(?:\\.|[^"\\]){0,80})"'
+_Q2 = r"(?<!\w)'(?P<inner>(?:\\.|(?<=\w)'(?=\w)|[^'\\]){0,80})'(?!\w)"
 _PC = rf"(?:\s*[:=]\s*|\s+(?:{_NON_VERDICT_MOD}\s+){{0,4}})"
 _SC = rf"\s+(?:{_NON_VERDICT_MOD}\s+){{0,2}}{_UI_NOUN}\b"
 _UNQ_LABEL_PAT = rf"(?P<prefix>\b{_UI_ACTION}\s+(?:the|a|an)\s+(?:(?:blue|green|red|primary|secondary|top|bottom|left|right|main|next|first|last)\s+){{0,2}})(?P<inner>(?:(?!(?:that|if|whether|czy|[żz]e)\b)[A-Za-z0-9'_-]+\s+){{1,4}})(?P<suffix>{_UI_NOUN}\b)"
@@ -47,7 +47,7 @@ _SHORT_UI_SPECS = (
     (_rx(_UNQ_SEL_PAT), "{prefix} {suffix}"),
 )
 _DIRECT_UI_CLICK_RE = _rx(_CLICK_PAT)
-_UI_CLAUSE_END = r"(?:(?:(?<=\bcode)|(?<=\bpin)|(?<=\botp)|(?<=\b2fa)|(?<=\bmfa)|(?<=\bsms))\s+\d{4,8}\b|\s+on\s+step\s+\d+\b)?(?=\s*(?:[.!?]?$|[.,;]?\s+(?:and|then|before)\s+(?:click|press|tap|continue|proceed|submit|enter|fill|type|open|close|dismiss|select|save|navigate|go|follow)\w*\b))"
+_UI_CLAUSE_END = r"(?:(?:(?<=\bcode)|(?<=\bpin)|(?<=\botp)|(?<=\b2fa)|(?<=\bmfa)|(?<=\bsms))\s+\d{4,8}\b|\s+on\s+step\s+\d+\b)?(?=\s*(?:[.!?]?$|[.,;]?\s+(?:and(?:\s+then)?|then|before)\s+(?:(?:click|press|tap|proceed|submit|enter|fill|open|dismiss|select|follow)(?:ing)?|continu(?:e|ing)|typ(?:e|ing)|clos(?:e|ing)|sav(?:e|ing)|navigat(?:e|ing)|go(?:ing)?\s+to)\b))"
 _SAFE_UI_STRIP_RES = tuple(
     _rx(p)
     for p in (

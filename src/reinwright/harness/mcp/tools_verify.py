@@ -614,31 +614,30 @@ def _run_pytest_subprocess(
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **popen_kwargs)
-
-    def _reader(stream: Any, stream_name: str, sink: list[str]) -> None:
-        try:
-            if stream is None:
-                return
-            for line in iter(stream.readline, ""):
-                sink.append(line)
-                line_queue.put((stream_name, line))
-        finally:
-            if stream is not None:
-                with contextlib.suppress(Exception):
-                    stream.close()
-            line_queue.put((stream_name, None))
-
-    t_out = threading.Thread(
-        target=_reader, args=(proc.stdout, "stdout", stdout_chunks), daemon=True
-    )
-    t_err = threading.Thread(
-        target=_reader, args=(proc.stderr, "stderr", stderr_chunks), daemon=True
-    )
-    t_out.start()
-    t_err.start()
-    step = done_streams = 0
-    last_emit = start_time
+    threads: list[threading.Thread] = []
+    step, done_streams, last_emit = 0, 0, start_time
     try:
+
+        def _reader(stream: Any, stream_name: str, sink: list[str]) -> None:
+            try:
+                if stream is None:
+                    return
+                for line in iter(stream.readline, ""):
+                    sink.append(line)
+                    line_queue.put((stream_name, line))
+            finally:
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        stream.close()
+                line_queue.put((stream_name, None))
+
+        for stream, stream_name, sink in (
+            (proc.stdout, "stdout", stdout_chunks),
+            (proc.stderr, "stderr", stderr_chunks),
+        ):
+            t = threading.Thread(target=_reader, args=(stream, stream_name, sink), daemon=True)
+            threads.append(t)
+            t.start()
         while done_streams < 2 or proc.poll() is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -678,16 +677,17 @@ def _run_pytest_subprocess(
         returncode = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
     except BaseException as exc:
         _terminate_process_group(proc)
-        t_out.join(timeout=1.0)
-        t_err.join(timeout=1.0)
+        for t in threads:
+            if t.is_alive():
+                t.join(timeout=1.0)
         if isinstance(exc, subprocess.TimeoutExpired):
             raise RuntimeError(
                 f"{label} timed out after {timeout_s}s for target {safe_target!r}."
             ) from exc
         raise
 
-    t_out.join(timeout=2.0)
-    t_err.join(timeout=2.0)
+    for t in threads:
+        t.join(timeout=2.0)
 
     step += 1
     _emit_progress_safe(

@@ -365,3 +365,67 @@ class TestHTMLReportGenerator:
         assert "SECURITY FAIL" in html_mixed
         assert "badge badge-neutral\">LOW" in html_mixed
         assert "badge badge-fail\">HIGH" in html_mixed
+
+    def test_direct_render_html_report_redacts_invariants_ct_and_llm_metadata(self) -> None:
+        from reinwright.types import InvariantConfig, TokenUsage
+
+        c_dom = "DOMPASS9876543210"
+        c_forb = "sk-live-CANARYFORB1234567890"
+        c_ct = "sk-live-CANARYCT1234567890ab"
+        c_prov = "sk-live-CANARYPROV1234567890"
+        c_model = "sk-live-CANARYMODEL123456789"
+        c_step = "sk-live-CANARYSTEP1234567890"
+        c_ext = "sk-live-CANARYEXT1234567890a"
+
+        ev = TestEvidence(
+            test_name="test_direct_html_redaction",
+            status=TestStatus.PASSED,
+            invariants=InvariantConfig(
+                allowed_domains=[f"https://admin:{c_dom}@app.example.com"],
+                forbidden_url_patterns=[rf"/admin\?token={c_forb}"],
+            ),
+            metadata={"provider": f"openai-{c_prov}", "model": f"gpt-{c_model}"},
+            network=[
+                NetworkRecord(
+                    method="GET",
+                    url="https://app.example.com/api",
+                    status=200,
+                    response_headers={"Content-Type": f"application/{c_ct}; charset=utf-8"},
+                )
+            ],
+            steps=[
+                StepRecord(
+                    step_index=1,
+                    goal="open",
+                    url_before="https://app.example.com/",
+                    url_after="https://app.example.com/",
+                    action=AgentAction(action=ActionType.WAIT),
+                    outcome=ActionOutcome(success=True),
+                    token_usage=TokenUsage(
+                        model=f"step-{c_step}",
+                        prompt_tokens=1,
+                        completion_tokens=1,
+                        total_tokens=2,
+                        cost_usd=0.01,
+                    ),
+                )
+            ],
+            extractions=[
+                ExtractionRecord(
+                    prompt="read",
+                    schema_name="S",
+                    url="https://app.example.com/",
+                    succeeded=True,
+                    token_usage=TokenUsage(
+                        model=f"ext-{c_ext}",
+                        prompt_tokens=1,
+                        completion_tokens=1,
+                        total_tokens=2,
+                        cost_usd=0.01,
+                    ),
+                )
+            ],
+        )
+        rendered = render_html_report(ev)
+        for canary in (c_dom, c_forb, c_ct, c_prov, c_model, c_step, c_ext):
+            assert canary not in rendered, f"Unredacted canary leaked in direct HTML: {canary}"

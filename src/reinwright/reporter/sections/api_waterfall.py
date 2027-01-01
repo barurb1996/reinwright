@@ -86,7 +86,7 @@ def _render_network_section(ev: TestEvidence) -> str:
                     "FAILED" if rec.failed else (str(status_val) if status_val is not None else "—")
                 )
             )
-            content_type = _content_type_from_headers(rec.response_headers)
+            content_type = _redact_inline_secrets(_content_type_from_headers(rec.response_headers))
             matched = _match_network_contracts(rec, ev.network_expectations)
             contract_pills = [
                 f'<span class="contract-pill">{esc(_redact_inline_secrets(m))}</span>'

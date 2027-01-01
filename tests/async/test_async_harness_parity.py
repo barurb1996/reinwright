@@ -1000,3 +1000,18 @@ def test_mock_network_on_async_page_suppresses_bridge_double_recording() -> None
         assert report.passed is True
 
     asyncio.run(_run())
+
+
+def test_async_clear_network_mocks_unroutes_original_page_after_switch() -> None:
+    async def _run() -> None:
+        page1 = _FakeAsyncPage()
+        page2 = _FakeAsyncPage()
+        harness = AsyncAssertionHarness(test_name="async_route_switch")
+        harness.attach_async_page(page1)
+        await harness.mock_network("**/api/old", method="GET", status=200, json_body={})
+        harness.attach_async_page(page2)
+        await harness.clear_network_mocks()
+        assert len(page1.unrouted) == 1
+        assert len(page2.unrouted) == 0
+
+    asyncio.run(_run())

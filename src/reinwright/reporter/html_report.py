@@ -73,7 +73,7 @@ def render_html_report(
         if total_tokens > 0 or total_cost_usd > 0
         else ""
     )
-    provider_info = _extract_provider_info(items)
+    provider_info = _redact_inline_secrets(_extract_provider_info(items))
     safe_title = _redact_inline_secrets(title)
     generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
